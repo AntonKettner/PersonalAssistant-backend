@@ -16,6 +16,13 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 - Added minimal `packages/native/macos-helper.swift` (`--version`, `mic-in-use`; `bun run build:helper` -> `packages/native/bin/`).
 - Deferred to Slice 2: `pa.sock` bind + health handshake and stdin secrets frame; dated note filenames; OpenWhispr `participants` as Tier-2 routing hints.
 
+## Slice 2a — Local API + CLI (track A5)
+
+- `pa-backend` binds `0600` `pa.sock` after the lock (socket path `< 104` bytes, stale socket unlinked), prints the `{socket,pid}` handshake, reads newline-delimited `StdinSecretsFrameSchema` frames when supervised (`PA_TEST_MODE=1` env fallbacks), and an unsupervised second start exits `0` iff `GET /api/health` answers.
+- Routes from 01 §3 that exist today; downloads, dictation, talkback and install-cli stay `404`. Settings PUTs run through the settings mutex; `config.updated` / `routes.updated` fire only on a changed content hash (routes etag = that hash).
+- Voice dispatch per 05 §1 with an in-memory one-shot launch store (5 min) and `VoiceDispatchResponseSchema` (`route` = project id or `null`, `status` = `queued | launched | rejected`, rejections answer `200`). Terminal gets only `'<paBin>' voice launch <uuid>` via `osascript` argv.
+- New `packages/cli` (`pa health | voice dispatch | voice launch | meetings sync | triage apply`), talking only over `pa.sock`.
+
 ## Council Review Ledger
 
 | Round | GPT Sol (`gpt-6.2-sol`) | Claude Opus (`claude-opus-5-5`) | Gemini 4 Neon (`gemini-pro-orchestrator-neon`) | Fable (`claude-fable-5-2`) | Outcome |
