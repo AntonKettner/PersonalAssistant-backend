@@ -1,40 +1,25 @@
 # PersonalAssistant
 
-A lightweight, repo-centric local control plane for macOS that glues together **OpenWhispr**, **Spokenly**, **Hammerspoon**, **Claude Code**, and **T3 Code**.
+A full-blown, repo-centric macOS desktop application (`PersonalAssistant.app` / `.dmg`) that replaces **Spokenly** (with native real-time **Soniox** API support) and unifies **OpenWhispr** meeting synthesis, **`~/Downloads`** triage, **T3 Code / Claude Opus** voice dispatch + interactive `computer-use`, and **call-safe Talk-Back TTS**.
 
-Instead of running a monolithic global assistant framework, PersonalAssistant keeps meeting context, timelines, and to-dos scoped directly inside each project repository (`~/Projects/*` and `~/Privat/*`).
+Built on a clean 4-layer Bun monorepo (`Electron + React/Tailwind` ↔ `Loopback Middleware + ProviderFailoverChain` ↔ `Bun Backend + SQLite` ↔ `Swift macos-helper`), keeping project context, summaries, timelines, and `.todos/` directly inside each repository (`~/Projects/*` and `~/Privat/*`).
 
-## Architecture
+## Key Features
 
-```text
-[OpenWhispr Stop] ──► ingest/openwhispr ──┐
-[~/Downloads]     ──► ingest/downloads  ──┼──► core (router, triage, safety, state)
-[Spokenly Hotkey] ──► voice/dispatch    ──┘         │
-                                                    ├──► Target Repo (.meetings/, .todos/, timeline)
-                                                    ├──► T3 Code Webhook / Claude Code (Opus)
-                                                    ├──► Interactive Claude Computer-Use Session
-                                                    └──► Hammerspoon UI + Talk-Back TTS
-```
+- **Spokenly Replacement & Real-Time Soniox STT:** Global dictation hotkey, floating transparent HUD pill with live waveform and streaming Soniox interim/final tokens, custom vocabulary boosting, modes & AI cleanup presets, per-app auto-mode switching, word replacements, Maccy-safe transient paste (`org.nspasteboard.TransientType`), searchable history, and stats.
+- **Automatic Multi-Provider Subscription Failover:** Ordered `ProviderFailoverChain` middleware with circuit breaker + quota/429 detection. When Google quota runs out, requests automatically fail over to **Anthropic Claude Opus 5.5** first (then Codex), logging events and alerting the UI.
+- **OpenWhispr Meeting Sync & Triage:** Read-only watcher on OpenWhispr's local SQLite DB detects recording stop, routes via 3-tier hybrid classifier, saves gitignored raw transcripts, and runs Claude Opus to write structured summaries, timelines, and audited `.todos/` updates. Unsorted calls launch interactive triage (`[A]` attach, `[B]` scaffold `~/Privat/<Name>/`, `[C]` new git repo, `[D]` personal note).
+- **Downloads Triage:** Watches `~/Downloads`, extracts filename, macOS `kMDItemWhereFroms`, and bounded text/PDF/DOCX previews, suppresses noise below confidence threshold, and shows a floating action toast with clickable **Copy / Move / Open / Deny**.
+- **Voice Dispatch & Call-Safe Talk-Back:** Spoken prefix routing to T3 Code threads or interactive Claude Code `computer-use` sessions (`computer`/`screen`), plus a Claude `Stop` hook TTS engine that mutes automatically into a deferred `[Listen]` toast during active calls.
+- **Native macOS App & Auto-Start:** Tray menu bar app with 8 dashboard/settings views, macOS Keychain (`safeStorage`) secret vault, auto-start on boot enabled by default, and packaged arm64 `.dmg`.
 
-## Core Capabilities
+## Specifications & Context
 
-1. **OpenWhispr Meeting Sync (`ingest/openwhispr`)** — Read-only watcher on OpenWhispr's local SQLite DB that detects finalized recordings, routes transcripts via a 3-tier hybrid router, saves gitignored raw transcripts, and runs Claude Opus to write structured notes, timelines, and safely audited `.todos/` updates. Unsorted calls trigger an interactive triage flow that can scaffold new folders under `~/Privat/` and register them in `routes.yaml`.
-2. **Downloads Triage (`ingest/downloads`)** — Watches `~/Downloads`, extracts filename, macOS `kMDItemWhereFroms`, and bounded text/PDF/DOCX previews, and surfaces clickable macOS **Copy / Deny / Move / Open** notifications via Hammerspoon when confidence clears the noise gate.
-3. **Spokenly Voice Dispatch (`voice/dispatch`)** — Global hotkey triggers Spokenly voice input and routes by spoken keyword to a T3 Code thread, a matched repo, or an interactive Claude Code `computer-use` session.
-4. **Call-Safe Talk-Back (`voice/talkback`)** — Claude `Stop` hook distills completed work into 2–4 spoken sentences via configurable TTS (`macos_say`, `elevenlabs`, or a local TTS command), automatically muting into a clickable notification during active recordings.
-
-## Specifications
-
-See [`specs/`](./specs/00-overview.md) for the full design and implementation plan:
-
-- [`specs/00-overview.md`](./specs/00-overview.md) — Architecture, non-goals, trust & subscription boundaries
-- [`specs/01-config-and-state.md`](./specs/01-config-and-state.md) — Config/routes Zod schemas, path & git safety, SQLite state
-- [`specs/02-ingest-openwhispr.md`](./specs/02-ingest-openwhispr.md) — Stop detection, transcript rendering, hybrid routing, Opus synthesis, triage
-- [`specs/03-ingest-downloads.md`](./specs/03-ingest-downloads.md) — Signal extraction, noise gate, Hammerspoon Copy/Deny bridge
-- [`specs/04-voice-and-talkback.md`](./specs/04-voice-and-talkback.md) — Spokenly prefix dispatch, interactive computer-use, call-safe TTS
-- [`specs/05-prototype-plan.md`](./specs/05-prototype-plan.md) — Stepwise v0.1 build & verification plan
-
-## Local Paths (Outside Git)
-
-- Config: `~/.config/personal-assistant/config.yaml` and `routes.yaml` (see `config/*.example.yaml`)
-- State & backups: `~/.local/state/personal-assistant/`
+- [`specs/00-overview.md`](./specs/00-overview.md) — Architecture, trust boundaries, subscription & failover thesis
+- [`specs/01-config-state-middleware.md`](./specs/01-config-state-middleware.md) — Zod schemas, middleware, `ProviderFailoverChain`, SQLite WAL state
+- [`specs/02-dictation-spokenly-soniox.md`](./specs/02-dictation-spokenly-soniox.md) — Spokenly parity, Soniox WebSocket STT, modes, Maccy-safe paste
+- [`specs/03-ingest-openwhispr.md`](./specs/03-ingest-openwhispr.md) — Stop detection, 3-tier routing, Opus synthesis, interactive triage
+- [`specs/04-ingest-downloads.md`](./specs/04-ingest-downloads.md) — Signal extraction, noise gate, Copy/Deny floating toast
+- [`specs/05-voice-dispatch-talkback.md`](./specs/05-voice-dispatch-talkback.md) — Voice keyword dispatch, `computer-use`, call-safe TTS
+- [`specs/06-frontend-packaging-testing.md`](./specs/06-frontend-packaging-testing.md) — React UI, Electron shell, `.dmg` build, test matrix
+- [`docs/BUILD_CONTEXT.md`](./docs/BUILD_CONTEXT.md) — Living engineering journal & council review ledger

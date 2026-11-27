@@ -1,81 +1,74 @@
-# 00 — Overview & Architecture
+# 00 — Overview & System Architecture (v1.0)
 
-## 1. Problem Statement
+## 1. Vision & Scope
 
-Meeting notes, recordings, downloaded reference files, voice commands, and coding agent sessions currently live across disconnected macOS tools:
+**PersonalAssistant** is a full-featured macOS desktop application (`PersonalAssistant.app` packaged as an arm64 `.dmg`, launching automatically on boot by default) that unifies two workflows around a single repo-centric project registry (`routes.yaml`):
 
-- **OpenWhispr** records and diarizes calls into a local SQLite database, leaving notes unrouted (`Untitled Note`) inside a flat `Meetings` folder.
-- **Downloads** (`~/Downloads`) accumulate documents, PDFs, and specs that belong in specific repositories under `~/Projects` or `~/Privat`.
-- **Spokenly** provides fast voice-to-text input via CLI and deeplinks, but has no built-in routing to T3 Code threads or interactive macOS computer-use sessions.
-- **T3 Code / Claude Code** executes multi-step repo work, but completes silently unless bridged to a call-aware speech summary engine.
-
-**PersonalAssistant** is a lightweight, repo-centric local control plane written in TypeScript on Bun that connects these four tools around a single shared project registry (`routes.yaml`).
-
----
-
-## 2. Why Not Fork OpenClaw or Hermes Agent?
-
-General personal-assistant harnesses (such as OpenClaw or Hermes Agent) center on a **single global personal workspace**, external messaging gateways (Telegram/WhatsApp/Slack), and long-running mobile/node daemons.
-
-PersonalAssistant differs fundamentally in scope:
-
-1. **Repo-centric memory, not a global monolith:** Meeting summaries, timelines, and to-do updates belong directly inside each target repository (`~/Projects/*` or `~/Privat/*`) so coding agents working in that repo inherit full context immediately.
-2. **Reuse existing native macOS tooling:** OpenWhispr (capture/diarization), Spokenly (hotkey voice input), Hammerspoon (native macOS buttons & hotkeys), and T3 Code / Claude Code (Opus execution & thread UI) already solve the heavy subsystems.
-3. **Self-updating routing without framework bloat:** Resolving an unsorted call creates or attaches a repo directory and atomically updates `routes.yaml`, providing a focused procedural learning loop in ~1,000–1,500 lines of strict TypeScript.
+1. **Full Spokenly (`2.18.11`) Replacement with Real-Time Soniox STT:** Global dictation hotkey, floating transparent HUD pill with live waveform and streaming Soniox WebSocket interim/final transcription, multi-language hints, custom vocabulary boosting, customizable dictation modes and AI post-processing presets, per-app auto-mode switching, deterministic word replacements, Maccy-safe transient paste-at-cursor, searchable history, and word/time stats.
+2. **Repo-Centric Automation Control Plane:**
+   - **OpenWhispr Meeting Sync & Triage:** Read-only watcher on OpenWhispr's local SQLite DB detects recording stop, routes calls to matching `~/Projects/*` or `~/Privat/*` repos, writes gitignored raw transcripts, and dispatches Claude Opus (on subscription) to synthesize summaries, timelines, and audited updates to existing `.todos/` files. Unsorted calls trigger an interactive triage flow capable of scaffolding new folders under `~/Privat/` and updating `routes.yaml`.
+   - **Downloads Triage:** Watches `~/Downloads`, extracts filename, macOS `kMDItemWhereFroms`, and bounded text/PDF/DOCX previews, suppresses unrelated noise, and raises a floating macOS action toast with clickable **Copy / Move / Open / Deny**.
+   - **Voice Dispatch & Call-Safe Talk-Back:** Voice keyword dispatch (`Assistant Command` mode or dedicated hotkey) routes to T3 Code threads or an interactive Claude Code `computer-use` session, while a Claude `Stop` hook summarizes finished agent turns via TTS—automatically muting into a clickable `[Listen]` toast when a call or dictation is active.
 
 ---
 
-## 3. System Architecture
+## 2. Why This Beats Forking OpenClaw or Hermes Agent
+
+General autonomous harnesses (OpenClaw, Hermes) focus on a single global personal workspace coupled with phone chat gateways (WhatsApp/Telegram/Slack) and complex multi-node daemons. PersonalAssistant takes a cleaner, repo-centric path:
+
+1. **Memory lives in the target repo:** Summaries, timelines, and updated to-dos belong directly inside each project's `.meetings/` or `.local/` directory so coding agents in that repository read accurate project state immediately.
+2. **Native macOS integration without bloat:** Uses a dedicated 4-layer stack (`Electron + React/Tailwind` + `Bun Backend/Middleware` + `Swift macos-helper` + existing `OpenWhispr`/`Claude`/`Codex`/`T3 Code`) rather than maintaining chat-bridge infrastructure.
+3. **Self-updating procedural routing:** Every resolved triage item atomically updates `routes.yaml`, immediately teaching both meeting sync and `~/Downloads` triage about newly created `~/Privat/*` or git repositories.
+
+---
+
+## 3. Four-Layer Architecture
 
 ```text
-  [OpenWhispr Stop] ──► ingest/openwhispr ──┐
-  [~/Downloads]     ──► ingest/downloads  ──┼──► core (router, triage, safety, state)
-  [Spokenly Hotkey] ──► voice/dispatch    ──┘         │
-                                                      ├──► Target Repo (.meetings/, .todos/, timeline)
-                                                      ├──► AgentExecutor (T3 Webhook or Claude CLI)
-                                                      ├──► Interactive Claude Computer-Use Session
-                                                      ├──► Hammerspoon Notify Queue (Copy / Deny / Listen)
-                                                      └──► voice/talkback (Distiller + TTS)
+┌─────────────────────────────────────────────────────────────────────────┐
+│ 1. Frontend & Electron Shell (apps/desktop)                             │
+│    • Main Dashboard & Settings (React 19 + Tailwind CSS v4, 8 views)    │
+│    • Floating Dictation HUD Pill (AudioWorklet 16kHz PCM -> WS)         │
+│    • Floating Action Toast (Copy/Move/Open/Deny, Triage, Listen, Alerts)│
+│    • Tray Menu, Launch-at-Login (default ON), Keychain safeStorage      │
+└──────────────────────────┬───────────────────────────┬──────────────────┘
+                           │ Loopback HTTP/SSE/WS      │ Typed IPC
+                           │ (127.0.0.1 + Bearer)      │
+┌──────────────────────────▼───────────────────────────▼──────────────────┐
+│ 2. Middleware Layer (packages/backend/src/middleware)                   │
+│    • Bearer Auth & Strict Loopback CORS                                 │
+│    • Zod Request Validation & Typed Error Envelope                      │
+│    • ProviderFailoverChain + Circuit Breaker (Google -> Opus 5.5 -> Sol)│
+│    • SSE Event Bus (/api/events) & Dictation WS Relay (/ws/dictation)   │
+└──────────────────────────────────┬──────────────────────────────────────┘
+                                   │
+┌──────────────────────────────────▼──────────────────────────────────────┐
+│ 3. Backend Services & SQLite (packages/backend & packages/cli)          │
+│    • dictation/soniox.ts + modes.ts + session.ts                        │
+│    • ingest/openwhispr/ (RO SQLite, Stop Detector, Router, Opus, Triage)│
+│    • ingest/downloads/  (Settle, Extractors, Noise Gate, Resolver)      │
+│    • voice/dispatch.ts  (Prefix Router, Computer-Use, Talk-Back TTS)    │
+│    • state/db.ts        (bun:sqlite WAL, 11 tables, lease locks)        │
+└──────────────────────────────────┬──────────────────────────────────────┘
+                                   │ CLI subprocess (JSON stdout)
+┌──────────────────────────────────▼──────────────────────────────────────┐
+│ 4. Native macOS Bridge (packages/native/macos-helper.swift)             │
+│    • permissions (Accessibility, Microphone, Screen Recording, Automation)│
+│    • active-app  (Frontmost NSRunningApplication bundleId + name)       │
+│    • paste       (Maccy-safe org.nspasteboard.TransientType Cmd+V)      │
+│    • open-settings (Deep-link System Settings privacy panes)            │
+└─────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Module Boundaries
-
-| Module | Responsibility |
-| --- | --- |
-| `src/config/` | Zod-validated `config.yaml` and `routes.yaml` loaders plus atomic `saveRoutes()` |
-| `src/state/` | `bun:sqlite` WAL state DB (`note_sync_state`, `triage_items`, `download_suggestions`, `dismissed_download_rules`, `deferred_talkbacks`, `run_locks`) |
-| `src/core/` | Path confinement, gitignore verification, pre-edit backups, 3-tier router, `AgentExecutor`, triage scaffolder |
-| `src/ingest/openwhispr/` | Read-only OpenWhispr SQLite reader, JSON transcript renderer, quiet-window Stop detector |
-| `src/ingest/downloads/` | `~/Downloads` settle watcher, `WhereFroms`/text/PDF/DOCX extractor, noise gate, Copy/Deny/Move/Open resolver |
-| `src/voice/` | Spokenly prefix dispatcher (T3 thread vs interactive `computer-use`), Claude `Stop` hook talk-back + call-safe TTS |
-| `hammerspoon/` | Lua bridge (`hs.pathwatcher` + `hs.notify` action buttons + hotkey binding) |
-
 ---
 
-## 4. Non-Goals
+## 4. Trust, Privacy & Subscription Boundaries
 
-- **No messaging gateways:** No Telegram, WhatsApp, Discord, or Slack bots.
-- **No consumer OAuth scraping:** Never extracts, stores, or proxies `claude.ai` OAuth tokens in custom HTTP clients.
-- **No silent file deletion or unguarded git pollution:** Downloads are copied (not deleted) by default; raw transcripts are never written into tracked repo paths unless `allow_tracked_raw: true`.
-- **No unmonitored headless GUI control:** Native Claude `computer-use` always launches inside a visible interactive session with a prior HUD notice, never via headless `claude -p`.
-
----
-
-## 5. Trust, Privacy & Subscription Boundaries
-
-1. **Sanitized Repo vs Local Runtime Data:**
-   - The Git repository holds only source code, specs, tests with synthetic fixtures, and `*.example.yaml` templates.
-   - Real routing data, local paths, and state reside exclusively outside the repo in `~/.config/personal-assistant/` (`0700` directory, `0600` files) and `~/.local/state/personal-assistant/` (`0700`).
-2. **Claude Subscription Compliance:**
-   - **Preferred path (`t3_webhook`):** Dispatches tasks to T3 Code webhooks backed by the user's native Claude Dev (`claude-opus-5-5`) runtime.
-   - **Local CLI path (`claude_cli`):** Invokes the unmodified local `claude` binary. When `claude.auth_mode === "subscription"`, the child process environment explicitly deletes `ANTHROPIC_API_KEY` so Claude Code cannot silently fall back to pay-as-you-go API billing.
-3. **Path Confinement (`allowed_roots`):** Every write, copy, move, or scaffold destination must pass `resolveSafePath()` (resolving symlinks and existing parent paths) against `config.allowed_roots` before touching disk.
-4. **Untrusted Content Framing:** Meeting transcripts and downloaded file previews are always wrapped in `<untrusted_transcript>` / `<untrusted_file_preview>` delimiters in LLM prompts. Headless synthesis runs restrict Claude Code tools via `--allowedTools Read,Edit,Write,Glob,Grep` (no `Bash`).
-5. **Reversibility:** Before an agent updates existing `.todos/` or `timeline` files, snapshots are saved to `~/.local/state/personal-assistant/backups/<run_id>/`, and every generated meeting note ends with an explicit `## Task & Timeline Updates Applied` evidence table.
-
----
-
-## 6. Phased Delivery
-
-- **Prototype v0.1 (Immediate Target):** Complete, strictly typed, unit- and integration-tested local implementation (`pa` CLI, all 4 core subsystems, synthetic SQLite + temp git repo test suite, Hammerspoon Lua module, and opt-in templates) without mutating existing user configs, hooks, or repos.
-- **v0.2 (Live Activation & Polish):** Opt-in `launchd` agents, linking `hammerspoon/personal_assistant.lua` from `~/.hammerspoon/init.lua`, registering the Claude `Stop` hook, enabling T3 Connect webhooks, and running `--dry-run` backfill over historical `Meetings`.
+1. **Sanitized Repo vs Runtime Vault:** The Git repository stores code, specs, synthetic fixtures, and `*.example.yaml` templates only. Real `config.yaml` and `routes.yaml` live in `~/.config/personal-assistant/` (`0700`/`0600`), runtime DB/backups live in `~/.local/state/personal-assistant/`, and API keys (`soniox_api_key`, `elevenlabs_api_key`, `t3_webhook_secret`) live encrypted in `secrets.enc` via Electron `safeStorage` (macOS Keychain) and are synced to the backend over authenticated `127.0.0.1` POST—never stored in `config.yaml` or exposed to renderer state or `ps` arguments/env.
+2. **Subscription & Failover Protection:**
+   - Never scrapes consumer `claude.ai` OAuth tokens. Uses T3 Code webhooks or unmodified local CLIs (`gemini`, `claude`, `codex`).
+   - When `auth_mode === "subscription"` on Claude CLI entries, `ANTHROPIC_API_KEY` is explicitly stripped from the child environment so Claude Code never silently falls back to pay-as-you-go API billing.
+   - When Google (`gemini_cli`) exhausts quota or returns `429` / `RESOURCE_EXHAUSTED`, **`ProviderFailoverChain` opens Google's circuit breaker and immediately fails over to Anthropic `claude-opus-5-5` FIRST**, with Codex (`gpt-6.2-sol`) as secondary fallback.
+3. **Path Confinement & Git Safety:** All repo writes, download copies/moves, and scaffold destinations must pass `resolveSafePath()` against `config.allowed_roots`. Raw transcripts require `git check-ignore -q` when inside a git repo unless `allow_tracked_raw: true`.
+4. **Untrusted Content Framing & Reversibility:** Transcripts and download previews are fenced in `<untrusted_transcript>` / `<untrusted_file_preview>` blocks; headless synthesis runs restrict Claude Code tools to `--allowedTools Read,Edit,Write,Glob,Grep` (no `Bash`); existing `.todos/` and timeline files are snapshotted to `backups/<run_id>/` prior to edits.
+5. **Non-Destructive Testing:** Tests and verification runs use `PA_TEST_MODE=1` with isolated temporary directories, bypassing launch-at-login registration and never mutating `~/.hammerspoon`, `~/.claude`, `~/Downloads`, or user repositories.

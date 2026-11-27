@@ -1,5 +1,7 @@
 node_modules/
 dist/
+out/
+.vite/
 .env
 .env.*
 !.env.example
@@ -11,3 +13,7 @@ dist/
 config/config.yaml
 config/routes.yaml
 .local-state/
+assets/*.icns
+assets/*.iconset/
+assets/*.wav
+packages/native/bin/
