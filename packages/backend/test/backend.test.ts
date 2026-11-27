@@ -1,0 +1,724 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { validateConfig, DictationCleanupSchema, type AppConfig, type ProviderId, type SseEvent } from "@pa/shared";
+import { stringify } from "yaml";
+import { createProviderRunner } from "../src/core/providers";
+import { routeDocument } from "../src/core/router";
+import { appendGitExclude, assertRawPathGitSafe, atomicWrite, ensureRawPathGitSafe, WriteConflictError } from "../src/core/safety";
+import { loadSettings, resolveRuntimeDirs } from "../src/core/settings";
+import { getKv, openState, setKv } from "../src/core/state";
+import { applyTriage } from "../src/core/triage";
+import { createOpenWhisprReader, transcriptHash } from "../src/ingest/openwhispr/db";
+import { applySynthesis, SynthesisQueue } from "../src/ingest/openwhispr/executor";
+import { renderTranscript } from "../src/ingest/openwhispr/render";
+import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()?.();
+});
+
+function temp() {
+  const dir = mkdtempSync(join(tmpdir(), "pa-test-"));
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }));
+  return dir;
+}
+
+function fakeCli(root: string) {
+  // The fake provider reads its fixture via the script location, outside the empty child cwd.
+  const cli = join(root, "fake-cli");
+  writeFileSync(cli, `#!${process.execPath}
+const { appendFileSync, readdirSync, readFileSync, writeFileSync } = require("node:fs");
+const { dirname, join } = require("node:path");
+const dir = dirname(process.argv[1]);
+const args = process.argv.slice(2);
+const fixture = JSON.parse(readFileSync(join(dir, "mock.json"), "utf8"));
+const prompt = await Bun.stdin.text();
+appendFileSync(join(dir, "calls"), JSON.stringify({
+  args, prompt, files: readdirSync(process.cwd()), secret: process.env.TEST_SECRET ?? null,
+  suppress: process.env.PA_TALKBACK_SUPPRESS,
+}) + "\\n");
+if (fixture.pause) await Bun.sleep(fixture.pause);
+if (fixture.updateDb) {
+  const { Database } = require("bun:sqlite");
+  const db = new Database(fixture.updateDb);
+  db.query("UPDATE notes SET transcript = ? WHERE id = 2").run("replacement transcript");
+  db.close();
+}
+if (fixture.auto) {
+  const value = prompt.startsWith("Classify") ? fixture.classification : fixture.synthesis;
+  process.stdout.write(JSON.stringify({ structured_output: value }));
+} else if (fixture.outFile !== undefined) {
+  writeFileSync(args[args.indexOf("-o") + 1], JSON.stringify(fixture.outFile));
+} else {
+  process.stdout.write(typeof fixture.stdout === "string" ? fixture.stdout : JSON.stringify(fixture.stdout ?? {}));
+  if (fixture.stderr) process.stderr.write(JSON.stringify(fixture.stderr));
+}
+process.exitCode = fixture.exit ?? 0;
+`, { mode: 0o700 });
+  return {
+    cli,
+    reply: (data: unknown) => writeFileSync(join(root, "mock.json"), JSON.stringify(data)),
+    calls: (): { args: string[]; prompt: string; files: string[]; secret: null; suppress: string }[] =>
+      existsSync(join(root, "calls")) ? readFileSync(join(root, "calls"), "utf8").trim().split("\n").map(
+        (line) => JSON.parse(line)) : [],
+  };
+}
+
+const classification = {
+  project_id: "alpha", confidence: 0.3, slug: "planning", participants: ["Alice"], one_line_summary: "Planning",
+  candidate_project_ids: ["alpha"], suggested_new_folder_slug: "planning", reason: "Uncertain match",
+};
+const synthesis = {
+  summary_md: "## Summary\nPlanning",
+  timeline_entries: [{ date: "2026-01-01", event: "Agreed on a plan" }],
+  todo_adds: ["Publish plan"], todo_completes: [],
+};
+
+function fixtureDb(path: string) {
+  const db = new Database(path);
+  cleanups.push(() => db.close());
+  db.exec(`
+    PRAGMA journal_mode = WAL;
+    CREATE TABLE folders (id INTEGER PRIMARY KEY, name TEXT, space_id INTEGER, account_id TEXT, deleted_at TEXT);
+    CREATE TABLE notes (id INTEGER PRIMARY KEY, title TEXT, content TEXT, enhanced_content TEXT, transcript TEXT,
+      note_type TEXT, folder_id INTEGER, space_id INTEGER, account_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+    CREATE TABLE speaker_mappings (note_id INTEGER, speaker_id TEXT, display_name TEXT);
+    INSERT INTO folders VALUES (1, 'Meetings', 10, 'a', NULL), (2, 'Alpha', 10, 'a', NULL),
+      (3, 'Meetings', 20, 'b', NULL), (4, 'Meetings', 10, 'a', 'deleted'), (5, 'Other', 10, 'a', NULL);
+  `);
+  const add = (id: number, options: {
+    folder?: number; title?: string; content?: string; transcript?: string; space?: number; account?: string; deleted?: boolean;
+  } = {}) => db.run(`INSERT INTO notes VALUES (?, ?, ?, '', ?, 'meeting', ?, ?, ?, '2026-01-01', '2026-01-01', ?)`, [
+    id, options.title ?? "Planning", options.content ?? "", options.transcript ?? "synthetic meeting words",
+    options.folder ?? 1, options.space ?? 10, options.account ?? "a", options.deleted ? "deleted" : null,
+  ]);
+  const change = (id: number, transcript: string) => db.run("UPDATE notes SET transcript = ? WHERE id = ?", [transcript, id]);
+  return { db, add, change };
+}
+
+function harness(configExtras: { max_attempts?: number; folder_id?: number } = {}) {
+  const root = temp();
+  const stateDir = join(root, "state");
+  const configDir = join(root, "config");
+  const project = join(root, "alpha");
+  for (const dir of [stateDir, configDir, project]) mkdirSync(dir);
+  const dbPath = join(root, "source.db");
+  const source = fixtureDb(dbPath);
+  const fake = fakeCli(root);
+  const rawConfig = {
+    version: 1,
+    roots: { privat: root },
+    openwhispr: { enabled: true, db_path: dbPath, account_id: "a", space_id: 10, quiet_window_sec: 10, min_words: 2, ...configExtras },
+  };
+  writeFileSync(join(configDir, "config.yaml"), stringify(rawConfig));
+  writeFileSync(join(configDir, "routes.yaml"), stringify({ version: 1, routes: [
+    { id: "alpha", root_path: project, tags: ["plan"], openwhispr_folders: ["Alpha"], domains: ["example.test/team"] },
+    { id: "beta", root_path: join(root, "beta"), tags: ["beta"], domains: ["example.test/other"] },
+  ] }));
+  const settings = loadSettings({ configDir, stateDir, homeDir: root });
+  const { config } = settings.get();
+  const db = openState(stateDir);
+  cleanups.push(() => db.close());
+  let time = 1000;
+  let mic: boolean | null = false;
+  const now = () => time;
+  const events: SseEvent[] = [];
+  const notify = (event: SseEvent) => events.push(event);
+  const providers = createProviderRunner({ db, config: () => config, cliPaths: { anthropic: fake.cli }, now, notify });
+  const read = createOpenWhisprReader({ config: () => config.openwhispr, routes: () => settings.get().routes.routes });
+  const watcher = createOpenWhisprWatcher({
+    db, settings: settings.get, read, providers, stateDir, now, notify,
+    micInUse: async () => mic === null ? null : mic ? ["com.gizmolabs.openwhispr"] : [],
+  });
+  const poll = async () => {
+    watcher.poll();
+    await watcher.drain();
+  };
+  const state = (id: number) => db.query<{
+    status: string; attempts: number; next_retry_at: number | null; routed_project_id: string | null;
+    transcript_sha256: string; applied_sha256: string | null; note_output_path: string; raw_output_path: string;
+  }, [number]>("SELECT * FROM note_sync_state WHERE note_id = ?").get(id);
+  const triage = (id: number) => db.query<{ id: string; staged_path: string; reason: string }, [number]>(
+    "SELECT id, staged_path, reason FROM triage_items WHERE note_id = ? AND status = 'pending'").get(id);
+  return {
+    root, db, dbPath, project, source, fake, events, config, settings, read, watcher, poll, state, triage, now,
+    advance: (delta: number) => { time += delta; },
+    mic: (active: boolean | null) => { mic = active; },
+  };
+}
+
+function runGit(dir: string, ...args: string[]) {
+  const result = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" });
+  if (!result.success) throw new Error(result.stderr.toString());
+}
+
+test("settings precedence, personal seeding, and state migrations on reopen", () => {
+  const root = temp();
+  const dirs = resolveRuntimeDirs({ PA_CONFIG_DIR: join(root, "config"), XDG_CONFIG_HOME: join(root, "unused"),
+    XDG_STATE_HOME: join(root, "state") }, root);
+  expect(dirs.stateDir).toBe(join(root, "state", "personal-assistant"));
+  expect(dirs.configDir).toBe(join(root, "config"));
+  const settings = loadSettings(dirs);
+  expect(settings.get().routes.routes[0]?.id).toBe("personal");
+  expect(settings.get().config.openwhispr.enabled).toBe(false);
+  expect(statSync(join(dirs.configDir, "routes.yaml")).mode & 0o777).toBe(0o600);
+  mkdirSync(dirs.stateDir, { recursive: true });
+  openState(dirs.stateDir).close();
+  const db = openState(dirs.stateDir);
+  cleanups.push(() => db.close());
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }]);
+  expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
+  expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
+});
+
+describe("OpenWhispr", () => {
+  test("schema check rejects drift and retries the per-poll read once the schema exists", () => {
+    const root = temp();
+    const path = join(root, "source.db");
+    new Database(path).close();
+    const logs: string[] = [];
+    const config = validateConfig({ version: 1, openwhispr: { db_path: path } });
+    const read = createOpenWhisprReader({ config: () => config.openwhispr, routes: () => [], log: (event) => logs.push(event) });
+    expect(read()).toBeNull();
+    expect(logs).toEqual(["openwhispr.schema"]);
+    const source = fixtureDb(path);
+    source.add(1);
+    expect(read()?.notes.map(({ id }) => id)).toEqual([1]);
+    source.change(1, "new words");
+    expect(read(1)?.notes[0]?.transcript).toBe("new words");
+  });
+
+  test("per-folder seeding and scope cover configured and route folders", async () => {
+    const h = harness({ folder_id: 1 });
+    h.source.add(1);
+    h.source.add(2, { folder: 2 });
+    h.source.add(3, { folder: 3, space: 20, account: "b" });
+    h.source.add(4, { folder: 4 });
+    h.source.add(5, { folder: 5 });
+    h.source.add(6, { account: "b" });
+    h.source.add(7, { deleted: true });
+    h.source.db.run("INSERT INTO speaker_mappings VALUES (2, '0', 'Alice'), (3, '0', 'Bob')");
+    await h.poll();
+    expect(h.read()?.notes.map(({ id }) => id)).toEqual([1, 2]);
+    expect(h.read(3)?.notes).toEqual([]);
+    expect(h.read(2)?.notes[0]?.speakers.get("0")).toBe("Alice");
+    expect([1, 2, 3, 4, 5].map((id) => getKv(h.db, `openwhispr_seeded_folder:${id}`))).toEqual(["1", "1", null, null, null]);
+    expect(h.state(1)?.status).toBe("preexisting");
+    expect(h.state(2)?.status).toBe("preexisting");
+    expect(h.state(3)).toBeNull();
+    h.source.add(8, { folder: 2 });
+    await h.poll();
+    expect(h.state(8)?.status).toBe("active");
+    expect(h.fake.calls()).toHaveLength(0);
+  });
+
+  test("poll honors quiet time, mic and terminal states; explicit sync reactivates preexisting and done", async () => {
+    const h = harness();
+    h.source.add(1, { folder: 2 });
+    await h.poll();
+    h.source.change(1, "new seed words");
+    h.source.add(2, { folder: 2 });
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    await h.poll();
+    expect(h.state(1)?.status).toBe("preexisting");
+    expect(h.fake.calls()).toHaveLength(0);
+    h.mic(true);
+    h.advance(11_000);
+    await h.poll();
+    expect(h.state(2)?.status).toBe("active");
+    h.mic(false);
+    await h.poll();
+    const done = h.state(2);
+    expect(done?.status).toBe("done");
+    expect(h.fake.calls()).toHaveLength(1);
+    expect(readFileSync(done?.note_output_path ?? "", "utf8")).toContain("## Task & Timeline Updates Applied");
+    h.source.change(2, "edited after apply");
+    await h.poll();
+    expect(h.state(2)).toMatchObject({ status: "done", transcript_sha256: transcriptHash({ transcript: "edited after apply" }),
+      applied_sha256: done?.applied_sha256 });
+    expect(h.fake.calls()).toHaveLength(1);
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false })).processed).toEqual([1]);
+    expect((await h.watcher.sync({ dryRun: false, noteId: 2, forceResync: true })).processed).toEqual([2]);
+  });
+
+  test("Tier 3 stages low confidence and restages a changed transcript, then dismiss stays preexisting", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification, synthesis });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    const pending = h.triage(1);
+    expect(pending).not.toBeNull();
+    if (!pending) throw new Error("Expected staged triage item");
+    expect(h.state(1)?.status).toBe("needs_triage");
+    expect(readFileSync(pending.staged_path, "utf8")).toContain("synthetic meeting words");
+    h.source.change(1, "new triage snapshot");
+    await h.poll();
+    expect(h.triage(1)?.id).toBe(pending.id);
+    expect(readFileSync(pending.staged_path, "utf8")).toContain("new triage snapshot");
+    expect(h.fake.calls()).toHaveLength(1);
+    await applyTriage({ watcher: h.watcher, settings: h.settings, id: pending.id, input: { action: "dismiss" } });
+    expect(existsSync(pending.staged_path)).toBe(false);
+    h.source.change(1, "edited after dismiss");
+    await h.poll();
+    expect(h.state(1)?.status).toBe("preexisting");
+    expect(h.triage(1)).toBeNull();
+  });
+
+  test("attach and new-project apply use the FIFO and remove staged files", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1);
+    h.source.add(2);
+    h.fake.reply({ auto: true, classification, synthesis });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    const attach = h.triage(1);
+    const create = h.triage(2);
+    if (!attach || !create) throw new Error("Expected two staged items");
+    runGit(h.project, "init", "-q");
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: attach.id,
+      input: { action: "attach", project_id: "alpha" } })).resolves.toMatchObject({ status: "done" });
+    expect(existsSync(attach.staged_path)).toBe(false);
+    expect(() => assertRawPathGitSafe(h.state(1)?.raw_output_path ?? "")).not.toThrow();
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: create.id,
+      input: { action: "new_project", name: "Alpha", git_init: true } })).rejects.toThrow();
+    expect(existsSync(create.staged_path)).toBe(true);
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: create.id,
+      input: { action: "new_project", name: "Study Group", git_init: true } })).resolves.toMatchObject({ status: "done" });
+    expect(existsSync(create.staged_path)).toBe(false);
+    expect(h.settings.get().routes.routes.map(({ id }) => id)).toContain("study-group");
+    expect(existsSync(join(h.root, "study-group", ".git", "HEAD"))).toBe(true);
+    expect(h.db.query("SELECT resolved_action FROM triage_items WHERE note_id = 2").get()).toEqual({ resolved_action: "new_project" });
+  });
+
+  test("confinement failure stages triage without calling synthesis or spending an attempt", async () => {
+    const h = harness();
+    symlinkSync(h.root, join(h.project, ".meetings"));
+    await h.poll();
+    h.source.add(1, { folder: 2 });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "needs_triage", attempts: 0 });
+    expect(h.triage(1)?.reason).toContain("unconfined");
+    expect(h.fake.calls()).toHaveLength(0);
+  });
+
+  test("tracked raw path stages triage without modifying the tracked content", async () => {
+    const h = harness();
+    runGit(h.project, "init", "-q");
+    const rawDir = join(h.project, ".meetings", "raw");
+    const raw = join(rawDir, "openwhispr-1.md");
+    mkdirSync(rawDir, { recursive: true });
+    writeFileSync(raw, "tracked file");
+    runGit(h.project, "add", "--", raw);
+    await h.poll();
+    h.source.add(1, { folder: 2 });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "needs_triage", attempts: 0 });
+    expect(h.triage(1)?.reason).toContain("tracked");
+    expect(readFileSync(raw, "utf8")).toBe("tracked file");
+  });
+
+  test("transcript hash change during provider call aborts all project writes", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(2, { folder: 2 });
+    await h.poll();
+    h.fake.reply({ stdout: { structured_output: synthesis }, updateDb: h.dbPath });
+    h.advance(10_000);
+    await h.poll();
+    expect(h.state(2)).toMatchObject({ status: "active", attempts: 0 });
+    expect(existsSync(join(h.project, ".meetings"))).toBe(false);
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    expect(h.state(2)?.status).toBe("done");
+  });
+
+  test("cooldown and quota are free, invalid output spends attempts, failed changes stay failed until retry", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1, { folder: 2 });
+    await h.poll();
+    h.advance(10_000);
+    h.fake.reply({ stderr: { error: { status: 429 } }, exit: 1 });
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "active", attempts: 0, next_retry_at: h.now() + 900_000 });
+    await h.poll();
+    expect(h.fake.calls()).toHaveLength(1);
+    h.fake.reply({ stdout: { is_error: true, result: "quota exceeded" }, exit: 1 });
+    h.advance(900_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "active", attempts: 1, next_retry_at: h.now() + 60_000 });
+    h.advance(60_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "active", attempts: 2, next_retry_at: h.now() + 300_000 });
+    h.advance(300_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "failed", attempts: 3, next_retry_at: null });
+    h.source.change(1, "yet another transcript");
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "failed", attempts: 3 });
+    expect(h.events.some((event) => event.type === "inbox.updated" && event.pendingCount === 1)).toBe(true);
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    await expect(h.watcher.retry(1)).resolves.toBe("done");
+  });
+
+  test("changing an active transcript resets backoff and keeps its assigned project", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1, { folder: 2 });
+    await h.poll();
+    h.advance(10_000);
+    h.fake.reply({ stdout: { result: {} } });
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "active", attempts: 1, routed_project_id: "alpha" });
+    h.source.change(1, "another synthetic transcript");
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "active", attempts: 0, routed_project_id: "alpha", next_retry_at: null });
+  });
+});
+
+test("Tier 1 matches folder, explicit tags and a unique URL scope; ties and headings fall through", async () => {
+  const h = harness();
+  const { routes } = h.settings.get().routes;
+  const runner = createProviderRunner({ config: () => h.config, db: h.db, cliPaths: { anthropic: h.fake.cli } });
+  const route = (overrides: Partial<Parameters<typeof routeDocument>[0]>) => routeDocument(
+    { title: "Planning", content: "", transcript: "text", ...overrides }, routes, h.config, runner.complete);
+  expect((await route({ folder: "alpha" })).route?.id).toBe("alpha");
+  expect((await route({ title: "Planning [plan]" })).route?.id).toBe("alpha");
+  expect((await route({ content: "Line one\n# Heading\nUse #beta" })).route?.id).toBe("beta");
+  expect((await route({ whereFroms: ["https://example.test/team/file"] })).route?.id).toBe("alpha");
+  expect(h.fake.calls()).toHaveLength(0);
+  h.fake.reply({ stdout: { structured_output: classification } });
+  expect((await route({ title: "Planning [beta]", folder: "Alpha" })).route).toBeUndefined();
+  expect((await route({ content: "# Heading [plan]\nLine 2\nLine 3\n[plan]", whereFroms: ["https://example.test/teammate"] })).route).toBeUndefined();
+  expect(h.fake.calls()).toHaveLength(2);
+});
+
+test("render coalesces same speakers up to five seconds and degrades malformed JSON to plain text", () => {
+  const h = harness();
+  h.source.add(1, { transcript: JSON.stringify([
+    { text: "first", source: "mic", timestamp: 1 },
+    { text: "second", source: "mic", timestamp: 6 },
+    { text: "third", source: "mic", timestamp: 12 },
+    { text: "mapped", source: "system", timestamp: 13, speaker: 1 },
+    { text: "unmapped", source: "system", timestamp: 3601, speaker: 2 },
+  ]) });
+  h.source.db.run("INSERT INTO speaker_mappings VALUES (1, '1', 'Alice')");
+  const note = h.read()?.notes[0];
+  if (!note) throw new Error("Expected fixture note");
+  const rendered = renderTranscript(note, "Self", "alpha");
+  expect(rendered.body).toBe("[00:01] Self: first second\n\n[00:12] Self: third\n\n[00:13] Alice: mapped\n\n[01:00:01] Speaker 1: unmapped");
+  expect(rendered.wordCount).toBe(5);
+  expect(rendered.markdown).toContain("routed_project: alpha");
+  expect(renderTranscript({ ...note, transcript: JSON.stringify([
+    { text: "first", source: "mic", timestamp: 1_700_000_000_000 },
+    { text: "second", source: "mic", timestamp: 1_700_000_005_000 },
+    { text: "third", source: "mic", timestamp: 1_700_000_011_000 },
+  ]) }, "Self", null).body).toBe("[00:00] Self: first second\n\n[00:11] Self: third");
+  expect(renderTranscript({ ...note, transcript: "not JSON" }, "Self", null).body).toBe("not JSON");
+});
+
+test("re-sync replaces open tagged lines, preserves [x] and untagged lines, second run is byte-identical", () => {
+  const todos = "# Tasks\r\n\r\n- [ ] Old task <!-- pa:n1 -->\r\n- [x] Keep done <!-- pa:n1 -->\r\n" +
+    "- [ ] Human task  \r\n- [ ] Other note <!-- pa:n2 -->\r\n- [ ] Close this\r\n- [x] Already done\r\n";
+  const timeline = "# Timeline\n\n<!-- pa:note:2 -->\n- Keep this\n<!-- /pa:note:2 -->\n";
+  const update = { ...synthesis, todo_adds: ["- [ ] New task", "Keep done", "#"],
+    todo_completes: ["Close this", "Already done", "Unknown task"] };
+  const first = applySynthesis(todos, timeline, 1, update);
+  const second = applySynthesis(first.todos, first.timeline, 1, update);
+  expect(first.todos).toBe(todos.replace("Old task", "New task").replace("- [ ] Close this", "- [x] Close this"));
+  expect(first.note).toContain("| Complete | Already done | already_done |");
+  expect(first.note).toContain("| Complete | Unknown task | unapplied |");
+  expect(first.note).toContain("| Complete | Close this | applied |");
+  expect(first.timeline).toContain(timeline);
+  expect(second.todos).toBe(first.todos);
+  expect(second.timeline).toBe(first.timeline);
+});
+
+test("ambiguous and overlapping todo operations stay idempotent", () => {
+  const todos = "- [ ] Duplicate\n- [ ] Duplicate <!-- pa:n1 -->\n";
+  const output = { ...synthesis, todo_adds: ["Brand new"], todo_completes: ["Duplicate", "Brand new"] };
+  const first = applySynthesis(todos, "", 1, output);
+  expect(first.todos).toBe(todos);
+  expect(applySynthesis(first.todos, first.timeline, 1, output).todos).toBe(todos);
+});
+
+test("appendGitExclude anchors and escapes a path once, rejects symlinked exclude files", () => {
+  const root = temp();
+  runGit(root, "init", "-q");
+  const rel = "recordings [local]/raw";
+  const file = join(root, rel, "sample.md");
+  expect(() => assertRawPathGitSafe(file)).toThrow();
+  appendGitExclude(root, rel);
+  appendGitExclude(root, rel);
+  const exclude = join(root, ".git", "info", "exclude");
+  expect(readFileSync(exclude, "utf8").split("\n").filter((line) => line.startsWith("/recordings")))
+    .toEqual(["/recordings \\[local\\]/raw/"]);
+  expect(() => assertRawPathGitSafe(file)).not.toThrow();
+  rmSync(exclude);
+  const sentinel = join(root, "sentinel");
+  writeFileSync(sentinel, "unchanged");
+  symlinkSync(sentinel, exclude);
+  expect(() => appendGitExclude(root, rel)).toThrow();
+  expect(readFileSync(sentinel, "utf8")).toBe("unchanged");
+});
+
+test("global synthesis queue releases a failed job and runs the next in FIFO order", async () => {
+  const queue = new SynthesisQueue();
+  const events: string[] = [];
+  const gate = Promise.withResolvers<void>();
+  const first = queue.run(async () => {
+    events.push("first-start");
+    await gate.promise;
+    events.push("first-end");
+    throw new Error("fixture failure");
+  });
+  const second = queue.run(async () => { events.push("second"); });
+  await Promise.resolve();
+  expect(events).toEqual(["first-start"]);
+  gate.resolve();
+  await expect(first).rejects.toThrow("fixture failure");
+  await second;
+  expect(events).toEqual(["first-start", "first-end", "second"]);
+});
+
+function providerHarness(chain: ProviderId[] = ["google", "anthropic", "codex"]) {
+  const root = temp();
+  const fake = fakeCli(root);
+  const db = openState(root);
+  cleanups.push(() => db.close());
+  const config: AppConfig = validateConfig({ version: 1, providers: { chain } });
+  let time = 1000;
+  const events: SseEvent[] = [];
+  const providers = createProviderRunner({ config: () => config, db, now: () => time,
+    cliPaths: { google: fake.cli, anthropic: fake.cli, codex: fake.cli },
+    baseEnv: { PATH: process.env.PATH, TEST_SECRET: "synthetic" }, notify: (event) => events.push(event),
+  });
+  const health = (id: ProviderId) => db.query("SELECT * FROM provider_health WHERE provider_id = ?").get(id);
+  return { fake, providers, health, events, advance: (delta: number) => { time += delta; } };
+}
+
+test("provider exact argv, empty cwd, stdin and allowlisted env for all three CLIs", async () => {
+  const google = providerHarness(["google"]);
+  google.fake.reply({ stdout: { response: JSON.stringify({ text: "clean" }) } });
+  await expect(google.providers.complete("dictation_cleanup", "input", DictationCleanupSchema, 2000))
+    .resolves.toMatchObject({ providerId: "google", data: { text: "clean" } });
+  const googleCall = google.fake.calls()[0];
+  expect(googleCall).toMatchObject({ prompt: "input", files: [], secret: null, suppress: "1" });
+  expect(googleCall?.args).toEqual(["-p", "--model", "gemini-4-hydrogen-medium", "--output-format", "json", "--json-schema",
+    expect.stringMatching(/schema\.json$/), "--mode", "plan", "--sandbox", "--disable-slash-commands", "--print-timeout", "2s"]);
+
+  const claude = providerHarness();
+  claude.fake.reply({ stdout: { result: '{"text":"clean"}' } });
+  await expect(claude.providers.complete("classification", "input", DictationCleanupSchema, 2000))
+    .resolves.toMatchObject({ providerId: "anthropic" });
+  expect(claude.fake.calls()[0]?.args).toEqual(["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config",
+    "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--output-format", "json", "--json-schema",
+    expect.stringContaining('"text"'), "--disable-slash-commands", "--no-session-persistence"]);
+
+  const codex = providerHarness(["codex"]);
+  codex.fake.reply({ outFile: { text: "clean" } });
+  await expect(codex.providers.complete("dictation_cleanup", "input", DictationCleanupSchema, 2000))
+    .resolves.toMatchObject({ providerId: "codex", data: { text: "clean" } });
+  expect(codex.fake.calls()[0]?.args).toEqual(["exec", "-m", "gpt-6.2-sol", "-s", "read-only", "--ephemeral",
+    "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--output-schema", expect.stringMatching(/schema\.json$/),
+    "-o", expect.stringMatching(/output\.json$/), "-"]);
+});
+
+test("provider classifies structured errors, avoids prose matching, and only falls over across calls", async () => {
+  const h = providerHarness();
+  const complete = () => h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 2000);
+  h.fake.reply({ stdout: "quota exceeded", exit: 1 });
+  await expect(complete()).rejects.toMatchObject({ kind: "unavailable" });
+  expect(h.fake.calls()).toHaveLength(1);
+  expect(h.health("google")).toMatchObject({ last_error_kind: "unavailable", cooldown_until: 901_000 });
+  h.fake.reply({ stderr: { error: { type: "overloaded_error" } }, exit: 1 });
+  await expect(complete()).rejects.toMatchObject({ kind: "transient" });
+  expect(h.health("anthropic")).toMatchObject({ last_error_kind: "transient", cooldown_until: 61_000 });
+  await expect(h.providers.complete("synthesis", "", DictationCleanupSchema, 2000)).rejects.toMatchObject({ kind: "cooldown" });
+  expect(h.fake.calls()).toHaveLength(2);
+  h.advance(60_000);
+  h.fake.reply({ stdout: { result: { text: 1 } } });
+  await expect(complete()).rejects.toMatchObject({ kind: "invalid_output" });
+  expect(h.health("anthropic")).toMatchObject({ last_error_kind: "invalid_output", consecutive_failures: 2 });
+  h.fake.reply({ stdout: { structured_output: { text: "good" } } });
+  await expect(complete()).resolves.toMatchObject({ providerId: "anthropic" });
+  expect(h.health("anthropic")).toMatchObject({ cooldown_until: null, consecutive_failures: 0, last_error_kind: null });
+});
+
+test("provider deadline kills the child without a health update or fallback", async () => {
+  const h = providerHarness();
+  h.fake.reply({ pause: 4000 });
+  await expect(h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 1000))
+    .rejects.toMatchObject({ kind: "timeout" });
+  expect(h.fake.calls()).toHaveLength(1);
+  expect(h.health("google")).toBeNull();
+  expect(h.events).toHaveLength(0);
+});
+
+test.skipIf(process.platform !== "darwin")("headless entry locks state, seeds the fixture, and releases the lock on SIGTERM", async () => {
+  const h = harness();
+  h.source.add(1);
+  const entry = join(import.meta.dir, "../src/main.ts");
+  const env = { PATH: process.env.PATH, HOME: h.root, PA_CONFIG_DIR: join(h.root, "config"), PA_STATE_DIR: join(h.root, "state") };
+  const child = Bun.spawn([process.execPath, entry], { env, stderr: "pipe", stdout: "ignore" });
+  try {
+    for (let i = 0; i < 100 && !h.state(1); i++) await Bun.sleep(20);
+    expect(h.state(1)?.status).toBe("preexisting");
+    const second = Bun.spawn([process.execPath, entry], { env, stderr: "pipe", stdout: "ignore" });
+    const [stderr, code] = await Promise.all([new Response(second.stderr).text(), second.exited]);
+    expect(code).toBe(1);
+    expect(JSON.parse(stderr)).toEqual({ error: "already_running", pid: child.pid });
+    child.kill("SIGTERM");
+    expect(await child.exited).toBe(0);
+    const { tryAcquireLock, releaseLock } = await import("@pa/shared/lock");
+    const lock = tryAcquireLock(join(h.root, "state", "backend.lock"));
+    expect(lock).not.toBeNull();
+    if (lock !== null) releaseLock(lock);
+  } finally {
+    if (child.exitCode === null) child.kill("SIGKILL");
+    await child.exited;
+  }
+}, 8000);
+
+describe("Slice 1 review regressions", () => {
+  test("fenced Markdown examples are never edited", () => {
+    const todos = "```md\n- [ ] Close this\n```\n";
+    const timeline = "~~~\n<!-- pa:note:1 -->\n- Example\n<!-- /pa:note:1 -->\n~~~\n";
+    const out = applySynthesis(todos, timeline, 1, { ...synthesis, todo_adds: [], todo_completes: ["Close this"] });
+    expect(out.todos).toBe(todos);
+    expect(out.timeline.startsWith(timeline)).toBe(true);
+    expect(out.timeline.match(/<!-- pa:note:1 -->/g)).toHaveLength(2);
+    expect(out.note).toContain("| Complete | Close this | unapplied |");
+  });
+
+  test("an unclosed fence stops the apply instead of hiding PA's own lines", () => {
+    expect(() => applySynthesis("- [ ] Task\n```\n", "", 1, synthesis)).toThrow("unclosed code fence");
+    expect(() => applySynthesis("", "~~~\n", 1, synthesis)).toThrow("unclosed code fence");
+  });
+
+  test("disabling ingest stops queued work before any provider call", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification, synthesis });
+    await h.poll();
+    h.advance(10_000);
+    h.watcher.poll();
+    writeFileSync(join(h.root, "config", "config.yaml"), stringify({ version: 1, roots: { privat: h.root }, openwhispr: { enabled: false } }));
+    await h.settings.reload();
+    await h.watcher.drain();
+    expect(h.fake.calls()).toHaveLength(0);
+    expect(h.state(1)?.status).toBe("active");
+  });
+
+  test("raw path is Git-safe only when its temp siblings are ignored too", () => {
+    const root = temp();
+    runGit(root, "init", "-q");
+    writeFileSync(join(root, ".gitignore"), "*.md\n");
+    const file = join(root, "raw", "sample.md");
+    expect(() => assertRawPathGitSafe(file)).toThrow();
+    ensureRawPathGitSafe(file);
+    expect(() => assertRawPathGitSafe(file)).not.toThrow();
+  });
+
+  test("a failed write validation leaves the user's file and no temp behind", () => {
+    const dir = temp();
+    const path = join(dir, "todos.md");
+    writeFileSync(path, "original", { mode: 0o644 });
+    expect(() => atomicWrite(path, "ours", () => {
+      writeFileSync(path, "user edit");
+      throw new WriteConflictError("todos changed while applying");
+    })).toThrow(WriteConflictError);
+    expect(readFileSync(path, "utf8")).toBe("user edit");
+    atomicWrite(path, "ours");
+    expect(statSync(path).mode & 0o777).toBe(0o644);
+    expect(Bun.spawnSync(["ls", "-A", dir]).stdout.toString().trim()).toBe("todos.md");
+  });
+
+  test("unknown microphone status defers synthesis", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1, { folder: 2 });
+    h.fake.reply({ auto: true, classification, synthesis });
+    h.mic(null);
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    expect(h.state(1)?.status).toBe("active");
+    expect(h.fake.calls()).toHaveLength(0);
+    h.mic(false);
+    await h.poll();
+    expect(h.state(1)?.status).toBe("done");
+  });
+
+  test("a crashed apply replays the saved synthesis instead of asking the model again", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1, { folder: 2 });
+    await h.poll();
+    const sha = h.state(1)?.transcript_sha256 ?? "";
+    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "beta", output: { ...synthesis, todo_adds: ["Wrong project"] } }));
+    h.fake.reply({ exit: 1, stdout: "" });
+    h.advance(10_000);
+    await h.poll();
+    expect(h.fake.calls()).toHaveLength(1);
+    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "alpha", output: { ...synthesis, todo_adds: ["Replayed task"] } }));
+    h.advance(1_000_000);
+    await h.poll();
+    expect(h.state(1)?.status).toBe("done");
+    expect(h.fake.calls()).toHaveLength(1);
+    expect(readFileSync(join(h.project, ".todos", "README.md"), "utf8")).toContain("Replayed task");
+    expect(getKv(h.db, "openwhispr_synthesis:1")).toBeNull();
+  });
+
+  test("attach keeps the triage item and staged copy when the OpenWhispr note is gone", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification, synthesis });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    const item = h.triage(1);
+    if (!item) throw new Error("Expected a staged item");
+    h.source.db.run("UPDATE notes SET deleted_at = 'gone' WHERE id = 1");
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: item.id,
+      input: { action: "attach", project_id: "alpha" } })).rejects.toThrow();
+    expect(h.triage(1)?.id).toBe(item.id);
+    expect(existsSync(item.staged_path)).toBe(true);
+  });
+
+  test("settings reload picks up disk edits, keeps the last valid pair, and route saves merge disk edits", async () => {
+    const h = harness();
+    const configPath = join(h.root, "config", "config.yaml");
+    const routesPath = join(h.root, "config", "routes.yaml");
+    writeFileSync(configPath, stringify({ version: 1, roots: { privat: h.root }, openwhispr: { enabled: false } }));
+    await h.settings.reload();
+    expect(h.settings.get().config.openwhispr.enabled).toBe(false);
+    writeFileSync(configPath, "version: [");
+    await h.settings.reload();
+    expect(h.settings.get().config.openwhispr.enabled).toBe(false);
+    writeFileSync(configPath, stringify({ version: 1, roots: { privat: h.root } }));
+    writeFileSync(routesPath, stringify({ version: 1, routes: [{ id: "gamma", root_path: join(h.root, "gamma") }] }));
+    await h.settings.updateRoutes((validate) => {
+      const current = h.settings.get().routes;
+      return validate({ ...current, routes: [...current.routes, { id: "delta", root_path: join(h.root, "delta") }] });
+    });
+    expect(h.settings.get().routes.routes.map(({ id }) => id)).toEqual(["gamma", "delta"]);
+  });
+});

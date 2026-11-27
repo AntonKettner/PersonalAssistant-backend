@@ -7,6 +7,15 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 - **Current Phase:** Phase 3 — Implementation (spec council closed after R9; Gemini absent R7–R9 due to quota)
 - **Target Deliverable:** `PersonalAssistant v1.0` (`PersonalAssistant.app` + `dist/PersonalAssistant-1.0.0-arm64.dmg`), launching at user login by default once installed, verified and pushed to `origin/main`.
 
+## Slice 1
+
+- Added the headless Bun backend for state, settings, provider execution, and OpenWhispr ingest. Triage applies attach, new project, and dismiss through a plain function.
+- Git safety uses a `./`-prefixed path for `check-ignore` and rejects exclude-file symlink redirection. The macOS suite exercises the backend lock and signal shutdown with synthetic data.
+- Astra review (Hold, 2 blockers / 6 majors) fixed by Opus: raw transcripts count as Git-safe only when their `.pa-*.tmp` siblings are ignored too; Attach refuses a deleted OpenWhispr note and staged copies survive until synthesis is `done`; todo/timeline/note writes fail with a conflict when the user edited the file mid-apply (existing file mode preserved); validated synthesis is saved to `kv_state` before the first write and replayed on crash re-runs; fenced Markdown is never edited; settings reload from disk (`fs.watch`, last-good kept) and route saves merge disk edits; unknown mic status defers synthesis; supervised stdin EOF exits within `1s`.
+- Astra re-check fixes: exact temp path is checked against Git before any raw bytes are written; Attach/New Project check the note before scaffolding; replay is bound to the destination route and cleared atomically with `done`; unclosed code fences stop the apply (triage) instead of hiding PA lines; queued work re-checks `openwhispr.enabled` before every provider call; poll interval follows live config; OpenWhispr `busy_timeout` 500ms keeps the 1s supervised exit; helper reports unknown (not idle) when a process lookup fails. The PA-owned meeting note is regenerated on re-sync by design, so a mid-apply note edit retrying is expected.
+- Added minimal `packages/native/macos-helper.swift` (`--version`, `mic-in-use`; `bun run build:helper` -> `packages/native/bin/`).
+- Deferred to Slice 2: `pa.sock` bind + health handshake and stdin secrets frame; dated note filenames; OpenWhispr `participants` as Tier-2 routing hints.
+
 ## Council Review Ledger
 
 | Round | GPT Sol (`gpt-6.2-sol`) | Claude Opus (`claude-opus-5-5`) | Gemini 4 Neon (`gemini-pro-orchestrator-neon`) | Fable (`claude-fable-5-2`) | Outcome |

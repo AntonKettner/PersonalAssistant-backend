@@ -4,7 +4,7 @@
 
 Targets OpenWhispr `1.11.0` (`~/Library/Application Support/open-whispr/transcriptions.db`).
 
-- **Open & Close Per Poll:** Never hold a persistent reader handle across intervals. Each poll opens `new Database(dbPath, { readonly: true })`, sets `PRAGMA busy_timeout = 3000`, reads inside a short transaction, and closes immediately. On busy/open error, log and skip cleanly without copying WAL files.
+- **Open & Close Per Poll:** Never hold a persistent reader handle across intervals. Each poll opens `new Database(dbPath, { readonly: true })`, sets `PRAGMA busy_timeout = 500` (inside the `1s` supervised exit budget), reads inside a short transaction, and closes immediately. On busy/open error, log and skip cleanly without copying WAL files.
 - **Startup Schema Check:** `PRAGMA table_info` verifies `folders` (`id, name, space_id, account_id, deleted_at`), `notes` (`id, title, content, enhanced_content, transcript, note_type, folder_id, space_id, account_id, created_at, updated_at, deleted_at`), and `speaker_mappings` (`note_id, speaker_id, display_name`).
 - **Consistent Account & Folder Scope:** Target folders = configured `folder_id` (or `folders.name = openwhispr.meetings_folder`) **UNION** all `route.openwhispr_folders`, filtering `deleted_at IS NULL` and optional `space_id` / `account_id` across every OpenWhispr read path.
 

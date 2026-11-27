@@ -1,0 +1,199 @@
+import { type Database } from "bun:sqlite";
+import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { buildProviderEnv, getUntrustedProviders, type AppConfig, type ProviderErrorKind, type ProviderId, type TaskKind } from "@pa/shared";
+import { z } from "zod";
+import { type Notify } from "./state";
+
+export class ProviderError extends Error {
+  constructor(readonly kind: ProviderErrorKind | "timeout" | "cooldown" | "cancelled", readonly retryAt?: number) {
+    super(kind);
+  }
+}
+
+export type Complete = <T>(task: TaskKind, prompt: string, schema: z.ZodType<T>, deadlineMs: number) =>
+  Promise<{ data: T; providerId: ProviderId; model: string }>;
+
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+}
+
+const Envelope = z.looseObject({
+  is_error: z.unknown().optional(),
+  structured_output: z.unknown().optional(),
+  response: z.unknown().optional(),
+  result: z.unknown().optional(),
+  error: z.unknown().optional(),
+  status: z.unknown().optional(),
+  code: z.unknown().optional(),
+  type: z.unknown().optional(),
+});
+
+function structuredError(value: unknown): ProviderErrorKind | undefined {
+  const envelope = Envelope.safeParse(value);
+  if (!envelope.success) return;
+  const detail = Envelope.safeParse(envelope.data.error);
+  const codes = [envelope.data.status, envelope.data.code, detail.data?.status, detail.data?.code, detail.data?.type]
+    .map((code) => typeof code === "number" ? String(code) : code);
+  const quota = ["429", "RESOURCE_EXHAUSTED", "rate_limit_error", "rate_limit_exceeded", "insufficient_quota", "quota"];
+  const transient = ["408", "500", "502", "503", "504", "529", "UNAVAILABLE", "overloaded_error", "transient"];
+  if (codes.some((code) => typeof code === "string" && quota.includes(code))) return "quota";
+  if (codes.some((code) => typeof code === "string" && transient.includes(code))) return "transient";
+}
+
+function extractResult(provider: ProviderId, stdout: string, stderr: string, output: string | undefined, exitCode: number): unknown {
+  const parsed = parseJson(stdout);
+  const envelope = Envelope.safeParse(parsed);
+  if (provider === "anthropic" && envelope.data?.is_error === true) throw new ProviderError("invalid_output");
+  const kind = structuredError(parsed) ?? structuredError(parseJson(stderr));
+  if (kind) throw new ProviderError(kind);
+  if (exitCode !== 0) throw new ProviderError("unavailable");
+  if (provider === "codex") {
+    const data = output === undefined ? undefined : parseJson(output);
+    if (data === undefined) throw new ProviderError("unavailable");
+    return data;
+  }
+  const preferred = provider === "google" ? envelope.data?.response : envelope.data?.structured_output;
+  const data = preferred === undefined ? envelope.data?.result : preferred;
+  if (data === undefined) throw new ProviderError("unavailable");
+  if (typeof data !== "string") return data;
+  const value = parseJson(data);
+  return value === undefined ? data : value;
+}
+
+function providerArgs(provider: ProviderId, model: string, schemaJson: string, temp: string, timeoutMs: number) {
+  if (provider === "anthropic") {
+    return ["-p", "--model", model, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--settings",
+      '{"disableAllHooks":true}', "--output-format", "json", "--json-schema", schemaJson,
+      "--disable-slash-commands", "--no-session-persistence"];
+  }
+  const schemaPath = join(temp, "schema.json");
+  writeFileSync(schemaPath, schemaJson, { mode: 0o600 });
+  if (provider === "google") {
+    return ["-p", "--model", model, "--output-format", "json", "--json-schema", schemaPath, "--mode", "plan",
+      "--sandbox", "--disable-slash-commands", "--print-timeout", `${Math.ceil(timeoutMs / 1000)}s`];
+  }
+  return ["exec", "-m", model, "-s", "read-only", "--ephemeral", "--skip-git-repo-check",
+    "--ignore-user-config", "--ignore-rules", "--output-schema", schemaPath, "-o", join(temp, "output.json"), "-"];
+}
+
+export function createProviderRunner(options: {
+  db: Database;
+  config: () => AppConfig;
+  baseEnv?: NodeJS.ProcessEnv;
+  cliPaths?: Partial<Record<ProviderId, string>>;
+  now?: () => number;
+  notify?: Notify;
+  signal?: AbortSignal;
+}) {
+  const { db, notify, signal, now = Date.now } = options;
+  const cooldown = db.query<{ cooldown_until: number | null }, [ProviderId]>(
+    "SELECT cooldown_until FROM provider_health WHERE provider_id = ?");
+  const getCooldown = (provider: ProviderId) => cooldown.get(provider)?.cooldown_until ?? 0;
+
+  function recordFailure(provider: ProviderId, kind: ProviderErrorKind) {
+    const config = options.config();
+    const time = now();
+    const cooldownUntil = kind === "invalid_output" ? null : time + 1000 *
+      (kind === "transient" ? config.providers.cooldown_sec : config.providers.quota_cooldown_sec);
+    db.run(`INSERT INTO provider_health (provider_id, cooldown_until, consecutive_failures, last_error_kind, last_error_message, updated_at)
+      VALUES (?, ?, 1, ?, ?, ?) ON CONFLICT(provider_id) DO UPDATE SET
+      cooldown_until = COALESCE(excluded.cooldown_until, provider_health.cooldown_until),
+      consecutive_failures = provider_health.consecutive_failures + 1,
+      last_error_kind = excluded.last_error_kind, last_error_message = excluded.last_error_message, updated_at = excluded.updated_at`,
+      [provider, cooldownUntil, kind, kind, time]);
+    notify?.({ type: "provider.health", providerId: provider, cooldownUntil: getCooldown(provider) || null, errorKind: kind });
+    return new ProviderError(kind, cooldownUntil ?? undefined);
+  }
+
+  const complete: Complete = async (task, prompt, schema, deadlineMs) => {
+    if (signal?.aborted) throw new ProviderError("cancelled");
+    const config = options.config();
+    const providers = task === "dictation_cleanup"
+      ? config.providers.chain.filter((id) => config.providers.definitions[id].enabled)
+      : getUntrustedProviders(config);
+    const time = now();
+    const provider = providers.find((id) => getCooldown(id) <= time);
+    if (!provider) throw new ProviderError("cooldown", Math.min(...providers.map(getCooldown)));
+
+    const { model, timeout_sec, cli_path } = config.providers.definitions[provider];
+    const cli = options.cliPaths?.[provider] ?? cli_path;
+    const started = performance.now();
+    const budget = Math.min(deadlineMs, timeout_sec * 1000);
+    const temp = mkdtempSync(join(tmpdir(), "pa-provider-"));
+    const cwd = join(temp, "cwd");
+    let child: ReturnType<typeof Bun.spawn<Buffer, number, number>> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const kill = () => {
+      if (child?.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    };
+    signal?.addEventListener("abort", kill, { once: true });
+    try {
+      mkdirSync(cwd);
+      const args = providerArgs(provider, model, JSON.stringify(z.toJSONSchema(schema, { io: "input" })), temp, budget);
+      const timeout = Math.floor(budget - (performance.now() - started));
+      if (timeout <= 0) throw new ProviderError("timeout");
+      const stdoutPath = join(temp, "stdout");
+      const stderrPath = join(temp, "stderr");
+      const stdoutFd = openSync(stdoutPath, "wx", 0o600);
+      try {
+        const stderrFd = openSync(stderrPath, "wx", 0o600);
+        try {
+          child = Bun.spawn({ cmd: [cli.includes("/") ? resolve(cli) : cli, ...args], cwd,
+            stdin: Buffer.from(prompt), stdout: stdoutFd, stderr: stderrFd,
+            env: buildProviderEnv({ baseEnv: options.baseEnv, suppressTalkback: true }) });
+        } finally {
+          closeSync(stderrFd);
+        }
+      } finally {
+        closeSync(stdoutFd);
+      }
+      let timedOut = false;
+      timer = setTimeout(() => {
+        timedOut = true;
+        kill();
+      }, timeout);
+      const code = await child.exited;
+      if (signal?.aborted) throw new ProviderError("cancelled");
+      if (timedOut || performance.now() - started >= budget) throw new ProviderError("timeout");
+      const stdout = readFileSync(stdoutPath, "utf8");
+      const stderr = readFileSync(stderrPath, "utf8");
+      const outputFile = Bun.file(join(temp, "output.json"));
+      const output = provider === "codex" && await outputFile.exists() ? await outputFile.text() : undefined;
+      const result = schema.safeParse(extractResult(provider, stdout, stderr, output, code));
+      if (performance.now() - started >= budget) throw new ProviderError("timeout");
+      if (!result.success) throw new ProviderError("invalid_output");
+
+      const successAt = now();
+      db.run(`INSERT INTO provider_health (provider_id, last_success_at, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(provider_id) DO UPDATE SET cooldown_until = NULL, consecutive_failures = 0,
+        last_error_kind = NULL, last_error_message = NULL, last_success_at = excluded.last_success_at,
+        updated_at = excluded.updated_at`, [provider, successAt, successAt]);
+      notify?.({ type: "provider.health", providerId: provider, cooldownUntil: null, errorKind: null });
+      return { data: result.data, providerId: provider, model };
+    } catch (error) {
+      kill();
+      await child?.exited;
+      if (signal?.aborted) throw new ProviderError("cancelled");
+      const kind = error instanceof ProviderError ? error.kind : "unavailable";
+      if (kind === "timeout" || kind === "cooldown" || kind === "cancelled") throw error;
+      throw recordFailure(provider, kind);
+    } finally {
+      signal?.removeEventListener("abort", kill);
+      clearTimeout(timer);
+      rmSync(temp, { recursive: true, force: true });
+    }
+  };
+
+  return {
+    complete,
+    untrustedReadyAt: () => Math.min(...getUntrustedProviders(options.config()).map(getCooldown)),
+  };
+}
+
+export type ProviderRunner = ReturnType<typeof createProviderRunner>;
