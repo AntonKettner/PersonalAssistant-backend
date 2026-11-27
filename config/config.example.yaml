@@ -1,0 +1,66 @@
+version: 1
+allowed_roots:
+  - ~/Projects
+  - ~/Privat
+privat_root: ~/Privat
+projects_root: ~/Projects
+self_label: Me
+
+openwhispr:
+  db_path: ~/Library/Application Support/open-whispr/transcriptions.db
+  meetings_folder: Meetings
+  quiet_window_sec: 60
+  min_words: 50
+  poll_interval_sec: 10
+  sidecar_pids_dir: ~/Library/Application Support/open-whispr/sidecar-pids
+  max_attempts: 3
+
+downloads:
+  dir: ~/Downloads
+  settle_sec: 2
+  reconcile_interval_sec: 30
+  ignore_extensions:
+    - .crdownload
+    - .part
+    - .download
+    - .tmp
+    - .opdownload
+    - .dmg
+    - .pkg
+    - .app
+    - .iso
+  min_confidence: 0.75
+  max_preview_chars: 2000
+
+claude:
+  auth_mode: subscription
+  classifier_model: sonnet
+  synthesis_model: opus
+  cli_path: claude
+  timeout_sec: 300
+
+t3_webhook:
+  enabled: false
+  url: https://localhost:0/disabled
+  secret_env: PA_T3_WEBHOOK_SECRET
+  timeout_sec: 15
+
+router:
+  min_confidence: 0.85
+
+talkback:
+  enabled: true
+  provider: macos_say
+  distill_max_sentences: 3
+  mute_during_calls: true
+  macos_voice: Samantha
+
+voice:
+  spokenly_cli: spokenly
+  computer_use_prefixes:
+    - computer
+    - screen
+    - desktop
+    - bildschirm
+  computer_use_launcher: terminal
+  tmux_session: pa-computer-use

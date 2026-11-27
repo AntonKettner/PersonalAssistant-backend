@@ -1,0 +1,58 @@
+version: 1
+routes:
+  - id: example-research
+    name: Example Research
+    root_path: ~/Privat/example-research
+    raw_transcripts_dir: .meetings/downloads
+    notes_dir: .meetings
+    todos_path: .todos/README.md
+    timeline_path: .meetings/timeline.md
+    people:
+      - Alice
+      - Bob
+    keywords:
+      - research study
+      - workshop
+      - evaluation
+    domains:
+      - example.edu
+      - github.com/example-org
+    openwhispr_folders: []
+    tags:
+      - research
+      - er
+    download_subdirs:
+      - papers
+      - notes
+    default_download_dir: docs
+    t3_project_hint: ExampleResearch
+    instructions: Keep meeting notes structured with Summary, Timeline, New To-dos, and Task Updates Applied.
+    allow_tracked_raw: false
+
+  - id: example-app
+    name: Example App
+    root_path: ~/Projects/example-app
+    raw_transcripts_dir: .local/conversations
+    notes_dir: .local/notes
+    todos_path: .local/todos.md
+    timeline_path: .local/timeline.md
+    people:
+      - Carol
+      - Dave
+    keywords:
+      - mobile app
+      - sprint
+      - release
+    domains:
+      - github.com/example-corp/example-app
+    openwhispr_folders: []
+    tags:
+      - app
+      - ea
+    download_subdirs:
+      - specs
+      - assets
+    default_download_dir: .local/files
+    t3_project_hint: example-app
+    instructions: Keep all meeting artifacts under .local/ so team git remains clean.
+    allow_tracked_raw: false

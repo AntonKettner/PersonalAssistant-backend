@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.log
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+config/config.yaml
+config/routes.yaml
+.local-state/
