@@ -40,9 +40,8 @@ export type ProviderErrorKind = (typeof PROVIDER_ERROR_KINDS)[number];
 const sqlInList = (values: readonly string[]): string =>
   values.map((v) => `'${v}'`).join(",");
 
-// Ordered PRAGMAs applied immediately upon opening state.db before touching pa.sock.
+// Ordered PRAGMAs applied immediately upon opening state.db after acquiring backend.lock.
 export const STATE_DB_OPEN_PRAGMAS = [
-  "PRAGMA locking_mode = EXCLUSIVE;",
   "PRAGMA journal_mode = WAL;",
   "PRAGMA foreign_keys = ON;",
 ] as const;

@@ -26,8 +26,35 @@ export function hasGitPathSegment(inputPath: string): boolean {
     .some((segment) => segment.toLowerCase() === ".git");
 }
 
+function normalizeLexical(inputPath: string, homeDir: string): string {
+  const expanded = expandHome(inputPath, homeDir);
+  if (expanded.startsWith("/")) {
+    const normalized = path.posix.normalize(expanded);
+    return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
+  }
+  return path.resolve(expanded);
+}
+
+// Pure lexical containment check without consulting the filesystem.
+export function isLexicallyWithinRoot(
+  candidatePath: string,
+  rootPath: string,
+  homeDir = os.homedir(),
+): boolean {
+  const c = normalizeLexical(candidatePath, homeDir);
+  const r = normalizeLexical(rootPath, homeDir);
+  if (c === r) {
+    return true;
+  }
+  const prefix = r === "/" ? "/" : `${r}/`;
+  return c.startsWith(prefix);
+}
+
 // Canonicalizes the nearest existing ancestor via lstatSync, failing closed on dangling symlinks.
 export function canonicalizePath(inputPath: string, homeDir = os.homedir()): string {
+  if (inputPath.split(/[\\/]/).some((segment) => segment === "..")) {
+    throw new Error(`Path must not contain '..' segments: ${inputPath}`);
+  }
   const expanded = expandHome(inputPath, homeDir);
   const resolved = path.resolve(expanded);
   const trailing: string[] = [];
@@ -72,15 +99,42 @@ export function getConfiguredRoots(config: Pick<AppConfig, "roots">): string[] {
   return [config.roots.privat, config.roots.projects, ...config.roots.extra];
 }
 
-export function isWithinAnyRoot(
+// Enforces full write/read-time confinement: target -> canonical routeRoot -> canonical allowedRoot.
+export function assertConfinedPath(
   candidatePath: string,
-  roots: readonly string[],
+  routeRoot: string,
+  allowedRoots: readonly string[],
   homeDir = os.homedir(),
-): boolean {
-  return roots.some((root) => isWithinRoot(candidatePath, root, homeDir));
+): string {
+  if (hasGitPathSegment(candidatePath) || hasGitPathSegment(routeRoot)) {
+    throw new Error(`Path targets restricted '.git' directory: ${candidatePath}`);
+  }
+  const canonicalCandidate = canonicalizePath(candidatePath, homeDir);
+  const canonicalRoute = canonicalizePath(routeRoot, homeDir);
+  if (hasGitPathSegment(canonicalCandidate) || hasGitPathSegment(canonicalRoute)) {
+    throw new Error(`Canonical path resolves inside '.git' directory: ${canonicalCandidate}`);
+  }
+
+  const routeWithinConfigured = allowedRoots.some((root) => {
+    if (hasGitPathSegment(root)) {
+      return false;
+    }
+    try {
+      return isWithinRoot(canonicalRoute, canonicalizePath(root, homeDir), homeDir);
+    } catch {
+      return false;
+    }
+  });
+  if (!routeWithinConfigured) {
+    throw new Error(`Route root '${routeRoot}' is outside configured roots`);
+  }
+  if (!isWithinRoot(canonicalCandidate, canonicalRoute, homeDir)) {
+    throw new Error(`Path '${candidatePath}' escapes route root '${routeRoot}'`);
+  }
+  return canonicalCandidate;
 }
 
-// Validates cross-file invariants connecting routes to active app configuration.
+// Pure validation of cross-file config + routes invariants without live filesystem I/O.
 export function validateRoutesAgainstConfig(
   routesFile: RoutesFile,
   config: Pick<AppConfig, "roots" | "voice">,
@@ -104,12 +158,7 @@ export function validateRoutesAgainstConfig(
       throw new Error(`Route '${route.id}' root_path must not target '.git'`);
     }
 
-    const canonicalRoute = canonicalizePath(route.root_path, homeDir);
-    if (hasGitPathSegment(canonicalRoute)) {
-      throw new Error(`Route '${route.id}' resolves inside a '.git' directory`);
-    }
-
-    if (!isWithinAnyRoot(canonicalRoute, allowedRoots, homeDir)) {
+    if (!allowedRoots.some((root) => isLexicallyWithinRoot(route.root_path, root, homeDir))) {
       throw new Error(
         `Route '${route.id}' root_path '${route.root_path}' is outside configured roots`,
       );
@@ -117,7 +166,7 @@ export function validateRoutesAgainstConfig(
   }
 }
 
-// Single settings choke point enforcing schema and cross-file config + routes invariants together.
+// Single settings choke point enforcing schema and cross-file invariants purely in memory.
 export function loadValidated(
   rawConfig: unknown,
   rawRoutes: unknown,

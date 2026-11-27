@@ -25,7 +25,7 @@
                                    │ Typed IPC (Main assertSender) + MessagePort
 ┌──────────────────────────────────▼──────────────────────────────────────┐
 │ 2. Single-Writer Bun Backend (pa-backend) & Thin Client (pa CLI)        │
-│    • Owns 0700 state dir, EXCLUSIVE `state.db` lock, and 0600 `pa.sock` │
+│    • Owns 0700 state dir, `flock` `backend.lock`, and 0600 `pa.sock`    │
 │    • Compiled single-source contracts (`packages/shared`)               │
 │    • Soniox WS Proxy, OpenWhispr Poller, Downloads Watcher, Voice/TTS   │
 └──────────────────────────────────┬──────────────────────────────────────┘
@@ -42,7 +42,7 @@
 ## 3. Core Invariants, Threat Model & v1.0 Scope Cuts
 
 ### Four System Invariants
-1. **Resting-State-Only Database:** `state.db` (`packages/shared/src/sql.ts`) stores resting states only and acquires a kernel-released `PRAGMA locking_mode = EXCLUSIVE` lock before touching `pa.sock`. In-flight claims and ephemeral TTL items (pending voice launch payloads, Stop-hook dedupe keys) live strictly in memory inside single-writer `pa-backend`, so crashes re-run idempotently.
+1. **Resting-State-Only Database & Single `flock` Lock:** `state.db` (`packages/shared/src/sql.ts`) stores resting states only; `pa-backend` acquires a kernel-released non-blocking `flock` lock on `stateDir/backend.lock` (`@pa/shared/lock`) before touching `pa.sock` or opening `state.db`. In-flight claims and ephemeral TTL items (pending voice launch payloads, Stop-hook dedupe keys) live strictly in memory inside single-writer `pa-backend`, so crashes re-run idempotently.
 2. **Main-Owned IPC Sender Policy:** Electron Main validates every IPC call against registered top-level frames and exact origin (`mainWindow`: all; `hudWindow`: dictation + audio `MessagePort`; `toastWindow`: inbox actions), enforcing `sandbox: true`, Markdown HTML-escaping + strict CSP, and denying unexpected navigation and popups.
 3. **Input-Trust Provider Eligibility (Derived by Construction):**
    - `providers.chain = ["google", "anthropic", "codex"]`: runs Google (`agy`) first for trusted user dictation cleanup (one attempt per call within `cleanup_deadline_ms`); on error cooldown, fails over across calls to **Anthropic `claude-opus-5-5` first**, then Codex.
@@ -52,7 +52,7 @@
 ### Threat Model & Scope Cuts
 - **In Scope:** Untrusted websites or renderer navigation reaching backend IPC; untrusted transcripts, downloaded files, and voice prompts attempting prompt injection, path/symlink escape, Markdown/HTML injection, or Git tracking/hook tampering; secret or API-billing leaks via config, logs, or subprocess environments.
 - **Out of Scope:** Hostile same-UID local host processes already executing as the logged-in macOS user (`0700`/`0600` directories/sockets provide standard boundary), and parser RCE inside third-party OS frameworks such as Apple `PDFKit` invoked inside the short-lived bounded `macos-helper extract-text` subprocess (`25 MB` input cap, `3s` `SIGKILL`).
-- **Explicit v1.0 Cuts:** `.docx`/`.rtf` content previews (classified via filename + `WhereFroms` only; plain text + `.pdf` via `PDFKit` only); toggle-only dictation (hold-to-talk deferred); single `Terminal.app` launcher for Computer Use; no `personalassistant://` URL scheme; no Hammerspoon `notify-queue/`; no `ollama`, `apple_speech`, `local_cmd` TTS, Soniox TTS, remote model discovery, or analytics dashboard.
+- **Explicit v1.0 Cuts:** `.docx`/`.rtf` content previews (classified via filename + `WhereFroms` only; plain text + `.pdf` via `PDFKit` only); toggle-only dictation (hold-to-talk deferred); single `Terminal.app` launcher for Computer Use; no Dismiss endpoint for `failedMeetings`; no `personalassistant://` URL scheme; no Hammerspoon `notify-queue/`; no `ollama`, `apple_speech`, `local_cmd` TTS, Soniox TTS, remote model discovery, or analytics dashboard.
 
 ---
 
@@ -64,7 +64,7 @@
 | **Antigravity CLI (`agy` `1.5.15`)** | Probed `agy --help` & `agy models`: `-p --model gemini-4-hydrogen-medium --output-format json --json-schema <file> --mode plan --sandbox --disable-slash-commands --print-timeout <sec>s`. | Retains read tools; excluded from `TOOL_FREE_PROVIDERS`. |
 | **Claude CLI (`claude` `2.1.332`)** | Probed `claude --help`: `-p --model claude-opus-5-5 --tools "" --strict-mcp-config --setting-sources "" --settings '{"disableAllHooks":true}' --output-format json --json-schema <json> --disable-slash-commands --no-session-persistence` via stdin. | Never pass `--bare` (skips Keychain OAuth). Stop hook verified via `POST /api/doctor/live`. |
 | **Codex CLI (`codex` `0.172.0`)** | Probed `codex exec --help`: `exec -m gpt-6.2-sol -s read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules --output-schema <file> -o <outFile> -` via stdin. | Retains read-only sandbox shell commands; excluded from `TOOL_FREE_PROVIDERS`. |
-| **Bun `1.3.14` & macOS Locks/APFS** | Probed across 2 Bun processes: `PRAGMA locking_mode = EXCLUSIVE; BEGIN IMMEDIATE; COMMIT;` on `state.db` rejects a second writer with `SQLITE_BUSY` and kernel-releases on crash/exit; `fs.realpathSync.native` returns exact APFS on-disk casing (`CamelDir` for `cameldir`); `Bun.serve({ unix })` handles HTTP/SSE/chunked streams; `bun build --compile` works after per-binary `codesign`. | Never use `--deep` codesign. |
+| **Bun `1.3.14` & macOS `flock`/APFS** | Probed via `lock.test.ts` (`bun:ffi` `libSystem.B.dylib` `flock(fd, 6)`): refuses second Bun process while held, releases on `SIGKILL`, and is NOT inherited by `Bun.spawn(["sleep","30"])` (`O_CLOEXEC`); `fs.realpathSync.native` returns exact APFS casing (`CamelDir`); `Bun.serve({ unix })` handles HTTP/SSE/chunked streams; `bun build --compile` works after per-binary `codesign`. | Never FFI variadic syscalls on arm64 (`fs.openSync` opens fd). Never use `--deep` codesign. |
 | **OpenWhispr `1.11.0`** | Probed live DB & app bundle: `CFBundleIdentifier = com.gizmolabs.openwhispr`; WAL `transcriptions.db`; `folders` unique per `(space_id, account_id, name)`; `notes` has no recording column; `sidecar-pids/` unused. | Live stop timing confirmed manually during QA checklist. |
 | **T3 Code Webhook** | Probed MCP tool schema: `schedule_task` (`type: "webhook"`) issues URL, checks `X-PA-Signature`, uses `dedupe.replayKey` + `maxDeliveryAgeMinutes`, returns queued only. | Optional Voice Dispatch only; omitted from synthesis/triage. |
 | **CoreAudio / `PDFKit`** | Probed macOS 26.5 SDK (`AudioHardware.h:1982`): `kAudioProcessPropertyIsRunningInput = 'piri'` reports active per-process input via `kAudioHardwarePropertyProcessObjectList`; `PDFDocument` extracts `.pdf` text. | Confirmed in compiled `macos-helper` smoke tests. |
@@ -73,4 +73,4 @@
 
 ## 5. Cloud Consent & Diagnostic Hygiene
 
-First-run onboarding explicitly discloses off-device text sent for **Dictation cleanup** (active cloud cleanup modes can be switched to `verbatim` anytime), **OpenWhispr ingest**, and **Downloads triage**; `openwhispr.enabled` and `downloads.enabled` default to `false` until consented. `GET /api/logs/export` strips all transcripts, previews, prompts, responses, webhook URLs, and secrets.
+First-run onboarding explicitly discloses off-device text sent for **Dictation cleanup** (active cloud cleanup modes can be switched to `verbatim` anytime), **OpenWhispr ingest**, **Downloads triage**, and **Talk-Back** distillation / ElevenLabs TTS; `openwhispr.enabled` and `downloads.enabled` default to `false` until consented. `GET /api/logs/export` strips all transcripts, previews, prompts, responses, webhook URLs, and secrets.

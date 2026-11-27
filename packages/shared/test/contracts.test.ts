@@ -20,6 +20,7 @@ import {
   HistoryResponseSchema,
   InboxResponseSchema,
   meetingClassificationSchema,
+  MeetingDetailResponseSchema,
   MeetingsSyncResponseSchema,
   MIGRATIONS,
   NOTE_SYNC_STATUSES,
@@ -27,6 +28,7 @@ import {
   ProvidersResponseSchema,
   RoutesFileSchema,
   RoutesResponseSchema,
+  sanitizeSynthesis,
   SecretsSchema,
   SseEventSchema,
   STATE_DB_OPEN_PRAGMAS,
@@ -39,11 +41,11 @@ import {
   VoiceLaunchConsumeResponseSchema,
 } from "../src";
 import {
+  assertConfinedPath,
   canonicalizePath,
   hasGitPathSegment,
   isWithinRoot,
   loadValidated,
-  validateRoutesAgainstConfig,
 } from "../src/paths";
 
 const repoRoot = resolve(import.meta.dir, "../../..");
@@ -156,12 +158,14 @@ describe("packages/shared contracts", () => {
       }),
     ).toThrow(/voice\.hotkey/);
 
-    expect(() =>
-      ConfigSchema.parse({
-        version: 1,
-        roots: { privat: "relative/path" },
-      }),
-    ).toThrow(/absolute/i);
+    for (const badPath of ["relative/path", "~/Privat/..", "~/Privat/./x", "/tmp/a\nb", "/tmp/a\rb"]) {
+      expect(() =>
+        ConfigSchema.parse({
+          version: 1,
+          roots: { privat: badPath },
+        }),
+      ).toThrow();
+    }
 
     expect(() =>
       ConfigSchema.parse({
@@ -171,7 +175,7 @@ describe("packages/shared contracts", () => {
     ).toThrow();
   });
 
-  test("RoutesFileSchema.parse rejects unsafe/.git subpaths, alias collisions, and reserved words", () => {
+  test("RoutesFileSchema.parse rejects unsafe/.git/control subpaths, alias collisions, and reserved words", () => {
     for (const badSubpath of [
       "",
       ".",
@@ -181,6 +185,7 @@ describe("packages/shared contracts", () => {
       "../escape",
       "a/../b",
       "docs\\win",
+      "docs\nbad",
       ".git",
       ".git/hooks",
       ".GIT/x",
@@ -201,12 +206,14 @@ describe("packages/shared contracts", () => {
       }),
     ).toThrow(/\.git/);
 
-    expect(() =>
-      RoutesFileSchema.parse({
-        version: 1,
-        routes: [{ id: "rel", root_path: "relative/dir" }],
-      }),
-    ).toThrow(/absolute/i);
+    for (const badRoot of ["relative/dir", "~/Privat/link/..", "/tmp/foo\nbar"]) {
+      expect(() =>
+        RoutesFileSchema.parse({
+          version: 1,
+          routes: [{ id: "rel", root_path: badRoot }],
+        }),
+      ).toThrow();
+    }
 
     expect(() =>
       RoutesFileSchema.parse({
@@ -238,7 +245,7 @@ describe("packages/shared contracts", () => {
     }
   });
 
-  test("path choke point rejects dangling symlinks, .git paths, sibling prefixes, and enforces APFS casing", () => {
+  test("loadValidated is pure lexical while assertConfinedPath enforces canonical chain and rejects dangling/.git links", () => {
     const tmp = mkdtempSync(join(tmpdir(), "pa-paths-"));
     try {
       const realTmp = canonicalizePath(tmp);
@@ -263,34 +270,15 @@ describe("packages/shared contracts", () => {
         /Dangling symlink/,
       );
 
-      const cfg = ConfigSchema.parse({
-        version: 1,
-        roots: { privat, projects, extra: [extra] },
-      });
-
-      const validRoutes = RoutesFileSchema.parse({
-        version: 1,
-        routes: [
-          { id: "r1", root_path: join(privat, "proj-1") },
-          { id: "r2", root_path: join(extra, "proj-2") },
-        ],
-      });
-      expect(() => validateRoutesAgainstConfig(validRoutes, cfg)).not.toThrow();
-
+      // Pure lexical loadValidated succeeds even if a route points to an unmounted/dangling symlink.
       expect(() =>
         loadValidated(
           { version: 1, roots: { privat, projects, extra: [] } },
-          { version: 1, routes: [{ id: "escape", root_path: join(privat, "escape-link", "child") }] },
+          { version: 1, routes: [{ id: "dangle", root_path: join(privat, "dangling-link") }] },
         ),
-      ).toThrow(/outside configured roots/);
+      ).not.toThrow();
 
-      expect(() =>
-        loadValidated(
-          { version: 1, roots: { privat, projects, extra: [] } },
-          { version: 1, routes: [{ id: "dangle", root_path: join(privat, "dangling-link", "child") }] },
-        ),
-      ).toThrow(/Dangling symlink/);
-
+      // Lexical root containment rejects outside routes and prefix collisions.
       expect(() =>
         loadValidated(
           {
@@ -301,12 +289,39 @@ describe("packages/shared contracts", () => {
           { version: 1, routes: [{ id: "wb", tags: ["Workbench"], root_path: join(privat, "wb") }] },
         ),
       ).toThrow(/computer_use_prefixes/);
+
+      // Write/read-time assertConfinedPath enforces full canonical chain: target -> routeRoot -> allowedRoots.
+      const allowedRoots = [privat, projects, extra];
+      expect(() =>
+        assertConfinedPath(
+          join(privat, "escape-link", "note.md"),
+          join(privat, "escape-link"),
+          allowedRoots,
+        ),
+      ).toThrow(/outside configured roots/);
+      expect(() =>
+        assertConfinedPath(
+          join(privat, "dangling-link", "note.md"),
+          join(privat, "dangling-link"),
+          allowedRoots,
+        ),
+      ).toThrow(/Dangling symlink/);
+      expect(() =>
+        assertConfinedPath(join(projects, "app", ".git", "hooks", "pre-commit"), join(projects, "app"), allowedRoots),
+      ).toThrow(/\.git/);
+
+      const okTarget = assertConfinedPath(
+        join(camelDir, ".meetings", "note.md"),
+        camelDir,
+        allowedRoots,
+      );
+      expect(okTarget).toBe(join(camelDir, ".meetings", "note.md"));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  test("route-bound LLM schemas, JSON-schema export, and toSingleLine sanitization work cleanly", () => {
+  test("route-bound LLM schemas, JSON-schema export, and sanitizeSynthesis work cleanly", () => {
     const meetingSchema = meetingClassificationSchema(["alpha", "beta"]);
     expect(() =>
       meetingSchema.parse({
@@ -340,6 +355,25 @@ describe("packages/shared contracts", () => {
         reason: "Injected",
       }),
     ).toThrow();
+    // Both base and factory schemas accept null subdir/suggested_filename uniformly for runtime default fallback.
+    expect(() =>
+      DownloadClassSchema.parse({
+        project_id: "alpha",
+        subdir: null,
+        suggested_filename: null,
+        confidence: 0.9,
+        reason: "Default subdir fallback",
+      }),
+    ).not.toThrow();
+    expect(() =>
+      dlSchema.parse({
+        project_id: "alpha",
+        subdir: null,
+        suggested_filename: null,
+        confidence: 0.9,
+        reason: "Default subdir fallback",
+      }),
+    ).not.toThrow();
 
     expect(() => z.toJSONSchema(meetingSchema)).not.toThrow();
     expect(() => z.toJSONSchema(dlSchema)).not.toThrow();
@@ -349,6 +383,19 @@ describe("packages/shared contracts", () => {
 
     expect(toSingleLine("## - [x] Injected\nline <!<!---->-- pa:n1 -->")).toBe("Injected line pa:n1");
     expect(toSingleLine("- [ ] Follow up with Alice", 20)).toBe("Follow up with Alice");
+
+    const sanitized = sanitizeSynthesis({
+      summary_md: "## Summary",
+      timeline_entries: [
+        { date: "2026-11-27", event: "### - [x] " },
+        { date: "2026-11-27", event: "  Agreed on scope\nfor v1.0 " },
+      ],
+      todo_adds: ["- [x] <!-- -->", "Draft spec"],
+      todo_completes: ["[x]", "<!-- -->", "- [ ] Finish PR"],
+    });
+    expect(sanitized.timeline_entries).toEqual([{ date: "2026-11-27", event: "Agreed on scope for v1.0" }]);
+    expect(sanitized.todo_adds).toEqual(["Draft spec"]);
+    expect(sanitized.todo_completes).toEqual(["Finish PR"]);
 
     expect(() =>
       SynthesisOutputSchema.parse({
@@ -360,7 +407,7 @@ describe("packages/shared contracts", () => {
     ).toThrow();
   });
 
-  test("API, Response DTOs, and Secrets schemas validate expected cases", () => {
+  test("API, all 8 Response DTOs, and Secrets schemas validate expected cases", () => {
     expect(() => SecretsSchema.parse({ t3_webhook_url: "https://hooks.example.com/pa" })).not.toThrow();
     expect(() => SecretsSchema.parse({ t3_webhook_url: "http://127.0.0.1:4123/hook" })).not.toThrow();
     expect(() => SecretsSchema.parse({ t3_webhook_url: "http://example.com/hook" })).toThrow();
@@ -422,14 +469,30 @@ describe("packages/shared contracts", () => {
       RoutesResponseSchema.parse({
         routes: [],
         etag: "v1",
-        pathStatus: [{ routeId: "personal", exists: true, rawGitSafe: true, message: null }],
+        pathStatus: [{ routeId: "personal", exists: true, confined: true, rawGitSafe: true, message: null }],
       }),
     ).not.toThrow();
     expect(() =>
-      InboxResponseSchema.parse({ triage: [], downloads: [], talkbacks: [] }),
+      InboxResponseSchema.parse({ triage: [], downloads: [], talkbacks: [], failedMeetings: [] }),
     ).not.toThrow();
     expect(() =>
       HistoryResponseSchema.parse({ dictations: [], meetings: [] }),
+    ).not.toThrow();
+    expect(() =>
+      MeetingDetailResponseSchema.parse({
+        meeting: {
+          noteId: 1,
+          title: "Weekly",
+          noteCreatedAt: "2026-11-27T10:00:00Z",
+          status: "done",
+          routedProjectId: "personal",
+          noteOutputPath: "/tmp/note.md",
+          attempts: 1,
+          lastError: null,
+          updatedAt: 100,
+        },
+        noteMarkdown: "## Summary",
+      }),
     ).not.toThrow();
     expect(() =>
       MeetingsSyncResponseSchema.parse({ scanned: 1, processed: [1], triage: [], skipped: [] }),
@@ -479,7 +542,7 @@ describe("packages/shared contracts", () => {
     expect(unsuppressed.PA_TALKBACK_SUPPRESS).toBeUndefined();
   });
 
-  test("STATE_DB_OPEN_PRAGMAS and SQLite migrations enforce WAL, EXCLUSIVE lock, FK, and CHECK constraints", () => {
+  test("STATE_DB_OPEN_PRAGMAS and SQLite migrations enforce WAL, FK, and CHECK constraints", () => {
     const tmp = mkdtempSync(join(tmpdir(), "pa-db-"));
     try {
       const dbPath = join(tmp, "state.db");
@@ -489,10 +552,8 @@ describe("packages/shared contracts", () => {
       }
 
       const modeRow = db.query("PRAGMA journal_mode;").get() as { journal_mode: string } | null;
-      const lockRow = db.query("PRAGMA locking_mode;").get() as { locking_mode: string } | null;
       const fkRow = db.query("PRAGMA foreign_keys;").get() as { foreign_keys: number } | null;
       expect(modeRow?.journal_mode.toLowerCase()).toBe("wal");
-      expect(lockRow?.locking_mode.toLowerCase()).toBe("exclusive");
       expect(fkRow?.foreign_keys).toBe(1);
 
       for (const m of MIGRATIONS) {

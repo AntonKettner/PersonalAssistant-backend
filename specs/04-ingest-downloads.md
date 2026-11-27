@@ -30,19 +30,21 @@ When `config.downloads.enabled === true`, `packages/backend/src/ingest/downloads
 ## 4. Shared Classification & Noise Gate
 
 1. **Deterministic Tier-1 Hit:** A unique Tier-1 `domains` or `tag` match via `core/router.ts` routes directly to `route.default_download_dir` with the original filename (`confidence = 1.0`, zero model call, `status = 'pending'`).
-2. **LLM Classification (`complete("classification", ..., downloadClassSchema(routeIds, allowedSubdirs), 15_000)`):** Uses `<untrusted_file_preview>` delimiters (`DownloadClassSchema`, allowing `subdir: null` / `suggested_filename: null` when `project_id === null`). On `quota`/`unavailable` cooldown, skip without inserting a row so the next sweep retries; on terminal `invalid_output` or failure, record `status = 'failed'` without penalizing provider cooldown.
-3. **Confinement & Noise Gate:**
-   - Validate `project_id` in `routes.yaml` and confine `subdir` to `route.download_subdirs` or `route.default_download_dir` via `resolveSafePath(..., [route.root_path])` (forbidding `.git` segments and dangling symlinks).
-   - Sanitize `suggested_filename` via `path.basename` (no leading `.`), preserving the original source extension.
+2. **LLM Classification (`complete("classification", ..., downloadClassSchema(routeIds, allowedSubdirs), 15_000)`):** Uses `<untrusted_file_preview>` delimiters. Keyed directly on [01 §4](./01-config-state-middleware.md)'s Cooldown column: error kinds with a cooldown (`quota`, `unavailable`, `transient`) insert **no row** so the next sweep retries; kinds without cooldown (`invalid_output`, deadline timeout) insert `status = 'failed'` (manual `POST /api/downloads/scan` re-queues `failed` rows).
+3. **Confinement & Default Fallback:**
+   - Validate `project_id` in `routes.yaml`. If `subdir` is `null` or not in `[route.default_download_dir, ...route.download_subdirs]`, fall back to `route.default_download_dir`. If `suggested_filename` is `null`, fall back to original basename; sanitize via `path.basename` (no leading `.`) preserving original extension.
+   - Confine destination via `resolveSafePath(..., route.root_path, allowedRoots)`; confinement failure inserts `status = 'failed'` with reason.
    - If `project_id === null` or `confidence < config.downloads.min_confidence` (`0.75`), record `status = 'ignored'` (`>= 0.75` passes to `'pending'`).
 
 ---
 
-## 5. Floating Toast Actions & Hash-Idempotent Publish
+## 5. Floating Toast Actions & Idempotent Resolve Procedure
 
 Pending suggestions (`status = 'pending'`) emit `inbox.updated` -> Desktop App displays the **Floating Action Toast** (`Copy` default, `Move`, `Deny`) and lists the item in **Inbox**.
 
-`POST /api/downloads/:id/resolve` (`DownloadResolveSchema: copy | move | deny`):
-1. **In-Memory Claim & `deny` Shortcut:** Acquire in-memory claim for suggestion ID and confirm SQLite status is `'pending'`. If **`action === "deny"`**, skip source filesystem re-verification and mark `status = 'denied'` immediately.
-2. **Crash Recovery First (`copy` / `move`):** If `resolved_path` is already set and exists inside `resolveSafePath(..., [route.root_path])` with matching `file_sha256` (and carries `com.apple.quarantine` when a remaining source still carries it), finish idempotently: on `move`, `unlinkSync` any matching-hash source if still present, then set status `'copied'` / `'moved'`.
-3. **Source Verification & Quarantine-Safe Publish:** Otherwise `lstatSync` source (reject symlinks) and verify `file_sha256` (mark `'failed'` on vanish/mismatch). Reuse an existing hash-identical target ONLY when its `com.apple.quarantine` state satisfies the source (if source carries quarantine and target lacks it, publish as `<stem>-2.<ext>` instead). Publish non-destructively preserving `com.apple.quarantine`, persist `resolved_path` while still `'pending'`, verify destination hash, `unlinkSync` source on `move` only after `resolved_path` is durable, then set final status `'copied'` / `'moved'`.
+`POST /api/downloads/:id/resolve` (`DownloadResolveSchema: copy | move | deny`) acquires an in-memory claim, confirms SQLite `status === 'pending'`, and executes one idempotent 4-step procedure (zero DDL change):
+
+1. **If `resolved_path` is `NULL`:** If `action === "deny"`, set `status = 'denied'` and stop. Otherwise verify `source` (`lstatSync`, no symlinks, matching `file_sha256` -> `failed` on vanish/mismatch), confine target via `resolveSafePath` (`409` keeping `pending` if unconfined), publish non-destructively (reusing an existing hash-matching target only when its `com.apple.quarantine` state satisfies source, else `<stem>-2.<ext>`; preserving `com.apple.quarantine`), and persist `resolved_path` while still `pending`.
+2. **Verify Target Hash:** Check `resolved_path` exists with matching `file_sha256`; if missing, republish if source survives with matching hash, else mark `failed` and stop.
+3. **Safe Unlink (`move` only):** Unlink source ONLY when `action === "move"`, source still matches `file_sha256`, AND `lstatSync(source)` and `lstatSync(resolved_path)` differ in `(dev, ino)` (prevents deleting the sole copy on dir overlap or APFS case mismatch).
+4. **Observed Final Status:** Set `status = 'copied'` if a hash-matching source still exists at `file_path`, else `status = 'moved'`.

@@ -41,13 +41,15 @@ export const SlugIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]*$/);
 export const AbsolutePathSchema = z
   .string()
   .min(1)
-  .refine(
-    (v) =>
-      !v.includes("\0") &&
-      v === v.trim() &&
-      (v.startsWith("/") || v === "~" || v.startsWith("~/")),
-    "Path must be absolute ('/') or home-relative ('~/') with no null bytes or outer whitespace",
-  );
+  .refine((v) => {
+    if (/[\x00-\x1f\x7f]/.test(v) || v !== v.trim() || v.includes("\\")) {
+      return false;
+    }
+    if (!(v.startsWith("/") || v === "~" || v.startsWith("~/"))) {
+      return false;
+    }
+    return !v.split("/").some((segment) => segment === "." || segment === "..");
+  }, "Path must be absolute ('/') or home-relative ('~/') without control chars, '.', or '..'");
 
 export const OutputModeSchema = z.enum([
   "paste_at_cursor",
@@ -94,24 +96,24 @@ function section<T extends z.ZodTypeAny>(schema: T) {
   return z.preprocess((val) => (val === null ? undefined : val), schema);
 }
 
-export const ProviderDefinitionSchema = z
-  .object({
-    model: z.string().min(1),
-    cli_path: z.string().min(1),
-    timeout_sec: z.number().int().min(10).max(900),
-    enabled: z.boolean(),
-  })
-  .strict();
+const providerDefinitionShape = {
+  model: z.string().min(1),
+  cli_path: z.string().min(1),
+  timeout_sec: z.number().int().min(10).max(900),
+  enabled: z.boolean(),
+};
+
+export const ProviderDefinitionSchema = z.object(providerDefinitionShape).strict();
 export type ProviderDefinition = z.infer<typeof ProviderDefinitionSchema>;
 
 function providerDefSchema(defaultModel: string, defaultCli: string, defaultTimeout: number) {
   return section(
     z
       .object({
-        model: z.string().min(1).default(defaultModel),
-        cli_path: z.string().min(1).default(defaultCli),
-        timeout_sec: z.number().int().min(10).max(900).default(defaultTimeout),
-        enabled: z.boolean().default(true),
+        model: providerDefinitionShape.model.default(defaultModel),
+        cli_path: providerDefinitionShape.cli_path.default(defaultCli),
+        timeout_sec: providerDefinitionShape.timeout_sec.default(defaultTimeout),
+        enabled: providerDefinitionShape.enabled.default(true),
       })
       .strict()
       .prefault({}),
@@ -361,8 +363,8 @@ export function validateConfig(raw: unknown): AppConfig {
 }
 
 export function validateRelativeSubpath(rel: string): string | null {
-  if (rel.includes("\0")) {
-    return "must not contain null bytes";
+  if (/[\x00-\x1f\x7f]/.test(rel)) {
+    return "must not contain control characters";
   }
   if (rel.trim().length === 0 || rel !== rel.trim()) {
     return "must not be empty or contain leading/trailing whitespace";
@@ -642,23 +644,13 @@ export function meetingClassificationSchema(routeIds: readonly string[]) {
   });
 }
 
-export const DownloadClassSchema = z
-  .object({
-    project_id: z.string().min(1).nullable(),
-    subdir: z.string().min(1).nullable(),
-    suggested_filename: z.string().min(1).nullable(),
-    confidence: z.number().min(0).max(1),
-    reason: z.string().min(1).max(400),
-  })
-  .superRefine((val, ctx) => {
-    if (val.project_id !== null && (!val.subdir || !val.suggested_filename)) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["project_id"],
-        message: "subdir and suggested_filename are required when project_id is non-null",
-      });
-    }
-  });
+export const DownloadClassSchema = z.object({
+  project_id: z.string().min(1).nullable(),
+  subdir: z.string().min(1).nullable(),
+  suggested_filename: z.string().min(1).nullable(),
+  confidence: z.number().min(0).max(1),
+  reason: z.string().min(1).max(400),
+});
 export type DownloadClass = z.infer<typeof DownloadClassSchema>;
 
 // Builds a JSON-schema-safe download classification schema bounded to route IDs and allowed subdirs.
@@ -693,6 +685,21 @@ export const SynthesisOutputSchema = z.object({
   todo_completes: z.array(z.string().min(1).max(400)).max(50),
 });
 export type SynthesisOutput = z.infer<typeof SynthesisOutputSchema>;
+
+// Sanitizes untrusted synthesis fields and drops items that reduce to empty strings.
+export function sanitizeSynthesis(output: SynthesisOutput): SynthesisOutput {
+  return {
+    summary_md: output.summary_md,
+    timeline_entries: output.timeline_entries
+      .map((entry) => ({
+        date: entry.date,
+        event: toSingleLine(entry.event),
+      }))
+      .filter((entry) => entry.event.length > 0),
+    todo_adds: output.todo_adds.map((t) => toSingleLine(t)).filter((t) => t.length > 0),
+    todo_completes: output.todo_completes.map((t) => toSingleLine(t)).filter((t) => t.length > 0),
+  };
+}
 
 export const DictationCleanupSchema = z.object({
   text: z.string(),
@@ -819,6 +826,7 @@ export type HealthResponse = z.infer<typeof HealthResponseSchema>;
 export const RoutePathStatusSchema = z.object({
   routeId: z.string().min(1),
   exists: z.boolean(),
+  confined: z.boolean(),
   rawGitSafe: z.boolean(),
   message: z.string().nullable(),
 });
@@ -869,12 +877,32 @@ export const DeferredTalkbackDtoSchema = z.object({
 });
 export type DeferredTalkbackDto = z.infer<typeof DeferredTalkbackDtoSchema>;
 
+export const MeetingHistoryDtoSchema = z.object({
+  noteId: z.number().int().positive(),
+  title: z.string().nullable(),
+  noteCreatedAt: z.string().nullable(),
+  status: NoteSyncStatusSchema,
+  routedProjectId: z.string().nullable(),
+  noteOutputPath: z.string().nullable(),
+  attempts: z.number().int().nonnegative(),
+  lastError: z.string().nullable(),
+  updatedAt: z.number().int(),
+});
+export type MeetingHistoryDto = z.infer<typeof MeetingHistoryDtoSchema>;
+
 export const InboxResponseSchema = z.object({
   triage: z.array(TriageItemDtoSchema),
   downloads: z.array(DownloadSuggestionDtoSchema),
   talkbacks: z.array(DeferredTalkbackDtoSchema),
+  failedMeetings: z.array(MeetingHistoryDtoSchema),
 });
 export type InboxResponse = z.infer<typeof InboxResponseSchema>;
+
+export const MeetingDetailResponseSchema = z.object({
+  meeting: MeetingHistoryDtoSchema,
+  noteMarkdown: z.string().nullable(),
+});
+export type MeetingDetailResponse = z.infer<typeof MeetingDetailResponseSchema>;
 
 export const DictationHistoryDtoSchema = z.object({
   id: z.string().min(1),
@@ -893,19 +921,6 @@ export const DictationHistoryDtoSchema = z.object({
   createdAt: z.number().int(),
 });
 export type DictationHistoryDto = z.infer<typeof DictationHistoryDtoSchema>;
-
-export const MeetingHistoryDtoSchema = z.object({
-  noteId: z.number().int().positive(),
-  title: z.string().nullable(),
-  noteCreatedAt: z.string().nullable(),
-  status: NoteSyncStatusSchema,
-  routedProjectId: z.string().nullable(),
-  noteOutputPath: z.string().nullable(),
-  attempts: z.number().int().nonnegative(),
-  lastError: z.string().nullable(),
-  updatedAt: z.number().int(),
-});
-export type MeetingHistoryDto = z.infer<typeof MeetingHistoryDtoSchema>;
 
 export const HistoryResponseSchema = z.object({
   dictations: z.array(DictationHistoryDtoSchema),

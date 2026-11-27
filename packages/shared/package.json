@@ -13,6 +13,10 @@
     "./paths": {
       "types": "./src/paths.ts",
       "default": "./src/paths.ts"
+    },
+    "./lock": {
+      "types": "./src/lock.ts",
+      "default": "./src/lock.ts"
     }
   },
   "dependencies": {

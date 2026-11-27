@@ -2,24 +2,24 @@
 
 ## 1. Compiled Contracts (Single Source of Truth)
 
-All Zod schemas, config/route validators, allowlists, path helpers, and SQLite DDL live in compiled TypeScript (`tsc -b packages/shared && bun test packages/shared`):
+All Zod schemas, config/route validators, allowlists, lock helpers, path helpers, and SQLite DDL live in compiled TypeScript (`tsc -b packages/shared && bun test packages/shared`):
 - **Schemas & Validators ([`packages/shared/src/schemas.ts`](../packages/shared/src/schemas.ts)):**
-  - `ConfigSchema.parse()` (`validateConfig()`) & `RoutesFileSchema.parse()` (`validateRoutes()`) enforce all invariants in `.superRefine()`, including `AbsolutePathSchema`, unique `providers.chain`, distinct hotkeys, `getUntrustedProviders(cfg).length > 0`, `.git`-free relative subpaths, and unified alias / `DISPATCH_RESERVED_WORDS` uniqueness.
-  - Route-scoped JSON-schema factories `meetingClassificationSchema()` / `downloadClassSchema()`, `toSingleLine()` sanitization, and the 7 compiled Response DTOs (`HealthResponseSchema`, `RoutesResponseSchema`, `InboxResponseSchema`, `HistoryResponseSchema`, `MeetingsSyncResponseSchema`, `ProvidersResponseSchema`, `DoctorResponseSchema`).
-- **SQLite State ([`packages/shared/src/sql.ts`](../packages/shared/src/sql.ts)):** Exports ordered `STATE_DB_OPEN_PRAGMAS` (`locking_mode = EXCLUSIVE`, `journal_mode = WAL`, `foreign_keys = ON`) and `MIGRATIONS` (8 resting-state tables with FK and generated `CHECK` constraints).
-- **Env & Paths ([`packages/shared/src/env.ts`](../packages/shared/src/env.ts), [`packages/shared/src/paths.ts`](../packages/shared/src/paths.ts)):** `buildProviderEnv()`, dangling-safe APFS `canonicalizePath()`, `hasGitPathSegment()`, `validateRoutesAgainstConfig()`, and `loadValidated()`.
+  - `ConfigSchema.parse()` (`validateConfig()`) & `RoutesFileSchema.parse()` (`validateRoutes()`) enforce all invariants in `.superRefine()`, including `AbsolutePathSchema` (no control chars, `.`, or `..`), unique `providers.chain`, distinct hotkeys, `getUntrustedProviders(cfg).length > 0`, `.git`/control-char-free relative subpaths, and unified alias / `DISPATCH_RESERVED_WORDS` uniqueness.
+  - Route-scoped JSON-schema factories `meetingClassificationSchema()` / `downloadClassSchema()`, `sanitizeSynthesis()` / `toSingleLine()`, and the **8 compiled Response DTOs** (`HealthResponseSchema`, `RoutesResponseSchema`, `InboxResponseSchema`, `HistoryResponseSchema`, `MeetingDetailResponseSchema`, `MeetingsSyncResponseSchema`, `ProvidersResponseSchema`, `DoctorResponseSchema`).
+- **SQLite State ([`packages/shared/src/sql.ts`](../packages/shared/src/sql.ts)):** Exports ordered `STATE_DB_OPEN_PRAGMAS` (`journal_mode = WAL`, `foreign_keys = ON`) and `MIGRATIONS` (8 resting-state tables with FK and generated `CHECK` constraints).
+- **Lock, Env & Paths ([`packages/shared/src/lock.ts`](../packages/shared/src/lock.ts), [`env.ts`](../packages/shared/src/env.ts), [`paths.ts`](../packages/shared/src/paths.ts)):** `@pa/shared/lock` (`tryAcquireLock` via `bun:ffi` `flock`), `buildProviderEnv()`, pure lexical `loadValidated()`, `canonicalizePath()`, and `assertConfinedPath()`.
 
 ---
 
 ## 2. Runtime Ownership, `pa.sock` Transport & Secrets
 
 - **Config dir (`PA_CONFIG_DIR` -> `$XDG_CONFIG_HOME/personal-assistant` -> `~/.config/personal-assistant`, `0700`):** `config.yaml` (`0600`), `routes.yaml` (`0600`), `secrets.enc` / `secrets.dev.enc` (`0600`).
-- **State dir (`PA_STATE_DIR` -> `$XDG_STATE_HOME/personal-assistant` -> `~/.local/state/personal-assistant`, `0700`):** `pa.sock` (`0600`), `state.db` (`0600`), `inbox/`, `backups/`, `logs/`.
+- **State dir (`PA_STATE_DIR` -> `$XDG_STATE_HOME/personal-assistant` -> `~/.local/state/personal-assistant`, `0700`):** `backend.lock` (`0600`), `pa.sock` (`0600`), `state.db` (`0600`), `inbox/`, `backups/`, `logs/`.
 - **Single-Writer Startup (`pa-backend`):**
   1. Checks socket path byte length `< 104` (macOS `sockaddr_un.sun_path` limit).
-  2. Opens `state.db`, runs `STATE_DB_OPEN_PRAGMAS` (`EXCLUSIVE`, `WAL`, `foreign_keys = ON`), and executes `BEGIN IMMEDIATE; COMMIT;` **before** inspecting or unlinking `pa.sock`. If busy (`SQLITE_BUSY`): retries briefly (up to `2000ms`) during Electron restart handover; if an unsupervised sibling already serves `GET /api/health`, exits `0` without touching `pa.sock`.
-  3. Unlinks stale `pa.sock`, binds `Bun.serve({ unix: sockPath })` (`0600`), runs `MIGRATIONS`, resolves `$SHELL` login `$PATH` once (sentinel-wrapped, `3s` timeout), loads settings via `loadValidated()` (seeding `personal` if `routes.yaml` absent), prints `{"socket":"<path>","pid":<pid>}` on stdout, and exits cleanly on `stdin` EOF when supervised. Invalid config/routes at startup exits non-zero (Electron surfaces the error without restart-looping).
-- **Unified Settings Write & Watch Choke Point (`loadValidated`):** One async mutex serializes `PUT /api/config`, `PUT /api/routes` (`If-Match` `409`), `fs.watch` reloads of either file, and `new_project` candidate checks. Every write validates both files with `loadValidated()` before atomic `0600` temp-write + re-parse + `renameSync`. Invalid PUTs return `400` with nothing written; invalid `fs.watch` edits retain the last-good pair in memory and emit `hud.alert`.
+  2. Acquires non-blocking `tryAcquireLock(stateDir/backend.lock)` (`flock` via `@pa/shared/lock`), polling `100ms` up to `2000ms` during restarts. If still unacquired: when `PA_SUPERVISED=1`, exits a distinct non-zero code with stderr `{"error":"already_running","pid":<pid>}` (Electron surfaces the error without restart-looping or adopting an unreachable backend lacking stdin secrets); otherwise exits `0` iff `GET /api/health` on `pa.sock` succeeds, else non-zero.
+  3. Once holding `backend.lock`, opens `state.db` running `STATE_DB_OPEN_PRAGMAS` (`WAL`, `foreign_keys = ON`) + `MIGRATIONS`, unlinks stale `pa.sock`, binds `Bun.serve({ unix: sockPath })` (`0600`), resolves `$SHELL` login `$PATH` once (sentinel-wrapped, `3s` timeout), loads settings via pure lexical `loadValidated()` (auto-seeding `personal` if `routes.yaml` absent), prints `{"socket":"<path>","pid":<pid>}` on stdout, and when `PA_SUPERVISED=1` exits cleanly on `stdin` EOF. Invalid config/routes at startup exits non-zero (no Electron restart loop).
+- **Unified Settings Choke Point (`loadValidated`):** One async mutex serializes `PUT /api/config`, `PUT /api/routes` (`If-Match` `409`), `fs.watch` reloads of either file, and `new_project` validation. Every mutation validates both documents via pure `loadValidated()` before atomic `0600` temp-write + re-parse + `renameSync`. Invalid PUTs return `400` without writes; invalid `fs.watch` keeps the last-good pair and emits `hud.alert`. Whenever commit replaces the in-memory pair with a changed content hash (PUT or valid `fs.watch`), emit `config.updated` and/or `routes.updated { etag }` (no-op watch echoes emit nothing).
 - **Secrets Handoff:** Electron Main writes `StdinSecretsFrameSchema` (`{ type: "secrets", secrets, vault_available }`) on `pa-backend` `stdin` at boot/update (`t3_webhook_url` requires `https:` or loopback `http:`). In `PA_TEST_MODE=1`, secrets fall back to `PA_TEST_SONIOX_API_KEY`, `PA_TEST_ELEVENLABS_API_KEY`, `PA_TEST_T3_WEBHOOK_URL`, and `PA_TEST_T3_WEBHOOK_SECRET`.
 
 ---
@@ -34,7 +34,7 @@ Renderer never opens `pa.sock`; Electron Main proxies typed IPC requests and `Me
 | `POST /api/onboarding/complete` | — | `{ ok: true }` *(sets `kv_state('onboarding_completed') = '1'`)* | — |
 | `GET /api/config` | — | `{ config }` | — |
 | `PUT /api/config` | `ConfigSchema` | `{ config }` | `config.updated` |
-| `GET /api/routes` | — | `RoutesResponseSchema` | — |
+| `GET /api/routes` | — | `RoutesResponseSchema` *(live `pathStatus.confined` / `exists` / `rawGitSafe`)* | — |
 | `PUT /api/routes` | `RoutesFileSchema` + `If-Match` | `RoutesResponseSchema` | `routes.updated` |
 | `GET /api/secrets/status` | — | `SecretsStatusSchema` (`t3_webhook` requires URL + secret) | — |
 | `POST /api/dictation/sessions` | `DictationStartSchema` | `{ sessionId, modeId, modeName }` | `dictation.state` |
@@ -42,8 +42,9 @@ Renderer never opens `pa.sock`; Electron Main proxies typed IPC requests and `Me
 | `POST /api/dictation/sessions/:id/stop` | — | `DictationResultSchema` | `dictation.completed`, `dictation.state` |
 | `POST /api/dictation/sessions/:id/cancel` | — | `{ ok: true }` | `dictation.state` |
 | `POST /api/dictation/test-text` | `DictationTestTextSchema` | `{ rawText, processedText, deliveredOutput }` | — |
-| `GET /api/inbox` | — | `InboxResponseSchema` | — |
+| `GET /api/inbox` | — | `InboxResponseSchema` *(incl. `failedMeetings`, no Dismiss in v1.0)* | — |
 | `GET /api/history` | `?q=&type=all\|dictation\|meeting&limit=50&offset=0` | `HistoryResponseSchema` | — |
+| `GET /api/meetings/:noteId` | — | `MeetingDetailResponseSchema` (`noteMarkdown` capped `256 KB`, `null` if missing/unconfined, `404` unknown id) | — |
 | `POST /api/meetings/sync` | `MeetingsSyncSchema` | `MeetingsSyncResponseSchema` | `inbox.updated` |
 | `POST /api/meetings/:noteId/retry` | — | `{ status }` | `inbox.updated` |
 | `POST /api/triage/:id/apply` | `TriageApplySchema` | `{ status, route? }` | `inbox.updated`, `routes.updated` |
@@ -80,7 +81,7 @@ Every LLM call runs text-in, JSON-out inside an empty temp directory (`cwd`), ru
 | `codex` | `<cli_path> exec -m <model> -s read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules --output-schema <tmpSchemaFile> -o <tmpOutFile> -` | Read `<tmpOutFile>` -> Zod parse |
 
 - **Allowlisted Env (`buildProviderEnv`):** Only `PROVIDER_ENV_ALLOWLIST` (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, proxy/CA vars, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PA_STATE_DIR`, `XDG_STATE_HOME`), plus `PA_TALKBACK_SUPPRESS=1` when `suppressTalkback: true`.
-- **Error Classification (strictly non-zero exit / stderr / envelope fields, never prose):**
+- **Error Classification (never matching user/model prose):** Unparseable or missing CLI stdout/output-file envelopes classify as `unavailable`; a parsed CLI envelope whose payload fails the task Zod schema classifies as `invalid_output`:
 
 | Kind | Provider Cooldown | Health Update (`provider_health` + SSE) | Counts as Item `attempts` |
 | --- | --- | --- | --- |
@@ -94,6 +95,6 @@ Every LLM call runs text-in, JSON-out inside an empty temp directory (`cwd`), ru
 
 ## 5. Path & Git Safety Primitives (`packages/backend/src/core/safety.ts`)
 
-1. **`resolveSafePath(candidate, allowedRoots)`:** **Every PA write and backup path** passes through `resolveSafePath`. Uses [`packages/shared/src/paths.ts`](../packages/shared/src/paths.ts) (`canonicalizePath` failing closed on dangling symlinks, exact ancestor prefix comparison without case folding), walks existing components via `lstatSync` rejecting escaping/dangling symlinks, rejects any raw or canonicalized `.git` path segment case-insensitively (`hasGitPathSegment`), and writes via temp file + `O_NOFOLLOW`.
-2. **`assertRawPathGitSafe(targetFilePath)`:** Runs git with `--literal-pathspecs` and stripped `GIT_DIR`/`GIT_WORK_TREE`: inside git, requires `ls-files --error-unmatch` non-zero AND `check-ignore -q` == `0`; resolves exclude file via `git rev-parse --path-format=absolute --git-path info/exclude`.
+1. **`resolveSafePath(candidate, routeRoot, allowedRoots)`:** Every PA content write, read (`GET /api/meetings/:noteId`), and backup passes through `assertConfinedPath` in [`packages/shared/src/paths.ts`](../packages/shared/src/paths.ts): checks full canonical chain `target -> routeRoot -> configured roots` (failing closed on dangling/escaping symlinks, `.git` segments case-insensitively, and without case folding) and writes via temp file + `O_NOFOLLOW`.
+2. **`assertRawPathGitSafe(targetFilePath)` & `appendGitExclude(gitRoot, relDir)`:** Runs git with `--literal-pathspecs` and stripped `GIT_DIR`/`GIT_WORK_TREE`: inside git, requires `ls-files --error-unmatch` non-zero AND `check-ignore -q` == `0`. **`appendGitExclude()`** is the sole exception to the `.git` ban: it resolves `git -C <gitRoot> rev-parse --path-format=absolute --git-path info/exclude` and appends an anchored `/<relDir>/` rule once with `O_NOFOLLOW`.
 3. **`backupFiles(paths, backupDir)`:** Copies target files before edits via `resolveSafePath` and prunes backups older than 30 days on startup.

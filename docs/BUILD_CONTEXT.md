@@ -4,7 +4,7 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 
 ## Status
 
-- **Current Phase:** Phase 2 — Council Round 5 Review (Final Spec Gate)
+- **Current Phase:** Phase 2 — Council Round 6 Review (Deletion-First Simplifications + Verified `flock` Lock)
 - **Target Deliverable:** `PersonalAssistant v1.0` (`PersonalAssistant.app` + `dist/PersonalAssistant-1.0.0-arm64.dmg`), launching at user login by default once installed, verified and pushed to `origin/main`.
 
 ## Council Review Ledger
@@ -14,10 +14,11 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 | R1 (`553205b`) | `5.5/10` | `6.6/10` | `7.2/10` | `~6/10` (shape) — genuine defects + root simplification needed | Applied root architecture fixes |
 | R2 (`905152c`) | `7.1/10` | `7.8/10` | `8.3/10` | `~7.5/10` (converging) — compile schemas/DDL, unify invariants, resolve untrusted-input tool safety | Built `packages/shared` + hardened specs for R3 |
 | R3 (`1bf7414`) | `8.0/10` | `8.4/10` | `9.0/10` | `8.3/10` (architecture approved; awaiting R4 root fixes) | Applied 12 root fixes & compiled contract hardening |
-| R4 (`0d232b9`) | `8.5/10` | `8.9/10` | `9.5/10` | `8.8/10` (withheld pending R5 choke-point fixes) | Landed R4 choke points (`loadValidated`, `.git`/symlink path checks, state tables, Response DTOs) |
+| R4 (`0d232b9`) | `8.5/10` | `8.9/10` | `9.5/10` | `8.8/10` (withheld pending R5 choke-point fixes) | Landed choke points & Response DTOs |
+| R5 (`6735500`) | `8.3/10` | `8.0/10` | `8.8/10` | `8.4/10` (deletion-first R6 plan issued) | Replaced broken SQLite lock with `flock`, made `loadValidated` pure lexical, unified Downloads resolve & added `MeetingDetailResponseSchema` |
 
-### Round 4 -> Round 5 Choke-Point Fixes Applied
-1. **Single Settings & Cross-File Choke Point (`loadValidated`):** Validates `config` + `routes` + `validateRoutesAgainstConfig` behind one mutex and atomic `0600` write across startup (exiting non-zero without restart loop), `PUT /api/config`, `PUT /api/routes`, `fs.watch` reload (retaining last-good pair + emitting `hud.alert`), and `new_project` before `mkdir`; enforces `AbsolutePathSchema` on root/watch paths and adds `hey`/`ok` to `DISPATCH_RESERVED_WORDS`.
-2. **Single Path & `.git` Safety Boundary:** `validateRelativeSubpath` and `resolveSafePath` reject any `.git` path segment case-insensitively; `canonicalizePath` walks ancestors with `lstatSync(..., { throwIfNoEntry: false })` and fails closed on dangling symlinks; OpenWhispr synthesis applies `resolveSafePath` to all four repo paths.
-3. **Model Output Bounds & Simplified Ownership:** Added `meetingClassificationSchema`/`downloadClassSchema` factories, `toSingleLine()` sanitization with bounded `z.iso.date()` / `.max(50)` schemas, and simplified todo ownership (PA owns open `<!-- pa:n<id> -->` lines, user owns `[x]` or untagged lines, deduplicating existing note adds).
-4. **State Machine Tables & Compiled DTOs:** Exported `STATE_DB_OPEN_PRAGMAS` (`EXCLUSIVE`, `WAL`, `foreign_keys = ON`) from `sql.ts`, removed cooldown penalty for `invalid_output` via explicit error-kind and note-status transition tables, fixed Downloads Move recovery order & quarantine-mismatch `-2` publish + `deny` on vanished files, and compiled the 7 camelCase Response DTO schemas.
+### Round 5 -> Round 6 Deletion-First Fixes Applied
+1. **Verified `flock` Single-Writer Lock (`@pa/shared/lock`) & `PA_SUPERVISED=1`:** Live Bun 1.3.14 testing showed SQLite file locking does not block a second Bun writer; replaced with `flock(fd, LOCK_EX | LOCK_NB)` on `stateDir/backend.lock` (verified in 3-case `lock.test.ts`: concurrent rejection, immediate `SIGKILL` release, zero fd inheritance across `sleep 30`), removed DB lock pragma from `STATE_DB_OPEN_PRAGMAS`, and added `PA_SUPERVISED=1` fail-closed handling so Electron never adopts a backend without its stdin secret pipe.
+2. **Pure Lexical `loadValidated` + Write/Read-Time `assertConfinedPath`:** Moved live filesystem resolution out of `loadValidated()` (now pure lexical using `AbsolutePathSchema` rejecting control chars, `.`, and `..`) so unplugged drives/dangling symlinks never brick startup or config writes; live state goes to `pathStatus.confined` and `assertConfinedPath` enforces `target -> routeRoot -> allowedRoots` on reads/writes, with append-only `appendGitExclude()` as the sole narrow `.git/info/exclude` exception.
+3. **One Idempotent Downloads Resolve Procedure & Fallback Uniformity:** Replaced conditional recovery branches with one 4-step observed-fact procedure (`resolved_path === NULL` -> verify target hash -> unlink only on `move` when `(dev, ino)` differ -> set `copied` iff hash-matching source remains); removed `.superRefine` from `DownloadClassSchema` so nulls/invalid subdirs fall back to route defaults; keyed classification error handling cleanly on cooldown vs item failure.
+4. **History Markdown & Failed Meetings UI Contract:** Added `GET /api/meetings/:noteId` (`MeetingDetailResponseSchema` capped at `256 KB`), added `failedMeetings` to `InboxResponseSchema` (with `Retry` in Inbox & History and no Dismiss in v1.0), added `sanitizeSynthesis()` to drop empty normalized items, clarified `todo_completes` wording, classified unparseable CLI envelopes as `unavailable`, and emitted changed-hash SSE events from the settings commit point.
