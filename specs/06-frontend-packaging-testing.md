@@ -1,5 +1,7 @@
 # 06 — Frontend UX, Electron Shell, Packaging (.app/.dmg) & Testing
 
+> **v1 change ([07](./07-openwhispr-fork.md)):** the Dictation view and Floating HUD move to the OpenWhispr PA fork; the PA shell keeps Inbox, History (meetings), Projects, Settings, and the Floating Action Toast.
+
 ## 1. Frontend Architecture (5 Focused Views + 2 Floating Panels)
 
 Built with **React 19 + TypeScript (strict, zero `any`) + Tailwind CSS v4 + Lucide icons**, served from Electron's privileged origin `app://personalassistant/` (`contextIsolation: true`, `nodeIntegration: false`, `sandbox: true`). **Security Invariant:** All Markdown rendering in Notes, Timeline, History, and Inbox cards disables raw HTML, enforced alongside pinned CSP (`default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'none'; img-src 'self' data:`).

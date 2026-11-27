@@ -213,6 +213,7 @@ export const ConfigSchema = z
           min_words: z.number().int().min(1).default(50),
           poll_interval_sec: z.number().int().min(2).default(10),
           max_attempts: z.number().int().min(1).max(10).default(3),
+          bundle_ids: z.array(z.string().min(1)).min(1).default(["com.gizmolabs.openwhispr", "com.personalassistant.openwhispr"]),
         })
         .strict()
         .prefault({}),

@@ -2,7 +2,7 @@
 
 ## 1. Voice Dispatcher (`packages/backend/src/voice/dispatch.ts`)
 
-Triggered via Dictation `Assistant Command` mode (`output: "voice_dispatch"`), dedicated voice hotkey (`voice.hotkey`, default `CommandOrControl+Shift+A`; failed registration reported in Tray/Settings), or `pa voice dispatch --text "..."`.
+Triggered via the OpenWhispr PA **Command** push-to-talk hotkey ([07 §5](./07-openwhispr-fork.md)) or `pa voice dispatch --text "..."`.
 
 ### Deterministic Prefix Router (English & German, Case-Insensitive)
 

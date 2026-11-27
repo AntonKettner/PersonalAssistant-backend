@@ -1,5 +1,7 @@
 # 02 — Dictation Engine (Spokenly Replacement & Soniox Real-Time API)
 
+> **Superseded for v1 by [07](./07-openwhispr-fork.md):** push-to-talk dictation and the HUD live in the OpenWhispr PA fork. §2 (Soniox protocol) remains the reference for the fork's Soniox client.
+
 ## 1. Spokenly (`2.18.11`) Feature Parity
 
 | Feature | PersonalAssistant Design |

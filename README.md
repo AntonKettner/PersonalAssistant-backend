@@ -27,4 +27,6 @@ Built as a clean 3-process Bun monorepo (`Electron + React 19 / Tailwind v4` ↔
 - [`specs/04-ingest-downloads.md`](./specs/04-ingest-downloads.md) — Per-dir hash-free seeding, native `PDFKit` preview, invariant-based idempotent Copy/Move/Deny
 - [`specs/05-voice-dispatch-talkback.md`](./specs/05-voice-dispatch-talkback.md) — T3 webhook & neutral voice launcher, per-process CoreAudio Talk-Back
 - [`specs/06-frontend-packaging-testing.md`](./specs/06-frontend-packaging-testing.md) — 5-view React UI, Electron security policy, macOS signing/DMG build, test matrix
+- [`specs/07-openwhispr-fork.md`](./specs/07-openwhispr-fork.md) — OpenWhispr PA fork: Soniox, no-speech meeting stop, push-to-talk command bridge
+- [`docs/IMPLEMENTATION_PLAN.md`](./docs/IMPLEMENTATION_PLAN.md) — Slice plan and parallel tracks
 - [`docs/BUILD_CONTEXT.md`](./docs/BUILD_CONTEXT.md) — Sanitized overnight engineering journal & council review ledger

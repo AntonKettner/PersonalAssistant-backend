@@ -12,7 +12,6 @@ import { type OpenWhisprNote, type OpenWhisprReader, transcriptHash } from "./db
 import { SynthesisQueue, synthesizeMeeting } from "./executor";
 import { renderTranscript } from "./render";
 
-const OPENWHISPR_BUNDLE_ID = "com.gizmolabs.openwhispr";
 const RETRY_SECONDS = [60, 300, 900];
 
 type SyncState = {
@@ -178,7 +177,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       const state = queryState.get(noteId);
       if (!note || !state || transcriptHash(note) !== state.transcript_sha256 || !eligible(note, state, explicit)) return state?.status;
       const mic = await micInUse();
-      if (mic === null || mic.includes(OPENWHISPR_BUNDLE_ID) || signal?.aborted) return state.status;
+      if (mic === null || mic.some((id) => settings().config.openwhispr.bundle_ids.includes(id)) || signal?.aborted) return state.status;
 
       const { config, routes } = settings();
       const stillCurrent = () => {

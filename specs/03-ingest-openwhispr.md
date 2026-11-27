@@ -2,7 +2,7 @@
 
 ## 1. Per-Poll Read-Only OpenWhispr Contract (`packages/backend/src/ingest/openwhispr/db.ts`)
 
-Targets OpenWhispr `1.11.0` (`~/Library/Application Support/open-whispr/transcriptions.db`).
+Targets the OpenWhispr PA fork ([07](./07-openwhispr-fork.md), upstream `v1.12.2`; stock `1.11.0`+ stays compatible) at `~/Library/Application Support/open-whispr/transcriptions.db`.
 
 - **Open & Close Per Poll:** Never hold a persistent reader handle across intervals. Each poll opens `new Database(dbPath, { readonly: true })`, sets `PRAGMA busy_timeout = 500` (inside the `1s` supervised exit budget), reads inside a short transaction, and closes immediately. On busy/open error, log and skip cleanly without copying WAL files.
 - **Startup Schema Check:** `PRAGMA table_info` verifies `folders` (`id, name, space_id, account_id, deleted_at`), `notes` (`id, title, content, enhanced_content, transcript, note_type, folder_id, space_id, account_id, created_at, updated_at, deleted_at`), and `speaker_mappings` (`note_id, speaker_id, display_name`).
@@ -26,7 +26,7 @@ In-memory `Set<number>` tracks active synthesis runs (`note_sync_state` persists
 | `failed` | Poll / hash change | Update `transcript_sha256` only; stay `failed` | `/meetings/:noteId/retry` -> `active`, `attempts = 0` |
 | `needs_triage` | Poll / hash change | Re-stage if hash changed; stay `needs_triage` | `/triage/:id/apply` -> `active` / `preexisting` |
 
-3. **Eligibility & Backoff:** `active` notes run when `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `activeBundleIds` from `macos-helper mic-in-use` excludes `"com.gizmolabs.openwhispr"`, and `next_retry_at <= now`. Notes wait out a provider cooldown without incrementing `attempts`; every [01 §4](./01-config-state-middleware.md) error kind except `quota` increments `attempts` (`60s`, `300s`, `900s`) until `max_attempts` (`3`) -> `failed` + `inbox.updated` (surfaced in `failedMeetings`).
+3. **Eligibility & Backoff:** `active` notes run when `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `activeBundleIds` from `macos-helper mic-in-use` excludes every `openwhispr.bundle_ids` entry (default `com.gizmolabs.openwhispr`, `com.personalassistant.openwhispr`), and `next_retry_at <= now`. Notes wait out a provider cooldown without incrementing `attempts`; every [01 §4](./01-config-state-middleware.md) error kind except `quota` increments `attempts` (`60s`, `300s`, `900s`) until `max_attempts` (`3`) -> `failed` + `inbox.updated` (surfaced in `failedMeetings`).
 
 ---
 
