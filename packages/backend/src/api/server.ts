@@ -1,0 +1,332 @@
+import { type Database } from "bun:sqlite";
+import { chmodSync, existsSync, statSync } from "node:fs";
+import { join } from "node:path";
+import {
+  type ApiError, DoctorResponseSchema, getUntrustedProviders, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
+  MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus,
+  type ProviderErrorKind, type ProviderId, ProviderIdSchema, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
+  VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema,
+} from "@pa/shared";
+import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
+import { z } from "zod";
+import { inspectRawPathGit, readText, resolveSafePath } from "../core/safety";
+import { type SecretsStore } from "../core/secrets";
+import { type SettingsStore } from "../core/settings";
+import { getKv, setKv } from "../core/state";
+import { applyTriage } from "../core/triage";
+import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
+import { type VoiceDispatcher } from "../voice/dispatch";
+import { type EventHub } from "./events";
+
+export const VERSION = "1.0.0";
+const NOTE_MARKDOWN_CAP = 256 * 1024;
+
+export class HttpError extends Error {
+  constructor(readonly status: number, readonly code: ApiError["error"]["code"], message: string) {
+    super(message);
+  }
+}
+
+export type ApiDeps = {
+  db: Database;
+  settings: SettingsStore;
+  watcher: OpenWhisprWatcher;
+  dispatcher: VoiceDispatcher;
+  secrets: SecretsStore;
+  events: EventHub;
+  homeDir: string;
+  resolveCli: (cli: string) => string | null;
+  paBin: () => string | null;
+  log?: (entry: { path: string; status: number; ms: number }) => void;
+};
+
+type ServerLike = { timeout(request: Request, seconds: number): void };
+type Handler = (request: Request, params: string[], server: ServerLike) => Response | Promise<Response>;
+
+const json = (data: unknown, status = 200) => Response.json(data, { status });
+
+function errorResponse(status: number, code: ApiError["error"]["code"], message: string, details?: unknown) {
+  const error: ApiError = { error: { code, message, ...(details === undefined ? {} : { details }) } };
+  return json(error, status);
+}
+
+async function readJson(request: Request): Promise<unknown> {
+  const text = await request.text();
+  if (!text.trim()) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "VALIDATION_ERROR", "Request body must be JSON");
+  }
+}
+
+function isDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+const HistoryQuerySchema = z.object({
+  q: z.string().default(""),
+  type: z.enum(["all", "dictation", "meeting"]).default("all"),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+  offset: z.coerce.number().int().min(0).default(0),
+});
+
+type MeetingRow = {
+  note_id: number; title: string | null; note_created_at: string | null; status: NoteSyncStatus; routed_project_id: string | null;
+  note_output_path: string | null; attempts: number; last_error: string | null; updated_at: number;
+};
+const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, note_output_path, attempts, last_error, updated_at`;
+
+const toMeeting = (row: MeetingRow): MeetingHistoryDto => ({
+  noteId: row.note_id, title: row.title, noteCreatedAt: row.note_created_at, status: row.status,
+  routedProjectId: row.routed_project_id, noteOutputPath: row.note_output_path, attempts: row.attempts,
+  lastError: row.last_error, updatedAt: row.updated_at,
+});
+
+function parseCandidates(text: string): string[] {
+  try {
+    return z.array(z.string()).catch([]).parse(JSON.parse(text));
+  } catch {
+    return [];
+  }
+}
+
+export function createApi(deps: ApiDeps) {
+  const { db, settings, watcher, dispatcher, secrets, events, homeDir } = deps;
+  const startedAt = performance.now();
+  const allowedRoots = () => getConfiguredRoots(settings.get().config).map((root) => expandHome(root, homeDir));
+
+  function routesResponse() {
+    const roots = allowedRoots();
+    const pathStatus = settings.get().routes.routes.map((route) => {
+      const root = expandHome(route.root_path, homeDir);
+      let confined = false;
+      let rawGitSafe = false;
+      let message: string | null = null;
+      try {
+        resolveSafePath(root, root, roots, homeDir);
+        confined = true;
+        rawGitSafe = inspectRawPathGit(join(root, route.raw_transcripts_dir, "openwhispr-0.md")).kind === "safe";
+        if (!rawGitSafe) message = "Raw transcripts directory is not yet ignored by Git";
+      } catch (error) {
+        message = error instanceof Error ? error.message : "Path check failed";
+      }
+      return { routeId: route.id, exists: isDirectory(root), confined, rawGitSafe, message };
+    });
+    return RoutesResponseSchema.parse({ routes: settings.get().routes.routes, etag: settings.etag(), pathStatus });
+  }
+
+  const meetingById = db.query<MeetingRow, [number]>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE note_id = ?`);
+
+  function noteMarkdown(row: MeetingRow): string | null {
+    const route = settings.get().routes.routes.find(({ id }) => id === row.routed_project_id);
+    if (!route || !row.note_output_path) return null;
+    try {
+      const path = resolveSafePath(row.note_output_path, expandHome(route.root_path, homeDir), allowedRoots(), homeDir);
+      const text = readText(path);
+      if (text === undefined) return null;
+      const bytes = Buffer.from(text);
+      return bytes.length > NOTE_MARKDOWN_CAP ? bytes.subarray(0, NOTE_MARKDOWN_CAP).toString("utf8") : text;
+    } catch {
+      return null;
+    }
+  }
+
+  function noteIdParam(value: string | undefined): number {
+    const id = Number(value);
+    if (!Number.isSafeInteger(id) || id <= 0) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
+    return id;
+  }
+
+  async function updateSettings<T>(work: () => Promise<T>): Promise<T> {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof HttpError || error instanceof z.ZodError) throw error;
+      throw new HttpError(400, "VALIDATION_ERROR", error instanceof Error ? error.message : "Invalid settings");
+    }
+  }
+
+  function doctor() {
+    const { config } = settings.get();
+    const checks: { id: string; label: string; ok: boolean; detail: string }[] = [];
+    try {
+      db.query("SELECT 1").get();
+      checks.push({ id: "state_db", label: "State database", ok: true, detail: "Readable" });
+    } catch {
+      checks.push({ id: "state_db", label: "State database", ok: false, detail: "Unreadable" });
+    }
+    for (const id of config.providers.chain) {
+      const definition = config.providers.definitions[id];
+      if (!definition.enabled) continue;
+      const found = deps.resolveCli(definition.cli_path) !== null;
+      checks.push({ id: `provider:${id}`, label: `${id} CLI`, ok: found, detail: found ? "Found" : `${definition.cli_path} not found` });
+    }
+    const dbPath = expandHome(config.openwhispr.db_path, homeDir);
+    const openwhispr = !config.openwhispr.enabled || existsSync(dbPath);
+    checks.push({ id: "openwhispr_db", label: "OpenWhispr database", ok: openwhispr,
+      detail: config.openwhispr.enabled ? (openwhispr ? "Found" : "Not found") : "Ingest disabled" });
+    const pa = deps.paBin() !== null;
+    checks.push({ id: "pa_cli", label: "pa CLI", ok: pa, detail: pa ? "Found" : "Not found (needed for Terminal launches)" });
+    return DoctorResponseSchema.parse({ checks });
+  }
+
+  type HealthRow = { provider_id: ProviderId; cooldown_until: number | null; consecutive_failures: number;
+    last_error_kind: ProviderErrorKind | null; last_error_message: string | null; last_success_at: number | null; updated_at: number };
+
+  const table: [string, RegExp, Handler][] = [
+    ["GET", /^\/api\/health$/, () => json(HealthResponseSchema.parse({
+      ok: true, version: VERSION, pid: process.pid, uptimeMs: performance.now() - startedAt,
+      onboardingCompleted: getKv(db, "onboarding_completed") === "1",
+    }))],
+    ["POST", /^\/api\/onboarding\/complete$/, () => {
+      setKv(db, "onboarding_completed", "1");
+      return json({ ok: true });
+    }],
+    ["GET", /^\/api\/config$/, () => json({ config: settings.get().config })],
+    ["PUT", /^\/api\/config$/, async (request) => {
+      const body = await readJson(request);
+      const next = await updateSettings(() => settings.updateConfig(body));
+      return json({ config: next.config });
+    }],
+    ["GET", /^\/api\/routes$/, () => json(routesResponse())],
+    ["PUT", /^\/api\/routes$/, async (request) => {
+      const body = await readJson(request);
+      const ifMatch = request.headers.get("if-match")?.replace(/^(?:W\/)?"|"$/g, "");
+      await updateSettings(() => settings.updateRoutes((validate) => {
+        if (ifMatch !== settings.etag()) throw new HttpError(409, "CONFLICT", "Routes changed; reload and retry");
+        return validate(body);
+      }));
+      return json(routesResponse());
+    }],
+    ["GET", /^\/api\/secrets\/status$/, () => json(SecretsStatusSchema.parse(secrets.status()))],
+    ["GET", /^\/api\/inbox$/, () => {
+      const triage = db.query<{ id: string; note_id: number; summary: string; suggested_new_folder_slug: string;
+        candidates_json: string; reason: string; status: "pending"; created_at: number }, []>(`SELECT id, note_id, summary,
+        suggested_new_folder_slug, candidates_json, reason, status, created_at FROM triage_items WHERE status = 'pending'
+        ORDER BY created_at`).all().map((row) => ({
+        id: row.id, noteId: row.note_id, summary: row.summary, suggestedNewFolderSlug: row.suggested_new_folder_slug,
+        candidateProjectIds: parseCandidates(row.candidates_json), reason: row.reason, status: row.status, createdAt: row.created_at,
+      }));
+      const downloads = db.query<{ id: string; file_path: string; file_size: number; where_from: string | null;
+        suggested_project_id: string | null; suggested_dest_dir: string | null; suggested_filename: string | null;
+        resolved_path: string | null; confidence: number; reason: string | null; status: "pending"; created_at: number }, []>(
+        `SELECT * FROM download_suggestions WHERE status = 'pending' ORDER BY created_at`).all().map((row) => ({
+        id: row.id, filePath: row.file_path, fileSize: row.file_size, whereFrom: row.where_from,
+        suggestedProjectId: row.suggested_project_id, suggestedDestDir: row.suggested_dest_dir,
+        suggestedFilename: row.suggested_filename, resolvedPath: row.resolved_path, confidence: row.confidence,
+        reason: row.reason, status: row.status, createdAt: row.created_at,
+      }));
+      const talkbacks = db.query<{ id: string; source: string; title: string; raw_text: string; spoken_text: string | null;
+        created_at: number }, []>(`SELECT id, source, title, raw_text, spoken_text, created_at FROM deferred_talkbacks
+        WHERE resolved_at IS NULL ORDER BY created_at`).all().map((row) => ({
+        id: row.id, source: row.source, title: row.title, rawText: row.raw_text, spokenText: row.spoken_text, createdAt: row.created_at,
+      }));
+      const failedMeetings = db.query<MeetingRow, []>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE status = 'failed'
+        ORDER BY updated_at DESC`).all().map(toMeeting);
+      return json(InboxResponseSchema.parse({ triage, downloads, talkbacks, failedMeetings }));
+    }],
+    ["GET", /^\/api\/history$/, (request) => {
+      const query = HistoryQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
+      const meetings = query.type === "dictation" ? [] : db.query<MeetingRow, [string, number, number]>(`SELECT ${MEETING_COLUMNS}
+        FROM note_sync_state WHERE status != 'preexisting' AND (?1 = '' OR instr(lower(COALESCE(title, '')), lower(?1)) > 0)
+        ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset).map(toMeeting);
+      return json(HistoryResponseSchema.parse({ dictations: [], meetings }));
+    }],
+    ["GET", /^\/api\/meetings\/(\d+)$/, (_request, [id]) => {
+      const row = meetingById.get(noteIdParam(id));
+      if (!row) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
+      return json(MeetingDetailResponseSchema.parse({ meeting: toMeeting(row), noteMarkdown: noteMarkdown(row) }));
+    }],
+    ["POST", /^\/api\/meetings\/sync$/, async (request) => {
+      const body = MeetingsSyncSchema.parse(await readJson(request));
+      return json(MeetingsSyncResponseSchema.parse(await watcher.sync(body)));
+    }],
+    ["POST", /^\/api\/meetings\/(\d+)\/retry$/, async (_request, [id]) => {
+      const status = await watcher.retry(noteIdParam(id));
+      if (status === undefined) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
+      return json({ status });
+    }],
+    ["POST", /^\/api\/triage\/([^/]+)\/apply$/, async (request, [id = ""]) => {
+      const input = await readJson(request);
+      if (!watcher.pendingById(id)) throw new HttpError(404, "NOT_FOUND", "Unknown triage item");
+      try {
+        const result = await applyTriage({ watcher, settings, id, input, homeDir });
+        return json({ status: result.status, ...("route" in result ? { route: result.route } : {}) });
+      } catch (error) {
+        if (error instanceof z.ZodError) throw error;
+        throw new HttpError(409, "CONFLICT", error instanceof Error ? error.message : "Triage failed");
+      }
+    }],
+    ["POST", /^\/api\/voice\/dispatch$/, async (request) => {
+      const { text } = VoiceDispatchRequestSchema.parse(await readJson(request));
+      return json(VoiceDispatchResponseSchema.parse(await dispatcher.dispatch(text)));
+    }],
+    ["POST", /^\/api\/voice\/launch\/([^/]+)\/consume$/, (_request, [id = ""]) => {
+      const entry = dispatcher.consume(id);
+      if (!entry) throw new HttpError(404, "NOT_FOUND", "Unknown or expired launch");
+      return json(VoiceLaunchConsumeResponseSchema.parse(entry));
+    }],
+    ["GET", /^\/api\/providers$/, () => {
+      const { config } = settings.get();
+      const health = db.query<HealthRow, []>("SELECT * FROM provider_health ORDER BY provider_id").all().map((row) => ({
+        providerId: row.provider_id, cooldownUntil: row.cooldown_until, consecutiveFailures: row.consecutive_failures,
+        lastErrorKind: row.last_error_kind, lastErrorMessage: row.last_error_message, lastSuccessAt: row.last_success_at,
+        updatedAt: row.updated_at,
+      }));
+      return json(ProvidersResponseSchema.parse({
+        definitions: config.providers.definitions, chain: config.providers.chain, untrusted: getUntrustedProviders(config), health,
+      }));
+    }],
+    ["POST", /^\/api\/providers\/([^/]+)\/reset$/, (_request, [id]) => {
+      const provider = ProviderIdSchema.safeParse(id);
+      if (!provider.success) throw new HttpError(404, "NOT_FOUND", "Unknown provider");
+      db.run(`UPDATE provider_health SET cooldown_until = NULL, consecutive_failures = 0, last_error_kind = NULL,
+        last_error_message = NULL, updated_at = ? WHERE provider_id = ?`, [Date.now(), provider.data]);
+      events.notify({ type: "provider.health", providerId: provider.data, cooldownUntil: null, errorKind: null });
+      return json({ ok: true });
+    }],
+    ["GET", /^\/api\/doctor$/, () => json(doctor())],
+    ["GET", /^\/api\/events$/, (request, _params, server) => {
+      server.timeout(request, 0);
+      return new Response(events.stream(request.signal), {
+        headers: { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" },
+      });
+    }],
+  ];
+
+  async function route(request: Request, pathname: string, server: ServerLike): Promise<Response> {
+    for (const [method, pattern, handler] of table) {
+      const match = pattern.exec(pathname);
+      if (match && request.method === method) return handler(request, match.slice(1), server);
+    }
+    throw new HttpError(404, "NOT_FOUND", "Not found");
+  }
+
+  return async function fetch(request: Request, server: ServerLike): Promise<Response> {
+    const started = performance.now();
+    const { pathname } = new URL(request.url);
+    let response: Response;
+    try {
+      response = await route(request, pathname, server);
+    } catch (error) {
+      if (error instanceof HttpError) response = errorResponse(error.status, error.code, error.message);
+      else if (error instanceof z.ZodError) response = errorResponse(400, "VALIDATION_ERROR", "Invalid request", error.issues);
+      else response = errorResponse(500, "INTERNAL_ERROR", "Internal error");
+    }
+    deps.log?.({ path: pathname, status: response.status, ms: Math.round(performance.now() - started) });
+    return response;
+  };
+}
+
+export type ApiHandler = ReturnType<typeof createApi>;
+
+export function serveApi(socketPath: string, handler: ApiHandler) {
+  const server = Bun.serve({ unix: socketPath, fetch: handler, maxRequestBodySize: 1024 * 1024 });
+  chmodSync(socketPath, 0o600);
+  return server;
+}

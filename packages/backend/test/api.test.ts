@@ -1,0 +1,304 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  type ApiError, ApiErrorSchema, DoctorResponseSchema, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
+  MeetingDetailResponseSchema, ProvidersResponseSchema, RoutesResponseSchema, type SseEvent,
+} from "@pa/shared";
+import { stringify } from "yaml";
+import { createEventHub } from "../src/api/events";
+import { createApi, serveApi } from "../src/api/server";
+import { createProviderRunner } from "../src/core/providers";
+import { createSecretsStore } from "../src/core/secrets";
+import { loadSettings } from "../src/core/settings";
+import { openState } from "../src/core/state";
+import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
+import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
+import { createVoiceDispatcher } from "../src/voice/dispatch";
+
+const cleanups: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()?.();
+});
+
+function temp() {
+  const dir = mkdtempSync(join(tmpdir(), "pa-api-"));
+  cleanups.push(() => rmSync(dir, { force: true, recursive: true }));
+  return dir;
+}
+
+function harness() {
+  const root = temp();
+  const stateDir = join(root, "state");
+  const configDir = join(root, "config");
+  const alpha = join(root, "alpha");
+  for (const dir of [stateDir, configDir, alpha, join(stateDir, "inbox")]) mkdirSync(dir, { recursive: true });
+  const configPath = join(configDir, "config.yaml");
+  const routesPath = join(configDir, "routes.yaml");
+  writeFileSync(configPath, stringify({ version: 1, roots: { privat: root } }));
+  writeFileSync(routesPath, stringify({ version: 1, routes: [{ id: "alpha", root_path: alpha, tags: ["web"] }] }));
+  const seen: SseEvent[] = [];
+  const hub = createEventHub();
+  const notify = (event: SseEvent) => {
+    seen.push(event);
+    hub.notify(event);
+  };
+  const events = { ...hub, notify };
+  const settings = loadSettings({ configDir, stateDir, homeDir: root }, () => {}, notify);
+  const db = openState(stateDir);
+  const providers = createProviderRunner({ db, config: () => settings.get().config });
+  const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes });
+  const watcher = createOpenWhisprWatcher({ db, settings: settings.get, read, providers, stateDir, homeDir: root, notify, micInUse: async () => [] });
+  const secrets = createSecretsStore({ PA_TEST_MODE: "1", PA_TEST_SONIOX_API_KEY: "k", PA_TEST_T3_WEBHOOK_URL: "https://t3.example.test/hook" });
+  const scripts: string[][] = [];
+  const dispatcher = createVoiceDispatcher({
+    settings: settings.get, secrets: secrets.get, paBin: () => "/opt/pa/bin/pa", resolveCli: (cli) => `/usr/local/bin/${cli}`,
+    notify, homeDir: root, osascript: async (args) => {
+      scripts.push(args);
+      return true;
+    },
+  });
+  const socket = join(stateDir, "pa.sock");
+  const server = serveApi(socket, createApi({
+    db, settings, watcher, dispatcher, secrets, events, homeDir: root, resolveCli: () => null, paBin: () => "/opt/pa/bin/pa",
+  }));
+  cleanups.push(async () => {
+    events.close();
+    await server.stop(true);
+    db.close();
+  });
+  const call = (path: string, init: RequestInit = {}) => fetch(`http://localhost${path}`, { ...init, unix: socket });
+  const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
+    call(path, { method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
+  return { root, alpha, stateDir, configPath, routesPath, socket, db, seen, scripts, call, send };
+}
+
+async function expectError(response: Response, status: number, code: ApiError["error"]["code"]) {
+  expect(response.status).toBe(status);
+  expect(ApiErrorSchema.parse(await response.json()).error.code).toBe(code);
+}
+
+describe("pa.sock API", () => {
+  test("socket is 0600 and health reflects onboarding", async () => {
+    const h = harness();
+    expect(lstatSync(h.socket).isSocket()).toBe(true);
+    expect(lstatSync(h.socket).mode & 0o777).toBe(0o600);
+    expect(HealthResponseSchema.parse(await (await h.call("/api/health")).json()).onboardingCompleted).toBe(false);
+    expect(await (await h.call("/api/onboarding/complete", { method: "POST" })).json()).toEqual({ ok: true });
+    expect(HealthResponseSchema.parse(await (await h.call("/api/health")).json())).toMatchObject({ ok: true, onboardingCompleted: true });
+  });
+
+  test("routes PUT requires the current etag and emits routes.updated once", async () => {
+    const h = harness();
+    const initial = RoutesResponseSchema.parse(await (await h.call("/api/routes")).json());
+    expect(initial.pathStatus).toEqual([{ routeId: "alpha", exists: true, confined: true, rawGitSafe: true, message: null }]);
+    const next = { version: 1, routes: [...initial.routes, { id: "beta", root_path: join(h.root, "beta") }] };
+    await expectError(await h.send("PUT", "/api/routes", next, { "if-match": "stale" }), 409, "CONFLICT");
+    await expectError(await h.send("PUT", "/api/routes", next), 409, "CONFLICT");
+    const saved = await h.send("PUT", "/api/routes", next, { "if-match": `"${initial.etag}"` });
+    expect(saved.status).toBe(200);
+    const body = RoutesResponseSchema.parse(await saved.json());
+    expect(body.routes.map(({ id }) => id)).toEqual(["alpha", "beta"]);
+    expect(body.etag).not.toBe(initial.etag);
+    expect(h.seen).toEqual([{ type: "routes.updated", etag: body.etag }]);
+    await expectError(await h.send("PUT", "/api/routes", next, { "if-match": initial.etag }), 409, "CONFLICT");
+  });
+
+  test("invalid settings PUTs return 400 without writing or emitting", async () => {
+    const h = harness();
+    const config = readFileSync(h.configPath, "utf8");
+    const routes = readFileSync(h.routesPath, "utf8");
+    const { etag } = RoutesResponseSchema.parse(await (await h.call("/api/routes")).json());
+    await expectError(await h.send("PUT", "/api/config", { version: 2 }), 400, "VALIDATION_ERROR");
+    await expectError(await h.send("PUT", "/api/config", { version: 1, roots: { privat: join(h.root, "elsewhere") } }), 400, "VALIDATION_ERROR");
+    await expectError(await h.call("/api/config", { method: "PUT", body: "{not json" }), 400, "VALIDATION_ERROR");
+    await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [{ id: "thread", root_path: h.alpha }] },
+      { "if-match": etag }), 400, "VALIDATION_ERROR");
+    await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [{ id: "out", root_path: "/outside" }] },
+      { "if-match": etag }), 400, "VALIDATION_ERROR");
+    expect(readFileSync(h.configPath, "utf8")).toBe(config);
+    expect(readFileSync(h.routesPath, "utf8")).toBe(routes);
+    expect(h.seen).toEqual([]);
+  });
+
+  test("config PUT streams config.updated over SSE only when content changes", async () => {
+    const h = harness();
+    const response = await h.call("/api/events");
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("No SSE body");
+    const decoder = new TextDecoder();
+    let text = "";
+    const next = { version: 1, roots: { privat: h.root }, self_label: "Tester" };
+    const put = await h.send("PUT", "/api/config", next);
+    expect(((await put.json()) as { config: { self_label: string } }).config.self_label).toBe("Tester");
+    while (!text.includes("config.updated")) text += decoder.decode((await reader.read()).value);
+    expect(text).toContain(`data: ${JSON.stringify({ type: "config.updated" })}\n\n`);
+    expect(readFileSync(h.configPath, "utf8")).toContain("self_label: Tester");
+    await h.send("PUT", "/api/config", next);
+    expect(h.seen).toEqual([{ type: "config.updated" }]);
+    await reader.cancel();
+  });
+
+  test("secrets status uses the PA_TEST_MODE fallbacks and needs URL plus secret for t3_webhook", async () => {
+    const h = harness();
+    expect(await (await h.call("/api/secrets/status")).json()).toEqual({ soniox: true, elevenlabs: false, t3_webhook: false, vault_available: false });
+  });
+
+  test("inbox, history and meeting detail read resting state", async () => {
+    const h = harness();
+    const note = join(h.alpha, ".meetings", "openwhispr-2.md");
+    mkdirSync(join(h.alpha, ".meetings"));
+    writeFileSync(note, "# Planning notes\n");
+    const insert = h.db.query(`INSERT INTO note_sync_state (note_id, title, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, note_output_path, attempts, last_error, updated_at) VALUES (?, ?, ?, 'sha', 1, ?, ?, ?, ?, ?)`);
+    insert.run(1, "Old", "preexisting", null, null, 0, null, 1);
+    insert.run(2, "Planning", "done", "alpha", note, 0, null, 3);
+    insert.run(3, "Broken", "failed", null, null, 3, "apply_failed", 2);
+    insert.run(4, "Escape", "done", "alpha", "/etc/hosts", 0, null, 4);
+    h.db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
+      VALUES ('t1', 1, ?, 'Summary', 'planning', '["alpha"]', 'Uncertain', 'pending', 5)`, [join(h.stateDir, "inbox", "t1.md")]);
+
+    const inbox = InboxResponseSchema.parse(await (await h.call("/api/inbox")).json());
+    expect(inbox.triage).toEqual([{ id: "t1", noteId: 1, summary: "Summary", suggestedNewFolderSlug: "planning",
+      candidateProjectIds: ["alpha"], reason: "Uncertain", status: "pending", createdAt: 5 }]);
+    expect(inbox.failedMeetings.map(({ noteId }) => noteId)).toEqual([3]);
+
+    const history = HistoryResponseSchema.parse(await (await h.call("/api/history")).json());
+    expect(history).toMatchObject({ dictations: [] });
+    expect(history.meetings.map(({ noteId }) => noteId)).toEqual([4, 2, 3]);
+    const filtered = HistoryResponseSchema.parse(await (await h.call("/api/history?q=plan&limit=5")).json());
+    expect(filtered.meetings.map(({ noteId }) => noteId)).toEqual([2]);
+    expect((await (await h.call("/api/history?type=dictation")).json())).toEqual({ dictations: [], meetings: [] });
+    await expectError(await h.call("/api/history?limit=0"), 400, "VALIDATION_ERROR");
+
+    const detail = MeetingDetailResponseSchema.parse(await (await h.call("/api/meetings/2")).json());
+    expect(detail.noteMarkdown).toBe("# Planning notes\n");
+    expect(MeetingDetailResponseSchema.parse(await (await h.call("/api/meetings/4")).json()).noteMarkdown).toBeNull();
+    await expectError(await h.call("/api/meetings/99"), 404, "NOT_FOUND");
+  });
+
+  test("meetings and triage routes validate input and map unknown ids to 404", async () => {
+    const h = harness();
+    expect(await (await h.send("POST", "/api/meetings/sync", {})).json()).toEqual({ scanned: 0, processed: [], triage: [], skipped: [] });
+    await expectError(await h.send("POST", "/api/meetings/sync", { noteId: -1 }), 400, "VALIDATION_ERROR");
+    await expectError(await h.call("/api/meetings/7/retry", { method: "POST" }), 404, "NOT_FOUND");
+    await expectError(await h.send("POST", "/api/triage/missing/apply", { action: "dismiss" }), 404, "NOT_FOUND");
+
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, updated_at)
+      VALUES (1, 'needs_triage', 'sha', 1, 1)`);
+    const staged = join(h.stateDir, "inbox", "t1.md");
+    writeFileSync(staged, "staged");
+    h.db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
+      VALUES ('t1', 1, ?, 'S', 'slug', '[]', 'R', 'pending', 1)`, [staged]);
+    await expectError(await h.send("POST", "/api/triage/t1/apply", { action: "explode" }), 400, "VALIDATION_ERROR");
+    expect(await (await h.send("POST", "/api/triage/t1/apply", { action: "dismiss" })).json()).toEqual({ status: "preexisting" });
+    expect(existsSync(staged)).toBe(false);
+    expect(h.seen).toContainEqual({ type: "inbox.updated", pendingCount: 0 });
+  });
+
+  test("providers list health and reset clears cooldown", async () => {
+    const h = harness();
+    h.db.run(`INSERT INTO provider_health (provider_id, cooldown_until, consecutive_failures, last_error_kind, updated_at)
+      VALUES ('anthropic', 99999999999999, 2, 'quota', 1)`);
+    const before = ProvidersResponseSchema.parse(await (await h.call("/api/providers")).json());
+    expect(before.untrusted).toEqual(["anthropic"]);
+    expect(before.health[0]).toMatchObject({ providerId: "anthropic", consecutiveFailures: 2, lastErrorKind: "quota" });
+    expect(await (await h.call("/api/providers/anthropic/reset", { method: "POST" })).json()).toEqual({ ok: true });
+    const after = ProvidersResponseSchema.parse(await (await h.call("/api/providers")).json());
+    expect(after.health[0]).toMatchObject({ cooldownUntil: null, consecutiveFailures: 0, lastErrorKind: null });
+    expect(h.seen).toEqual([{ type: "provider.health", providerId: "anthropic", cooldownUntil: null, errorKind: null }]);
+    await expectError(await h.call("/api/providers/ollama/reset", { method: "POST" }), 404, "NOT_FOUND");
+  });
+
+  test("doctor runs offline checks and out-of-slice routes are 404", async () => {
+    const h = harness();
+    const doctor = DoctorResponseSchema.parse(await (await h.call("/api/doctor")).json());
+    expect(doctor.checks.find(({ id }) => id === "state_db")?.ok).toBe(true);
+    expect(doctor.checks.find(({ id }) => id === "provider:anthropic")?.ok).toBe(false);
+    for (const path of ["/api/downloads/scan", "/api/dictation/sessions", "/api/talkback/speak", "/api/system/install-cli"]) {
+      await expectError(await h.call(path, { method: "POST" }), 404, "NOT_FOUND");
+    }
+  });
+
+  test("voice dispatch launches via a one-shot consume entry", async () => {
+    const h = harness();
+    const result = await (await h.send("POST", "/api/voice/dispatch", { text: "computer: open notes" })).json();
+    expect(result).toEqual({ route: null, status: "launched", message: "Opening Terminal for computer use" });
+    const id = /voice launch (\S+)$/.exec(h.scripts[0]?.at(-1) ?? "")?.[1];
+    const consumed = await (await h.call(`/api/voice/launch/${id}/consume`, { method: "POST" })).json();
+    expect(consumed).toEqual({ argv: ["/usr/local/bin/claude", "--model", "claude-opus-5-5", "--", "open notes"], cwd: h.root });
+    await expectError(await h.call(`/api/voice/launch/${id}/consume`, { method: "POST" }), 404, "NOT_FOUND");
+    await expectError(await h.send("POST", "/api/voice/dispatch", { text: "" }), 400, "VALIDATION_ERROR");
+  });
+});
+
+describe("pa-backend startup", () => {
+  const entry = join(import.meta.dir, "../src/main.ts");
+
+  function spawnBackend(root: string, extra: Record<string, string> = {}) {
+    const env = { PATH: process.env.PATH ?? "", HOME: root, PA_CONFIG_DIR: join(root, "config"), PA_STATE_DIR: join(root, "state"), ...extra };
+    const child = Bun.spawn([process.execPath, entry], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    cleanups.push(async () => {
+      if (child.exitCode === null) child.kill("SIGKILL");
+      await child.exited;
+    });
+    return child;
+  }
+
+  async function handshake(child: ReturnType<typeof spawnBackend>) {
+    const reader = child.stdout.getReader();
+    const { value } = await reader.read();
+    reader.releaseLock();
+    return JSON.parse(new TextDecoder().decode(value).split("\n")[0] ?? "") as { socket: string; pid: number };
+  }
+
+  test.skipIf(process.platform !== "darwin")("supervised backend binds 0600 pa.sock, takes stdin secrets, and exits on EOF", async () => {
+    const root = temp();
+    const env = {
+      PA_SUPERVISED: "1", PA_TEST_MODE: "1", PA_TEST_T3_WEBHOOK_URL: "https://t3.example.test/hook", PA_TEST_T3_WEBHOOK_SECRET: "s",
+    };
+    const first = spawnBackend(root, env);
+    const ready = await handshake(first);
+    expect(ready).toEqual({ socket: join(root, "state", "pa.sock"), pid: first.pid });
+    expect(lstatSync(ready.socket).mode & 0o777).toBe(0o600);
+    const status = async () => (await fetch("http://localhost/api/secrets/status", { unix: ready.socket })).json();
+    expect(await status()).toEqual({ soniox: false, elevenlabs: false, t3_webhook: true, vault_available: false });
+
+    first.stdin.write(`${JSON.stringify({ type: "secrets", secrets: { soniox_api_key: "k" }, vault_available: true })}\n`);
+    first.stdin.flush();
+    for (let i = 0; i < 50 && !((await status()) as { soniox: boolean }).soniox; i++) await Bun.sleep(20);
+    expect(await status()).toEqual({ soniox: true, elevenlabs: false, t3_webhook: false, vault_available: true });
+
+    const supervised = spawnBackend(root, env);
+    expect(await supervised.exited).toBe(2);
+    expect(JSON.parse(await new Response(supervised.stderr).text())).toEqual({ error: "already_running", pid: first.pid });
+    const unsupervised = spawnBackend(root);
+    expect(await unsupervised.exited).toBe(0);
+
+    const started = performance.now();
+    first.stdin.end();
+    expect(await first.exited).toBe(0);
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(existsSync(ready.socket)).toBe(false);
+  }, 15000);
+
+  test.skipIf(process.platform !== "darwin")("a stale socket is replaced and an overlong socket path is refused", async () => {
+    const root = temp();
+    const first = spawnBackend(root);
+    const { socket } = await handshake(first);
+    first.kill("SIGKILL");
+    await first.exited;
+    expect(lstatSync(socket).isSocket()).toBe(true);
+    const second = spawnBackend(root);
+    await handshake(second);
+    expect((await fetch("http://localhost/api/health", { unix: socket })).ok).toBe(true);
+    second.kill("SIGTERM");
+    expect(await second.exited).toBe(0);
+
+    const long = spawnBackend(root, { PA_STATE_DIR: join(root, "x".repeat(110)) });
+    expect(await long.exited).toBe(1);
+    expect(await new Response(long.stderr).text()).toContain("socket_path_too_long");
+  }, 15000);
+});

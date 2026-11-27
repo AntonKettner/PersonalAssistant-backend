@@ -1,16 +1,21 @@
-import { fchmodSync, ftruncateSync, lstatSync, readFileSync, writeSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, fchmodSync, ftruncateSync, lstatSync, readFileSync, rmSync, unlinkSync, writeSync } from "node:fs";
+import { dirname, isAbsolute, join } from "node:path";
+import { HealthResponseSchema } from "@pa/shared";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
-import { createProviderRunner } from "./core/providers";
+import { createEventHub } from "./api/events";
+import { createApi, serveApi } from "./api/server";
+import { createProviderRunner, resolveCli } from "./core/providers";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
+import { createSecretsStore } from "./core/secrets";
 import { loadSettings, privateDir, resolveRuntimeDirs } from "./core/settings";
 import { openState } from "./core/state";
 import { createOpenWhisprReader } from "./ingest/openwhispr/db";
 import { createOpenWhisprWatcher } from "./ingest/openwhispr/watcher";
+import { createVoiceDispatcher, runOsascript } from "./voice/dispatch";
 
 const log = (error: string) => process.stderr.write(`${JSON.stringify({ error })}\n`);
 
-async function loginEnv(stateDir: string, signal: AbortSignal) {
+async function loginEnv(stateDir: string, signal: AbortSignal): Promise<NodeJS.ProcessEnv> {
   const baseEnv = { ...process.env, PA_STATE_DIR: stateDir };
   const shell = process.env.SHELL;
   if (!shell) return baseEnv;
@@ -28,23 +33,46 @@ async function loginEnv(stateDir: string, signal: AbortSignal) {
   return baseEnv;
 }
 
+async function isHealthy(socketPath: string): Promise<boolean> {
+  try {
+    const response = await fetch("http://localhost/api/health", { unix: socketPath, signal: AbortSignal.timeout(2000) });
+    return response.ok && HealthResponseSchema.safeParse(await response.json()).success;
+  } catch {
+    return false;
+  }
+}
+
+function resolvePaBin(path: string | undefined): string | null {
+  const configured = process.env.PA_BIN;
+  if (configured) return isAbsolute(configured) && existsSync(configured) ? configured : null;
+  const bundled = join(dirname(process.execPath), "pa");
+  return existsSync(bundled) ? bundled : resolveCli("pa", path);
+}
+
 async function main() {
   const dirs = resolveRuntimeDirs();
+  if (Buffer.byteLength(dirs.socketPath) >= 104) {
+    log("socket_path_too_long");
+    process.exitCode = 1;
+    return;
+  }
+  const supervised = process.env.PA_SUPERVISED === "1";
   const shutdown = new AbortController();
   const stop = () => shutdown.abort();
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
-  if (process.env.PA_SUPERVISED === "1") {
-    void (async () => {
-      const reader = Bun.stdin.stream().getReader();
-      while (!(await reader.read()).done) continue;
+  const secrets = createSecretsStore();
+  if (supervised) {
+    void secrets.readFrames(Bun.stdin.stream(), () => log("secrets.invalid_frame")).catch(() => log("secrets.stdin")).finally(() => {
       stop();
       setTimeout(() => process.exit(0), 1000).unref();
-    })();
+    });
   }
   let lock: number | null = null;
   let state: ReturnType<typeof openState> | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let server: ReturnType<typeof serveApi> | undefined;
+  const events = createEventHub();
   try {
     privateDir(dirs.stateDir);
     const lockPath = join(dirs.stateDir, "backend.lock");
@@ -58,6 +86,7 @@ async function main() {
       await Bun.sleep(100);
     } while (performance.now() < deadline);
     if (lock === null) {
+      if (!supervised && await isHealthy(dirs.socketPath)) return;
       let pid: number | null = null;
       try {
         const stored = Number(readFileSync(lockPath, "utf8"));
@@ -66,14 +95,17 @@ async function main() {
         if (!isMissing(error)) throw error;
       }
       process.stderr.write(`${JSON.stringify({ error: "already_running", pid })}\n`);
-      process.exitCode = process.env.PA_SUPERVISED === "1" ? 2 : 1;
+      process.exitCode = supervised ? 2 : 1;
       return;
     }
     fchmodSync(lock, 0o600);
     ftruncateSync(lock, 0);
     writeSync(lock, String(process.pid));
     state = openState(dirs.stateDir);
-    const settings = loadSettings(dirs, () => log("settings.invalid"));
+    const settings = loadSettings(dirs, () => {
+      log("settings.invalid");
+      events.notify({ type: "hud.alert", message: "Settings file is invalid; keeping the last valid settings", level: "warning" });
+    }, events.notify);
     settings.watch(shutdown.signal);
     const { config } = settings.get();
     for (const name of ["inbox", "backups", "logs"]) {
@@ -81,9 +113,24 @@ async function main() {
     }
     pruneBackups(join(dirs.stateDir, "backups"));
     const baseEnv = await loginEnv(dirs.stateDir, shutdown.signal);
-    const providers = createProviderRunner({ db: state, config: () => settings.get().config, baseEnv, signal: shutdown.signal });
+    const providers = createProviderRunner({ db: state, config: () => settings.get().config, baseEnv, signal: shutdown.signal, notify: events.notify });
     const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes, homeDir: dirs.homeDir, log });
-    const watcher = createOpenWhisprWatcher({ db: state, settings: settings.get, read, providers, ...dirs, signal: shutdown.signal, log });
+    const watcher = createOpenWhisprWatcher({ db: state, settings: settings.get, read, providers, ...dirs, signal: shutdown.signal, log, notify: events.notify });
+    const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
+    const cli = (name: string) => resolveCli(name, baseEnv.PATH);
+    const paBin = () => resolvePaBin(baseEnv.PATH);
+    const dispatcher = createVoiceDispatcher({
+      settings: settings.get, secrets: secrets.get, paBin, resolveCli: cli, notify: events.notify, homeDir: dirs.homeDir,
+      osascript: (args) => runOsascript(args, osascriptBin),
+    });
+    const socketStat = lstatSync(dirs.socketPath, { throwIfNoEntry: false });
+    if (socketStat && !socketStat.isSocket()) throw new Error("Invalid socket path");
+    if (socketStat) unlinkSync(dirs.socketPath);
+    server = serveApi(dirs.socketPath, createApi({
+      db: state, settings, watcher, dispatcher, secrets, events, homeDir: dirs.homeDir, resolveCli: cli, paBin,
+      log: (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`),
+    }));
+    process.stdout.write(`${JSON.stringify({ socket: dirs.socketPath, pid: process.pid })}\n`);
     const poll = () => {
       try {
         watcher.poll();
@@ -103,6 +150,11 @@ async function main() {
     await watcher.drain();
   } finally {
     clearTimeout(timer);
+    events.close();
+    if (server) {
+      await server.stop(true);
+      rmSync(dirs.socketPath, { force: true });
+    }
     state?.close();
     if (lock !== null) releaseLock(lock);
     process.off("SIGINT", stop);

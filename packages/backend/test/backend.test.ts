@@ -581,8 +581,8 @@ test.skipIf(process.platform !== "darwin")("headless entry locks state, seeds th
     expect(h.state(1)?.status).toBe("preexisting");
     const second = Bun.spawn([process.execPath, entry], { env, stderr: "pipe", stdout: "ignore" });
     const [stderr, code] = await Promise.all([new Response(second.stderr).text(), second.exited]);
-    expect(code).toBe(1);
-    expect(JSON.parse(stderr)).toEqual({ error: "already_running", pid: child.pid });
+    expect(code).toBe(0);
+    expect(stderr).not.toContain("already_running");
     child.kill("SIGTERM");
     expect(await child.exited).toBe(0);
     const { tryAcquireLock, releaseLock } = await import("@pa/shared/lock");
