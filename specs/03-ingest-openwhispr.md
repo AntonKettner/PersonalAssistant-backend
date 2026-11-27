@@ -1,71 +1,82 @@
-# 03 — OpenWhispr Meeting Sync, Hybrid Routing & Interactive Triage
+# 03 — OpenWhispr Ingest, Unified Router & JSON-Out Opus Synthesis
 
-## 1. Read-Only SQLite Contract (`packages/backend/src/ingest/openwhispr/db.ts`)
+## 1. OpenWhispr Read-Only Polling Contract (`packages/backend/src/ingest/openwhispr/db.ts`)
 
-- Open `config.openwhispr.db_path` strictly with `new Database(dbPath, { readonly: true })` and `PRAGMA busy_timeout = 3000`.
-- **Startup Schema Check:** Query `PRAGMA table_info` for `folders`, `notes`, and `speaker_mappings` and verify presence of required columns:
-  - `folders`: `id`, `name`, `deleted_at`
-  - `notes`: `id`, `title`, `content`, `enhanced_content`, `transcript`, `note_type`, `folder_id`, `client_note_id`, `participants`, `created_at`, `updated_at`, `deleted_at`
-  - `speaker_mappings`: `note_id`, `speaker_id`, `display_name`
-- **Folder & Note Query:** Resolve folder IDs matching `config.openwhispr.meetings_folder` (default `"Meetings"`) plus all `route.openwhispr_folders` where `deleted_at IS NULL`. Fetch notes across **all** `note_type` values (`meeting`, `personal`, etc.) inside those folders where `deleted_at IS NULL`, joined with `speaker_mappings` per `note_id`.
+Targets OpenWhispr `1.11.0` (`~/Library/Application Support/open-whispr/transcriptions.db`).
 
----
-
-## 2. Stop-Detection State Machine (`packages/backend/src/ingest/openwhispr/watcher.ts`)
-
-1. Compute `transcript_sha256 = sha256(note.transcript ?? "")` and `content_sha256 = sha256(note.title + "\n" + note.content + "\n" + (note.enhanced_content ?? ""))`.
-2. If `state.status === 'done'` (or `'needs_triage'`) and both hashes match `state.db`, skip.
-3. If unseen or hashes changed: upsert `status = 'active'`, `last_seen_change_at = now`.
-4. Eligible to process when ALL hold:
-   - `wordCount >= config.openwhispr.min_words` (default `50`)
-   - `now - last_seen_change_at >= config.openwhispr.quiet_window_sec * 1000`
-   - No live PID in `config.openwhispr.sidecar_pids_dir` (verify each numeric PID file via `process.kill(pid, 0)` so crashed/stale PID files never block sync)
-   - `next_retry_at === null || now >= next_retry_at`
-5. Acquire lease lock `note:<id>`. Transition `status = 'processing'`, increment `attempts`.
-6. Failure policy: exponential backoff (`60s`, `300s`, `900s`). When `attempts >= max_attempts`, mark `status = 'failed'`, store `last_error`, emit SSE alert (`meeting.status`), and stop retrying until user clicks Retry in the UI.
+- **Open & Close Per Poll:** Never hold an open DB handle across idle intervals (holding a reader blocks OpenWhispr WAL checkpoints). Each poll opens `new Database(dbPath, { readonly: true })`, sets `PRAGMA busy_timeout = 3000`, runs a single short `BEGIN` read transaction to fetch folders/notes/`speaker_mappings`, and closes immediately. If SQLite throws `SQLITE_CANTOPEN` due to missing `-shm` permissions, copy the DB (+ `-wal`/`-shm` if present) to an ephemeral temp directory and read the snapshot.
+- **Startup Schema Validation:** Verify via `PRAGMA table_info` that `folders` (`id, name, space_id, account_id, deleted_at`), `notes` (`id, title, content, enhanced_content, transcript, note_type, folder_id, created_at, updated_at, deleted_at`), and `speaker_mappings` (`note_id, speaker_id, display_name`) expose required columns.
+- **Account & Folder Scoping:** Query `folders` matching `openwhispr.folder_id` if explicitly set, otherwise match `name = openwhispr.meetings_folder` scoped by optional `space_id` / `account_id`. If multiple active accounts share the same folder name and none is pinned, surface a Settings warning until disambiguated. Fetch **all** `note_type` values (`meeting`, `personal`, etc.) inside matched folders where `deleted_at IS NULL`.
 
 ---
 
-## 3. Markdown Transcript Renderer (`packages/backend/src/ingest/openwhispr/render.ts`)
+## 2. Seeding & Stop-Detection State Machine (`watcher.ts`)
 
-- Parse `notes.transcript` JSON array `[{ text, source, timestamp, speaker }]`.
-- Resolve `source === "mic"` -> `config.self_label`; otherwise `speaker_mappings.get(speaker)` -> ordered label `Speaker 1`, `Speaker 2`, etc.
-- Coalesce consecutive chunks by the same speaker within `5.0` seconds; format `[MM:SS]` (or `[HH:MM:SS]` for calls >= 1 hour).
-- Degrade gracefully to plain text if `transcript` is malformed JSON or plain text.
-- Render deterministic YAML frontmatter containing `openwhispr_id`, `client_note_id`, `folder`, `created_at`, `updated_at`, `routed_project`, `routing_confidence`, `participants`, followed by `## Notes`, `## OpenWhispr Summary` (if present), and `## Transcript`.
-
----
-
-## 4. 3-Tier Hybrid Router (`packages/backend/src/core/router.ts`)
-
-1. **Tier 1 (Deterministic, confidence `1.0`):** Matches `route.openwhispr_folders` or explicit `[tag]` / `#tag` in `title` or first 3 lines of `content`.
-2. **Tier 2 (LLM Classifier via `ProviderFailoverChain`):** Sends `routes.yaml` summary, `title`, `content` (<= 1,500 chars), and 3 bounded slices of rendered transcript (start `1,500`, mid `1,000`, end `1,500` chars) inside `<untrusted_transcript>` tags. Validates strict JSON output via Zod (`project_id`, `confidence`, `slug`, `participants`, `one_line_summary`, `draft_todos`, `draft_timeline`, `candidate_project_ids`, `suggested_new_folder_slug`, `reason`).
-3. **Tier 3 (Confidence Gate `< config.router.min_confidence` or `project_id === null`):**
-   - Stage rendered transcript to `stateDir/inbox/<YYYY-MM-DD>-note-<id>.md`.
-   - Insert `triage_items` row (`status = 'pending'`) and mark `note_sync_state.status = 'needs_triage'`.
-   - Emit SSE `triage.created` -> Desktop app shows the **Meetings & Triage** badge + Floating Action Toast (`[Open Triage]`), and optionally fires `t3_webhook`.
+1. **First-Run Seeding (`kv_state('openwhispr_seeded')`):** On initial run when `note_sync_state` is empty, insert existing notes as `status = 'preexisting'` with their current `transcript_sha256` without running synthesis. Any historical note remains browsable in **History** and can be imported on demand via UI or `pa meetings sync --note-id <id>`.
+2. **Stop Detection (New or Updated Notes):**
+   - Key exclusively on `transcript_sha256 = sha256(note.transcript ?? "")`. Once a note reaches `done`, user edits to `content` or `enhanced_content` **never** auto-re-trigger synthesis (manual Re-sync is a button in History).
+   - If unseen or `transcript_sha256` changed while not `'processing'`: set `status = 'active'`, `last_seen_change_at = now`.
+   - Ready to process when: `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `macos-helper mic-in-use === false`, and `next_retry_at <= now`. (`sidecar-pids/` is ignored completely.)
+   - **In-Flight Race Guard:** Capture `snapshotSha = transcript_sha256` when transitioning to `processing` (`attempts += 1`). Upon completion, compare current DB hash: if `transcript_sha256` changed mid-run, transition back to `active` instead of overwriting to `done`.
+   - **Retry Cap:** Exponential backoff (`60s`, `300s`, `900s`); at `attempts >= max_attempts` (`3`), set `status = 'failed'` and emit `inbox.updated`.
 
 ---
 
-## 5. Opus Synthesis & Safe Task/Timeline Updates (`packages/backend/src/core/executor.ts`)
+## 3. Transcript Rendering (`render.ts`)
+
+- Parse JSON `transcript` (`[{ text, source, timestamp, speaker }]`), degrading gracefully to plain text on malformed input.
+- Map `source === "mic"` -> `config.self_label`; otherwise `speaker_mappings.get(speaker)` -> sequential `Speaker 1`, `Speaker 2`.
+- Coalesce consecutive chunks by the same speaker within `5.0s`; format `[MM:SS]` (or `[HH:MM:SS]`); prepend deterministic YAML frontmatter containing `openwhispr_id`, `created_at`, `routed_project`, and `participants`.
+
+---
+
+## 4. Shared Document Router (`packages/backend/src/core/router.ts`)
+
+Shared by **both** OpenWhispr ingestion and Downloads triage:
+
+1. **Tier 1 (Deterministic, `confidence = 1.0`):**
+   - Folder match (`route.openwhispr_folders`), OR
+   - Explicit tag `[tag]` or `(?<![#\w])#([a-z0-9][a-z0-9-_]*)` in title/first 3 lines of notes (excluding Markdown headings), OR
+   - Unique match against `route.domains` / `route.people` / `route.keywords`. Ambiguous multi-route ties drop to Tier 2.
+2. **Tier 2 (LLM Classification):**
+   - Calls `complete(role, "classification", prompt, ClassificationSchema, deadlineMs)` where `role` is `"private_content"` for meeting transcripts (`["anthropic", "codex"]`) and `"default"` for downloads.
+   - Sends route catalog summary + bounded slices (`title`, `content` <= 1,500 chars, transcript start 1,500 / mid 1,000 / end 1,500 chars inside `<untrusted_transcript>` tags).
+   - Output `ClassificationSchema`: `{ project_id: string | null, confidence: number, slug: string, participants: string[], one_line_summary: string, candidate_project_ids: string[], suggested_new_folder_slug: string, reason: string }`.
+3. **Tier 3 (Gate):**
+   - For meetings, if `project_id === null` or `confidence < config.router.min_confidence` (`0.85`): stage transcript in `stateDir/inbox/`, insert `triage_items` (`status = 'pending'`), set `note_sync_state.status = 'needs_triage'`, and emit SSE `inbox.updated` (surfacing the Floating Toast + Inbox badge).
+
+---
+
+## 5. No-Tool JSON-Out Opus Synthesis & Safe Apply (`executor.ts`)
 
 When a note resolves to a `ProjectRoute`:
-1. **Path & Git Safety:** Resolve `rawDir`, `notesDir`, `todosPath`, `timelinePath` via `resolveSafePath(..., [route.root_path])`. Verify `rawFilePath` (`<rawDir>/YYYY-MM-DD-<slug>.md`) passes `assertRawPathGitSafe(rawFilePath, route.allow_tracked_raw)`. Write raw transcript atomically.
-2. **Pre-Edit Backup:** Copy existing `todosPath`, `timelinePath`, and any matched note in `notesDir` (`openwhispr_id` frontmatter) into `stateDir/backups/<run_id>/`.
-3. **Execution (Prioritizing Anthropic Opus 5.5 / T3 Webhook):**
-   - If `t3_webhook?.enabled === true`: POST HMAC-SHA256 signed payload `{ event: "meeting_synced", route, raw_transcript_path, target_paths, summary_hint, transcript_excerpt }` so an interactive T3 Code Opus thread executes the update and stays open.
-   - Otherwise execute synthesis via **`ProviderFailoverChain` with `taskRole: "synthesis"`**:
-     - Note: in default config (`google` -> `anthropic-opus` -> `codex`), or directly prioritizing Opus when configured for synthesis (`strictOpus: true` prefers `claude_cli` with `claude-opus-5-5` first, failing over to `codex` if Opus is unavailable, while general classification/cleanup hits `google` first and fails over to `anthropic-opus` first). Let's specify both cleanly: `synthesis` honors user requirement *"Opus for meeting summaries/tasks, and whenever Google runs out of firepower fail over to Anthropic Opus 5.5 first"*:
-       - `synthesis` invokes `claude-opus-5-5` (`strictOpus: true`, `--permission-mode acceptEdits --allowedTools Read,Edit,Write,Glob,Grep` — NO `Bash`, `ANTHROPIC_API_KEY` stripped in subscription mode), failing over to `codex` if unavailable.
-       - All high-volume / Google-backed calls (`classification`, `dictation_cleanup`, `speech_distill`, `download_classify`) use the ordered chain `google` -> `anthropic-opus` (`claude-opus-5-5` FIRST) -> `codex`.
-   - Synthesis writes `YYYY-MM-DD-<slug>.md` in `notesDir` with `Metadata`, `Executive Summary & Decisions`, `Timeline & Concrete Dates` (resolving relative dates against `created_at`), `New To-dos`, and `## Task & Timeline Updates Applied` audit table, and updates `todosPath` + `timelinePath`.
+
+1. **Raw Transcript Archive:**
+   - Resolve paths via `resolveSafePath(..., [route.root_path])`. Reuse existing `note_sync_state.raw_output_path` / `note_output_path` if re-syncing; otherwise generate `YYYY-MM-DD-<slug>-n<note_id>.md`.
+   - Verify raw path via `assertRawPathGitSafe(rawFilePath, route.root_path)`. On any Git error, abort safely to `inbox/` triage. Write raw transcript atomically.
+2. **Pure JSON-Out Opus Call:**
+   - Call `complete("private_content", "synthesis", prompt, SynthesisOutputSchema, 120_000)` using **Anthropic `claude-opus-5-5`** first (`--tools "" --strict-mcp-config --setting-sources "" --settings '{"disableAllHooks":true}'`, prompt via `stdin`, empty temp `cwd`, `<untrusted_transcript>` wrapper) + `route.instructions` + current contents/hashes of `todosPath` and `timelinePath`.
+   - `SynthesisOutputSchema`:
+     ```ts
+     {
+       summary_md: string,
+       timeline_entries: Array<{ date: string, event: string }>,
+       todo_ops: Array<{ op: "add" | "complete" | "update", match?: string, section?: string, text: string }>,
+     }
+     ```
+3. **Trusted Deterministic Apply (Executed Strictly by Bun):**
+   - Before touching target files, snapshot existing `notes_dir` note, `todos_path`, and `timeline_path` into `backups/<run_id>/`.
+   - Verify `todos_path` and `timeline_path` mtime/hash didn't change unexpectedly since read (or re-read/fail cleanly on conflict).
+   - Apply `todo_ops` and `timeline_entries` idempotently using inline markers `<!-- pa:note:<note_id> -->` so a re-sync **replaces** that note's block instead of duplicating tasks/timeline rows.
+   - Construct the `## Task & Timeline Updates Applied` audit table programmatically from the **actual applied diff** (never trusting LLM-claimed edits), then write `note_output_path` atomically.
 
 ---
 
-## 6. Interactive Triage Resolution (`packages/backend/src/core/triage.ts`)
+## 6. Simplified Inbox Triage (`packages/backend/src/core/triage.ts`)
 
-Supports 4 concrete actions triggered from the Desktop App UI, T3 thread, or `pa triage apply`:
-- **`[A]` Attach to Existing Project (`project_id`):** Runs synthesis immediately against selected `ProjectRoute`.
-- **`[B]` Create Folder in `privat_root` (`~/Privat/<Name>/`):** Validates `<Name>` with `resolveSafePath(..., [config.privat_root])`, scaffolds `.meetings/`, `.meetings/downloads/`, `.todos/README.md`, `.meetings/timeline.md`, `README.md`, and `.gitignore`, atomically adds route via `saveRoutes()`, and runs synthesis.
-- **`[C]` Initialize New Git Repo (`<Name>`, under `privat_root` or `projects_root`):** Creates directory, runs `git init -b main`, writes `.gitignore` ignoring raw transcripts directory, scaffolds structure, registers route atomically in `routes.yaml`, and runs synthesis.
-- **`[D]` Personal Note:** Writes formatted note + to-dos into `<privat_root>/Personal/meetings/` without modifying `routes.yaml`.
+Two crisp triage actions (available in Inbox UI, Floating Toast -> Inbox, and `pa triage apply`):
+1. **Attach to Existing Route (`route_id`, including seeded `personal`):** Runs synthesis immediately against that route and deletes the staged inbox file.
+2. **New Project (`name`, `parent: "privat" | "projects"`, `gitInit: boolean`):**
+   - Sanitizes `name` (NFC, strips `/`, forbids leading `.`, max 64 chars) and validates `resolveSafePath` under chosen root. If directory already exists without a route, attaches cleanly without clobbering files.
+   - Scaffolds `.meetings/`, `.meetings/raw/`, `.todos/README.md`, `.meetings/timeline.md`, `README.md`, and `.gitignore` (ignoring `.meetings/raw/`); runs `git init -b main` if `gitInit === true`.
+   - Registers the new route in `routes.yaml` under the serialized mutex, executes synthesis, and deletes the staged inbox file.
