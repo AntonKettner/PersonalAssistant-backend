@@ -30,11 +30,11 @@ When `config.downloads.enabled === true`, `packages/backend/src/ingest/downloads
 ## 4. Shared Classification & Noise Gate
 
 1. **Deterministic Tier-1 Hit:** A unique Tier-1 `domains` or `tag` match via `core/router.ts` routes directly to `route.default_download_dir` with the original filename (`confidence = 1.0`, zero model call, `status = 'pending'`).
-2. **LLM Classification (`complete("classification", ..., downloadClassSchema(routeIds, allowedSubdirs), 15_000)`):** Runs on `queued` rows with `next_retry_at <= now`, using `<untrusted_file_preview>` delimiters. `quota` leaves the row `queued`; every other [01 §4](./01-config-state-middleware.md) kind increments `attempts` (`60s`, `300s` backoff) up to `3`, then `failed` (manual `POST /api/downloads/scan` re-queues `failed` rows).
+2. **LLM Classification (`complete("classification", ..., downloadClassSchema(routeIds, allowedSubdirs), 15_000)`):** Runs on `queued` rows whose `next_retry_at` is `NULL` or `<= now`, using `<untrusted_file_preview>` delimiters. `quota` leaves the row `queued`; every other [01 §4](./01-config-state-middleware.md) kind increments `attempts` (`60s`, `300s` backoff) up to `3`, then `failed` (manual `POST /api/downloads/scan` re-queues `failed` rows with `attempts = 0`).
 3. **Confinement & Default Fallback:**
-   - Validate `project_id` in `routes.yaml`. If `subdir` is `null`, fall back to `route.default_download_dir`. If `suggested_filename` is `null`, fall back to original basename; sanitize via `path.basename` (no leading `.`) preserving original extension.
-   - Confine destination via `resolveSafePath(..., route.root_path, allowedRoots)`; confinement failure inserts `status = 'failed'` with reason.
-   - If `project_id === null` or `confidence < config.downloads.min_confidence` (`0.75`), record `status = 'ignored'` (`>= 0.75` passes to `'pending'`).
+   - Validate `project_id` in `routes.yaml`. If `subdir` is `null` or not in that route's `[default_download_dir, ...download_subdirs]`, fall back to `route.default_download_dir`. If `suggested_filename` is `null`, fall back to original basename; sanitize via `path.basename` (no leading `.`) preserving original extension.
+   - Confine destination via `resolveSafePath(..., route.root_path, allowedRoots)`; confinement failure sets `status = 'failed'` with reason.
+   - If `project_id === null` or `confidence < config.downloads.min_confidence` (`0.75`), set `status = 'ignored'` (`>= 0.75` passes to `'pending'`).
 
 ---
 
@@ -44,6 +44,6 @@ Pending suggestions (`status = 'pending'`) emit `inbox.updated` -> Desktop App d
 
 `POST /api/downloads/:id/resolve` (`DownloadResolveSchema: copy | move | deny`) takes an in-memory claim on a `pending` row and holds three invariants, re-checking observed files at each step so a crash anywhere re-runs safely:
 
-1. **Never Overwrite:** `copy`/`move` verifies the source (`lstatSync`, no symlinks, matching `file_sha256`, else `failed`), confines the target via `resolveSafePath` (`409` keeping `pending`), reuses a hash-matching target or exclusively creates the first free `<stem>[-N].<ext>` (preserving `com.apple.quarantine`), and persists `resolved_path` before any unlink.
+1. **Never Overwrite:** A hash-matching persisted `resolved_path` counts as published. Otherwise `copy`/`move` verifies the source (`lstatSync`, no symlinks, matching `file_sha256`, else `failed`), confines the target via `resolveSafePath` (`409` keeping `pending`), publishes via temp file + exclusive `link()` at the first free `<stem>[-N].<ext>` (preserving `com.apple.quarantine`), and persists `resolved_path` before any unlink.
 2. **Never Unlink the Sole Copy:** `move` unlinks the source only when it still matches `file_sha256` and a hash-matching `resolved_path` exists with a different `(dev, ino)`.
 3. **Status Records Observed Facts:** `deny` -> `denied`; otherwise `copied` if a hash-matching source remains, else `moved`.

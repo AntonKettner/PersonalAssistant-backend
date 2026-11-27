@@ -4,7 +4,7 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 
 ## Status
 
-- **Current Phase:** Phase 2 — Fable R6 structural fixes applied; awaiting stop-criterion decision before R7
+- **Current Phase:** Phase 2 — R7 confirmation fixes applied; R8 confirmation pass (stop criterion: no blocker + no in-scope major, tests green)
 - **Target Deliverable:** `PersonalAssistant v1.0` (`PersonalAssistant.app` + `dist/PersonalAssistant-1.0.0-arm64.dmg`), launching at user login by default once installed, verified and pushed to `origin/main`.
 
 ## Council Review Ledger
@@ -17,6 +17,7 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 | R4 (`0d232b9`) | `8.5/10` | `8.9/10` | `9.5/10` | `8.8/10` (withheld pending R5 choke-point fixes) | Landed choke points & Response DTOs |
 | R5 (`6735500`) | `8.3/10` | `8.0/10` | `8.8/10` | `8.4/10` (deletion-first R6 plan issued) | Replaced broken SQLite lock with `flock`, made `loadValidated` pure lexical, unified Downloads resolve & added `MeetingDetailResponseSchema` |
 | R6 (`4fb2f48`) | `8.3/10` | `8.7/10` | lost (Antigravity quota outage) | plateaued-on-churn: 7 of 8 findings sit in R5→R6 rewrites | Replaced resolve procedure with 3 invariants, `queued` download attempts, bounded EOF exit |
+| R7 (`28eedc5`, changed hunks only) | `7.0/10` | `8.6/10` | skipped (quota) | — | Restored per-route subdir check, `NULL` retry eligibility, UPDATE-not-INSERT, crash-resume via persisted `resolved_path`, removed same-hash target reuse, temp + exclusive `link()` publish, `/scan` resets `attempts` |
 
 ### Round 5 -> Round 6 Deletion-First Fixes Applied
 1. **Verified `flock` Single-Writer Lock (`@pa/shared/lock`) & `PA_SUPERVISED=1`:** Live Bun 1.3.14 testing showed SQLite file locking does not block a second Bun writer; replaced with `flock(fd, LOCK_EX | LOCK_NB)` on `stateDir/backend.lock` (verified in 3-case `lock.test.ts`: concurrent rejection, immediate `SIGKILL` release, zero fd inheritance across `sleep 30`), removed DB lock pragma from `STATE_DB_OPEN_PRAGMAS`, and added `PA_SUPERVISED=1` fail-closed handling so Electron never adopts a backend without its stdin secret pipe.
@@ -30,5 +31,7 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 3. **Bounded Supervised Exit:** `pa-backend` exits within `1s` of `stdin` EOF; restart handover test restored.
 
 **Deferred (test-plan / post-v1.0):** glob metacharacters in `raw_transcripts_dir` (trusted config), `deny` after a crashed publish leaving a target copy. **Dropped as out of scope (`00 §3` same-UID actor):** symlinked route root at voice launch, quarantine loss on byte-identical destination swap.
+
+**Stop criterion (user, R7):** one round with no blocker and no in-scope major, tests green; then implement and review code.
 
 **Reviewer brief rule from R7 on:** every finding must name an in-scope actor (per `00 §3`) and a user-visible consequence; otherwise it is a nit and does not move the score.
