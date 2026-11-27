@@ -1,0 +1,17 @@
+{
+  "name": "personal-assistant",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "tsc -b packages/shared",
+    "test": "bun test packages/shared"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.5",
+    "typescript": "^5.8.2"
+  }
+}

@@ -1,0 +1,152 @@
+export const NOTE_SYNC_STATUSES = [
+  "preexisting",
+  "active",
+  "done",
+  "needs_triage",
+  "failed",
+] as const;
+
+export type NoteSyncStatus = (typeof NOTE_SYNC_STATUSES)[number];
+
+export const TRIAGE_STATUSES = ["pending", "resolved", "dismissed"] as const;
+
+export type TriageStatus = (typeof TRIAGE_STATUSES)[number];
+
+export const DOWNLOAD_STATUSES = [
+  "preexisting",
+  "ignored",
+  "pending",
+  "copied",
+  "moved",
+  "denied",
+  "failed",
+] as const;
+
+export type DownloadStatus = (typeof DOWNLOAD_STATUSES)[number];
+
+export const PROVIDER_ERROR_KINDS = [
+  "quota",
+  "transient",
+  "unavailable",
+  "invalid_output",
+] as const;
+
+export type ProviderErrorKind = (typeof PROVIDER_ERROR_KINDS)[number];
+
+export interface SqlMigration {
+  version: number;
+  sql: string;
+}
+
+export const MIGRATIONS: readonly SqlMigration[] = [
+  {
+    version: 1,
+    sql: `
+      CREATE TABLE IF NOT EXISTS schema_migrations (
+        version INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS note_sync_state (
+        note_id INTEGER PRIMARY KEY,
+        space_id INTEGER,
+        account_id TEXT,
+        title TEXT,
+        note_created_at TEXT,
+        status TEXT NOT NULL CHECK(status IN ('preexisting','active','done','needs_triage','failed')),
+        transcript_sha256 TEXT NOT NULL,
+        applied_sha256 TEXT,
+        last_seen_change_at INTEGER NOT NULL,
+        routed_project_id TEXT,
+        raw_output_path TEXT,
+        note_output_path TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_retry_at INTEGER,
+        last_error TEXT,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS triage_items (
+        id TEXT PRIMARY KEY,
+        note_id INTEGER NOT NULL,
+        staged_path TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        suggested_new_folder_slug TEXT NOT NULL,
+        candidates_json TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending','resolved','dismissed')),
+        resolved_action TEXT,
+        resolved_project_id TEXT,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_triage_pending_note
+        ON triage_items(note_id) WHERE status = 'pending';
+
+      CREATE TABLE IF NOT EXISTS download_suggestions (
+        id TEXT PRIMARY KEY,
+        file_path TEXT NOT NULL,
+        file_sha256 TEXT,
+        file_size INTEGER NOT NULL,
+        file_mtime_ms INTEGER NOT NULL,
+        where_from TEXT,
+        suggested_project_id TEXT,
+        suggested_dest_dir TEXT,
+        suggested_filename TEXT,
+        resolved_path TEXT,
+        confidence REAL NOT NULL,
+        reason TEXT,
+        status TEXT NOT NULL CHECK(status IN ('preexisting','ignored','pending','copied','moved','denied','failed')),
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER,
+        UNIQUE(file_path, file_size, file_mtime_ms)
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_downloads_sha_status
+        ON download_suggestions(file_sha256, status);
+
+      CREATE TABLE IF NOT EXISTS dictation_history (
+        id TEXT PRIMARY KEY,
+        mode_id TEXT NOT NULL,
+        stt_model TEXT NOT NULL,
+        post_provider TEXT,
+        active_app_bundle_id TEXT,
+        configured_output TEXT NOT NULL,
+        delivered_output TEXT NOT NULL,
+        raw_text TEXT NOT NULL,
+        processed_text TEXT NOT NULL,
+        word_count INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        partial INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS deferred_talkbacks (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        title TEXT NOT NULL,
+        spoken_text TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+
+      CREATE TABLE IF NOT EXISTS provider_health (
+        provider_id TEXT PRIMARY KEY CHECK(provider_id IN ('google','anthropic','codex')),
+        cooldown_until INTEGER,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_error_kind TEXT CHECK(last_error_kind IS NULL OR last_error_kind IN ('quota','transient','unavailable','invalid_output')),
+        last_error_message TEXT,
+        last_success_at INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS kv_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `,
+  },
+];

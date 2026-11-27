@@ -2,54 +2,48 @@
 
 ## 1. Watcher Lifecycle & Hash-Free Seeding
 
-`packages/backend/src/ingest/downloads/watcher.ts` watches `config.downloads.dir` (default `~/Downloads`) non-recursively when `config.downloads.enabled === true`:
+When `config.downloads.enabled === true`, `packages/backend/src/ingest/downloads/watcher.ts` watches `config.downloads.dir` (default `~/Downloads`) non-recursively:
 
-1. **First-Run Seeding (`kv_state('downloads_seeded')`):**
-   - If `'downloads_seeded'` is unset, scan existing entries using `lstatSync` and insert valid regular files as `status = 'preexisting'` storing `(file_path, file_size, file_mtime_ms)` **without** computing SHA-256 hashes (keeps cold-start instant even with gigabytes in Downloads). Set `downloads_seeded = '1'`.
-2. **Watch + Sweep:**
-   - `fs.watch(downloadsDir)` debounced per filename + periodic sweep every `reconcile_interval_sec` (`30s`).
+1. **First-Run Seeding (`kv_state('downloads_seeded')`):** When unset, scan existing entries with `lstatSync` and record valid regular files as `status = 'preexisting'` using `(file_path, file_size, file_mtime_ms)` **without** hashing file contents. Set `downloads_seeded = '1'`.
+2. **Watch + Periodic Sweep:** `fs.watch(downloadsDir)` debounced per filename + periodic reconciliation sweep every `reconcile_interval_sec` (`30s`).
 
 ---
 
 ## 2. Ignore Filter, Symlink Rejection, Settle & Dedupe
 
-1. **Type & Ignore Check (`lstatSync`):**
-   - Reject symlinks (`isSymbolicLink()`), directories, FIFOs, sockets, dotfiles, `.DS_Store`, 0-byte files, and extensions matching `ignore_extensions` (`.crdownload`, `.part`, `.download`, `.tmp`, `.opdownload`, `.dmg`, `.pkg`, `.app`, `.iso`).
-2. **Settle Check:**
-   - Stat `(size1, mtimeMs1)`, wait `settle_sec` (`2s`), re-stat `(size2, mtimeMs2)`. Proceed only if regular file still exists with `size2 > 0`, `size1 === size2`, and `mtimeMs1 === mtimeMs2`.
-3. **Hashing & Suppression:**
-   - Compute streaming `file_sha256` after settle.
-   - Skip if `(file_path, file_size, file_mtime_ms)` already exists in `download_suggestions`.
-   - Check if any prior row in `download_suggestions` has `file_sha256 = ? AND status = 'denied'` — if so, silently record `status = 'denied'` and emit nothing. (Files previously `'moved'` that are downloaded again later re-evaluate normally.)
+1. **Type & Ignore Rules (`lstatSync`):** Reject symlinks (`isSymbolicLink()`), directories, FIFOs, sockets, dotfiles, `.DS_Store`, 0-byte files, and `ignore_extensions` (`.crdownload`, `.part`, `.download`, `.tmp`, `.opdownload`, `.dmg`, `.pkg`, `.app`, `.iso`).
+2. **Settle Check:** Re-stat after `settle_sec` (`2s`). Proceed only if still a regular file with `size > 0` and unchanged `(size, mtimeMs)`.
+3. **Hash & Suppression:** Compute streaming `file_sha256`. Skip if `(file_path, file_size, file_mtime_ms)` already exists in `download_suggestions`, OR if any row has `file_sha256 = ? AND status = 'denied'`. (Re-downloaded files that were previously `'moved'` re-evaluate normally.)
 
 ---
 
 ## 3. Bounded Signal Extraction (`packages/backend/src/ingest/downloads/extract.ts`)
 
-1. **File Metadata:** basename, lowercase extension, byte size.
-2. **macOS `kMDItemWhereFroms`:** `mdls -raw -name kMDItemWhereFroms -- <absPath>` (`3s` timeout); treats `(null)` as empty; extracts normalized hostnames + path prefixes.
-3. **Text Preview (`max_preview_chars = 2000`):**
-   - Text/code files (`.md`, `.txt`, `.csv`, `.tsv`, `.json`, `.yaml`, `.yml`, `.log`, `.ts`, `.py`): read first `8192` bytes, strip control chars, truncate to `2000` chars.
-   - `.pdf` / `.docx` / `.rtf`: invoke **`macos-helper extract-text <absPath> --max-chars 2000`** (`3s` timeout, native Apple `PDFKit` + `NSAttributedString` with zero `pdftotext`/`unzip` zip-bomb exposure). Falls back to metadata + `WhereFroms` on failure.
-   - Images/videos/archives/other binaries: metadata + `WhereFroms` only.
+1. **Metadata:** basename, lowercase extension, byte size.
+2. **macOS `kMDItemWhereFroms`:** `mdls -raw -name kMDItemWhereFroms -- <absPath>` (`3s` timeout); treats `(null)` as empty; extracts normalized URL hostnames + path prefixes.
+3. **Preview Extraction (`max_preview_chars = 2000`):**
+   - Plain text/code (`.md`, `.txt`, `.csv`, `.tsv`, `.json`, `.yaml`, `.yml`, `.log`, `.ts`, `.py`): read first `8192` bytes, strip control chars, cap at `2000` chars.
+   - `.pdf` / `.docx` / `.rtf`: **pre-check `size <= 25 MB`**; if within limit, invoke `macos-helper extract-text <absPath> --max-chars 2000` (`3s` `SIGKILL` timeout). If oversized, failed, or binary, fall back to metadata + `WhereFroms` only.
 
 ---
 
 ## 4. Shared Classification & Noise Gate
 
-1. **Deterministic Pre-Filter:** Match normalized `WhereFroms` against `route.domains` (`host` or `host/pathPrefix`) and filename tokens against `route.keywords` / `route.people` / `route.tags`. Unique strong hits resolve deterministically (`confidence = 1.0`) without spending LLM quota.
-2. **LLM Classification (`roles.default`):** If not uniquely matched, run `complete("default", "classification", prompt, DownloadClassSchema)` with `<untrusted_file_preview>`.
+1. **Deterministic Pre-Filter:** Run Tier-1 `domains` / unique `tag` match via shared `core/router.ts`; pass `people` and `keywords` as Tier-2 hints.
+2. **LLM Classification (`untrusted_content`, `15_000ms` deadline):** Call `complete("untrusted_content", "classification", prompt, DownloadClassSchema, 15_000)` using `<untrusted_file_preview>` delimiters. If `untrusted_content` is cooling down, skip/defer cleanly for next sweep.
 3. **Confinement & Inclusive Noise Gate:**
-   - Resolve destination subdir strictly within `route.download_subdirs` or fallback `route.default_download_dir` via `resolveSafePath(..., [route.root_path])`, and sanitize `suggested_filename` to `path.basename` (forbidding leading `.` and `/`).
-   - If `project_id === null` OR `confidence < config.downloads.min_confidence` (`0.75`): record `status = 'ignored'` and emit **zero** notification (`>= 0.75` passes).
+   - Validate `project_id` against `routes.yaml` and confine `subdir` to `route.download_subdirs` or `route.default_download_dir` via `resolveSafePath(..., [route.root_path])`.
+   - Sanitize `suggested_filename` via `path.basename` (forbid leading `.`), forcing preservation of the original source extension.
+   - If `project_id === null` or `confidence < config.downloads.min_confidence` (`0.75`), record `status = 'ignored'` with **zero** toast/notification (`>= 0.75` passes).
 
 ---
 
 ## 5. Floating Toast Actions & Atomic Publish
 
-Pending suggestions (`status = 'pending'`) emit SSE `inbox.updated` -> Desktop App displays the compact non-activating **Floating Action Toast** (`Copy` default, `Move`, `Deny`) and lists the item in **Inbox**:
+Pending suggestions (`status = 'pending'`) emit SSE `inbox.updated` -> Desktop App displays the compact **Floating Action Toast** (`Copy` default, `Move`, `Deny`) and lists the item in **Inbox**.
 
-1. **Claim & Re-Verify:** Atomically claim the `pending` suggestion in SQLite (`status = 'pending'` -> resolving), `lstatSync` the source (rejecting symlinks), and recompute `file_sha256` (abort with error if file vanished or changed on disk).
-2. **`Copy` (default):** Stream/copy to unique temp file inside target dir, check collision: if target filename exists with identical `file_sha256`, complete cleanly without duplicating; otherwise pick `<stem>-2.<ext>`, `<stem>-3.<ext>` via atomic `fs.linkSync` / `openSync(..., O_CREAT | O_EXCL)` (no TOCTOU overwrite). Keeps `~/Downloads` file untouched; sets `status = 'copied'`, `resolved_path`.
-3. **`Move`:** On same filesystem, attempt atomic non-overwriting publish (`linkSync` + `unlinkSync`, picking `-2` on `EEXIST`); across volumes (`EXDEV`), perform verified copy to temp file + `O_EXCL` publish -> verify destination `file_sha256` -> unlink source. Sets `status = 'moved'`, `resolved_path`.
-4. **`Deny`:** Sets `status = 'denied'`; future matches by `file_sha256` remain silent automatically.
+`POST /api/downloads/:id/resolve` (`DownloadResolveSchema: copy | move | deny`):
+1. **In-Memory Claim & Re-Verify:** Acquire in-memory claim for suggestion ID (no `'resolving'` SQLite status), confirm SQLite status is `'pending'`, `lstatSync` source (reject symlinks), and recompute `file_sha256` against recorded hash (abort `failed` on vanish/mismatch).
+2. **`copy` (preserves quarantine xattrs intentionally):** Write to unique temp file inside target dir, check collision: if target filename exists with identical `file_sha256`, delete temp and mark `'copied'` cleanly; else pick `<stem>-2.<ext>` published via exclusive `O_CREAT | O_EXCL` / `linkSync` (never clobbers existing files). Keeps `~/Downloads` intact.
+3. **`move`:** Try atomic `linkSync` on same filesystem (picking `-2` on `EEXIST`) -> verify destination & re-verify source `file_sha256` -> `unlinkSync`; across volumes (`EXDEV`), verified temp copy + `O_EXCL` publish + verify destination `file_sha256` -> re-verify source `file_sha256` -> `unlinkSync`. Mark `'moved'`, storing `resolved_path`.
+4. **`deny`:** Set `status = 'denied'`; future files matching `file_sha256` remain suppressed silently.

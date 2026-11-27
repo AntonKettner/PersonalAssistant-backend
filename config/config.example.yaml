@@ -66,24 +66,20 @@ providers:
       - google
       - anthropic
       - codex
-    private_content:
+    untrusted_content:
       - anthropic
-      - codex
   definitions:
     google:
-      kind: agy_cli
       model: gemini-4-hydrogen-medium
       cli_path: agy
       timeout_sec: 120
       enabled: true
     anthropic:
-      kind: claude_cli
       model: claude-opus-5-5
       cli_path: claude
       timeout_sec: 240
       enabled: true
     codex:
-      kind: codex_cli
       model: gpt-6.2-sol
       cli_path: codex
       timeout_sec: 240

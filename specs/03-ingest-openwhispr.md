@@ -1,82 +1,72 @@
-# 03 — OpenWhispr Ingest, Unified Router & JSON-Out Opus Synthesis
+# 03 — OpenWhispr Ingest, Shared Router & JSON-Out Opus Synthesis
 
-## 1. OpenWhispr Read-Only Polling Contract (`packages/backend/src/ingest/openwhispr/db.ts`)
+## 1. Per-Poll Read-Only OpenWhispr Contract (`packages/backend/src/ingest/openwhispr/db.ts`)
 
 Targets OpenWhispr `1.11.0` (`~/Library/Application Support/open-whispr/transcriptions.db`).
 
-- **Open & Close Per Poll:** Never hold an open DB handle across idle intervals (holding a reader blocks OpenWhispr WAL checkpoints). Each poll opens `new Database(dbPath, { readonly: true })`, sets `PRAGMA busy_timeout = 3000`, runs a single short `BEGIN` read transaction to fetch folders/notes/`speaker_mappings`, and closes immediately. If SQLite throws `SQLITE_CANTOPEN` due to missing `-shm` permissions, copy the DB (+ `-wal`/`-shm` if present) to an ephemeral temp directory and read the snapshot.
-- **Startup Schema Validation:** Verify via `PRAGMA table_info` that `folders` (`id, name, space_id, account_id, deleted_at`), `notes` (`id, title, content, enhanced_content, transcript, note_type, folder_id, created_at, updated_at, deleted_at`), and `speaker_mappings` (`note_id, speaker_id, display_name`) expose required columns.
-- **Account & Folder Scoping:** Query `folders` matching `openwhispr.folder_id` if explicitly set, otherwise match `name = openwhispr.meetings_folder` scoped by optional `space_id` / `account_id`. If multiple active accounts share the same folder name and none is pinned, surface a Settings warning until disambiguated. Fetch **all** `note_type` values (`meeting`, `personal`, etc.) inside matched folders where `deleted_at IS NULL`.
+- **Open & Close Per Poll:** Never hold a persistent reader handle across intervals (prevents blocking OpenWhispr WAL checkpoints). Each poll opens `new Database(dbPath, { readonly: true })`, sets `PRAGMA busy_timeout = 3000`, reads inside a short transaction, and closes immediately. If SQLite returns a busy/open error on poll, log and skip that poll cleanly without copying WAL files.
+- **Startup Schema Check:** `PRAGMA table_info` verifies `folders` (`id, name, space_id, account_id, deleted_at`), `notes` (`id, title, content, enhanced_content, transcript, note_type, folder_id, space_id, account_id, created_at, updated_at, deleted_at`), and `speaker_mappings` (`note_id, speaker_id, display_name`).
+- **Consistent Account & Folder Scope:**
+  - Target folders = configured `folder_id` (or `folders.name = openwhispr.meetings_folder`) **UNION** all `route.openwhispr_folders`, filtering `folders.deleted_at IS NULL` and optional `space_id` / `account_id`. If ambiguous across multiple active accounts with no explicit `account_id`, warn in UI/doctor until pinned.
+  - Apply the identical `(space_id, account_id, folder_id)` scope to **every** OpenWhispr read path (polling, manual `POST /api/meetings/sync`, retry, and triage). Fetch all `note_type` values where `deleted_at IS NULL`.
 
 ---
 
 ## 2. Seeding & Stop-Detection State Machine (`watcher.ts`)
 
-1. **First-Run Seeding (`kv_state('openwhispr_seeded')`):** On initial run when `note_sync_state` is empty, insert existing notes as `status = 'preexisting'` with their current `transcript_sha256` without running synthesis. Any historical note remains browsable in **History** and can be imported on demand via UI or `pa meetings sync --note-id <id>`.
-2. **Stop Detection (New or Updated Notes):**
-   - Key exclusively on `transcript_sha256 = sha256(note.transcript ?? "")`. Once a note reaches `done`, user edits to `content` or `enhanced_content` **never** auto-re-trigger synthesis (manual Re-sync is a button in History).
-   - If unseen or `transcript_sha256` changed while not `'processing'`: set `status = 'active'`, `last_seen_change_at = now`.
-   - Ready to process when: `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `macos-helper mic-in-use === false`, and `next_retry_at <= now`. (`sidecar-pids/` is ignored completely.)
-   - **In-Flight Race Guard:** Capture `snapshotSha = transcript_sha256` when transitioning to `processing` (`attempts += 1`). Upon completion, compare current DB hash: if `transcript_sha256` changed mid-run, transition back to `active` instead of overwriting to `done`.
-   - **Retry Cap:** Exponential backoff (`60s`, `300s`, `900s`); at `attempts >= max_attempts` (`3`), set `status = 'failed'` and emit `inbox.updated`.
+In-memory `Set<number>` tracks active synthesis runs (`note_sync_state` persists resting states only). On startup, any prior `active` note resumes normally.
+
+1. **First-Run Seeding:** Controlled strictly by `kv_state('openwhispr_seeded')` (never inferred from empty `note_sync_state`). When `'openwhispr_seeded'` is unset, insert all current matched notes as `status = 'preexisting'` (`attempts = 0`), then set `openwhispr_seeded = '1'`. Historical notes stay browsable in History for manual import via `POST /api/meetings/sync { noteId }`.
+2. **Stop Detection (Keyed on `transcript_sha256`):**
+   - `done` notes never auto-re-run when `content` or `enhanced_content` changes (manual Re-sync uses `forceResync: true`).
+   - If unseen or `transcript_sha256` changed while not currently claimed in memory: upsert `status = 'active'`, `last_seen_change_at = now`, **reset `attempts = 0`**, and update `title` / `note_created_at`.
+   - Eligible when: `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `macos-helper mic-in-use === false`, and `next_retry_at <= now`.
+3. **Cooldown & Retry Cap:**
+   - If `untrusted_content` (`anthropic`) is unavailable/cooling down, keep `status = 'active'`, set `next_retry_at = cooldown_until`, and **do not increment `attempts`**.
+   - On synthesis/router failure, increment `attempts` with exponential backoff (`60s`, `300s`, `900s`); at `attempts >= max_attempts` (`3`), transition to `status = 'failed'` and emit `inbox.updated`.
 
 ---
 
 ## 3. Transcript Rendering (`render.ts`)
 
-- Parse JSON `transcript` (`[{ text, source, timestamp, speaker }]`), degrading gracefully to plain text on malformed input.
-- Map `source === "mic"` -> `config.self_label`; otherwise `speaker_mappings.get(speaker)` -> sequential `Speaker 1`, `Speaker 2`.
-- Coalesce consecutive chunks by the same speaker within `5.0s`; format `[MM:SS]` (or `[HH:MM:SS]`); prepend deterministic YAML frontmatter containing `openwhispr_id`, `created_at`, `routed_project`, and `participants`.
+- Parse `transcript` JSON (`[{ text, source, timestamp, speaker }]`), degrading gracefully to plain text on malformed input.
+- Map `source === "mic"` -> `config.self_label`; otherwise `speaker_mappings.get(speaker)` -> `Speaker 1`, `Speaker 2`, etc.
+- Coalesce consecutive chunks by the same speaker within `5.0s`, format `[MM:SS]` (or `[HH:MM:SS]`), and prepend YAML frontmatter (`openwhispr_id`, `created_at`, `routed_project`, `participants`).
 
 ---
 
-## 4. Shared Document Router (`packages/backend/src/core/router.ts`)
+## 4. Unified Document Router (`packages/backend/src/core/router.ts`)
 
-Shared by **both** OpenWhispr ingestion and Downloads triage:
+Shared by OpenWhispr ingestion and Downloads triage:
 
-1. **Tier 1 (Deterministic, `confidence = 1.0`):**
-   - Folder match (`route.openwhispr_folders`), OR
-   - Explicit tag `[tag]` or `(?<![#\w])#([a-z0-9][a-z0-9-_]*)` in title/first 3 lines of notes (excluding Markdown headings), OR
-   - Unique match against `route.domains` / `route.people` / `route.keywords`. Ambiguous multi-route ties drop to Tier 2.
-2. **Tier 2 (LLM Classification):**
-   - Calls `complete(role, "classification", prompt, ClassificationSchema, deadlineMs)` where `role` is `"private_content"` for meeting transcripts (`["anthropic", "codex"]`) and `"default"` for downloads.
-   - Sends route catalog summary + bounded slices (`title`, `content` <= 1,500 chars, transcript start 1,500 / mid 1,000 / end 1,500 chars inside `<untrusted_transcript>` tags).
-   - Output `ClassificationSchema`: `{ project_id: string | null, confidence: number, slug: string, participants: string[], one_line_summary: string, candidate_project_ids: string[], suggested_new_folder_slug: string, reason: string }`.
-3. **Tier 3 (Gate):**
-   - For meetings, if `project_id === null` or `confidence < config.router.min_confidence` (`0.85`): stage transcript in `stateDir/inbox/`, insert `triage_items` (`status = 'pending'`), set `note_sync_state.status = 'needs_triage'`, and emit SSE `inbox.updated` (surfacing the Floating Toast + Inbox badge).
+1. **Tier 1 (Deterministic, `confidence = 1.0`):** Matches ONLY (a) `route.openwhispr_folders`, (b) explicit tag `[tag]` or `(?<![#\w])#([A-Za-z0-9][A-Za-z0-9-_]*)` in `title` or first 3 lines of `content` (excluding Markdown headings), or (c) unique `route.domains` match (`WhereFroms` URLs). Multi-route ties fall through to Tier 2.
+2. **Tier 2 (`complete("untrusted_content", "classification", ..., deadlineMs)`):**
+   - Note `route.people` and `route.keywords` are supplied strictly as **Tier-2 prompt hints** (never Tier-1 auto-matches, avoiding false `1.0` matches on words like `"release"`).
+   - Enforces `project_id` dynamically against `z.enum(routeIds).nullable()` (`MeetingClassificationSchema`).
+   - Uses bounded `<untrusted_transcript>` slices (start 1,500 / mid 1,000 / end 1,500 chars).
+3. **Tier 3 (Gate):** If `project_id === null` or `confidence < config.router.min_confidence` (`0.85`), stage rendered note to `stateDir/inbox/`, upsert `triage_items` (`status = 'pending'`, updating existing pending item if `note_id` re-triggers with a new hash), set `note_sync_state.status = 'needs_triage'`, and emit `inbox.updated`.
 
 ---
 
-## 5. No-Tool JSON-Out Opus Synthesis & Safe Apply (`executor.ts`)
+## 5. Global Serialized JSON-Out Opus Synthesis (`executor.ts`)
 
-When a note resolves to a `ProjectRoute`:
+All synthesis runs execute through a single global FIFO async queue inside `pa-backend` (preventing concurrent edits to the same repo):
 
-1. **Raw Transcript Archive:**
-   - Resolve paths via `resolveSafePath(..., [route.root_path])`. Reuse existing `note_sync_state.raw_output_path` / `note_output_path` if re-syncing; otherwise generate `YYYY-MM-DD-<slug>-n<note_id>.md`.
-   - Verify raw path via `assertRawPathGitSafe(rawFilePath, route.root_path)`. On any Git error, abort safely to `inbox/` triage. Write raw transcript atomically.
-2. **Pure JSON-Out Opus Call:**
-   - Call `complete("private_content", "synthesis", prompt, SynthesisOutputSchema, 120_000)` using **Anthropic `claude-opus-5-5`** first (`--tools "" --strict-mcp-config --setting-sources "" --settings '{"disableAllHooks":true}'`, prompt via `stdin`, empty temp `cwd`, `<untrusted_transcript>` wrapper) + `route.instructions` + current contents/hashes of `todosPath` and `timelinePath`.
-   - `SynthesisOutputSchema`:
-     ```ts
-     {
-       summary_md: string,
-       timeline_entries: Array<{ date: string, event: string }>,
-       todo_ops: Array<{ op: "add" | "complete" | "update", match?: string, section?: string, text: string }>,
-     }
-     ```
-3. **Trusted Deterministic Apply (Executed Strictly by Bun):**
-   - Before touching target files, snapshot existing `notes_dir` note, `todos_path`, and `timeline_path` into `backups/<run_id>/`.
-   - Verify `todos_path` and `timeline_path` mtime/hash didn't change unexpectedly since read (or re-read/fail cleanly on conflict).
-   - Apply `todo_ops` and `timeline_entries` idempotently using inline markers `<!-- pa:note:<note_id> -->` so a re-sync **replaces** that note's block instead of duplicating tasks/timeline rows.
-   - Construct the `## Task & Timeline Updates Applied` audit table programmatically from the **actual applied diff** (never trusting LLM-claimed edits), then write `note_output_path` atomically.
+1. **Raw Archive:** Resolve `raw_output_path` and `note_output_path` via `resolveSafePath(..., [route.root_path])` (reusing stored paths on re-sync, else `YYYY-MM-DD-<slug>-n<note_id>.md`). Verify `assertRawPathGitSafe(raw_output_path)`. If unsafe/tracked, transition to `needs_triage`. Write raw transcript atomically.
+2. **Tool-Free JSON-Out Call (`SynthesisOutputSchema`):** Call `complete("untrusted_content", "synthesis", prompt, SynthesisOutputSchema, 120_000)` with `<untrusted_transcript>` wrapper, `route.instructions`, and existing `todos_path`/`timeline_path` snippets. `todo_ops` supports **`add` and `complete` only**.
+3. **Pre-Publish Verification & Idempotent Apply (Bun Only):**
+   - Re-check current OpenWhispr `transcript_sha256` before mutating repo files: if the recording resumed mid-LLM call, abort without writing files and return `status = 'active'`.
+   - Back up existing target note, `todos_path`, and `timeline_path` into `backups/<run_id>/`.
+   - Strip any `<!--` / `-->` sequences and leading `#` headings from LLM text fields so model output cannot corrupt markers or inject document sections.
+   - Inside `todos_path` and `timeline_path`, replace (or insert) the bounded block `<!-- pa:note:<note_id> --> ... <!-- /pa:note:<note_id> -->` with generated `add` tasks / timeline items.
+   - For `complete` ops: scan existing `- [ ]` lines outside marker blocks; flip to `- [x]` **only** on an exact, unique trimmed-text match, otherwise leave untouched and log `"unapplied"` in the audit table.
+   - Build `## Task & Timeline Updates Applied` programmatically from the actual applied edits and write `note_output_path` atomically.
 
 ---
 
-## 6. Simplified Inbox Triage (`packages/backend/src/core/triage.ts`)
+## 6. Simplified Triage (`packages/backend/src/core/triage.ts`)
 
-Two crisp triage actions (available in Inbox UI, Floating Toast -> Inbox, and `pa triage apply`):
-1. **Attach to Existing Route (`route_id`, including seeded `personal`):** Runs synthesis immediately against that route and deletes the staged inbox file.
-2. **New Project (`name`, `parent: "privat" | "projects"`, `gitInit: boolean`):**
-   - Sanitizes `name` (NFC, strips `/`, forbids leading `.`, max 64 chars) and validates `resolveSafePath` under chosen root. If directory already exists without a route, attaches cleanly without clobbering files.
-   - Scaffolds `.meetings/`, `.meetings/raw/`, `.todos/README.md`, `.meetings/timeline.md`, `README.md`, and `.gitignore` (ignoring `.meetings/raw/`); runs `git init -b main` if `gitInit === true`.
-   - Registers the new route in `routes.yaml` under the serialized mutex, executes synthesis, and deletes the staged inbox file.
+`POST /api/triage/:id/apply` (`TriageApplySchema`) and `pa triage apply`:
+1. **`attach` (`project_id`):** If `assertRawPathGitSafe` fails only because `raw_transcripts_dir` lacks an ignore rule inside a git worktree (and file is not tracked), append `<raw_transcripts_dir>/` to `.git/info/exclude` (never modifying tracked `.gitignore`), run synthesis, mark triage `resolved`, and delete `staged_path`.
+2. **`new_project` (`name`, `parent: "privat" | "projects"`, `git_init`):** NFC-normalize and sanitize `name` (no `/`, no leading `.`, `<= 64` chars), resolve safely under selected root, scaffold `.meetings/`, `.meetings/raw/`, `.todos/README.md`, `.meetings/timeline.md`, `README.md`, and `.gitignore` (plus `git init -b main` if `git_init`), register route atomically in `routes.yaml`, run synthesis, and delete `staged_path`.
+3. **`dismiss`:** Mark `triage_items.status = 'dismissed'`, transition `note_sync_state.status = 'preexisting'`, and delete `staged_path`.
