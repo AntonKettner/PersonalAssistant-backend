@@ -22,15 +22,32 @@ export type TaskKind = z.infer<typeof TaskKindSchema>;
 // Tool-free providers eligible for untrusted transcripts, previews, and speech distillation.
 export const TOOL_FREE_PROVIDERS: readonly ProviderId[] = ["anthropic"];
 
-export const DISPATCH_RESERVED_WORDS = [
-  "thread",
+export const DEFAULT_COMPUTER_USE_PREFIXES = [
   "computer",
   "screen",
   "desktop",
   "bildschirm",
 ] as const;
 
+export const DISPATCH_RESERVED_WORDS = [
+  "thread",
+  "hey",
+  "ok",
+  ...DEFAULT_COMPUTER_USE_PREFIXES,
+] as const;
+
 export const SlugIdSchema = z.string().regex(/^[a-z0-9][a-z0-9_-]*$/);
+
+export const AbsolutePathSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (v) =>
+      !v.includes("\0") &&
+      v === v.trim() &&
+      (v.startsWith("/") || v === "~" || v.startsWith("~/")),
+    "Path must be absolute ('/') or home-relative ('~/') with no null bytes or outer whitespace",
+  );
 
 export const OutputModeSchema = z.enum([
   "paste_at_cursor",
@@ -77,6 +94,16 @@ function section<T extends z.ZodTypeAny>(schema: T) {
   return z.preprocess((val) => (val === null ? undefined : val), schema);
 }
 
+export const ProviderDefinitionSchema = z
+  .object({
+    model: z.string().min(1),
+    cli_path: z.string().min(1),
+    timeout_sec: z.number().int().min(10).max(900),
+    enabled: z.boolean(),
+  })
+  .strict();
+export type ProviderDefinition = z.infer<typeof ProviderDefinitionSchema>;
+
 function providerDefSchema(defaultModel: string, defaultCli: string, defaultTimeout: number) {
   return section(
     z
@@ -97,9 +124,9 @@ export const ConfigSchema = z
     roots: section(
       z
         .object({
-          privat: z.string().min(1).default("~/Privat"),
-          projects: z.string().min(1).default("~/Projects"),
-          extra: z.array(z.string().min(1)).default([]),
+          privat: AbsolutePathSchema.default("~/Privat"),
+          projects: AbsolutePathSchema.default("~/Projects"),
+          extra: z.array(AbsolutePathSchema).default([]),
         })
         .strict()
         .prefault({}),
@@ -173,10 +200,9 @@ export const ConfigSchema = z
       z
         .object({
           enabled: z.boolean().default(false),
-          db_path: z
-            .string()
-            .min(1)
-            .default("~/Library/Application Support/open-whispr/transcriptions.db"),
+          db_path: AbsolutePathSchema.default(
+            "~/Library/Application Support/open-whispr/transcriptions.db",
+          ),
           folder_id: z.number().int().positive().nullable().default(null),
           space_id: z.number().int().positive().nullable().default(null),
           account_id: z.string().nullable().default(null),
@@ -193,7 +219,7 @@ export const ConfigSchema = z
       z
         .object({
           enabled: z.boolean().default(false),
-          dir: z.string().min(1).default("~/Downloads"),
+          dir: AbsolutePathSchema.default("~/Downloads"),
           settle_sec: z.number().int().min(1).default(2),
           reconcile_interval_sec: z.number().int().min(5).default(30),
           ignore_extensions: z
@@ -248,8 +274,8 @@ export const ConfigSchema = z
         .object({
           hotkey: z.string().min(1).default("CommandOrControl+Shift+A"),
           computer_use_prefixes: z
-            .array(z.string().min(1))
-            .default(["computer", "screen", "desktop", "bildschirm"]),
+            .array(z.string().trim().min(1))
+            .default(() => [...DEFAULT_COMPUTER_USE_PREFIXES]),
         })
         .strict()
         .prefault({}),
@@ -281,6 +307,14 @@ export const ConfigSchema = z
       });
     }
 
+    if (new Set(cfg.providers.chain).size !== cfg.providers.chain.length) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["providers", "chain"],
+        message: "providers.chain must not contain duplicate providers",
+      });
+    }
+
     if (!cfg.providers.chain.some((id) => cfg.providers.definitions[id].enabled)) {
       ctx.addIssue({
         code: "custom",
@@ -301,7 +335,16 @@ export const ConfigSchema = z
       ctx.addIssue({
         code: "custom",
         path: ["talkback", "elevenlabs"],
-        message: "talkback.elevenlabs configuration is required when talkback.provider is 'elevenlabs'",
+        message:
+          "talkback.elevenlabs configuration is required when talkback.provider is 'elevenlabs'",
+      });
+    }
+
+    if (cfg.dictation.hotkey.trim().toLowerCase() === cfg.voice.hotkey.trim().toLowerCase()) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["voice", "hotkey"],
+        message: "voice.hotkey must not equal dictation.hotkey",
       });
     }
   });
@@ -337,6 +380,9 @@ export function validateRelativeSubpath(rel: string): string | null {
   if (parts.some((p) => p === "" || p === "." || p === "..")) {
     return "must not contain empty, '.', or '..' path segments";
   }
+  if (parts.some((p) => p.toLowerCase() === ".git")) {
+    return "must not target '.git' administrative directories";
+  }
   return null;
 }
 
@@ -344,7 +390,7 @@ export const ProjectRouteSchema = z
   .object({
     id: SlugIdSchema,
     name: z.string().min(1).optional(),
-    root_path: z.string().min(1),
+    root_path: AbsolutePathSchema,
     raw_transcripts_dir: z.string().min(1).default(".meetings/raw"),
     notes_dir: z.string().min(1).default(".meetings"),
     todos_path: z.string().min(1).default(".todos/README.md"),
@@ -537,17 +583,64 @@ export const StdinSecretsFrameSchema = z
   .strict();
 export type StdinSecretsFrame = z.infer<typeof StdinSecretsFrameSchema>;
 
+// Sanitizes untrusted LLM single-line fields against HTML comments, headings, and fake checkboxes.
+export function toSingleLine(text: string, max = 300): string {
+  let clean = text.replace(/\s+/g, " ").trim();
+  while (clean.includes("<!--") || clean.includes("-->")) {
+    clean = clean.replace(/<!--|-->/g, "");
+  }
+  clean = clean.replace(/\s+/g, " ").trim();
+  let prev = "";
+  while (clean !== prev) {
+    prev = clean;
+    clean = clean
+      .replace(/^#+\s*/, "")
+      .replace(/^[-*+]\s+(?:\[[ xX]\]\s*)?/, "")
+      .replace(/^\[[ xX]\]\s*/, "")
+      .trim();
+  }
+  return clean.slice(0, max).trim();
+}
+
+function nullableStringEnum(values: readonly string[]) {
+  const unique = [...new Set(values)];
+  const [first, ...rest] = unique;
+  if (first === undefined) {
+    return z.null();
+  }
+  return z.enum([first, ...rest]).nullable();
+}
+
 export const MeetingClassificationSchema = z.object({
   project_id: z.string().min(1).nullable(),
   confidence: z.number().min(0).max(1),
   slug: SlugIdSchema,
-  participants: z.array(z.string()).default([]),
-  one_line_summary: z.string().min(1),
-  candidate_project_ids: z.array(z.string()).default([]),
+  participants: z.array(z.string().min(1).max(120)).max(50).default([]),
+  one_line_summary: z.string().min(1).max(400),
+  candidate_project_ids: z.array(z.string().min(1)).max(20).default([]),
   suggested_new_folder_slug: SlugIdSchema,
-  reason: z.string().min(1),
+  reason: z.string().min(1).max(400),
 });
 export type MeetingClassification = z.infer<typeof MeetingClassificationSchema>;
+
+// Builds a JSON-schema-safe meeting classification schema bounded to known route IDs.
+export function meetingClassificationSchema(routeIds: readonly string[]) {
+  const uniqueIds = [...new Set(routeIds)];
+  const [first, ...rest] = uniqueIds;
+  return z.object({
+    project_id: nullableStringEnum(uniqueIds),
+    confidence: z.number().min(0).max(1),
+    slug: SlugIdSchema,
+    participants: z.array(z.string().min(1).max(120)).max(50).default([]),
+    one_line_summary: z.string().min(1).max(400),
+    candidate_project_ids:
+      first === undefined
+        ? z.array(z.never()).max(0).default([])
+        : z.array(z.enum([first, ...rest])).max(20).default([]),
+    suggested_new_folder_slug: SlugIdSchema,
+    reason: z.string().min(1).max(400),
+  });
+}
 
 export const DownloadClassSchema = z
   .object({
@@ -555,7 +648,7 @@ export const DownloadClassSchema = z
     subdir: z.string().min(1).nullable(),
     suggested_filename: z.string().min(1).nullable(),
     confidence: z.number().min(0).max(1),
-    reason: z.string().min(1),
+    reason: z.string().min(1).max(400),
   })
   .superRefine((val, ctx) => {
     if (val.project_id !== null && (!val.subdir || !val.suggested_filename)) {
@@ -568,16 +661,36 @@ export const DownloadClassSchema = z
   });
 export type DownloadClass = z.infer<typeof DownloadClassSchema>;
 
+// Builds a JSON-schema-safe download classification schema bounded to route IDs and allowed subdirs.
+export function downloadClassSchema(
+  routeIds: readonly string[],
+  allowedSubdirs?: readonly string[],
+) {
+  const subdirSchema =
+    allowedSubdirs !== undefined
+      ? nullableStringEnum(allowedSubdirs)
+      : z.string().min(1).max(200).nullable();
+  return z.object({
+    project_id: nullableStringEnum(routeIds),
+    subdir: subdirSchema,
+    suggested_filename: z.string().min(1).max(200).nullable(),
+    confidence: z.number().min(0).max(1),
+    reason: z.string().min(1).max(400),
+  });
+}
+
 export const SynthesisOutputSchema = z.object({
-  summary_md: z.string().min(1),
-  timeline_entries: z.array(
-    z.object({
-      date: z.string().min(1),
-      event: z.string().min(1),
-    }),
-  ),
-  todo_adds: z.array(z.string().min(1)),
-  todo_completes: z.array(z.string().min(1)),
+  summary_md: z.string().min(1).max(32000),
+  timeline_entries: z
+    .array(
+      z.object({
+        date: z.iso.date(),
+        event: z.string().min(1).max(400),
+      }),
+    )
+    .max(50),
+  todo_adds: z.array(z.string().min(1).max(400)).max(50),
+  todo_completes: z.array(z.string().min(1).max(400)).max(50),
 });
 export type SynthesisOutput = z.infer<typeof SynthesisOutputSchema>;
 
@@ -689,6 +802,162 @@ export const ApiErrorSchema = z.object({
 });
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
+export const NoteSyncStatusSchema = z.enum(NOTE_SYNC_STATUSES);
+export const TriageStatusSchema = z.enum(TRIAGE_STATUSES);
+export const DownloadStatusSchema = z.enum(DOWNLOAD_STATUSES);
+
+// Compiled API response DTOs for array-bearing UI endpoints and health probing.
+export const HealthResponseSchema = z.object({
+  ok: z.literal(true),
+  version: z.string().min(1),
+  pid: z.number().int().positive(),
+  uptimeMs: z.number().nonnegative(),
+  onboardingCompleted: z.boolean(),
+});
+export type HealthResponse = z.infer<typeof HealthResponseSchema>;
+
+export const RoutePathStatusSchema = z.object({
+  routeId: z.string().min(1),
+  exists: z.boolean(),
+  rawGitSafe: z.boolean(),
+  message: z.string().nullable(),
+});
+export type RoutePathStatus = z.infer<typeof RoutePathStatusSchema>;
+
+export const RoutesResponseSchema = z.object({
+  routes: z.array(ProjectRouteSchema),
+  etag: z.string().min(1),
+  pathStatus: z.array(RoutePathStatusSchema),
+});
+export type RoutesResponse = z.infer<typeof RoutesResponseSchema>;
+
+export const TriageItemDtoSchema = z.object({
+  id: z.string().min(1),
+  noteId: z.number().int().positive(),
+  summary: z.string(),
+  suggestedNewFolderSlug: z.string(),
+  candidateProjectIds: z.array(z.string()),
+  reason: z.string(),
+  status: TriageStatusSchema,
+  createdAt: z.number().int(),
+});
+export type TriageItemDto = z.infer<typeof TriageItemDtoSchema>;
+
+export const DownloadSuggestionDtoSchema = z.object({
+  id: z.string().min(1),
+  filePath: z.string(),
+  fileSize: z.number().int().nonnegative(),
+  whereFrom: z.string().nullable(),
+  suggestedProjectId: z.string().nullable(),
+  suggestedDestDir: z.string().nullable(),
+  suggestedFilename: z.string().nullable(),
+  resolvedPath: z.string().nullable(),
+  confidence: z.number().min(0).max(1),
+  reason: z.string().nullable(),
+  status: DownloadStatusSchema,
+  createdAt: z.number().int(),
+});
+export type DownloadSuggestionDto = z.infer<typeof DownloadSuggestionDtoSchema>;
+
+export const DeferredTalkbackDtoSchema = z.object({
+  id: z.string().min(1),
+  source: z.string(),
+  title: z.string(),
+  rawText: z.string(),
+  spokenText: z.string().nullable(),
+  createdAt: z.number().int(),
+});
+export type DeferredTalkbackDto = z.infer<typeof DeferredTalkbackDtoSchema>;
+
+export const InboxResponseSchema = z.object({
+  triage: z.array(TriageItemDtoSchema),
+  downloads: z.array(DownloadSuggestionDtoSchema),
+  talkbacks: z.array(DeferredTalkbackDtoSchema),
+});
+export type InboxResponse = z.infer<typeof InboxResponseSchema>;
+
+export const DictationHistoryDtoSchema = z.object({
+  id: z.string().min(1),
+  modeId: z.string(),
+  sttModel: z.string(),
+  postProvider: ProviderIdSchema.nullable(),
+  activeAppBundleId: z.string().nullable(),
+  configuredOutput: OutputModeSchema,
+  deliveredOutput: OutputModeSchema,
+  rawText: z.string(),
+  processedText: z.string(),
+  wordCount: z.number().int().nonnegative(),
+  durationMs: z.number().int().nonnegative(),
+  partial: z.boolean(),
+  error: z.string().nullable(),
+  createdAt: z.number().int(),
+});
+export type DictationHistoryDto = z.infer<typeof DictationHistoryDtoSchema>;
+
+export const MeetingHistoryDtoSchema = z.object({
+  noteId: z.number().int().positive(),
+  title: z.string().nullable(),
+  noteCreatedAt: z.string().nullable(),
+  status: NoteSyncStatusSchema,
+  routedProjectId: z.string().nullable(),
+  noteOutputPath: z.string().nullable(),
+  attempts: z.number().int().nonnegative(),
+  lastError: z.string().nullable(),
+  updatedAt: z.number().int(),
+});
+export type MeetingHistoryDto = z.infer<typeof MeetingHistoryDtoSchema>;
+
+export const HistoryResponseSchema = z.object({
+  dictations: z.array(DictationHistoryDtoSchema),
+  meetings: z.array(MeetingHistoryDtoSchema),
+});
+export type HistoryResponse = z.infer<typeof HistoryResponseSchema>;
+
+export const MeetingsSyncResponseSchema = z.object({
+  scanned: z.number().int().nonnegative(),
+  processed: z.array(z.number().int().positive()),
+  triage: z.array(z.number().int().positive()),
+  skipped: z.array(z.number().int().positive()),
+});
+export type MeetingsSyncResponse = z.infer<typeof MeetingsSyncResponseSchema>;
+
+export const ProviderHealthDtoSchema = z.object({
+  providerId: ProviderIdSchema,
+  cooldownUntil: z.number().int().nullable(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  lastErrorKind: ProviderErrorKindSchema.nullable(),
+  lastErrorMessage: z.string().nullable(),
+  lastSuccessAt: z.number().int().nullable(),
+  updatedAt: z.number().int(),
+});
+export type ProviderHealthDto = z.infer<typeof ProviderHealthDtoSchema>;
+
+export const ProvidersResponseSchema = z.object({
+  definitions: z.object({
+    google: ProviderDefinitionSchema,
+    anthropic: ProviderDefinitionSchema,
+    codex: ProviderDefinitionSchema,
+  }),
+  chain: z.array(ProviderIdSchema),
+  untrusted: z.array(ProviderIdSchema),
+  health: z.array(ProviderHealthDtoSchema),
+});
+export type ProvidersResponse = z.infer<typeof ProvidersResponseSchema>;
+
+export const DoctorCheckDtoSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  ok: z.boolean(),
+  detail: z.string(),
+  latencyMs: z.number().nonnegative().optional(),
+});
+export type DoctorCheckDto = z.infer<typeof DoctorCheckDtoSchema>;
+
+export const DoctorResponseSchema = z.object({
+  checks: z.array(DoctorCheckDtoSchema),
+});
+export type DoctorResponse = z.infer<typeof DoctorResponseSchema>;
+
 export const SseEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("dictation.state"),
@@ -731,7 +1000,3 @@ export const SseEventSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type SseEvent = z.infer<typeof SseEventSchema>;
-
-export const NoteSyncStatusSchema = z.enum(NOTE_SYNC_STATUSES);
-export const TriageStatusSchema = z.enum(TRIAGE_STATUSES);
-export const DownloadStatusSchema = z.enum(DOWNLOAD_STATUSES);

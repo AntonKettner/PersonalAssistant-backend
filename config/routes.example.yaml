@@ -43,7 +43,7 @@ routes:
       - notes
     default_download_dir: docs
     t3_project_hint: ExampleResearch
-    instructions: Keep meeting notes structured with Summary, Timeline, New To-dos, and Task Updates Applied.
+    instructions: Keep meeting notes structured with Summary, Timeline, New To-dos, and Task & Timeline Updates Applied.
 
   - id: example-app
     name: Example App

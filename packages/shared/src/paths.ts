@@ -1,7 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { AppConfig, RoutesFile } from "./schemas";
+import {
+  type AppConfig,
+  type RoutesFile,
+  validateConfig,
+  validateRoutes,
+} from "./schemas";
 
 // Expands a leading '~' or '~/' to the current user's home directory.
 export function expandHome(inputPath: string, homeDir = os.homedir()): string {
@@ -14,14 +19,35 @@ export function expandHome(inputPath: string, homeDir = os.homedir()): string {
   return inputPath;
 }
 
-// Resolves a target path cleanly, canonicalizing the nearest existing ancestor to preserve exact APFS casing.
+// Returns true when any path component equals '.git' case-insensitively.
+export function hasGitPathSegment(inputPath: string): boolean {
+  return inputPath
+    .split(/[\\/]/)
+    .some((segment) => segment.toLowerCase() === ".git");
+}
+
+// Canonicalizes the nearest existing ancestor via lstatSync, failing closed on dangling symlinks.
 export function canonicalizePath(inputPath: string, homeDir = os.homedir()): string {
   const expanded = expandHome(inputPath, homeDir);
   const resolved = path.resolve(expanded);
   const trailing: string[] = [];
   let cursor = resolved;
 
-  while (!fs.existsSync(cursor)) {
+  while (true) {
+    const stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    if (stat !== undefined) {
+      let realBase: string;
+      try {
+        realBase = fs.realpathSync.native(cursor);
+      } catch (err) {
+        if (stat.isSymbolicLink()) {
+          throw new Error(`Dangling symlink encountered at '${cursor}'`);
+        }
+        throw err;
+      }
+      return trailing.length === 0 ? realBase : path.join(realBase, ...trailing);
+    }
+
     const parent = path.dirname(cursor);
     if (parent === cursor) {
       return resolved;
@@ -29,9 +55,6 @@ export function canonicalizePath(inputPath: string, homeDir = os.homedir()): str
     trailing.unshift(path.basename(cursor));
     cursor = parent;
   }
-
-  const realBase = fs.realpathSync.native(cursor);
-  return trailing.length === 0 ? realBase : path.join(realBase, ...trailing);
 }
 
 // Checks whether a path resides at or within a single canonicalized root without case folding.
@@ -77,10 +100,31 @@ export function validateRoutesAgainstConfig(
       }
     }
 
-    if (!isWithinAnyRoot(route.root_path, allowedRoots, homeDir)) {
+    if (hasGitPathSegment(route.root_path)) {
+      throw new Error(`Route '${route.id}' root_path must not target '.git'`);
+    }
+
+    const canonicalRoute = canonicalizePath(route.root_path, homeDir);
+    if (hasGitPathSegment(canonicalRoute)) {
+      throw new Error(`Route '${route.id}' resolves inside a '.git' directory`);
+    }
+
+    if (!isWithinAnyRoot(canonicalRoute, allowedRoots, homeDir)) {
       throw new Error(
         `Route '${route.id}' root_path '${route.root_path}' is outside configured roots`,
       );
     }
   }
+}
+
+// Single settings choke point enforcing schema and cross-file config + routes invariants together.
+export function loadValidated(
+  rawConfig: unknown,
+  rawRoutes: unknown,
+  homeDir = os.homedir(),
+): { config: AppConfig; routes: RoutesFile } {
+  const config = validateConfig(rawConfig);
+  const routes = validateRoutes(rawRoutes);
+  validateRoutesAgainstConfig(routes, config, homeDir);
+  return { config, routes };
 }

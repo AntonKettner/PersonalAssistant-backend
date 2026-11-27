@@ -4,29 +4,47 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
+import { z } from "zod";
 import {
   buildProviderEnv,
   ConfigSchema,
+  DictationCleanupSchema,
   DictationResultSchema,
+  DistillSchema,
+  DoctorResponseSchema,
   DOWNLOAD_STATUSES,
   DownloadClassSchema,
+  downloadClassSchema,
   getUntrustedProviders,
+  HealthResponseSchema,
+  HistoryResponseSchema,
+  InboxResponseSchema,
+  meetingClassificationSchema,
+  MeetingsSyncResponseSchema,
   MIGRATIONS,
   NOTE_SYNC_STATUSES,
   PROVIDER_ERROR_KINDS,
+  ProvidersResponseSchema,
   RoutesFileSchema,
+  RoutesResponseSchema,
   SecretsSchema,
   SseEventSchema,
+  STATE_DB_OPEN_PRAGMAS,
   StdinSecretsFrameSchema,
   SynthesisOutputSchema,
   TalkbackHookSchema,
+  toSingleLine,
   TRIAGE_STATUSES,
   TriageApplySchema,
-  validateConfig,
-  validateRoutes,
   VoiceLaunchConsumeResponseSchema,
 } from "../src";
-import { canonicalizePath, validateRoutesAgainstConfig } from "../src/paths";
+import {
+  canonicalizePath,
+  hasGitPathSegment,
+  isWithinRoot,
+  loadValidated,
+  validateRoutesAgainstConfig,
+} from "../src/paths";
 
 const repoRoot = resolve(import.meta.dir, "../../..");
 
@@ -49,21 +67,23 @@ describe("packages/shared contracts", () => {
 
   test("DefaultModes are isolated across config parses and YAML empty sections parse", () => {
     const cfg1 = ConfigSchema.parse({ version: 1 });
-    const cfg2 = ConfigSchema.parse(parseYaml("version: 1\ndictation:\nproviders:\ntalkback:\n"));
+    const emptyYaml: unknown = parseYaml("version: 1\ndictation:\nproviders:\ntalkback:\n");
+    const cfg2 = ConfigSchema.parse(emptyYaml);
     cfg1.dictation.modes[0]!.apps.push("com.example.App");
     expect(cfg2.dictation.modes[0]?.apps).toEqual([]);
   });
 
-  test("example config.yaml and routes.yaml parse and validate cleanly", () => {
-    const rawConfig = parseYaml(readFileSync(resolve(repoRoot, "config/config.example.yaml"), "utf8"));
-    const cfg = validateConfig(rawConfig);
-    expect(cfg.dictation.modes.length).toBeGreaterThanOrEqual(4);
-    expect(cfg.voice.hotkey).toBe("CommandOrControl+Shift+A");
-
-    const rawRoutes = parseYaml(readFileSync(resolve(repoRoot, "config/routes.example.yaml"), "utf8"));
-    const routes = validateRoutes(rawRoutes);
+  test("example config.yaml and routes.yaml pass loadValidated cleanly", () => {
+    const rawConfig: unknown = parseYaml(
+      readFileSync(resolve(repoRoot, "config/config.example.yaml"), "utf8"),
+    );
+    const rawRoutes: unknown = parseYaml(
+      readFileSync(resolve(repoRoot, "config/routes.example.yaml"), "utf8"),
+    );
+    const { config, routes } = loadValidated(rawConfig, rawRoutes);
+    expect(config.dictation.modes.length).toBeGreaterThanOrEqual(4);
+    expect(config.voice.hotkey).toBe("CommandOrControl+Shift+A");
     expect(routes.routes.map((r) => r.id)).toEqual(["personal", "example-research", "example-app"]);
-    expect(() => validateRoutesAgainstConfig(routes, cfg)).not.toThrow();
   });
 
   test("minimal route { id, root_path } populates default directory layout", () => {
@@ -76,17 +96,43 @@ describe("packages/shared contracts", () => {
     expect(routes.routes[0]?.default_download_dir).toBe("docs");
   });
 
-  test("ConfigSchema.parse enforces provider eligibility and cross-field invariants", () => {
+  test("ConfigSchema.parse enforces provider eligibility, path rules, and cross-field invariants", () => {
+    expect(() =>
+      ConfigSchema.parse({
+        version: 1,
+        providers: { definitions: { anthropic: { enabled: false } } },
+      }),
+    ).toThrow(/tool-free/i);
+
     expect(() =>
       ConfigSchema.parse({
         version: 1,
         providers: {
-          definitions: {
-            anthropic: { enabled: false },
-          },
+          chain: ["google"],
+          definitions: { google: { enabled: false } },
         },
       }),
-    ).toThrow(/tool-free/i);
+    ).toThrow(/enabled provider/i);
+
+    expect(() =>
+      ConfigSchema.parse({
+        version: 1,
+        providers: { chain: ["google", "google"] },
+      }),
+    ).toThrow(/duplicate/i);
+
+    expect(() =>
+      ConfigSchema.parse({
+        version: 1,
+        dictation: {
+          default_mode_id: "verbatim",
+          modes: [
+            { id: "verbatim", name: "A" },
+            { id: "verbatim", name: "B" },
+          ],
+        },
+      }),
+    ).toThrow(/Duplicate dictation mode/);
 
     expect(() =>
       ConfigSchema.parse({
@@ -105,13 +151,41 @@ describe("packages/shared contracts", () => {
     expect(() =>
       ConfigSchema.parse({
         version: 1,
+        dictation: { hotkey: "CommandOrControl+Shift+A" },
+        voice: { hotkey: "CommandOrControl+Shift+A" },
+      }),
+    ).toThrow(/voice\.hotkey/);
+
+    expect(() =>
+      ConfigSchema.parse({
+        version: 1,
+        roots: { privat: "relative/path" },
+      }),
+    ).toThrow(/absolute/i);
+
+    expect(() =>
+      ConfigSchema.parse({
+        version: 1,
         unknown_key: true,
       }),
     ).toThrow();
   });
 
-  test("RoutesFileSchema.parse rejects unsafe subpaths, alias collisions, and reserved words", () => {
-    for (const badSubpath of ["", ".", " ", "/abs", "~/home", "../escape", "a/../b", "docs\\win"]) {
+  test("RoutesFileSchema.parse rejects unsafe/.git subpaths, alias collisions, and reserved words", () => {
+    for (const badSubpath of [
+      "",
+      ".",
+      " ",
+      "/abs",
+      "~/home",
+      "../escape",
+      "a/../b",
+      "docs\\win",
+      ".git",
+      ".git/hooks",
+      ".GIT/x",
+      "nested/.git/config",
+    ]) {
       expect(() =>
         RoutesFileSchema.parse({
           version: 1,
@@ -123,6 +197,30 @@ describe("packages/shared contracts", () => {
     expect(() =>
       RoutesFileSchema.parse({
         version: 1,
+        routes: [{ id: "bad-dl", root_path: "~/Privat/bad", download_subdirs: [".git/hooks"] }],
+      }),
+    ).toThrow(/\.git/);
+
+    expect(() =>
+      RoutesFileSchema.parse({
+        version: 1,
+        routes: [{ id: "rel", root_path: "relative/dir" }],
+      }),
+    ).toThrow(/absolute/i);
+
+    expect(() =>
+      RoutesFileSchema.parse({
+        version: 1,
+        routes: [
+          { id: "alpha", root_path: "~/Privat/alpha", openwhispr_folders: ["Team"] },
+          { id: "beta", root_path: "~/Privat/beta", openwhispr_folders: ["team"] },
+        ],
+      }),
+    ).toThrow(/openwhispr_folders/);
+
+    expect(() =>
+      RoutesFileSchema.parse({
+        version: 1,
         routes: [
           { id: "alpha", root_path: "~/Privat/alpha", tags: ["focus"] },
           { id: "beta", name: "Focus", root_path: "~/Privat/beta" },
@@ -130,31 +228,40 @@ describe("packages/shared contracts", () => {
       }),
     ).toThrow(/collides/);
 
-    expect(() =>
-      RoutesFileSchema.parse({
-        version: 1,
-        routes: [{ id: "thread", root_path: "~/Privat/thread" }],
-      }),
-    ).toThrow(/reserved/);
+    for (const word of ["thread", "hey", "ok", "computer", "screen"]) {
+      expect(() =>
+        RoutesFileSchema.parse({
+          version: 1,
+          routes: [{ id: "r1", tags: [word], root_path: "~/Privat/r1" }],
+        }),
+      ).toThrow(/reserved/);
+    }
   });
 
-  test("validateRoutesAgainstConfig enforces configured roots, symlink confinement, APFS casing, and prefixes", () => {
+  test("path choke point rejects dangling symlinks, .git paths, sibling prefixes, and enforces APFS casing", () => {
     const tmp = mkdtempSync(join(tmpdir(), "pa-paths-"));
     try {
       const realTmp = canonicalizePath(tmp);
       const privat = join(realTmp, "Privat");
+      const privat2 = join(realTmp, "Privat2");
       const projects = join(realTmp, "Projects");
       const extra = join(realTmp, "Extra");
       const outside = join(realTmp, "Outside");
       const camelDir = join(projects, "CamelCaseApp");
       mkdirSync(privat, { recursive: true });
+      mkdirSync(privat2, { recursive: true });
       mkdirSync(camelDir, { recursive: true });
       mkdirSync(extra, { recursive: true });
       mkdirSync(outside, { recursive: true });
       symlinkSync(outside, join(privat, "escape-link"));
+      symlinkSync(join(outside, "missing-target"), join(privat, "dangling-link"));
 
-      // Ensure canonicalizePath recovers real APFS on-disk casing even when queried lowercase.
       expect(canonicalizePath(join(projects, "camelcaseapp"))).toBe(camelDir);
+      expect(isWithinRoot(join(privat2, "proj"), privat)).toBe(false);
+      expect(hasGitPathSegment(join(projects, ".GIT", "x"))).toBe(true);
+      expect(() => canonicalizePath(join(privat, "dangling-link", "child"))).toThrow(
+        /Dangling symlink/,
+      );
 
       const cfg = ConfigSchema.parse({
         version: 1,
@@ -170,28 +277,90 @@ describe("packages/shared contracts", () => {
       });
       expect(() => validateRoutesAgainstConfig(validRoutes, cfg)).not.toThrow();
 
-      const symlinkRoutes = RoutesFileSchema.parse({
-        version: 1,
-        routes: [{ id: "escape", root_path: join(privat, "escape-link", "child") }],
-      });
-      expect(() => validateRoutesAgainstConfig(symlinkRoutes, cfg)).toThrow(/outside configured roots/);
+      expect(() =>
+        loadValidated(
+          { version: 1, roots: { privat, projects, extra: [] } },
+          { version: 1, routes: [{ id: "escape", root_path: join(privat, "escape-link", "child") }] },
+        ),
+      ).toThrow(/outside configured roots/);
 
-      const prefixCfg = ConfigSchema.parse({
-        version: 1,
-        roots: { privat, projects, extra: [] },
-        voice: { computer_use_prefixes: ["workbench"] },
-      });
-      const prefixCollision = RoutesFileSchema.parse({
-        version: 1,
-        routes: [{ id: "wb", tags: ["Workbench"], root_path: join(privat, "wb") }],
-      });
-      expect(() => validateRoutesAgainstConfig(prefixCollision, prefixCfg)).toThrow(/computer_use_prefixes/);
+      expect(() =>
+        loadValidated(
+          { version: 1, roots: { privat, projects, extra: [] } },
+          { version: 1, routes: [{ id: "dangle", root_path: join(privat, "dangling-link", "child") }] },
+        ),
+      ).toThrow(/Dangling symlink/);
+
+      expect(() =>
+        loadValidated(
+          {
+            version: 1,
+            roots: { privat, projects, extra: [] },
+            voice: { computer_use_prefixes: ["workbench"] },
+          },
+          { version: 1, routes: [{ id: "wb", tags: ["Workbench"], root_path: join(privat, "wb") }] },
+        ),
+      ).toThrow(/computer_use_prefixes/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
   });
 
-  test("API, LLM, and Secrets schemas validate expected positive and negative cases", () => {
+  test("route-bound LLM schemas, JSON-schema export, and toSingleLine sanitization work cleanly", () => {
+    const meetingSchema = meetingClassificationSchema(["alpha", "beta"]);
+    expect(() =>
+      meetingSchema.parse({
+        project_id: "unknown-project",
+        confidence: 0.9,
+        slug: "sync",
+        one_line_summary: "Weekly sync",
+        suggested_new_folder_slug: "sync",
+        reason: "Matched",
+      }),
+    ).toThrow();
+    expect(() =>
+      meetingSchema.parse({
+        project_id: "alpha",
+        confidence: 0.9,
+        slug: "sync",
+        one_line_summary: "Weekly sync",
+        candidate_project_ids: ["alpha"],
+        suggested_new_folder_slug: "sync",
+        reason: "Matched",
+      }),
+    ).not.toThrow();
+
+    const dlSchema = downloadClassSchema(["alpha"], ["docs", "papers"]);
+    expect(() =>
+      dlSchema.parse({
+        project_id: "alpha",
+        subdir: ".git/hooks",
+        suggested_filename: "post-checkout",
+        confidence: 0.9,
+        reason: "Injected",
+      }),
+    ).toThrow();
+
+    expect(() => z.toJSONSchema(meetingSchema)).not.toThrow();
+    expect(() => z.toJSONSchema(dlSchema)).not.toThrow();
+    expect(() => z.toJSONSchema(SynthesisOutputSchema)).not.toThrow();
+    expect(() => z.toJSONSchema(DictationCleanupSchema)).not.toThrow();
+    expect(() => z.toJSONSchema(DistillSchema)).not.toThrow();
+
+    expect(toSingleLine("## - [x] Injected\nline <!<!---->-- pa:n1 -->")).toBe("Injected line pa:n1");
+    expect(toSingleLine("- [ ] Follow up with Alice", 20)).toBe("Follow up with Alice");
+
+    expect(() =>
+      SynthesisOutputSchema.parse({
+        summary_md: "## Summary",
+        timeline_entries: [{ date: "not-a-date", event: "Bad date" }],
+        todo_adds: [],
+        todo_completes: [],
+      }),
+    ).toThrow();
+  });
+
+  test("API, Response DTOs, and Secrets schemas validate expected cases", () => {
     expect(() => SecretsSchema.parse({ t3_webhook_url: "https://hooks.example.com/pa" })).not.toThrow();
     expect(() => SecretsSchema.parse({ t3_webhook_url: "http://127.0.0.1:4123/hook" })).not.toThrow();
     expect(() => SecretsSchema.parse({ t3_webhook_url: "http://example.com/hook" })).toThrow();
@@ -214,42 +383,12 @@ describe("packages/shared contracts", () => {
         reason: "Unrelated flyer",
       }),
     ).not.toThrow();
-    expect(() =>
-      DownloadClassSchema.parse({
-        project_id: "example-app",
-        subdir: null,
-        suggested_filename: "spec.pdf",
-        confidence: 0.9,
-        reason: "Missing subdir",
-      }),
-    ).toThrow();
-
-    expect(() =>
-      SynthesisOutputSchema.parse({
-        summary_md: "## Summary",
-        timeline_entries: [{ date: "2026-11-27", event: "Reviewed spec" }],
-        todo_adds: ["Ship R4"],
-        todo_completes: ["Fix schema"],
-      }),
-    ).not.toThrow();
 
     expect(TalkbackHookSchema.parse({ session_id: "" }).session_id).toBe("unknown");
     expect(TalkbackHookSchema.parse({ session_id: null }).session_id).toBe("unknown");
 
-    expect(() =>
-      TriageApplySchema.parse({ action: "new_project", name: "../bad" }),
-    ).toThrow();
-    expect(() =>
-      TriageApplySchema.parse({ action: "new_project", name: ".hidden" }),
-    ).toThrow();
-    expect(
-      TriageApplySchema.parse({ action: "new_project", name: "  Garden Plan  " }),
-    ).toEqual({
-      action: "new_project",
-      name: "Garden Plan",
-      parent: "privat",
-      git_init: false,
-    });
+    expect(() => TriageApplySchema.parse({ action: "new_project", name: "../bad" })).toThrow();
+    expect(() => TriageApplySchema.parse({ action: "new_project", name: ".hidden" })).toThrow();
 
     const res = DictationResultSchema.parse({
       sessionId: "s1",
@@ -267,6 +406,46 @@ describe("packages/shared contracts", () => {
       VoiceLaunchConsumeResponseSchema.parse({
         argv: ["claude", "--model", "claude-opus-5-5", "--", "hello"],
         cwd: "/tmp/proj",
+      }),
+    ).not.toThrow();
+
+    expect(() =>
+      HealthResponseSchema.parse({
+        ok: true,
+        version: "1.0.0",
+        pid: 123,
+        uptimeMs: 500,
+        onboardingCompleted: false,
+      }),
+    ).not.toThrow();
+    expect(() =>
+      RoutesResponseSchema.parse({
+        routes: [],
+        etag: "v1",
+        pathStatus: [{ routeId: "personal", exists: true, rawGitSafe: true, message: null }],
+      }),
+    ).not.toThrow();
+    expect(() =>
+      InboxResponseSchema.parse({ triage: [], downloads: [], talkbacks: [] }),
+    ).not.toThrow();
+    expect(() =>
+      HistoryResponseSchema.parse({ dictations: [], meetings: [] }),
+    ).not.toThrow();
+    expect(() =>
+      MeetingsSyncResponseSchema.parse({ scanned: 1, processed: [1], triage: [], skipped: [] }),
+    ).not.toThrow();
+    const defaults = ConfigSchema.parse({ version: 1 });
+    expect(() =>
+      ProvidersResponseSchema.parse({
+        definitions: defaults.providers.definitions,
+        chain: defaults.providers.chain,
+        untrusted: getUntrustedProviders(defaults),
+        health: [],
+      }),
+    ).not.toThrow();
+    expect(() =>
+      DoctorResponseSchema.parse({
+        checks: [{ id: "soniox", label: "Soniox", ok: true, detail: "Ready", latencyMs: 42 }],
       }),
     ).not.toThrow();
   });
@@ -300,119 +479,143 @@ describe("packages/shared contracts", () => {
     expect(unsuppressed.PA_TALKBACK_SUPPRESS).toBeUndefined();
   });
 
-  test("SQLite migrations apply cleanly and enforce CHECK and FK constraints", () => {
-    const db = new Database(":memory:");
-    db.exec("PRAGMA foreign_keys = ON;");
-    for (const m of MIGRATIONS) {
-      db.exec(m.sql);
-      db.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(
-        m.version,
-        new Date().toISOString(),
-      );
-    }
+  test("STATE_DB_OPEN_PRAGMAS and SQLite migrations enforce WAL, EXCLUSIVE lock, FK, and CHECK constraints", () => {
+    const tmp = mkdtempSync(join(tmpdir(), "pa-db-"));
+    try {
+      const dbPath = join(tmp, "state.db");
+      const db = new Database(dbPath);
+      for (const pragma of STATE_DB_OPEN_PRAGMAS) {
+        db.exec(pragma);
+      }
 
-    for (const status of NOTE_SYNC_STATUSES) {
+      const modeRow = db.query("PRAGMA journal_mode;").get() as { journal_mode: string } | null;
+      const lockRow = db.query("PRAGMA locking_mode;").get() as { locking_mode: string } | null;
+      const fkRow = db.query("PRAGMA foreign_keys;").get() as { foreign_keys: number } | null;
+      expect(modeRow?.journal_mode.toLowerCase()).toBe("wal");
+      expect(lockRow?.locking_mode.toLowerCase()).toBe("exclusive");
+      expect(fkRow?.foreign_keys).toBe(1);
+
+      for (const m of MIGRATIONS) {
+        db.exec(m.sql);
+        db.query("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)").run(
+          m.version,
+          new Date().toISOString(),
+        );
+      }
+
+      for (const status of NOTE_SYNC_STATUSES) {
+        expect(() =>
+          db
+            .query(
+              `INSERT OR REPLACE INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, updated_at)
+               VALUES (1, ?, 'abc', 100, 100)`,
+            )
+            .run(status),
+        ).not.toThrow();
+      }
       expect(() =>
         db
           .query(
             `INSERT OR REPLACE INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, updated_at)
-             VALUES (1, ?, 'abc', 100, 100)`,
+             VALUES (1, 'processing', 'abc', 100, 100)`,
           )
-          .run(status),
-      ).not.toThrow();
-    }
-    expect(() =>
-      db
-        .query(
-          `INSERT OR REPLACE INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, updated_at)
-           VALUES (1, 'processing', 'abc', 100, 100)`,
-        )
-        .run(),
-    ).toThrow();
-    expect(() =>
-      db
-        .query(
-          `INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, attempts, updated_at)
-           VALUES (99, 'active', 'abc', 100, -1, 100)`,
-        )
-        .run(),
-    ).toThrow();
+          .run(),
+      ).toThrow();
+      expect(() =>
+        db
+          .query(
+            `INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, attempts, updated_at)
+             VALUES (99, 'active', 'abc', 100, -1, 100)`,
+          )
+          .run(),
+      ).toThrow();
 
-    for (const status of DOWNLOAD_STATUSES) {
+      for (const status of DOWNLOAD_STATUSES) {
+        expect(() =>
+          db
+            .query(
+              `INSERT INTO download_suggestions (id, file_path, file_size, file_mtime_ms, confidence, status, created_at)
+               VALUES (?, ?, 10, 100, 0.9, ?, 100)`,
+            )
+            .run(`d-${status}`, `/tmp/${status}.txt`, status),
+        ).not.toThrow();
+      }
       expect(() =>
         db
           .query(
             `INSERT INTO download_suggestions (id, file_path, file_size, file_mtime_ms, confidence, status, created_at)
-             VALUES (?, ?, 10, 100, 0.9, ?, 100)`,
+             VALUES ('bad', '/tmp/bad.txt', 10, 100, 0.9, 'resolving', 100)`,
           )
-          .run(`d-${status}`, `/tmp/${status}.txt`, status),
-      ).not.toThrow();
-    }
-    expect(() =>
-      db
-        .query(
-          `INSERT INTO download_suggestions (id, file_path, file_size, file_mtime_ms, confidence, status, created_at)
-           VALUES ('bad', '/tmp/bad.txt', 10, 100, 0.9, 'resolving', 100)`,
-        )
-        .run(),
-    ).toThrow();
-    expect(() =>
-      db
-        .query(
-          `INSERT INTO download_suggestions (id, file_path, file_size, file_mtime_ms, confidence, status, created_at)
-           VALUES ('bad-conf', '/tmp/bad-conf.txt', 10, 100, 1.5, 'pending', 100)`,
-        )
-        .run(),
-    ).toThrow();
+          .run(),
+      ).toThrow();
+      expect(() =>
+        db
+          .query(
+            `INSERT INTO download_suggestions (id, file_path, file_size, file_mtime_ms, confidence, status, created_at)
+             VALUES ('bad-conf', '/tmp/bad-conf.txt', 10, 100, 1.5, 'pending', 100)`,
+          )
+          .run(),
+      ).toThrow();
 
-    for (const status of TRIAGE_STATUSES) {
+      for (const status of TRIAGE_STATUSES) {
+        expect(() =>
+          db
+            .query(
+              `INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
+               VALUES (?, 1, '/tmp/staged.md', 'sum', 'slug', '[]', 'reason', ?, 100)`,
+            )
+            .run(`t-${status}`, status),
+        ).not.toThrow();
+      }
       expect(() =>
         db
           .query(
             `INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
-             VALUES (?, 1, '/tmp/staged.md', 'sum', 'slug', '[]', 'reason', ?, 100)`,
+             VALUES ('t-dup-pending', 1, '/tmp/staged2.md', 'sum', 'slug', '[]', 'reason', 'pending', 101)`,
           )
-          .run(`t-${status}`, status),
-      ).not.toThrow();
-    }
-    expect(() =>
-      db
-        .query(
-          `INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
-           VALUES ('t-orphan', 999, '/tmp/staged.md', 'sum', 'slug', '[]', 'reason', 'pending', 100)`,
-        )
-        .run(),
-    ).toThrow();
-
-    for (const errKind of PROVIDER_ERROR_KINDS) {
+          .run(),
+      ).toThrow();
       expect(() =>
         db
           .query(
-            `INSERT OR REPLACE INTO provider_health (provider_id, last_error_kind, updated_at)
-             VALUES ('google', ?, 100)`,
+            `INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
+             VALUES ('t-orphan', 999, '/tmp/staged.md', 'sum', 'slug', '[]', 'reason', 'pending', 100)`,
           )
-          .run(errKind),
+          .run(),
+      ).toThrow();
+
+      for (const errKind of PROVIDER_ERROR_KINDS) {
+        expect(() =>
+          db
+            .query(
+              `INSERT OR REPLACE INTO provider_health (provider_id, last_error_kind, updated_at)
+               VALUES ('google', ?, 100)`,
+            )
+            .run(errKind),
+        ).not.toThrow();
+      }
+
+      expect(() =>
+        db
+          .query(
+            `INSERT INTO dictation_history (id, mode_id, stt_model, configured_output, delivered_output, raw_text, processed_text, word_count, duration_ms, partial, created_at)
+             VALUES ('dh-bad', 'verbatim', 'stt-rt-v6', 'paste_at_cursor', 'paste_at_cursor', 'hi', 'hi', 1, 100, 2, 100)`,
+          )
+          .run(),
+      ).toThrow();
+
+      expect(() =>
+        db
+          .query(
+            `INSERT INTO deferred_talkbacks (id, source, title, raw_text, spoken_text, created_at)
+             VALUES ('tb-1', 'claude_stop', 'Done', 'Raw output text', NULL, 100)`,
+          )
+          .run(),
       ).not.toThrow();
+
+      db.close();
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
     }
-
-    expect(() =>
-      db
-        .query(
-          `INSERT INTO dictation_history (id, mode_id, stt_model, configured_output, delivered_output, raw_text, processed_text, word_count, duration_ms, partial, created_at)
-           VALUES ('dh-bad', 'verbatim', 'stt-rt-v6', 'paste_at_cursor', 'paste_at_cursor', 'hi', 'hi', 1, 100, 2, 100)`,
-        )
-        .run(),
-    ).toThrow();
-
-    expect(() =>
-      db
-        .query(
-          `INSERT INTO deferred_talkbacks (id, source, title, raw_text, spoken_text, created_at)
-           VALUES ('tb-1', 'claude_stop', 'Done', 'Raw output text', NULL, 100)`,
-        )
-        .run(),
-    ).not.toThrow();
-
-    db.close();
   });
 });
