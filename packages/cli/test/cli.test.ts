@@ -1,0 +1,84 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+const cli = join(import.meta.dir, "../src/main.ts");
+const backendEntry = join(import.meta.dir, "../../backend/src/main.ts");
+const root = mkdtempSync(join(tmpdir(), "pa-cli-"));
+const env = { PATH: process.env.PATH ?? "", HOME: root, PA_CONFIG_DIR: join(root, "config"), PA_STATE_DIR: join(root, "state") };
+let backend: ReturnType<typeof Bun.spawn<"pipe", "pipe", "pipe">> | undefined;
+
+function script(name: string, body: string) {
+  const path = join(root, name);
+  writeFileSync(path, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+  return path;
+}
+
+async function pa(args: string[], extraEnv: Record<string, string> = {}) {
+  const child = Bun.spawn([process.execPath, cli, ...args], { env: { ...env, ...extraEnv }, stdout: "pipe", stderr: "pipe" });
+  const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  return { stdout, stderr, code };
+}
+
+beforeAll(async () => {
+  mkdirSync(join(root, "config"));
+  const claude = script("fake-claude", 'pwd -P\nprintf "%s\\n" "$@"\necho "suppress=${PA_TALKBACK_SUPPRESS:-unset}"');
+  const osascript = script("fake-osascript", 'for last in "$@"; do :; done\nprintf "%s" "$last" > "$(dirname "$0")/terminal-command"');
+  writeFileSync(join(root, "config", "config.yaml"), JSON.stringify({
+    version: 1, roots: { privat: root }, providers: { definitions: { anthropic: { cli_path: claude } } },
+  }));
+  backend = Bun.spawn([process.execPath, backendEntry], {
+    env: { ...env, PA_TEST_MODE: "1", PA_TEST_OSASCRIPT: osascript, PA_BIN: cli }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
+  });
+  const { value } = await backend.stdout.getReader().read();
+  expect(JSON.parse(new TextDecoder().decode(value))).toMatchObject({ socket: join(root, "state", "pa.sock") });
+});
+
+afterAll(async () => {
+  backend?.kill("SIGTERM");
+  await backend?.exited;
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("pa health reports the running backend", async () => {
+  const result = await pa(["health"]);
+  expect(result.code).toBe(0);
+  expect(JSON.parse(result.stdout)).toMatchObject({ ok: true, pid: backend?.pid });
+});
+
+test("pa voice dispatch launches Terminal and pa voice launch consumes once", async () => {
+  const dispatched = await pa(["voice", "dispatch", "--text", "computer: open notes"]);
+  expect(dispatched.code).toBe(0);
+  expect(JSON.parse(dispatched.stdout)).toEqual({ route: null, status: "launched", message: "Opening Terminal for computer use" });
+  const command = readFileSync(join(root, "terminal-command"), "utf8");
+  const id = /^'(.+)' voice launch ([0-9a-f-]{36})$/.exec(command);
+  expect(id?.[1]).toBe(cli);
+
+  const launched = await pa(["voice", "launch", id?.[2] ?? ""], { PA_TALKBACK_SUPPRESS: "1" });
+  expect(launched.code).toBe(0);
+  expect(launched.stdout.trim().split("\n")).toEqual([realpathSync(root), "--model", "claude-opus-5-5", "--", "open notes", "suppress=unset"]);
+  const again = await pa(["voice", "launch", id?.[2] ?? ""]);
+  expect(again.code).toBe(1);
+  expect(again.stderr).toContain("Unknown or expired launch");
+});
+
+test("pa meetings sync and triage apply talk to the API", async () => {
+  const sync = await pa(["meetings", "sync", "--note-id", "3", "--force"]);
+  expect(sync.code).toBe(0);
+  expect(JSON.parse(sync.stdout)).toEqual({ scanned: 0, processed: [], triage: [], skipped: [] });
+  const triage = await pa(["triage", "apply", "missing", "--dismiss"]);
+  expect(triage.code).toBe(1);
+  expect(triage.stderr).toContain("Unknown triage item");
+});
+
+test("usage errors exit 2 and an unreachable backend exits 1", async () => {
+  expect((await pa(["triage", "apply", "x"])).code).toBe(2);
+  expect((await pa(["triage", "apply", "x", "--dismiss", "--attach", "alpha"])).code).toBe(2);
+  expect((await pa(["voice", "dispatch"])).code).toBe(2);
+  expect((await pa(["voice", "launch", "not-a-uuid"])).code).toBe(2);
+  expect((await pa(["meetings", "sync", "--note-id", "0"])).code).toBe(2);
+  const down = await pa(["health"], { PA_STATE_DIR: join(root, "nowhere") });
+  expect(down.code).toBe(1);
+  expect(down.stderr).toContain("not reachable");
+});

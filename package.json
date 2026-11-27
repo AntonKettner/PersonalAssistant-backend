@@ -7,8 +7,8 @@
     "apps/*"
   ],
   "scripts": {
-    "typecheck": "tsc -b packages/shared packages/backend",
-    "test": "bun test packages/shared packages/backend",
+    "typecheck": "tsc -b packages/shared packages/backend packages/cli",
+    "test": "bun test packages/shared packages/backend packages/cli",
     "build:helper": "mkdir -p packages/native/bin && swiftc -O -target arm64-apple-macos14.0 packages/native/macos-helper.swift -o packages/native/bin/macos-helper"
   },
   "devDependencies": {

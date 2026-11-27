@@ -1,0 +1,97 @@
+#!/usr/bin/env bun
+import { parseArgs } from "node:util";
+import {
+  HealthResponseSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
+  VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema,
+} from "@pa/shared";
+import { z } from "zod";
+import { CliError, request } from "./client";
+
+const USAGE = `Usage:
+  pa health
+  pa voice dispatch --text "<command>"
+  pa voice launch <uuid>
+  pa meetings sync [--note-id <id>] [--force]
+  pa triage apply <id> (--attach <project> | --new <name> [--parent privat|projects] [--git-init] | --dismiss)`;
+
+class UsageError extends Error {}
+
+const print = (data: unknown) => process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
+
+async function launch(id: string | undefined): Promise<number> {
+  if (!z.uuid().safeParse(id).success) throw new UsageError("Invalid launch id");
+  const { argv, cwd } = await request(VoiceLaunchConsumeResponseSchema, "POST", `/api/voice/launch/${id}/consume`, undefined, 5000);
+  process.chdir(cwd);
+  const env = { ...process.env };
+  delete env.PA_TALKBACK_SUPPRESS;
+  let child: ReturnType<typeof Bun.spawn>;
+  try {
+    child = Bun.spawn(argv, { cwd, env, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+  } catch {
+    throw new CliError(`Cannot start ${argv[0]}`);
+  }
+  const ignore = () => {};
+  process.on("SIGINT", ignore);
+  process.on("SIGQUIT", ignore);
+  return child.exited;
+}
+
+function triageRequest(args: string[]): { id: string; body: TriageApplyRequest } {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    attach: { type: "string" }, new: { type: "string" }, parent: { type: "string" }, "git-init": { type: "boolean" }, dismiss: { type: "boolean" },
+  } });
+  const [id] = positionals;
+  const actions = [values.attach !== undefined, values.new !== undefined, values.dismiss === true].filter(Boolean).length;
+  if (!id || positionals.length !== 1 || actions !== 1) throw new UsageError("Give one triage id and exactly one action");
+  if (values.attach !== undefined) return { id, body: { action: "attach", project_id: values.attach } };
+  if (values.new !== undefined) {
+    const parent = values.parent ?? "privat";
+    if (parent !== "privat" && parent !== "projects") throw new UsageError("--parent must be privat or projects");
+    return { id, body: { action: "new_project", name: values.new, parent, git_init: values["git-init"] === true } };
+  }
+  return { id, body: { action: "dismiss" } };
+}
+
+export async function run(argv: string[]): Promise<number> {
+  const [group, command, ...rest] = argv;
+  if (group === "health" && command === undefined) {
+    print(await request(HealthResponseSchema, "GET", "/api/health", undefined, 5000));
+    return 0;
+  }
+  if (group === "voice" && command === "dispatch") {
+    const { values } = parseArgs({ args: rest, options: { text: { type: "string" } } });
+    if (!values.text?.trim()) throw new UsageError("--text is required");
+    const result = await request(VoiceDispatchResponseSchema, "POST", "/api/voice/dispatch", { text: values.text });
+    print(result);
+    return result.status === "rejected" ? 1 : 0;
+  }
+  if (group === "voice" && command === "launch" && rest.length === 1) return launch(rest[0]);
+  if (group === "meetings" && command === "sync") {
+    const { values } = parseArgs({ args: rest, options: { "note-id": { type: "string" }, force: { type: "boolean" } } });
+    const noteId = values["note-id"] === undefined ? undefined : Number(values["note-id"]);
+    if (noteId !== undefined && (!Number.isSafeInteger(noteId) || noteId <= 0)) throw new UsageError("--note-id must be a positive integer");
+    const body: Partial<MeetingsSyncRequest> = { forceResync: values.force === true, ...(noteId === undefined ? {} : { noteId }) };
+    print(await request(MeetingsSyncResponseSchema, "POST", "/api/meetings/sync", body));
+    return 0;
+  }
+  if (group === "triage" && command === "apply") {
+    const { id, body } = triageRequest(rest);
+    print(await request(z.looseObject({ status: z.string().optional() }), "POST", `/api/triage/${encodeURIComponent(id)}/apply`, body));
+    return 0;
+  }
+  throw new UsageError("Unknown command");
+}
+
+if (import.meta.main) {
+  try {
+    process.exitCode = await run(process.argv.slice(2));
+  } catch (error) {
+    if (error instanceof CliError) {
+      process.stderr.write(`pa: ${error.message}\n`);
+      process.exitCode = 1;
+    } else {
+      process.stderr.write(`pa: ${error instanceof Error ? error.message : "invalid arguments"}\n${USAGE}\n`);
+      process.exitCode = 2;
+    }
+  }
+}

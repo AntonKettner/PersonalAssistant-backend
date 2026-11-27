@@ -1,0 +1,13 @@
+{
+  "name": "@pa/cli",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "pa": "./src/main.ts"
+  },
+  "dependencies": {
+    "@pa/shared": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

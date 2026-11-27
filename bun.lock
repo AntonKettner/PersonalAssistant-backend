@@ -18,6 +18,17 @@
         "zod": "^4.0.0",
       },
     },
+    "packages/cli": {
+      "name": "@pa/cli",
+      "version": "1.0.0",
+      "bin": {
+        "pa": "./src/main.ts",
+      },
+      "dependencies": {
+        "@pa/shared": "workspace:*",
+        "zod": "^4.0.0",
+      },
+    },
     "packages/shared": {
       "name": "@pa/shared",
       "version": "1.0.0",
@@ -29,6 +40,8 @@
   },
   "packages": {
     "@pa/backend": ["@pa/backend@workspace:packages/backend"],
+
+    "@pa/cli": ["@pa/cli@workspace:packages/cli"],
 
     "@pa/shared": ["@pa/shared@workspace:packages/shared"],
 
