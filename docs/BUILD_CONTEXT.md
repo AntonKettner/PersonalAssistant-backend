@@ -4,7 +4,7 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 
 ## Status
 
-- **Current Phase:** Phase 2 — R7 confirmation fixes applied; R8 confirmation pass (stop criterion: no blocker + no in-scope major, tests green)
+- **Current Phase:** Phase 3 — Implementation (spec council closed after R9; Gemini absent R7–R9 due to quota)
 - **Target Deliverable:** `PersonalAssistant v1.0` (`PersonalAssistant.app` + `dist/PersonalAssistant-1.0.0-arm64.dmg`), launching at user login by default once installed, verified and pushed to `origin/main`.
 
 ## Council Review Ledger
@@ -19,6 +19,7 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 | R6 (`4fb2f48`) | `8.3/10` | `8.7/10` | lost (Antigravity quota outage) | plateaued-on-churn: 7 of 8 findings sit in R5→R6 rewrites | Replaced resolve procedure with 3 invariants, `queued` download attempts, bounded EOF exit |
 | R7 (`28eedc5`, changed hunks only) | `7.0/10` | `8.6/10` | skipped (quota) | — | Restored per-route subdir check, `NULL` retry eligibility, UPDATE-not-INSERT, crash-resume via persisted `resolved_path`, removed same-hash target reuse, temp + exclusive `link()` publish, `/scan` resets `attempts` |
 | R8 (`6a27dca`, changed hunks only) | `9.0/10` (1 major: `link()` fails on exFAT) | `9.0/10` (0 blockers, 0 majors) | skipped (quota) | — | `O_EXCL` reservation + rename (exFAT-safe), `F_FULLFSYNC` before unlink, dot-prefixed temp cleanup |
+| R9 (`de99a56`, one sentence, Sol only) | `8.0/10` (1 major: rename not durable before unlink) | passed in R8 | skipped (quota) | — | Folder `F_FULLFSYNC` before unlink; spec phase closed — remaining durability/crash edges move to code review where they are testable |
 
 ### Round 5 -> Round 6 Deletion-First Fixes Applied
 1. **Verified `flock` Single-Writer Lock (`@pa/shared/lock`) & `PA_SUPERVISED=1`:** Live Bun 1.3.14 testing showed SQLite file locking does not block a second Bun writer; replaced with `flock(fd, LOCK_EX | LOCK_NB)` on `stateDir/backend.lock` (verified in 3-case `lock.test.ts`: concurrent rejection, immediate `SIGKILL` release, zero fd inheritance across `sleep 30`), removed DB lock pragma from `STATE_DB_OPEN_PRAGMAS`, and added `PA_SUPERVISED=1` fail-closed handling so Electron never adopts a backend without its stdin secret pipe.
