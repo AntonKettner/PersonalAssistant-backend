@@ -22,7 +22,7 @@ dictation:
   mic_device_id: default
   smart_spacing: true
   smart_capitalization: true
-  cleanup_deadline_ms: 2500
+  cleanup_deadline_ms: 8000
   paste_restore_delay_ms: 300
   paste_enter_delay_ms: 100
   word_replacements:
@@ -61,13 +61,10 @@ dictation:
 providers:
   cooldown_sec: 60
   quota_cooldown_sec: 900
-  roles:
-    default:
-      - google
-      - anthropic
-      - codex
-    untrusted_content:
-      - anthropic
+  chain:
+    - google
+    - anthropic
+    - codex
   definitions:
     google:
       model: gemini-4-hydrogen-medium
@@ -119,8 +116,8 @@ router:
   min_confidence: 0.85
 
 talkback:
-  mode: speak
-  hook_mode: toast
+  pipeline: speak
+  hooks: toast
   provider: macos_say
   distill_max_sentences: 3
   mute_during_calls: true

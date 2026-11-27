@@ -24,6 +24,10 @@ export const DOWNLOAD_STATUSES = [
 
 export type DownloadStatus = (typeof DOWNLOAD_STATUSES)[number];
 
+export const PROVIDER_IDS = ["google", "anthropic", "codex"] as const;
+
+export type ProviderId = (typeof PROVIDER_IDS)[number];
+
 export const PROVIDER_ERROR_KINDS = [
   "quota",
   "transient",
@@ -32,6 +36,9 @@ export const PROVIDER_ERROR_KINDS = [
 ] as const;
 
 export type ProviderErrorKind = (typeof PROVIDER_ERROR_KINDS)[number];
+
+const sqlInList = (values: readonly string[]): string =>
+  values.map((v) => `'${v}'`).join(",");
 
 export interface SqlMigration {
   version: number;
@@ -53,14 +60,14 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         account_id TEXT,
         title TEXT,
         note_created_at TEXT,
-        status TEXT NOT NULL CHECK(status IN ('preexisting','active','done','needs_triage','failed')),
+        status TEXT NOT NULL CHECK(status IN (${sqlInList(NOTE_SYNC_STATUSES)})),
         transcript_sha256 TEXT NOT NULL,
         applied_sha256 TEXT,
         last_seen_change_at INTEGER NOT NULL,
         routed_project_id TEXT,
         raw_output_path TEXT,
         note_output_path TEXT,
-        attempts INTEGER NOT NULL DEFAULT 0,
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
         next_retry_at INTEGER,
         last_error TEXT,
         updated_at INTEGER NOT NULL
@@ -74,11 +81,12 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         suggested_new_folder_slug TEXT NOT NULL,
         candidates_json TEXT NOT NULL,
         reason TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('pending','resolved','dismissed')),
+        status TEXT NOT NULL CHECK(status IN (${sqlInList(TRIAGE_STATUSES)})),
         resolved_action TEXT,
         resolved_project_id TEXT,
         created_at INTEGER NOT NULL,
-        resolved_at INTEGER
+        resolved_at INTEGER,
+        FOREIGN KEY (note_id) REFERENCES note_sync_state(note_id)
       );
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_triage_pending_note
@@ -95,9 +103,9 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         suggested_dest_dir TEXT,
         suggested_filename TEXT,
         resolved_path TEXT,
-        confidence REAL NOT NULL,
+        confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
         reason TEXT,
-        status TEXT NOT NULL CHECK(status IN ('preexisting','ignored','pending','copied','moved','denied','failed')),
+        status TEXT NOT NULL CHECK(status IN (${sqlInList(DOWNLOAD_STATUSES)})),
         created_at INTEGER NOT NULL,
         resolved_at INTEGER,
         UNIQUE(file_path, file_size, file_mtime_ms)
@@ -118,7 +126,7 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         processed_text TEXT NOT NULL,
         word_count INTEGER NOT NULL,
         duration_ms INTEGER NOT NULL,
-        partial INTEGER NOT NULL DEFAULT 0,
+        partial INTEGER NOT NULL DEFAULT 0 CHECK(partial IN (0, 1)),
         error TEXT,
         created_at INTEGER NOT NULL
       );
@@ -127,16 +135,17 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         id TEXT PRIMARY KEY,
         source TEXT NOT NULL,
         title TEXT NOT NULL,
-        spoken_text TEXT NOT NULL,
+        raw_text TEXT NOT NULL,
+        spoken_text TEXT,
         created_at INTEGER NOT NULL,
         resolved_at INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS provider_health (
-        provider_id TEXT PRIMARY KEY CHECK(provider_id IN ('google','anthropic','codex')),
+        provider_id TEXT PRIMARY KEY CHECK(provider_id IN (${sqlInList(PROVIDER_IDS)})),
         cooldown_until INTEGER,
         consecutive_failures INTEGER NOT NULL DEFAULT 0,
-        last_error_kind TEXT CHECK(last_error_kind IS NULL OR last_error_kind IN ('quota','transient','unavailable','invalid_output')),
+        last_error_kind TEXT CHECK(last_error_kind IS NULL OR last_error_kind IN (${sqlInList(PROVIDER_ERROR_KINDS)})),
         last_error_message TEXT,
         last_success_at INTEGER,
         updated_at INTEGER NOT NULL
