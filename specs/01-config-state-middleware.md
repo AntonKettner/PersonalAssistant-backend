@@ -18,7 +18,7 @@ All Zod schemas, config/route validators, allowlists, lock helpers, path helpers
 - **Single-Writer Startup (`pa-backend`):**
   1. Checks socket path byte length `< 104` (macOS `sockaddr_un.sun_path` limit).
   2. Acquires non-blocking `tryAcquireLock(stateDir/backend.lock)` (`flock` via `@pa/shared/lock`), polling `100ms` up to `2000ms` during restarts. If still unacquired: when `PA_SUPERVISED=1`, exits a distinct non-zero code with stderr `{"error":"already_running","pid":<pid>}` (Electron surfaces the error without restart-looping or adopting an unreachable backend lacking stdin secrets); otherwise exits `0` iff `GET /api/health` on `pa.sock` succeeds, else non-zero.
-  3. Once holding `backend.lock`, opens `state.db` running `STATE_DB_OPEN_PRAGMAS` (`WAL`, `foreign_keys = ON`) + `MIGRATIONS`, unlinks stale `pa.sock`, binds `Bun.serve({ unix: sockPath })` (`0600`), resolves `$SHELL` login `$PATH` once (sentinel-wrapped, `3s` timeout), loads settings via pure lexical `loadValidated()` (auto-seeding `personal` if `routes.yaml` absent), prints `{"socket":"<path>","pid":<pid>}` on stdout, and when `PA_SUPERVISED=1` exits cleanly on `stdin` EOF. Invalid config/routes at startup exits non-zero (no Electron restart loop).
+  3. Once holding `backend.lock`, opens `state.db` running `STATE_DB_OPEN_PRAGMAS` (`WAL`, `foreign_keys = ON`) + `MIGRATIONS`, unlinks stale `pa.sock`, binds `Bun.serve({ unix: sockPath })` (`0600`), resolves `$SHELL` login `$PATH` once (sentinel-wrapped, `3s` timeout), loads settings via pure lexical `loadValidated()` (auto-seeding `personal` if `routes.yaml` absent), prints `{"socket":"<path>","pid":<pid>}` on stdout, and when `PA_SUPERVISED=1` exits within `1s` of `stdin` EOF, killing its child processes (in-flight work re-runs idempotently). Invalid config/routes at startup exits non-zero (no Electron restart loop).
 - **Unified Settings Choke Point (`loadValidated`):** One async mutex serializes `PUT /api/config`, `PUT /api/routes` (`If-Match` `409`), `fs.watch` reloads of either file, and `new_project` validation. Every mutation validates both documents via pure `loadValidated()` before atomic `0600` temp-write + re-parse + `renameSync`. Invalid PUTs return `400` without writes; invalid `fs.watch` keeps the last-good pair and emits `hud.alert`. Whenever commit replaces the in-memory pair with a changed content hash (PUT or valid `fs.watch`), emit `config.updated` and/or `routes.updated { etag }` (no-op watch echoes emit nothing).
 - **Secrets Handoff:** Electron Main writes `StdinSecretsFrameSchema` (`{ type: "secrets", secrets, vault_available }`) on `pa-backend` `stdin` at boot/update (`t3_webhook_url` requires `https:` or loopback `http:`). In `PA_TEST_MODE=1`, secrets fall back to `PA_TEST_SONIOX_API_KEY`, `PA_TEST_ELEVENLABS_API_KEY`, `PA_TEST_T3_WEBHOOK_URL`, and `PA_TEST_T3_WEBHOOK_SECRET`.
 
@@ -77,7 +77,7 @@ Every LLM call runs text-in, JSON-out inside an empty temp directory (`cwd`), ru
 | Provider ID | Exact Subprocess Invocation (prompt via `stdin`, empty temp `cwd`) | Output Extraction |
 | --- | --- | --- |
 | `google` | `<cli_path> -p --model <model> --output-format json --json-schema <tmpSchemaFile> --mode plan --sandbox --disable-slash-commands --print-timeout <sec>s` | JSON stdout (`response`/`result`) -> Zod parse |
-| `anthropic` | `<cli_path> -p --model <model> --tools "" --strict-mcp-config --setting-sources "" --settings '{"disableAllHooks":true}' --output-format json --json-schema <schemaJson> --disable-slash-commands --no-session-persistence` *(never `--bare`)* | Reject if `.is_error === true`; extract `.structured_output` or `.result` -> Zod parse |
+| `anthropic` | `<cli_path> -p --model <model> --tools "" --strict-mcp-config --setting-sources "" --settings '{"disableAllHooks":true}' --output-format json --json-schema <schemaJson> --disable-slash-commands --no-session-persistence` *(never `--bare`)* `.is_error === true` -> `invalid_output`; else extract `.structured_output` or `.result` -> Zod parse |
 | `codex` | `<cli_path> exec -m <model> -s read-only --ephemeral --skip-git-repo-check --ignore-user-config --ignore-rules --output-schema <tmpSchemaFile> -o <tmpOutFile> -` | Read `<tmpOutFile>` -> Zod parse |
 
 - **Allowlisted Env (`buildProviderEnv`):** Only `PROVIDER_ENV_ALLOWLIST` (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `TMPDIR`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TERM`, proxy/CA vars, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `PA_STATE_DIR`, `XDG_STATE_HOME`), plus `PA_TALKBACK_SUPPRESS=1` when `suppressTalkback: true`.
@@ -86,7 +86,7 @@ Every LLM call runs text-in, JSON-out inside an empty temp directory (`cwd`), ru
 | Kind | Provider Cooldown | Health Update (`provider_health` + SSE) | Counts as Item `attempts` |
 | --- | --- | --- | --- |
 | `quota` | `quota_cooldown_sec` (`900s`) | Yes (`cooldown_until` set) | No (item defers) |
-| `unavailable` | `quota_cooldown_sec` (`900s`) | Yes (`cooldown_until` set) | No (item defers) |
+| `unavailable` | `quota_cooldown_sec` (`900s`) | Yes (`cooldown_until` set) | Yes (per-item backoff) |
 | `transient` | `cooldown_sec` (`60s`) | Yes (`cooldown_until` set) | Yes (per-item backoff) |
 | `invalid_output` | None | Yes (`last_error_kind`, `consecutive_failures` only) | Yes (per-item attempt) |
 | `deadlineMs` timeout | None | No | Yes (or pre-AI dictation fallback) |

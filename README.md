@@ -24,7 +24,7 @@ Built as a clean 3-process Bun monorepo (`Electron + React 19 / Tailwind v4` ↔
 - [`specs/01-config-state-middleware.md`](./specs/01-config-state-middleware.md) — `backend.lock` single-writer startup, `pa.sock` transport, canonical API table, provider runner contract, safety primitives
 - [`specs/02-dictation-spokenly-soniox.md`](./specs/02-dictation-spokenly-soniox.md) — Spokenly parity, Soniox WebSocket protocol, focus-safe Maccy paste, `macos-helper`
 - [`specs/03-ingest-openwhispr.md`](./specs/03-ingest-openwhispr.md) — Account/folder-scoped OpenWhispr polling, unified router, JSON-out Opus synthesis, triage
-- [`specs/04-ingest-downloads.md`](./specs/04-ingest-downloads.md) — Per-dir hash-free seeding, native `PDFKit` preview, 4-step idempotent Copy/Move/Deny
+- [`specs/04-ingest-downloads.md`](./specs/04-ingest-downloads.md) — Per-dir hash-free seeding, native `PDFKit` preview, invariant-based idempotent Copy/Move/Deny
 - [`specs/05-voice-dispatch-talkback.md`](./specs/05-voice-dispatch-talkback.md) — T3 webhook & neutral voice launcher, per-process CoreAudio Talk-Back
 - [`specs/06-frontend-packaging-testing.md`](./specs/06-frontend-packaging-testing.md) — 5-view React UI, Electron security policy, macOS signing/DMG build, test matrix
 - [`docs/BUILD_CONTEXT.md`](./docs/BUILD_CONTEXT.md) — Sanitized overnight engineering journal & council review ledger

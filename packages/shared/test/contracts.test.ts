@@ -617,6 +617,14 @@ describe("packages/shared contracts", () => {
           )
           .run(),
       ).toThrow();
+      expect(() =>
+        db
+          .query(
+            `INSERT INTO download_suggestions (id, file_path, file_size, file_mtime_ms, confidence, attempts, status, created_at)
+             VALUES ('bad-att', '/tmp/bad-att.txt', 10, 100, 0, -1, 'queued', 100)`,
+          )
+          .run(),
+      ).toThrow();
 
       for (const status of TRIAGE_STATUSES) {
         expect(() =>

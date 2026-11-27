@@ -14,6 +14,7 @@ export type TriageStatus = (typeof TRIAGE_STATUSES)[number];
 
 export const DOWNLOAD_STATUSES = [
   "preexisting",
+  "queued",
   "ignored",
   "pending",
   "copied",
@@ -111,6 +112,8 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         resolved_path TEXT,
         confidence REAL NOT NULL CHECK(confidence >= 0 AND confidence <= 1),
         reason TEXT,
+        attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+        next_retry_at INTEGER,
         status TEXT NOT NULL CHECK(status IN (${sqlInList(DOWNLOAD_STATUSES)})),
         created_at INTEGER NOT NULL,
         resolved_at INTEGER,

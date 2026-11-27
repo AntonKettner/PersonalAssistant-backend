@@ -26,7 +26,7 @@ In-memory `Set<number>` tracks active synthesis runs (`note_sync_state` persists
 | `failed` | Poll / hash change | Update `transcript_sha256` only; stay `failed` | `/meetings/:noteId/retry` -> `active`, `attempts = 0` |
 | `needs_triage` | Poll / hash change | Re-stage if hash changed; stay `needs_triage` | `/triage/:id/apply` -> `active` / `preexisting` |
 
-3. **Eligibility & Backoff:** `active` notes run when `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `activeBundleIds` from `macos-helper mic-in-use` excludes `"com.gizmolabs.openwhispr"`, and `next_retry_at <= now`. Cooldown defers per [01 §4](./01-config-state-middleware.md) without incrementing `attempts`; per-item errors (`transient` / `invalid_output`) increment `attempts` (`60s`, `300s`, `900s`) until `max_attempts` (`3`) -> `failed` + `inbox.updated` (surfaced in `failedMeetings`).
+3. **Eligibility & Backoff:** `active` notes run when `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `activeBundleIds` from `macos-helper mic-in-use` excludes `"com.gizmolabs.openwhispr"`, and `next_retry_at <= now`. Notes wait out a provider cooldown without incrementing `attempts`; every [01 §4](./01-config-state-middleware.md) error kind except `quota` increments `attempts` (`60s`, `300s`, `900s`) until `max_attempts` (`3`) -> `failed` + `inbox.updated` (surfaced in `failedMeetings`).
 
 ---
 

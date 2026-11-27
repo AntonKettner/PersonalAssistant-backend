@@ -4,7 +4,7 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 
 ## Status
 
-- **Current Phase:** Phase 2 — Council Round 6 Review (Deletion-First Simplifications + Verified `flock` Lock)
+- **Current Phase:** Phase 2 — Fable R6 structural fixes applied; awaiting stop-criterion decision before R7
 - **Target Deliverable:** `PersonalAssistant v1.0` (`PersonalAssistant.app` + `dist/PersonalAssistant-1.0.0-arm64.dmg`), launching at user login by default once installed, verified and pushed to `origin/main`.
 
 ## Council Review Ledger
@@ -16,9 +16,19 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 | R3 (`1bf7414`) | `8.0/10` | `8.4/10` | `9.0/10` | `8.3/10` (architecture approved; awaiting R4 root fixes) | Applied 12 root fixes & compiled contract hardening |
 | R4 (`0d232b9`) | `8.5/10` | `8.9/10` | `9.5/10` | `8.8/10` (withheld pending R5 choke-point fixes) | Landed choke points & Response DTOs |
 | R5 (`6735500`) | `8.3/10` | `8.0/10` | `8.8/10` | `8.4/10` (deletion-first R6 plan issued) | Replaced broken SQLite lock with `flock`, made `loadValidated` pure lexical, unified Downloads resolve & added `MeetingDetailResponseSchema` |
+| R6 (`4fb2f48`) | `8.3/10` | `8.7/10` | lost (Antigravity quota outage) | plateaued-on-churn: 7 of 8 findings sit in R5→R6 rewrites | Replaced resolve procedure with 3 invariants, `queued` download attempts, bounded EOF exit |
 
 ### Round 5 -> Round 6 Deletion-First Fixes Applied
 1. **Verified `flock` Single-Writer Lock (`@pa/shared/lock`) & `PA_SUPERVISED=1`:** Live Bun 1.3.14 testing showed SQLite file locking does not block a second Bun writer; replaced with `flock(fd, LOCK_EX | LOCK_NB)` on `stateDir/backend.lock` (verified in 3-case `lock.test.ts`: concurrent rejection, immediate `SIGKILL` release, zero fd inheritance across `sleep 30`), removed DB lock pragma from `STATE_DB_OPEN_PRAGMAS`, and added `PA_SUPERVISED=1` fail-closed handling so Electron never adopts a backend without its stdin secret pipe.
 2. **Pure Lexical `loadValidated` + Write/Read-Time `assertConfinedPath`:** Moved live filesystem resolution out of `loadValidated()` (now pure lexical using `AbsolutePathSchema` rejecting control chars, `.`, and `..`) so unplugged drives/dangling symlinks never brick startup or config writes; live state goes to `pathStatus.confined` and `assertConfinedPath` enforces `target -> routeRoot -> allowedRoots` on reads/writes, with append-only `appendGitExclude()` as the sole narrow `.git/info/exclude` exception.
 3. **One Idempotent Downloads Resolve Procedure & Fallback Uniformity:** Replaced conditional recovery branches with one 4-step observed-fact procedure (`resolved_path === NULL` -> verify target hash -> unlink only on `move` when `(dev, ino)` differ -> set `copied` iff hash-matching source remains); removed `.superRefine` from `DownloadClassSchema` so nulls/invalid subdirs fall back to route defaults; keyed classification error handling cleanly on cooldown vs item failure.
 4. **History Markdown & Failed Meetings UI Contract:** Added `GET /api/meetings/:noteId` (`MeetingDetailResponseSchema` capped at `256 KB`), added `failedMeetings` to `InboxResponseSchema` (with `Retry` in Inbox & History and no Dismiss in v1.0), added `sanitizeSynthesis()` to drop empty normalized items, clarified `todo_completes` wording, classified unparseable CLI envelopes as `unavailable`, and emitted changed-hash SSE events from the settings commit point.
+
+### Round 6 -> Round 7 Structural Fixes Applied (net-negative spec text)
+1. **Resolve Invariants Replace Procedure:** never overwrite (exclusive first-free `-N`), never unlink the sole copy (`(dev, ino)` + hash), status records observed facts; dropped quarantine-state comparison on target reuse.
+2. **Item Failures No Longer Poison Provider Cooldown:** downloads insert a `queued` row (`attempts`, `next_retry_at`) before classification; every error kind except `quota` counts an attempt; `is_error: true` -> `invalid_output`; dropped the `subdir` fallback clause the enum makes unreachable.
+3. **Bounded Supervised Exit:** `pa-backend` exits within `1s` of `stdin` EOF; restart handover test restored.
+
+**Deferred (test-plan / post-v1.0):** glob metacharacters in `raw_transcripts_dir` (trusted config), `deny` after a crashed publish leaving a target copy. **Dropped as out of scope (`00 §3` same-UID actor):** symlinked route root at voice launch, quarantine loss on byte-identical destination swap.
+
+**Reviewer brief rule from R7 on:** every finding must name an in-scope actor (per `00 §3`) and a user-visible consequence; otherwise it is a nit and does not move the score.
