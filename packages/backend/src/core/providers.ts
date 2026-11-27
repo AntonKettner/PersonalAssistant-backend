@@ -1,5 +1,5 @@
 import { type Database } from "bun:sqlite";
-import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildProviderEnv, getUntrustedProviders, type AppConfig, type ProviderErrorKind, type ProviderId, type TaskKind } from "@pa/shared";
@@ -14,6 +14,11 @@ export class ProviderError extends Error {
 
 export type Complete = <T>(task: TaskKind, prompt: string, schema: z.ZodType<T>, deadlineMs: number) =>
   Promise<{ data: T; providerId: ProviderId; model: string }>;
+
+export function resolveCli(cli: string, path?: string): string | null {
+  if (cli.includes("/")) return existsSync(resolve(cli)) ? resolve(cli) : null;
+  return Bun.which(cli, path === undefined ? {} : { PATH: path });
+}
 
 function parseJson(text: string): unknown {
   try {

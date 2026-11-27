@@ -778,6 +778,13 @@ export const VoiceDispatchRequestSchema = z.object({
 });
 export type VoiceDispatchRequest = z.infer<typeof VoiceDispatchRequestSchema>;
 
+export const VoiceDispatchResponseSchema = z.object({
+  route: z.string().nullable(),
+  status: z.enum(["queued", "launched", "rejected"]),
+  message: z.string(),
+});
+export type VoiceDispatchResponse = z.infer<typeof VoiceDispatchResponseSchema>;
+
 export const VoiceLaunchConsumeResponseSchema = z.object({
   argv: z.array(z.string().min(1)).min(1),
   cwd: z.string().min(1),
