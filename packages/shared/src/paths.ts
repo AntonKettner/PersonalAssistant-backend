@@ -35,6 +35,15 @@ function normalizeLexical(inputPath: string, homeDir: string): string {
   return path.resolve(expanded);
 }
 
+// Resolves config/state dirs per PA_CONFIG_DIR/PA_STATE_DIR -> XDG -> home defaults, plus the pa.sock path.
+export function resolveRuntimeDirs(env: Record<string, string | undefined> = process.env, homeDir = os.homedir()) {
+  const configDir = expandHome(env.PA_CONFIG_DIR || path.join(env.XDG_CONFIG_HOME || path.join(homeDir, ".config"), "personal-assistant"), homeDir);
+  const stateDir = expandHome(env.PA_STATE_DIR || path.join(env.XDG_STATE_HOME || path.join(homeDir, ".local", "state"), "personal-assistant"), homeDir);
+  return { configDir, stateDir, homeDir, socketPath: path.join(stateDir, "pa.sock") };
+}
+
+export type RuntimeDirs = ReturnType<typeof resolveRuntimeDirs>;
+
 // Pure lexical containment check without consulting the filesystem.
 export function isLexicallyWithinRoot(
   candidatePath: string,

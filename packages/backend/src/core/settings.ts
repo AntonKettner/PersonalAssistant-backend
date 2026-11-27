@@ -1,18 +1,12 @@
 import { chmodSync, mkdirSync, watch } from "node:fs";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { expandHome, loadValidated } from "@pa/shared/paths";
+import { loadValidated, resolveRuntimeDirs, type RuntimeDirs } from "@pa/shared/paths";
 import { parse, stringify } from "yaml";
 import { atomicWrite, readText } from "./safety";
+import { type Notify } from "./state";
 
 export type Settings = ReturnType<typeof loadValidated>;
-export type RuntimeDirs = ReturnType<typeof resolveRuntimeDirs>;
-
-export function resolveRuntimeDirs(env: NodeJS.ProcessEnv = process.env, homeDir = homedir()) {
-  const configDir = expandHome(env.PA_CONFIG_DIR || join(env.XDG_CONFIG_HOME || join(homeDir, ".config"), "personal-assistant"), homeDir);
-  const stateDir = expandHome(env.PA_STATE_DIR || join(env.XDG_STATE_HOME || join(homeDir, ".local", "state"), "personal-assistant"), homeDir);
-  return { configDir, stateDir, homeDir };
-}
+export { resolveRuntimeDirs, type RuntimeDirs };
 
 export function privateDir(path: string): void {
   mkdirSync(path, { recursive: true, mode: 0o700 });
@@ -27,7 +21,9 @@ function parseSettingsFile(text: string, name: string): unknown {
   }
 }
 
-export function loadSettings(dirs: RuntimeDirs, onInvalid: () => void = () => {}) {
+const digest = (value: unknown) => Bun.CryptoHasher.hash("sha256", JSON.stringify(value), "hex");
+
+export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | "homeDir">, onInvalid: () => void = () => {}, notify?: Notify) {
   privateDir(dirs.configDir);
   const configPath = join(dirs.configDir, "config.yaml");
   const routesPath = join(dirs.configDir, "routes.yaml");
@@ -63,6 +59,16 @@ export function loadSettings(dirs: RuntimeDirs, onInvalid: () => void = () => {}
   chmodSync(configPath, 0o600);
   chmodSync(routesPath, 0o600);
 
+  let hashes = { config: digest(current.config), routes: digest(current.routes) };
+  const commit = (next: Settings) => {
+    const previous = hashes;
+    current = next;
+    hashes = { config: digest(next.config), routes: digest(next.routes) };
+    if (hashes.config !== previous.config) notify?.({ type: "config.updated" });
+    if (hashes.routes !== previous.routes) notify?.({ type: "routes.updated", etag: hashes.routes });
+    return current;
+  };
+
   let tail = Promise.resolve();
   const serialize = <T>(work: () => T): Promise<T> => {
     const result = tail.then(work);
@@ -73,12 +79,12 @@ export function loadSettings(dirs: RuntimeDirs, onInvalid: () => void = () => {}
     const next = read();
     if (next.configText === disk.configText && next.routesText === disk.routesText) return current;
     disk = next;
-    current = next.settings;
-    return current;
+    return commit(next.settings);
   };
 
   return {
     get: () => current,
+    etag: () => hashes.routes,
     reload: () => serialize(() => {
       try {
         return reloadNow();
@@ -90,8 +96,17 @@ export function loadSettings(dirs: RuntimeDirs, onInvalid: () => void = () => {}
     updateRoutes(prepare: (validate: (routes: unknown) => Settings) => Settings) {
       return serialize(() => {
         reloadNow();
-        current = writeRoutes(prepare((routes) => loadValidated(disk.rawConfig, routes, dirs.homeDir)));
-        return current;
+        return commit(writeRoutes(prepare((routes) => loadValidated(disk.rawConfig, routes, dirs.homeDir))));
+      });
+    },
+    updateConfig(rawConfig: unknown) {
+      return serialize(() => {
+        reloadNow();
+        const validated = loadValidated(rawConfig, current.routes, dirs.homeDir);
+        const text = stringify(rawConfig);
+        atomicWrite(configPath, text);
+        disk = { ...disk, configText: text, rawConfig };
+        return commit(validated);
       });
     },
     watch(signal: AbortSignal) {
