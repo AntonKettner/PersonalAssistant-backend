@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { basename, dirname, join, relative } from "node:path";
 import { randomUUID } from "node:crypto";
+import { dlopen, FFIType } from "bun:ffi";
 import { assertConfinedPath } from "@pa/shared/paths";
 import { validateRelativeSubpath } from "@pa/shared";
 
@@ -32,7 +33,41 @@ export const TEMP_PROBE = ".pa-probe.tmp";
 
 export class WriteConflictError extends Error {}
 
-export function atomicWrite(path: string, content: string | Uint8Array, validate: () => void = () => {}, beforeWrite: (temp: string) => void = () => {}): void {
+const libSystem = dlopen("libSystem.B.dylib", {
+  renamex_np: { args: [FFIType.ptr, FFIType.ptr, FFIType.u32], returns: FFIType.i32 },
+});
+const RENAME_SWAP = 0x2;
+const RENAME_EXCL = 0x4;
+
+function renameX(from: string, to: string, flags: number): boolean {
+  return libSystem.symbols.renamex_np(Buffer.from(`${from}\0`), Buffer.from(`${to}\0`), flags) === 0;
+}
+
+type WriteOptions = {
+  validate?: () => void;
+  beforeWrite?: (temp: string) => void;
+  expected?: string | null;
+};
+
+// Publishes the temp file; with `expected`, never replaces content the user saved after the snapshot.
+function publish(temp: string, path: string, expected: string | null | undefined): void {
+  if (expected === undefined) return fs.renameSync(temp, path);
+  if (expected === null) {
+    if (renameX(temp, path, RENAME_EXCL)) return;
+    if (fs.existsSync(path)) throw new WriteConflictError("File appeared while applying");
+    return fs.renameSync(temp, path);
+  }
+  if (!renameX(temp, path, RENAME_SWAP)) {
+    if (readText(path) !== expected) throw new WriteConflictError("File changed while applying");
+    return fs.renameSync(temp, path);
+  }
+  if (readText(temp) !== expected) {
+    renameX(temp, path, RENAME_SWAP);
+    throw new WriteConflictError("File changed while applying");
+  }
+}
+
+export function atomicWrite(path: string, content: string | Uint8Array, options: WriteOptions = {}): void {
   const dir = dirname(path);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const existing = fs.lstatSync(path, { throwIfNoEntry: false });
@@ -41,14 +76,14 @@ export function atomicWrite(path: string, content: string | Uint8Array, validate
   try {
     try {
       if (existing?.isFile()) fs.fchmodSync(fd, existing.mode & 0o777);
-      beforeWrite(temp);
+      options.beforeWrite?.(temp);
       fs.writeFileSync(fd, content);
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
     }
-    validate();
-    fs.renameSync(temp, path);
+    options.validate?.();
+    publish(temp, path, options.expected);
   } finally {
     fs.rmSync(temp, { force: true });
   }

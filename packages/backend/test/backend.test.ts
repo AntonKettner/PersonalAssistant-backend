@@ -636,15 +636,20 @@ describe("Slice 1 review regressions", () => {
     expect(() => assertRawPathGitSafe(file)).not.toThrow();
   });
 
-  test("a failed write validation leaves the user's file and no temp behind", () => {
+  test("a save racing the final write is swapped back, never overwritten, and no temp is left", () => {
     const dir = temp();
     const path = join(dir, "todos.md");
     writeFileSync(path, "original", { mode: 0o644 });
-    expect(() => atomicWrite(path, "ours", () => {
-      writeFileSync(path, "user edit");
-      throw new WriteConflictError("todos changed while applying");
+    expect(() => atomicWrite(path, "ours", {
+      validate: () => writeFileSync(path, "user edit"),
+      expected: "original",
     })).toThrow(WriteConflictError);
     expect(readFileSync(path, "utf8")).toBe("user edit");
+    const fresh = join(dir, "new.md");
+    expect(() => atomicWrite(fresh, "ours", { validate: () => writeFileSync(fresh, "user file"), expected: null }))
+      .toThrow(WriteConflictError);
+    expect(readFileSync(fresh, "utf8")).toBe("user file");
+    rmSync(fresh);
     atomicWrite(path, "ours");
     expect(statSync(path).mode & 0o777).toBe(0o644);
     expect(Bun.spawnSync(["ls", "-A", dir]).stdout.toString().trim()).toBe("todos.md");

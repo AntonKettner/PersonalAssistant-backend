@@ -4,7 +4,7 @@ import { SynthesisOutputSchema, sanitizeSynthesis, type AppConfig, type MeetingC
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { type Complete } from "../../core/providers";
 import { untrustedBlock } from "../../core/router";
-import { assertGitIgnored, atomicWrite, backupFiles, ensureRawPathGitSafe, inspectRawPathGit, PathSafetyError, readText, resolveSafePath, WriteConflictError } from "../../core/safety";
+import { assertGitIgnored, atomicWrite, backupFiles, ensureRawPathGitSafe, inspectRawPathGit, PathSafetyError, readText, resolveSafePath } from "../../core/safety";
 import { type OpenWhisprNote } from "./db";
 import { renderTranscript } from "./render";
 
@@ -218,11 +218,14 @@ export async function synthesizeMeeting(options: {
   const rawWrite = { key: "raw" as const, content: rendered.markdown, current: undefined };
   for (const { key, content, current } of [rawWrite, ...changed]) {
     const path = live.paths[key];
-    atomicWrite(path, content, () => {
-      const target = preflightMeeting(note.id, route, config, homeDir, key === "raw").paths[key];
-      if (target !== path) throw new PathSafetyError("Meeting output path changed while writing");
-      if (key !== "raw" && readText(path) !== current) throw new WriteConflictError(`${key} changed while applying`);
-    }, key === "raw" ? assertGitIgnored : undefined);
+    atomicWrite(path, content, {
+      validate: () => {
+        const target = preflightMeeting(note.id, route, config, homeDir, key === "raw").paths[key];
+        if (target !== path) throw new PathSafetyError("Meeting output path changed while writing");
+      },
+      beforeWrite: key === "raw" ? assertGitIgnored : undefined,
+      expected: key === "raw" ? undefined : current ?? null,
+    });
   }
   return live.paths;
 }
