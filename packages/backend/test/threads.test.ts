@@ -116,7 +116,7 @@ describe("t3 CLI wrapper", () => {
   });
 
   test("malformed JSON, timeouts, not running and a missing CLI map to pre- or post-submission failures", async () => {
-    const { fake, t3 } = wrapper({ readTimeoutMs: 300 });
+    const { fake, t3 } = wrapper({ readTimeoutMs: 1500 });
     const failure = async (work: Promise<unknown>) => {
       try {
         await work;
@@ -128,7 +128,7 @@ describe("t3 CLI wrapper", () => {
     fake.reply({ list: { stdout: "not json" }, send: { stdout: "{\"nope\":1}" } });
     expect(await failure(t3.listThreads("p1"))).toEqual({ kind: "malformed", submitted: false });
     expect(await failure(t3.send("t1", "x"))).toEqual({ kind: "malformed", submitted: true });
-    fake.reply({ list: { sleep: 2000, stdout: [] }, send: { sleep: 2000, stdout: {} } });
+    fake.reply({ list: { sleep: 5000, stdout: [] }, send: { sleep: 5000, stdout: {} } });
     expect(await failure(t3.listThreads("p1"))).toEqual({ kind: "timeout", submitted: false });
     expect(await failure(t3.send("t1", "x", undefined, 300))).toEqual({ kind: "timeout", submitted: true });
     fake.reply({ send: { exit: 1, stderr: "No running T3 Code server uses /x. Start T3 Code, then retry." } });
