@@ -1,0 +1,77 @@
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { canonicalizePath, expandHome } from "@pa/shared/paths";
+import { type Settings } from "../core/settings";
+
+export type Binding =
+  | { root: string; status: "verified"; projectId: string }
+  | { root: string; status: "unverified"; reason: string }
+  | { root: string; status: "missing" };
+
+const REQUIRED_COLUMNS = ["project_id", "workspace_root", "deleted_at", "archived_at"];
+
+export function defaultStateDb(settings: Settings, homeDir?: string): string {
+  const threads = settings.config.threads;
+  if (threads?.t3_state_db) return expandHome(threads.t3_state_db, homeDir);
+  return join(expandHome(threads?.t3_base_dir ?? "~/.t3", homeDir), "userdata", "statev2.sqlite");
+}
+
+function canonical(path: string, homeDir?: string): string {
+  try {
+    return canonicalizePath(path, homeDir);
+  } catch {
+    return expandHome(path, homeDir);
+  }
+}
+
+// Canonical PA roots that get a T3 project binding: every route root plus roots.privat, deduplicated.
+export function threadRoots(settings: Settings, homeDir?: string): { root: string; routeId: string | null; name: string }[] {
+  const roots = new Map<string, { root: string; routeId: string | null; name: string }>();
+  const privat = canonical(settings.config.roots.privat, homeDir);
+  roots.set(privat, { root: privat, routeId: null, name: "Privat" });
+  for (const route of settings.routes.routes) {
+    const root = canonical(route.root_path, homeDir);
+    if (!roots.has(root)) roots.set(root, { root, routeId: route.id, name: route.name ?? route.id });
+  }
+  return [...roots.values()];
+}
+
+type ProjectRow = { project_id: string; workspace_root: string };
+
+// Reads live T3 projects read-only; any schema drift or read error disables every binding.
+export function readT3Projects(dbPath: string): { ok: true; rows: ProjectRow[] } | { ok: false; reason: string } {
+  if (!existsSync(dbPath)) return { ok: false, reason: "T3 state database not found" };
+  let db: Database | undefined;
+  try {
+    db = new Database(dbPath, { readonly: true, strict: true });
+    db.exec("PRAGMA busy_timeout = 500");
+    const columns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(projection_projects)").all().map(({ name }) => name));
+    if (!REQUIRED_COLUMNS.every((column) => columns.has(column))) return { ok: false, reason: "Unsupported T3 state database schema" };
+    const rows = db.query<ProjectRow, []>(`SELECT project_id, workspace_root FROM projection_projects
+      WHERE deleted_at IS NULL AND archived_at IS NULL`).all();
+    return { ok: true, rows: rows.filter((row) => typeof row.project_id === "string" && typeof row.workspace_root === "string") };
+  } catch {
+    return { ok: false, reason: "T3 state database is unreadable" };
+  } finally {
+    db?.close();
+  }
+}
+
+// Binds each root to the project whose workspace root equals it exactly; enclosing projects never count.
+export function bindRoots(roots: readonly string[], dbPath: string, homeDir?: string): Map<string, Binding> {
+  const projects = readT3Projects(dbPath);
+  const bindings = new Map<string, Binding>();
+  for (const root of roots) {
+    if (!projects.ok) {
+      bindings.set(root, { root, status: "unverified", reason: projects.reason });
+      continue;
+    }
+    const matches = projects.rows.filter((row) => row.workspace_root === root || canonical(row.workspace_root, homeDir) === root);
+    const ids = [...new Set(matches.map((row) => row.project_id))];
+    if (ids.length === 1 && ids[0]) bindings.set(root, { root, status: "verified", projectId: ids[0] });
+    else if (ids.length > 1) bindings.set(root, { root, status: "unverified", reason: "Several T3 projects use this folder" });
+    else bindings.set(root, { root, status: "missing" });
+  }
+  return bindings;
+}

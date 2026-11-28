@@ -56,8 +56,9 @@ Adds a third evidence source beside upstream's `ownership` and energy `fallback`
 ## 5. Push-to-Talk Command Bridge (`src/helpers/paCommandBridge.js`)
 
 - A second push-to-talk hotkey, **Command** (hold to talk, configurable; default `Right Option`), records with the same streaming pipeline as dictation but delivers the final text to PA instead of pasting.
-- Delivery: `POST /api/voice/dispatch` with `VoiceDispatchRequestSchema` (`{ text }`) over the unix socket `$PA_STATE_DIR/pa.sock` (default `~/.local/state/personal-assistant/pa.sock`) using Node `http` `socketPath`; timeout `5s`.
-- Result: PA's `VoiceDispatchResponseSchema` (`{ route, status: queued | launched | rejected, message }`) is shown in the fork's notification/HUD. If PA is unreachable, times out, returns non-2xx, an unparseable body, or `status: "rejected"`, the text is copied to the clipboard and a notification says so (nothing is lost, nothing is pasted).
+- Delivery: `POST /api/voice/dispatch` with `VoiceDispatchRequestSchema` (`{ text }`) over the unix socket `$PA_STATE_DIR/pa.sock` (default `~/.local/state/personal-assistant/pa.sock`) using Node `http` `socketPath`; timeout `12s` (PA's thread dispatch deadline is `10s`, [05 §1](./05-voice-dispatch-talkback.md)).
+- Result: PA's `VoiceDispatchResponseSchema` (`{ route, status: queued | launched | rejected | unknown, message, thread? }`) is shown in the fork's notification/HUD. With `thread` the toast reads "Sent to <thread title>" with an **Open** action that shows the thread in the Threads tab. `unknown` means the message may already be in T3: the text is copied to the clipboard with "may have been delivered — check Threads" and never re-sent. If PA is unreachable, times out, returns non-2xx, an unparseable body, or `status: "rejected"`, the text is copied to the clipboard and a notification says so (nothing is lost, nothing is pasted).
+- **Threads and Insights tabs:** the main process talks to PA over the same `pa.sock` client (`/api/threads*`, `/api/thread-categories*`, `/api/usage/*`) and exposes it through IPC (`src/helpers/paThreadsIpc.js`); renderers never open the socket.
 - Normal dictation hotkey behavior (paste at cursor) is unchanged.
 
 ---
