@@ -95,6 +95,27 @@ function providerArgs(provider: ProviderId, model: string, schemaJson: string, t
     "--ignore-user-config", "--ignore-rules", "--output-schema", schemaPath, "-o", join(temp, "output.json"), "-"];
 }
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export function pruneProviderRuns(db: Database, now = Date.now()) {
+  db.run("DELETE FROM provider_runs WHERE occurred_at < ?", [now - PROVIDER_RUNS_RETENTION_MS]);
+}
+
+/** Drops activity past retention at startup and once a day, even when no new attempt runs. */
+export function scheduleProviderRunPruning(db: Database, signal: AbortSignal, now: () => number = Date.now) {
+  const prune = () => {
+    try {
+      pruneProviderRuns(db, now());
+    } catch {
+      // Retention is retried on the next tick; reads apply the cutoff anyway.
+    }
+  };
+  prune();
+  const timer = setInterval(prune, DAY_MS);
+  timer.unref?.();
+  signal.addEventListener("abort", () => clearInterval(timer), { once: true });
+}
+
 export function createProviderRunner(options: {
   db: Database;
   config: () => AppConfig;
@@ -115,7 +136,7 @@ export function createProviderRunner(options: {
       db.run(`INSERT INTO provider_runs (occurred_at, task, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [run.at, run.task, run.provider, run.model, Math.round(run.durationMs),
         run.tokens?.input ?? null, run.tokens?.output ?? null, run.status, run.errorKind]);
-      db.run("DELETE FROM provider_runs WHERE occurred_at < ?", [run.at - PROVIDER_RUNS_RETENTION_MS]);
+      pruneProviderRuns(db, run.at);
     } catch {
       // Activity rows are best effort and never change the completion outcome.
     }

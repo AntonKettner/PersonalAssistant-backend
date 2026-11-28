@@ -5,7 +5,7 @@ import { expandHome } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
 import { createApi, serveApi, VERSION } from "./api/server";
-import { createProviderRunner, resolveCli } from "./core/providers";
+import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
 import { createSecretsStore } from "./core/secrets";
 import { loadSettings, privateDir, resolveRuntimeDirs } from "./core/settings";
@@ -133,6 +133,7 @@ async function main() {
     pruneBackups(join(dirs.stateDir, "backups"));
     const baseEnv = await loginEnv(dirs.stateDir, shutdown.signal);
     const providers = createProviderRunner({ db: state, config: () => settings.get().config, baseEnv, signal: shutdown.signal, notify: events.notify });
+    scheduleProviderRunPruning(state, shutdown.signal);
     const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes, homeDir: dirs.homeDir, log });
     const watcher = createOpenWhisprWatcher({ db: state, settings: settings.get, read, providers, ...dirs, signal: shutdown.signal, log, notify: events.notify });
     const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;

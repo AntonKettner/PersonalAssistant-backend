@@ -3,10 +3,11 @@ import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFile
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { PROVIDER_RUNS_RETENTION_MS } from "@pa/shared";
 import { parse, stringify } from "yaml";
 import { createEventHub } from "../src/api/events";
 import { createApi } from "../src/api/server";
-import { createProviderRunner } from "../src/core/providers";
+import { createProviderRunner, scheduleProviderRunPruning } from "../src/core/providers";
 import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings } from "../src/core/settings";
 import { openState } from "../src/core/state";
@@ -340,5 +341,20 @@ describe("usage API toggles", () => {
     const second = await (await h.call("GET", `/api/usage/activity?limit=2&before=${first.nextBefore}`)).json();
     expect(second).toMatchObject({ runs: [{ id: 1, status: "ok", inputTokens: 10, outputTokens: 2 }], nextBefore: null });
     expect((await h.call("GET", "/api/usage/activity?limit=0")).status).toBe(400);
+  });
+
+  test("activity hides runs past the 90-day retention, and pruning removes them at startup without a new attempt", async () => {
+    const h = api();
+    const now = Date.now();
+    for (const at of [now - PROVIDER_RUNS_RETENTION_MS - 60_000, now - 1000]) {
+      h.db.run(`INSERT INTO provider_runs (occurred_at, task, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
+        VALUES (?, 'synthesis', 'anthropic', 'claude-opus-5-5', 10, NULL, NULL, 'ok', NULL)`, [at]);
+    }
+    const listed = await (await h.call("GET", "/api/usage/activity")).json();
+    expect(listed.runs.map((run: { occurredAt: number }) => run.occurredAt)).toEqual([now - 1000]);
+    const stop = new AbortController();
+    scheduleProviderRunPruning(h.db, stop.signal, () => now);
+    stop.abort();
+    expect(h.db.query("SELECT occurred_at FROM provider_runs").all()).toEqual([{ occurred_at: now - 1000 }]);
   });
 });
