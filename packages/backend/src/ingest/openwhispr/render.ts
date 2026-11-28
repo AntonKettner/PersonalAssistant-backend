@@ -39,10 +39,11 @@ export function renderTranscript(note: OpenWhisprNote, selfLabel: string, routed
     const text = chunk.text.trim();
     if (!text) continue;
     const speaker = String(chunk.speaker ?? "");
-    const mic = chunk.source === "mic";
-    const identity = mic ? "mic" : `speaker:${speaker}`;
-    const label = mic ? selfLabel : note.speakers.get(speaker) ?? speakers.get(speaker) ?? `Speaker ${speakers.size + 1}`;
-    if (!mic && !note.speakers.has(speaker)) speakers.set(speaker, label);
+    const isSelfMic = chunk.source === "mic" && !speaker;
+    const identity = isSelfMic ? "mic" : `${chunk.source ?? "system"}:${speaker}`;
+    const fallback = chunk.source === "mic" ? `Mic ${speaker.replace(/^mic-/i, "")}` : `Speaker ${speakers.size + 1}`;
+    const label = isSelfMic ? selfLabel : note.speakers.get(speaker) ?? speakers.get(identity) ?? fallback;
+    if (!isSelfMic && !note.speakers.has(speaker) && !speakers.has(identity) && chunk.source !== "mic") speakers.set(identity, label);
     const previous = blocks.at(-1);
     const timestamp = chunk.timestamp ?? 0;
     const time = timestamp >= epochThreshold ? (timestamp - epochStart) / 1000 : chunk.timestamp ?? previous?.last ?? 0;

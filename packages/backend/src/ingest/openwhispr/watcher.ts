@@ -1,7 +1,8 @@
 import { type Database } from "bun:sqlite";
-import { existsSync, rmSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { type MeetingClassification, type MeetingsSyncRequest, type MeetingsSyncResponse, type NoteSyncStatus, type ProjectRoute, SynthesisOutputSchema, toSingleLine } from "@pa/shared";
+import { buildChildEnv, type MeetingClassification, type MeetingsSyncRequest, type MeetingsSyncResponse, type NoteSyncStatus, type ProjectRoute, SynthesisOutputSchema, toSingleLine } from "@pa/shared";
+import { expandHome } from "@pa/shared/paths";
 import { z } from "zod";
 import { ProviderError, type ProviderRunner } from "../../core/providers";
 import { defaultClassification, routeDocument } from "../../core/router";
@@ -13,6 +14,8 @@ import { SynthesisQueue, synthesizeMeeting } from "./executor";
 import { renderTranscript } from "./render";
 
 const RETRY_SECONDS = [60, 300, 900];
+export const HEARTBEAT_FRESH_MS = 30_000;
+export const HEARTBEAT_FILE = "pa-recording-state.json";
 
 type SyncState = {
   note_id: number;
@@ -22,6 +25,7 @@ type SyncState = {
   routed_project_id: string | null;
   attempts: number;
   next_retry_at: number | null;
+  applied_rev: number | null;
 };
 
 export type PendingTriage = { id: string; note_id: number; staged_path: string };
@@ -34,6 +38,7 @@ type WatcherOptions = {
   stateDir: string;
   homeDir?: string;
   micInUse?: () => Promise<readonly string[] | null>;
+  heartbeat?: () => RecordingHeartbeat | null;
   notify?: Notify;
   now?: () => number;
   signal?: AbortSignal;
@@ -42,13 +47,38 @@ type WatcherOptions = {
 
 const MicStatus = z.object({ activeBundleIds: z.array(z.string()) });
 
+const HeartbeatSchema = z.object({
+  meeting: z.object({ noteId: z.union([z.number(), z.string()]), sessionId: z.union([z.number(), z.string()]), state: z.string() }).nullable(),
+  rollingCache: z.unknown().optional(),
+  bundleId: z.string().min(1),
+  pid: z.number().int().optional(),
+  updatedAt: z.union([z.number(), z.string()]),
+});
+export type RecordingHeartbeat = z.infer<typeof HeartbeatSchema>;
+
+// The app's own heartbeat (written every 5 s while a meeting records/drains or the rolling cache runs).
+export function readHeartbeat(dbPath: string, homeDir?: string): RecordingHeartbeat | null {
+  try {
+    const path = join(dirname(expandHome(dbPath, homeDir)), HEARTBEAT_FILE);
+    return HeartbeatSchema.safeParse(JSON.parse(readFileSync(path, "utf8"))).data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function heartbeatFresh(beat: RecordingHeartbeat | null, now: number): beat is RecordingHeartbeat {
+  if (!beat) return false;
+  const at = typeof beat.updatedAt === "number" ? beat.updatedAt : Date.parse(beat.updatedAt);
+  return Number.isFinite(at) && now - at < HEARTBEAT_FRESH_MS && at - now < HEARTBEAT_FRESH_MS;
+}
+
 export async function activeMicBundleIds(signal?: AbortSignal): Promise<readonly string[] | null> {
   const helper = [process.env.PA_MACOS_HELPER, join(dirname(process.execPath), "macos-helper"),
     join(import.meta.dir, "../../../../native/bin/macos-helper")].find((path) => path && existsSync(path)) ?? Bun.which("macos-helper");
   if (!helper) return null;
   try {
     const child = Bun.spawn({
-      cmd: [helper, "mic-in-use"], stdout: "pipe", stderr: "ignore", stdin: "ignore", timeout: 3000, killSignal: "SIGKILL", signal,
+      cmd: [helper, "mic-in-use"], env: buildChildEnv(), stdout: "pipe", stderr: "ignore", stdin: "ignore", timeout: 3000, killSignal: "SIGKILL", signal,
     });
     const [text, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
     return code === 0 ? MicStatus.parse(JSON.parse(text)).activeBundleIds : null;
@@ -64,10 +94,11 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   const inboxDir = join(options.stateDir, "inbox");
   const backupDir = join(options.stateDir, "backups");
   const micInUse = options.micInUse ?? (() => activeMicBundleIds(signal));
+  const heartbeat = options.heartbeat ?? (() => readHeartbeat(settings().config.openwhispr.db_path, homeDir));
   const claimed = new Set<number>();
   const queue = new SynthesisQueue();
   const queryState = db.query<SyncState, [number]>(`SELECT note_id, status, transcript_sha256, last_seen_change_at,
-    routed_project_id, attempts, next_retry_at FROM note_sync_state WHERE note_id = ?`);
+    routed_project_id, attempts, next_retry_at, applied_rev FROM note_sync_state WHERE note_id = ?`);
   const pendingFor = db.query<PendingTriage, [number]>(`SELECT id, note_id, staged_path FROM triage_items
     WHERE note_id = ? AND status = 'pending'`);
   const stagedFor = db.query<{ staged_path: string }, [number]>("SELECT staged_path FROM triage_items WHERE note_id = ?");
@@ -120,8 +151,12 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   function observe(note: OpenWhisprNote, seed: boolean, time: number): SyncState | null {
     const hash = transcriptHash(note);
     const state = queryState.get(note.id);
+    const republished = state?.status === "done" && note.session !== null && note.session.publishedRev > (state.applied_rev ?? 0);
     if (!state) {
-      insert.run(note.id, note.space_id, note.account_id, note.title, note.created_at, seed ? "preexisting" : "active", hash, time, time);
+      insert.run(note.id, note.space_id, note.account_id, note.title, note.created_at, seed && note.session === null ? "preexisting" : "active", hash, time, time);
+    } else if (republished) {
+      db.run(`UPDATE note_sync_state SET status = 'active', transcript_sha256 = ?, last_seen_change_at = ?, attempts = 0,
+        next_retry_at = NULL, last_error = NULL, updated_at = ? WHERE note_id = ?`, [hash, time, time, note.id]);
     } else if (state.transcript_sha256 !== hash) {
       if (state.status === "needs_triage") {
         const pending = pendingFor.get(note.id);
@@ -159,6 +194,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   }
 
   function eligible(note: OpenWhisprNote, state: SyncState, explicit: boolean): boolean {
+    if (note.session !== null && !note.session.finalized) return false;
     if (state.status !== "active" || !settings().config.openwhispr.enabled || signal?.aborted || (state.next_retry_at ?? 0) > now() || providers.untrustedReadyAt() > now()) return false;
     const { config } = settings();
     return explicit || (now() - state.last_seen_change_at >= config.openwhispr.quiet_window_sec * 1000 &&
@@ -176,8 +212,12 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       const note = readNote(noteId);
       const state = queryState.get(noteId);
       if (!note || !state || transcriptHash(note) !== state.transcript_sha256 || !eligible(note, state, explicit)) return state?.status;
+      const beat = heartbeat();
+      const fresh = heartbeatFresh(beat, now());
+      if (fresh && beat.meeting !== null) return state.status;
       const mic = await micInUse();
-      if (mic === null || mic.some((id) => settings().config.openwhispr.bundle_ids.includes(id)) || signal?.aborted) return state.status;
+      const ownBundle = fresh ? beat.bundleId : null;
+      if (mic === null || mic.some((id) => id !== ownBundle && settings().config.openwhispr.bundle_ids.includes(id)) || signal?.aborted) return state.status;
 
       const { config, routes } = settings();
       const stillCurrent = () => {
@@ -211,8 +251,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         const triaged = db.transaction(() => {
           replay.clear();
           db.run(`UPDATE note_sync_state SET status = 'done', applied_sha256 = ?, raw_output_path = ?, note_output_path = ?,
-            attempts = 0, next_retry_at = NULL, last_error = NULL, updated_at = ? WHERE note_id = ?`,
-            [state.transcript_sha256, paths.raw, paths.note, now(), noteId]);
+            attempts = 0, next_retry_at = NULL, last_error = NULL, applied_rev = ?, updated_at = ? WHERE note_id = ?`,
+            [state.transcript_sha256, paths.raw, paths.note, note.session?.publishedRev ?? null, now(), noteId]);
           return db.run("DELETE FROM triage_items WHERE note_id = ? AND status = 'pending'", [noteId]).changes > 0;
         })();
         for (const { staged_path } of staged) removeStaged(staged_path);

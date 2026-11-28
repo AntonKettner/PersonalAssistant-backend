@@ -27,7 +27,12 @@ const Speaker = z.object({
   note_id: z.int().positive(), speaker_id: z.union([z.string(), z.number()]), display_name: z.string().nullable(),
 });
 
-export type OpenWhisprNote = z.infer<typeof Note> & { speakers: ReadonlyMap<string, string> };
+const Session = z.object({ note_id: z.coerce.number().int().positive(), sessions: z.int(), finalized: z.int(), rev: z.coerce.number().int() });
+const SESSION_COLUMNS = ["note_id", "state", "published_rev"];
+
+// Sections-mode recordings only; `finalized` is true when every session row of the note is finalized.
+export type NoteSession = { finalized: boolean; publishedRev: number };
+export type OpenWhisprNote = z.infer<typeof Note> & { speakers: ReadonlyMap<string, string>; session: NoteSession | null };
 export type OpenWhisprSnapshot = { folders: z.infer<typeof Folder>[]; notes: OpenWhisprNote[] };
 
 export function folderKey(value: string): string {
@@ -85,7 +90,18 @@ export function createOpenWhisprReader(options: {
           labels.set(String(row.speaker_id), row.display_name);
           speakers.set(row.note_id, labels);
         }
-        const notes = noteRows.map((row) => ({ ...row, speakers: speakers.get(row.id) ?? new Map<string, string>() }));
+        const sessions = new Map<number, NoteSession>();
+        if (reader.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meeting_sessions'").get()) {
+          const columns = new Set(reader.query<{ name: string }, []>("PRAGMA table_info(meeting_sessions)").all().map(({ name }) => name));
+          if (!SESSION_COLUMNS.every((column) => columns.has(column))) throw new Error("Unsupported OpenWhispr schema: meeting_sessions");
+          const sessionRows = z.array(Session).parse(reader.query(`SELECT note_id, COUNT(*) AS sessions,
+            SUM(CASE WHEN state = 'finalized' THEN 1 ELSE 0 END) AS finalized, MAX(COALESCE(published_rev, 0)) AS rev
+            FROM meeting_sessions WHERE note_id IN (SELECT n.id ${scope}) GROUP BY note_id`).all(...bindings));
+          for (const row of sessionRows) sessions.set(row.note_id, { finalized: row.finalized === row.sessions, publishedRev: row.rev });
+        }
+        const notes = noteRows.map((row) => ({
+          ...row, speakers: speakers.get(row.id) ?? new Map<string, string>(), session: sessions.get(row.id) ?? null,
+        }));
         return { folders, notes };
       })(db);
     } catch {
