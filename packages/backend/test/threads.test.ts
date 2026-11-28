@@ -180,13 +180,13 @@ describe("project binding", () => {
   });
 });
 
-function dispatchHarness(options: { webhook?: boolean; cli?: boolean } = {}) {
+function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects?: boolean } = {}) {
   const root = temp();
   const privat = join(root, "privat");
   const alpha = join(privat, "alpha");
   const gamma = join(privat, "gamma");
   for (const dir of [alpha, gamma, join(root, "state")]) mkdirSync(dir, { recursive: true });
-  const dbPath = stateDb(join(root, "statev2.sqlite"), [["p-privat", privat, null, null], ["p-alpha", alpha, null, null]]);
+  const dbPath = stateDb(join(root, "statev2.sqlite"), options.noProjects ? [] : [["p-privat", privat, null, null], ["p-alpha", alpha, null, null]]);
   const settings = loadValidated({ version: 1, roots: { privat }, threads: { t3_state_db: dbPath } }, { version: 1, routes: [
     { id: "alpha", root_path: alpha }, { id: "gamma", root_path: gamma },
   ] }, root);
@@ -198,7 +198,7 @@ function dispatchHarness(options: { webhook?: boolean; cli?: boolean } = {}) {
   });
   const db = openState(join(root, "state"));
   cleanups.push(() => db.close());
-  const cli = options.cli ?? true;
+  let cli = options.cli ?? true;
   const t3 = createT3Cli({ cli: () => cli ? fake.cli : null, env: () => buildChildEnv() });
   const service = createThreadService({ db, settings: () => settings, t3, homeDir: root, available: () => cli });
   const events: SseEvent[] = [];
@@ -218,7 +218,7 @@ function dispatchHarness(options: { webhook?: boolean; cli?: boolean } = {}) {
     },
     threads: { service, t3, available: () => cli },
   });
-  return { root, privat, alpha, gamma, dbPath, fake, service, dispatcher, events, scripts, posts, db };
+  return { root, privat, alpha, gamma, dbPath, fake, service, dispatcher, events, scripts, posts, db, setCli: (value: boolean) => { cli = value; } };
 }
 
 describe("voice dispatch thread targets", () => {
@@ -287,6 +287,15 @@ describe("voice dispatch thread targets", () => {
     await h.service.refresh();
     expect(await h.dispatcher.dispatch("alpha: build")).toMatchObject({ status: "queued", route: "alpha", message: "Queued for T3 (alpha)" });
     expect(h.fake.calls()).toHaveLength(0);
+  });
+});
+
+describe("t3 CLI discovery", () => {
+  test("a t3 CLI installed after startup is picked up on the next list without waiting for the refresh timer", async () => {
+    const h = dispatchHarness({ cli: false, noProjects: true });
+    expect(await h.service.list()).toMatchObject({ available: false, message: "t3 CLI not found" });
+    h.setCli(true);
+    expect(await h.service.list()).toMatchObject({ available: true, message: null });
   });
 });
 

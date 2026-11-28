@@ -137,9 +137,10 @@ async function main() {
     const watcher = createOpenWhisprWatcher({ db: state, settings: settings.get, read, providers, ...dirs, signal: shutdown.signal, log, notify: events.notify });
     const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
     const threadsConfig = () => settings.get().config.threads;
-    // T3 Code installs its CLI to <base dir>/bin, which login shells often lack.
+    // CLIs installed after startup or outside the login PATH (T3 Code uses <base dir>/bin).
     const t3BinDir = () => join(expandHome(threadsConfig()?.t3_base_dir ?? "~/.t3", dirs.homeDir), "bin");
-    const cli = (name: string) => resolveCli(name, [baseEnv.PATH, t3BinDir()].filter(Boolean).join(":"));
+    const userBins = () => [join(dirs.homeDir, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", t3BinDir()];
+    const cli = (name: string) => resolveCli(name, [baseEnv.PATH, ...userBins()].filter(Boolean).join(":"));
     const paBin = () => resolvePaBin(baseEnv.PATH);
     const t3Path = () => cli(threadsConfig()?.t3_cli ?? "t3");
     const t3 = createT3Cli({

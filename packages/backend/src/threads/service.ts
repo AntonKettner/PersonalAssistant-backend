@@ -30,6 +30,8 @@ type IndexEntry = { threads: T3ThreadRow[]; refreshedAt: number };
 export type IndexedThread = { row: T3ThreadRow; root: string };
 export type TitleMatch = { kind: "match"; thread: IndexedThread } | { kind: "none" } | { kind: "ambiguous"; candidates: string[] };
 
+const CLI_MISSING = "t3 CLI not found";
+
 export function createThreadService(options: {
   db: Database;
   settings: () => Settings;
@@ -58,9 +60,10 @@ export function createThreadService(options: {
     rebind();
     if (!options.available()) {
       running = null;
-      message = "t3 CLI not found";
+      message = CLI_MISSING;
       return;
     }
+    if (message === CLI_MISSING) message = null;
     for (const binding of bindings.values()) {
       if (binding.status !== "verified") continue;
       try {
@@ -135,7 +138,8 @@ export function createThreadService(options: {
   }
 
   async function list(): Promise<ThreadsResponse> {
-    if (bindings.size === 0 || stale()) await refresh();
+    const cliAppeared = message === CLI_MISSING && options.available();
+    if (bindings.size === 0 || stale() || cliAppeared) await refresh();
     const assigned = assignments();
     const projects: ThreadProject[] = roots().map(({ root, routeId, name }) => {
       const binding = bindings.get(root) ?? { root, status: "missing" as const };
