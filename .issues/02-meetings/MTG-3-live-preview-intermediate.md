@@ -13,7 +13,9 @@ For meetings the user can choose whether to see a live transcript preview, wheth
 - Defaults follow New Media Sprachassistenten (per-section processing).
 
 ## Technical spec
-- Settings (Meetings tab): `meetingLivePreview: boolean` (default off; on = run realtime streaming alongside sections for live text, final text still comes from section transcription; off = star bubble only), `meetingSummaryUpdates: "off" | "per_section" | "every_n_min"` (default `per_section`), `meetingSummaryEveryMin` (5–60).
-- Actions get a run mode: `ALTER TABLE actions ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'on_demand'` (`'on_demand' | 'per_section'`). Action editor shows the choice; built-ins stay on_demand except the summary template behavior above.
-- Intermediate run: after each committed section (or timer), run the selected template over the transcript so far (incremental prompt: previous summary + new section) and each `per_section` action over the new section; results stored on `meeting_sections.summary` and the note (`enhanced_content` updated, revision-safe via existing note revision logic). Failures never block recording.
-- Button presses ("Update summary now", action chips) keep working during recording.
+- Settings (Meetings tab): `meetingLivePreview` (default off; on = realtime streaming runs in parallel only for display, final text still from sections; off = star bubble), `meetingSummaryUpdates: "off" | "per_section" | "every_n_min"` (default `per_section`), `meetingSummaryEveryMin` (5–60).
+- Actions get a run mode via idempotent migration: `actions.run_mode TEXT NOT NULL DEFAULT 'on_demand'` (`'on_demand' | 'per_section'`); action editor shows it.
+- **During recording** the `!isRecording` guards on summary generation and action chips (`NoteEditor.tsx` ~l.518, ~l.1019) are lifted for meeting notes; "Update summary now" works mid-meeting.
+- **Outputs**: intermediate summary = template over committed sections (previous summary + new section). `per_section` action outputs go to new table `meeting_section_outputs(id, section_id, action_id, output, created_at)` and are shown per section — never into `enhanced_content` or the note chat.
+- **Edit safety**: automatic summary writes set `notes.enhanced_content` only if it still equals the last auto-written value (stored hash `enhanced_auto_hash`, idempotent column); if the user edited the summary, the update is offered as "New summary available — replace?" instead of overwriting.
+- Failures never block recording.

@@ -14,7 +14,11 @@ Optional rolling audio cache: when starting a meeting the user can say "record n
 - Clear privacy indicator while the cache is active; cache wiped on disable/quit.
 
 ## Technical spec
-- Setting `rollingCacheMinutes`: 0 (off, default) or 5–120. When >0 the main process keeps a mic capture (selected meeting mic, stereo preserved) in a **disk ring** of 1-minute Opus/WebM chunk files (MediaRecorder restarted per minute so every chunk decodes alone; ~30 MB per 2 h) under `userData/rolling-cache/` (dir 0700, files 0600, excluded from any sync/backups list), oldest deleted beyond the limit.
-- Start meeting menu: "Start now" / "Include last 5 / 15 / 30 / 60 / 120 min" (bounded by what exists). Included chunks are decoded to PCM and fed through the normal section pipeline as leading sections (cut by the sectionizer rules offline).
-- Privacy: persistent indicator in tray + sidebar while the cache runs; cache wiped on disable, on quit, and on sleep longer than the window; paused while dictation or a meeting already captures the same device (no double capture).
-- Tests: ring retention math with fake clock, chunk deletion, wipe on disable.
+- Setting `rollingCacheMinutes`: 0 (off, default) or 5–120.
+- **Capture**: a hidden `BrowserWindow` (`show:false`, `backgroundThrottling:false`) captures the selected meeting mic (AEC/NS/AGC off, stereo kept) and encodes continuous Opus with WebCodecs `AudioEncoder` (gap-free); encoded packets go to main.
+- **Storage (main)**: per-minute chunk files of length-prefixed Opus packets, AES-256-GCM encrypted with a key derived from the existing secret master key (`secretCrypto.js`), in `userData/rolling-cache/` (0700/0600), excluded from Time Machine (`tmutil addexclusion` / backup-exclude xattr); chunks beyond the window deleted. **Wiped** on startup, disable, quit, and sleep longer than the window.
+- **Include past**: Start-meeting menu offers "Include last 5 / 15 / 30 / 60 / 120 min" (bounded by what exists); chunks are decrypted, decoded (WebCodecs `AudioDecoder` in the hidden window) and fed to the MeetingEngine as leading audio (sectionized offline).
+- **No double capture**: paused while a meeting or dictation uses the same device, and when the selected mic is Bluetooth (holding it would force HFP).
+- **PA ingest compatibility**: PA currently defers ingest while the app holds the mic (`watcher.ts` ~l.45–57, spec 03). The app writes a heartbeat file `userData/pa-recording-state.json` `{recording, pid, noteId, updatedAt}` while a meeting records; PA uses it for the app's own bundle ids (stale > 30 s = not recording) and falls back to mic-in-use only when the file is absent. PA spec 03 updated.
+- Privacy indicator in tray + sidebar while the cache runs.
+- Tests: retention math (fake clock), encryption round-trip, wipe on startup/disable, heartbeat staleness in PA watcher.

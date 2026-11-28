@@ -13,6 +13,6 @@ Notes and meeting recordings are currently hidden in settings or in a tab inside
 - Existing notes from `transcriptions.db` appear there unchanged.
 
 ## Technical spec
-- New top-level view `meetings` (NAV-1) rendering a `MeetingsView`: left list of meeting notes (`notes` where `note_type` is meeting/upload, newest first, search), right detail. Built from `PersonalNotesView`/`NoteEditor` parts, not a rewrite: the detail shows header (title, date, duration, speakers), a **Sections** rail (MTG-2), and three panes as tabs on one level: Summary (`enhanced_content`), Transcript (speaker-labelled), Notes (raw). The inner `MeetingViewMode` switch is replaced by this.
-- Record button + live recording card (star bubble / live preview, MTG-2/3) at the top of the view; the recording overlay keeps working when another view is active.
-- "Personal notes" non-meeting notes stay reachable under Platform › Home or a filter in Meetings ("All notes"); no data migration.
+- New top-level view `meetings` (NAV-1) rendering `MeetingsView`: list of notes (filter chips **Meetings** (default: meeting/upload note types) / **All notes**), search, newest first; detail with header (title, date, duration, speakers), **Sections** rail (MTG-2) and three same-level tabs: Summary (`enhanced_content`), Transcript (speaker-labelled), Notes (raw). Built from `PersonalNotesView`/`NoteEditor` parts; the inner `MeetingViewMode` switch is replaced by these tabs.
+- Record button + live recording card (star bubble / live preview) at the top; the floating recording UI keeps working in other views.
+- The view id `personal-notes` stays as an alias that opens `meetings` with **All notes**; all existing call sites that switch to `personal-notes` (ControlPanel.tsx l.190, 309, 503, 1527, …) are remapped. Platform › Home stays the dictation history (`HistoryView`).
