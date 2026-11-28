@@ -23,25 +23,30 @@ function parseSettingsFile(text: string, name: string): unknown {
 
 const digest = (value: unknown) => Bun.CryptoHasher.hash("sha256", JSON.stringify(value), "hex");
 
+function readFile(path: string, name: string, fallback: unknown) {
+  const text = readText(path);
+  return { text, raw: text === undefined ? fallback : parseSettingsFile(text, name) };
+}
+
 export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | "homeDir">, onInvalid: () => void = () => {}, notify?: Notify) {
   privateDir(dirs.configDir);
   const configPath = join(dirs.configDir, "config.yaml");
   const routesPath = join(dirs.configDir, "routes.yaml");
+  const readConfigFile = () => readFile(configPath, "config.yaml", { version: 1 });
+  const readRoutesFile = () => readFile(routesPath, "routes.yaml", { version: 1, routes: [] });
   const read = () => {
-    const configText = readText(configPath);
-    const routesText = readText(routesPath);
-    const rawConfig = configText === undefined ? { version: 1 } : parseSettingsFile(configText, "config.yaml");
-    const rawRoutes = routesText === undefined ? { version: 1, routes: [] } : parseSettingsFile(routesText, "routes.yaml");
-    return { configText, routesText, rawConfig, settings: loadValidated(rawConfig, rawRoutes, dirs.homeDir) };
+    const config = readConfigFile();
+    const routes = readRoutesFile();
+    return { configText: config.text, routesText: routes.text, rawConfig: config.raw, settings: loadValidated(config.raw, routes.raw, dirs.homeDir) };
   };
 
   let disk = read();
   let current = disk.settings;
-  const writeRoutes = (candidate: Settings) => {
+  const writeRoutes = (candidate: Settings, config = { text: disk.configText, raw: disk.rawConfig }) => {
     const text = stringify(candidate.routes);
-    const validated = loadValidated(disk.rawConfig, parseSettingsFile(text, "routes.yaml"), dirs.homeDir);
+    const validated = loadValidated(config.raw, parseSettingsFile(text, "routes.yaml"), dirs.homeDir);
     atomicWrite(routesPath, text);
-    disk = { ...disk, routesText: text };
+    disk = { configText: config.text, routesText: text, rawConfig: config.raw, settings: validated };
     return validated;
   };
 
@@ -56,6 +61,13 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
     atomicWrite(configPath, text);
     disk = { ...disk, configText: text };
   }
+  const reloadForWrite = () => {
+    try {
+      reloadNow();
+    } catch {
+      return;
+    }
+  };
   chmodSync(configPath, 0o600);
   chmodSync(routesPath, 0o600);
 
@@ -95,17 +107,19 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
     }),
     updateRoutes(prepare: (validate: (routes: unknown) => Settings) => Settings) {
       return serialize(() => {
-        reloadNow();
-        return commit(writeRoutes(prepare((routes) => loadValidated(disk.rawConfig, routes, dirs.homeDir))));
+        reloadForWrite();
+        const config = readConfigFile();
+        return commit(writeRoutes(prepare((routes) => loadValidated(config.raw, routes, dirs.homeDir)), config));
       });
     },
     updateConfig(rawConfig: unknown) {
       return serialize(() => {
-        reloadNow();
-        const validated = loadValidated(rawConfig, current.routes, dirs.homeDir);
+        reloadForWrite();
+        const routes = readRoutesFile();
+        const validated = loadValidated(rawConfig, routes.raw, dirs.homeDir);
         const text = stringify(rawConfig);
         atomicWrite(configPath, text);
-        disk = { ...disk, configText: text, rawConfig };
+        disk = { configText: text, routesText: routes.text, rawConfig, settings: validated };
         return commit(validated);
       });
     },

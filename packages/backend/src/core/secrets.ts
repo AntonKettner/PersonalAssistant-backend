@@ -38,21 +38,36 @@ export function createSecretsStore(env: Record<string, string | undefined> = pro
       vault_available: vaultAvailable,
     }),
     applyFrame,
-    // Applies newline-delimited stdin frames until EOF; invalid or oversized frames are dropped.
+    // Applies newline-delimited stdin frames until EOF; a frame over the byte cap is dropped through its newline.
     async readFrames(stream: ReadableStream<Uint8Array>, onInvalid: () => void = () => {}) {
-      const decoder = new TextDecoder();
-      let buffer = "";
+      let pending: Uint8Array[] = [];
+      let size = 0;
+      let discarding = false;
+      const finish = () => {
+        const text = Buffer.concat(pending).toString("utf8");
+        if (!discarding && text.trim() && !applyFrame(text)) onInvalid();
+        pending = [];
+        size = 0;
+        discarding = false;
+      };
       const reader = stream.getReader();
       for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
-        buffer += decoder.decode(chunk.value, { stream: true });
-        const lines = buffer.split("\n");
-        buffer = lines.pop() ?? "";
-        if (buffer.length > MAX_FRAME_BYTES) buffer = "";
-        for (const line of lines) {
-          if (line.trim() && !applyFrame(line)) onInvalid();
+        for (let start = 0; start <= chunk.value.length; ) {
+          const newline = chunk.value.indexOf(10, start);
+          const end = newline === -1 ? chunk.value.length : newline;
+          size += end - start;
+          if (!discarding && size > MAX_FRAME_BYTES) {
+            discarding = true;
+            pending = [];
+            onInvalid();
+          }
+          if (!discarding) pending.push(chunk.value.slice(start, end));
+          if (newline === -1) break;
+          finish();
+          start = newline + 1;
         }
       }
-      if (buffer.trim() && !applyFrame(buffer)) onInvalid();
+      finish();
     },
   };
 }
