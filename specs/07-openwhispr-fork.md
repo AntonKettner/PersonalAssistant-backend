@@ -30,7 +30,7 @@ This supersedes PA's own dictation engine and HUD ([02](./02-dictation-spokenly-
 ## 3. Soniox Real-Time Provider (`src/helpers/sonioxStreaming.js`)
 
 - Implements the same client contract as `deepgramStreaming.js` (`connect`, `sendAudio`, `finalize`/`disconnect`, callbacks `onPartialTranscript`, `onFinalTranscript`, `onError`, `onSessionEnd`, `onConnectionLost`), registered as `soniox-realtime` in `STREAMING_CLIENT_BY_PROVIDER` (meetings) and in dictation streaming routing (push-to-talk), modeled on `elevenlabs-realtime` as a **saved-key provider** (`SAVED_KEY_PROVIDERS`; key in upstream's secure key store, never logged).
-- Protocol per [02 §2](./02-dictation-spokenly-soniox.md): WS `wss://stt-rt[.region].soniox.com/transcribe-websocket`, first message config `{ api_key, model, audio_format: "pcm_s16le", sample_rate, num_channels: 1, language_hints, enable_endpoint_detection: true, enable_speaker_diarization, context }`, then binary PCM16.
+- Protocol per [02 §2](./02-dictation-spokenly-soniox.md): WS `wss://stt-rt[.region].soniox.com/transcribe-websocket` with `Authorization: Bearer <key>` (config-message `api_key` is deprecated), first message config `{ model, audio_format: "pcm_s16le", sample_rate, num_channels: 1, language_hints, enable_endpoint_detection: true, enable_speaker_diarization, context }`, then binary PCM16.
   - `model` default `stt-rt-v6` (Settings); `region` selectable (`us`/`eu`/`jp`/`in`).
   - `context.terms` from upstream's custom dictionary; `language_hints` from the language setting.
   - Speaker diarization on the meeting **system** channel only; Soniox speaker numbers map to transcript `speaker` so PA renders `Speaker N` ([03 §3](./03-ingest-openwhispr.md)).
@@ -44,6 +44,7 @@ This supersedes PA's own dictation engine and HUD ([02](./02-dictation-spokenly-
 
 Adds a third evidence source beside upstream's `ownership` and energy `fallback`; whichever fires first stops the recording.
 
+- **Scope:** every meeting recording, including mic-only and in-person sessions that upstream's energy auto-end does not cover (a speech-based stop never fires while people talk).
 - **Speech signal:** a finalized transcript segment from either channel containing `>= 3` words. Audio energy, partials, and empty finals never count, so room noise, music, or fan hum cannot keep a recording alive.
 - **Stop:** when `now - lastSpeechAt >= meeting.no_speech_stop_min` (default `15`, range `5`–`60`, Settings), stop with reason `no-speech` through the normal stop path, so the note is persisted exactly like a manual stop.
 - **Warning:** `2 min` before the stop, a notification offers **Keep recording**, which resets `lastSpeechAt` to now.
@@ -56,7 +57,7 @@ Adds a third evidence source beside upstream's `ownership` and energy `fallback`
 
 - A second push-to-talk hotkey, **Command** (hold to talk, configurable; default `Right Option`), records with the same streaming pipeline as dictation but delivers the final text to PA instead of pasting.
 - Delivery: `POST /api/voice/dispatch` with `VoiceDispatchRequestSchema` (`{ text }`) over the unix socket `$PA_STATE_DIR/pa.sock` (default `~/.local/state/personal-assistant/pa.sock`) using Node `http` `socketPath`; timeout `5s`.
-- Result: PA's `{ route, status, message }` is shown in the fork's notification/HUD. If PA is unreachable or returns an error, the text is copied to the clipboard and a notification says so (nothing is lost, nothing is pasted).
+- Result: PA's `VoiceDispatchResponseSchema` (`{ route, status: queued | launched | rejected, message }`) is shown in the fork's notification/HUD. If PA is unreachable, times out, returns non-2xx, an unparseable body, or `status: "rejected"`, the text is copied to the clipboard and a notification says so (nothing is lost, nothing is pasted).
 - Normal dictation hotkey behavior (paste at cursor) is unchanged.
 
 ---
