@@ -6,6 +6,8 @@ Merge-bound code is written by Opus (main loop or Opus subagents, up to 5 in par
 
 - **Slice 1 — Headless meeting sync** (`844d260`): PA backend core, OpenWhispr reader, router, synthesis, triage function, `macos-helper mic-in-use`.
 
+- **Phase A — Voice front-end fork + PA API** (2026-11-28): PA `main` gains `pa.sock` API, voice dispatcher and `pa` CLI (Astra-confirmed). Fork `openwhispr-pa` `pa/main` gains rebrand, updater off, bun toolchain, Soniox, no-speech stop and Command push-to-talk (full upstream suite green, unsigned arm64 DMG builds). Awaiting the user's real-key smoke test; install, stock-app removal, and pushing both repos need user approval.
+
 ## Phase A — Voice front-end fork + PA API (parallel)
 
 | Track | Repo / worktree | Scope | Spec |

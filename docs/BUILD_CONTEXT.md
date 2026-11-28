@@ -24,6 +24,12 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 - New `packages/cli` (`pa health | voice dispatch | voice launch | meetings sync | triage apply`), talking only over `pa.sock`.
 - Astra review (8 findings) fixed: launch cwd is canonicalized and confined at dispatch and re-checked at consume; Terminal runs `'<pa>' voice launch --socket '<pa.sock>' <uuid>`; dispatch has a 4s hard deadline (osascript killed, entry dropped, `rejected`); `GET /api/routes` git probes are async and abort on shutdown; `pa.sock` is bound under umask `0177`; stdin frames are capped in bytes and dropped through their newline; settings PUTs validate against the on-disk sibling so a valid PUT repairs an invalid file; bodies over 1 MB get a logged `413 PAYLOAD_TOO_LARGE`.
 
+## Phase A (OpenWhispr PA fork + PA API)
+
+- Direction change (user, 2026-11-28): fork OpenWhispr as the single voice front-end (Soniox, no-speech meeting stop, Spokenly-style push-to-talk incl. a Command key that dispatches to PA); PA's own dictation HUD is dropped. Spec: `specs/07-openwhispr-fork.md`; plan: `docs/IMPLEMENTATION_PLAN.md`.
+- Built by five parallel Opus agents in separate worktrees; reviewed by Astra in three rounds (fork: 2 blockers + 7 majors, then 5 majors, all fixed; PA API: 4 majors + 4 minors, then 3 majors, all fixed).
+- Fork verification: full upstream suite green, unsigned arm64 DMG builds. Known follow-ups: upstream post-stop diarization may replace Soniox speaker labels; `no-speech` reason is logged but not stored on the note; other upstream saved-key providers still fall back to plaintext `.env` without secure storage; a stable local signing identity is needed so macOS permissions persist across rebuilds.
+
 ## Council Review Ledger
 
 | Round | GPT Sol (`gpt-6.2-sol`) | Claude Opus (`claude-opus-5-5`) | Gemini 4 Neon (`gemini-pro-orchestrator-neon`) | Fable (`claude-fable-5-2`) | Outcome |
