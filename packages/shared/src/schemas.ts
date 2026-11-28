@@ -33,6 +33,9 @@ export const DISPATCH_RESERVED_WORDS = [
   "thread",
   "hey",
   "ok",
+  "weiter",
+  "continue",
+  "noch",
   ...DEFAULT_COMPUTER_USE_PREFIXES,
 ] as const;
 
@@ -279,6 +282,23 @@ export const ConfigSchema = z
           computer_use_prefixes: z
             .array(z.string().trim().min(1))
             .default(() => [...DEFAULT_COMPUTER_USE_PREFIXES]),
+        })
+        .strict()
+        .prefault({}),
+    ),
+    threads: z
+      .object({
+        t3_cli: z.string().min(1).optional(),
+        t3_base_dir: AbsolutePathSchema.optional(),
+        t3_state_db: AbsolutePathSchema.optional(),
+      })
+      .strict()
+      .optional(),
+    insights: section(
+      z
+        .object({
+          subscription_usage: z.boolean().default(false),
+          agent_usage_history: z.boolean().default(false),
         })
         .strict()
         .prefault({}),
@@ -778,10 +798,19 @@ export const VoiceDispatchRequestSchema = z.object({
 });
 export type VoiceDispatchRequest = z.infer<typeof VoiceDispatchRequestSchema>;
 
+export const DispatchThreadSchema = z.object({
+  id: z.string().min(1),
+  title: z.string(),
+  root: z.string().min(1),
+  created: z.boolean(),
+});
+export type DispatchThread = z.infer<typeof DispatchThreadSchema>;
+
 export const VoiceDispatchResponseSchema = z.object({
   route: z.string().nullable(),
-  status: z.enum(["queued", "launched", "rejected"]),
+  status: z.enum(["queued", "launched", "rejected", "unknown"]),
   message: z.string(),
+  thread: DispatchThreadSchema.optional(),
 });
 export type VoiceDispatchResponse = z.infer<typeof VoiceDispatchResponseSchema>;
 
@@ -810,7 +839,7 @@ export type TalkbackHookPayload = z.infer<typeof TalkbackHookSchema>;
 
 export const ApiErrorSchema = z.object({
   error: z.object({
-    code: z.enum(["VALIDATION_ERROR", "NOT_FOUND", "CONFLICT", "PAYLOAD_TOO_LARGE", "INTERNAL_ERROR"]),
+    code: z.enum(["VALIDATION_ERROR", "FORBIDDEN", "NOT_FOUND", "CONFLICT", "PAYLOAD_TOO_LARGE", "UNAVAILABLE", "INTERNAL_ERROR"]),
     message: z.string(),
     details: z.unknown().optional(),
   }),
