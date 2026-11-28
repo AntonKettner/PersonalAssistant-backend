@@ -8,7 +8,7 @@ import {
   VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema, CategoriesResponseSchema, CategoryAssignSchema,
   CategoryCreateSchema, CategoryPatchSchema, ThreadCategorySchema, ThreadDetailResponseSchema, ThreadSendRequestSchema, ThreadSendResponseSchema,
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
-  UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings,
+  UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
@@ -417,9 +417,9 @@ export function createApi(deps: ApiDeps) {
     }],
     ["GET", /^\/api\/usage\/activity$/, (request) => {
       const { before, limit } = UsageActivityQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
-      const runs = db.query<ProviderRunRow, [number, number]>(`SELECT id, occurred_at, task, provider, model, duration_ms,
-        input_tokens, output_tokens, status, error_kind FROM provider_runs WHERE id < ? ORDER BY id DESC LIMIT ?`)
-        .all(before ?? Number.MAX_SAFE_INTEGER, limit).map((row) => ({ id: row.id, occurredAt: row.occurred_at, task: row.task,
+      const runs = db.query<ProviderRunRow, [number, number, number]>(`SELECT id, occurred_at, task, provider, model, duration_ms,
+        input_tokens, output_tokens, status, error_kind FROM provider_runs WHERE id < ? AND occurred_at >= ? ORDER BY id DESC LIMIT ?`)
+        .all(before ?? Number.MAX_SAFE_INTEGER, Date.now() - PROVIDER_RUNS_RETENTION_MS, limit).map((row) => ({ id: row.id, occurredAt: row.occurred_at, task: row.task,
           provider: row.provider, model: row.model, durationMs: row.duration_ms, inputTokens: row.input_tokens,
           outputTokens: row.output_tokens, status: row.status, errorKind: row.error_kind }));
       const nextBefore = runs.length === limit ? runs[runs.length - 1]?.id ?? null : null;
