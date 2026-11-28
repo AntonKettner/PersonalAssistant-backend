@@ -166,9 +166,11 @@ export const ProviderRunSchema = z.object({
 export type ProviderRun = z.infer<typeof ProviderRunSchema>;
 
 export const UsageActivityQuerySchema = z.object({
-  before: z.coerce.number().int().positive().optional(),
+  beforeAt: z.coerce.number().int().optional(),
+  beforeId: z.coerce.number().int().positive().optional(),
   limit: z.coerce.number().int().min(1).max(200).default(50),
-});
+}).refine((query) => (query.beforeAt === undefined) === (query.beforeId === undefined), "beforeAt and beforeId go together");
 
-export const UsageActivityResponseSchema = z.object({ runs: z.array(ProviderRunSchema), nextBefore: z.number().int().nullable() });
+export const UsageActivityCursorSchema = z.object({ occurredAt: z.number().int(), id: z.number().int().positive() });
+export const UsageActivityResponseSchema = z.object({ runs: z.array(ProviderRunSchema), nextBefore: UsageActivityCursorSchema.nullable() });
 export type UsageActivityResponse = z.infer<typeof UsageActivityResponseSchema>;

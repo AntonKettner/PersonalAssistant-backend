@@ -338,9 +338,30 @@ describe("usage API toggles", () => {
     expect(first.runs.map((run: { status: string }) => run.status)).toEqual(["timeout", "error"]);
     expect(first.runs[0]).toEqual({ id: 3, occurredAt: now + 2, task: "synthesis", provider: "anthropic", model: "claude-opus-5-5",
       durationMs: 1200, inputTokens: null, outputTokens: null, status: "timeout", errorKind: "timeout" });
-    const second = await (await h.call("GET", `/api/usage/activity?limit=2&before=${first.nextBefore}`)).json();
+    expect(first.nextBefore).toEqual({ occurredAt: now + 1, id: 2 });
+    const { occurredAt, id } = first.nextBefore;
+    const second = await (await h.call("GET", `/api/usage/activity?limit=2&beforeAt=${occurredAt}&beforeId=${id}`)).json();
     expect(second).toMatchObject({ runs: [{ id: 1, status: "ok", inputTokens: 10, outputTokens: 2 }], nextBefore: null });
     expect((await h.call("GET", "/api/usage/activity?limit=0")).status).toBe(400);
+    expect((await h.call("GET", "/api/usage/activity?beforeId=2")).status).toBe(400);
+  });
+
+  test("activity pages by (occurred_at, id), so a run recorded late with an earlier time keeps its place", async () => {
+    const h = api();
+    const now = Date.now();
+    for (const at of [now - 10, now - 30, now - 20, now - 30]) {
+      h.db.run(`INSERT INTO provider_runs (occurred_at, task, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
+        VALUES (?, 'synthesis', 'anthropic', 'claude-opus-5-5', 10, NULL, NULL, 'ok', NULL)`, [at]);
+    }
+    const seen: Array<[number, number]> = [];
+    let query = "limit=2";
+    for (;;) {
+      const page = await (await h.call("GET", `/api/usage/activity?${query}`)).json();
+      seen.push(...page.runs.map((run: { occurredAt: number; id: number }) => [run.occurredAt - now, run.id] as [number, number]));
+      if (!page.nextBefore) break;
+      query = `limit=2&beforeAt=${page.nextBefore.occurredAt}&beforeId=${page.nextBefore.id}`;
+    }
+    expect(seen).toEqual([[-10, 1], [-20, 3], [-30, 4], [-30, 2]]);
   });
 
   test("activity hides runs past the 90-day retention, and pruning removes them at startup without a new attempt", async () => {

@@ -416,13 +416,16 @@ export function createApi(deps: ApiDeps) {
       return json(UsageHistoryResponseSchema.parse(history));
     }],
     ["GET", /^\/api\/usage\/activity$/, (request) => {
-      const { before, limit } = UsageActivityQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
-      const runs = db.query<ProviderRunRow, [number, number, number]>(`SELECT id, occurred_at, task, provider, model, duration_ms,
-        input_tokens, output_tokens, status, error_kind FROM provider_runs WHERE id < ? AND occurred_at >= ? ORDER BY id DESC LIMIT ?`)
-        .all(before ?? Number.MAX_SAFE_INTEGER, Date.now() - PROVIDER_RUNS_RETENTION_MS, limit).map((row) => ({ id: row.id, occurredAt: row.occurred_at, task: row.task,
+      const { beforeAt, beforeId, limit } = UsageActivityQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
+      const at = beforeAt ?? Number.MAX_SAFE_INTEGER;
+      const runs = db.query<ProviderRunRow, [number, number, number, number, number]>(`SELECT id, occurred_at, task, provider, model, duration_ms,
+        input_tokens, output_tokens, status, error_kind FROM provider_runs WHERE (occurred_at < ? OR (occurred_at = ? AND id < ?))
+        AND occurred_at >= ? ORDER BY occurred_at DESC, id DESC LIMIT ?`)
+        .all(at, at, beforeId ?? Number.MAX_SAFE_INTEGER, Date.now() - PROVIDER_RUNS_RETENTION_MS, limit).map((row) => ({ id: row.id, occurredAt: row.occurred_at, task: row.task,
           provider: row.provider, model: row.model, durationMs: row.duration_ms, inputTokens: row.input_tokens,
           outputTokens: row.output_tokens, status: row.status, errorKind: row.error_kind }));
-      const nextBefore = runs.length === limit ? runs[runs.length - 1]?.id ?? null : null;
+      const last = runs.length === limit ? runs[runs.length - 1] : undefined;
+      const nextBefore = last ? { occurredAt: last.occurredAt, id: last.id } : null;
       return json(UsageActivityResponseSchema.parse({ runs, nextBefore }));
     }],
     ["GET", /^\/api\/events$/, (request, _params, server) => {
