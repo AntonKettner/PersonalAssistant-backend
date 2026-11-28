@@ -304,7 +304,7 @@ describe("usage API toggles", () => {
     const call = (method: string, path: string, body?: unknown) => handler(new Request(`http://localhost${path}`, {
       method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
     }), { timeout: () => {} });
-    return { call, configPath: join(configDir, "config.yaml"), probes: () => probes, wiped: () => wiped };
+    return { call, db, configPath: join(configDir, "config.yaml"), probes: () => probes, wiped: () => wiped };
   }
 
   test("both endpoints are 403 until enabled; settings persist in config.yaml and turning history off wipes it", async () => {
@@ -324,5 +324,21 @@ describe("usage API toggles", () => {
     expect(h.wiped()).toBe(1);
     expect((await h.call("GET", "/api/usage/history")).status).toBe(403);
     expect((await h.call("GET", "/api/usage/limits")).status).toBe(200);
+  });
+
+  test("activity lists provider runs newest first with paging, without the history opt-in", async () => {
+    const h = api();
+    const now = Date.now();
+    for (const [i, status] of (["ok", "error", "timeout"] as const).entries()) {
+      h.db.run(`INSERT INTO provider_runs (occurred_at, task, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
+        VALUES (?, 'synthesis', 'anthropic', 'claude-opus-5-5', 1200, ?, ?, ?, ?)`, [now + i, status === "ok" ? 10 : null, status === "ok" ? 2 : null, status, status === "ok" ? null : status]);
+    }
+    const first = await (await h.call("GET", "/api/usage/activity?limit=2")).json();
+    expect(first.runs.map((run: { status: string }) => run.status)).toEqual(["timeout", "error"]);
+    expect(first.runs[0]).toEqual({ id: 3, occurredAt: now + 2, task: "synthesis", provider: "anthropic", model: "claude-opus-5-5",
+      durationMs: 1200, inputTokens: null, outputTokens: null, status: "timeout", errorKind: "timeout" });
+    const second = await (await h.call("GET", `/api/usage/activity?limit=2&before=${first.nextBefore}`)).json();
+    expect(second).toMatchObject({ runs: [{ id: 1, status: "ok", inputTokens: 10, outputTokens: 2 }], nextBefore: null });
+    expect((await h.call("GET", "/api/usage/activity?limit=0")).status).toBe(400);
   });
 });

@@ -7,7 +7,7 @@ import {
   type ProviderErrorKind, type ProviderId, ProviderIdSchema, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
   VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema, CategoriesResponseSchema, CategoryAssignSchema,
   CategoryCreateSchema, CategoryPatchSchema, ThreadCategorySchema, ThreadDetailResponseSchema, ThreadSendRequestSchema, ThreadSendResponseSchema,
-  ThreadsResponseSchema, ThreadStartRequestSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
+  ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
   UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
@@ -23,6 +23,9 @@ import { type UsageHistory } from "../usage/history";
 import { type UsageLimits } from "../usage/limits";
 import { type VoiceDispatcher } from "../voice/dispatch";
 import { type EventHub } from "./events";
+
+type ProviderRunRow = { id: number; occurred_at: number; task: string; provider: string; model: string; duration_ms: number;
+  input_tokens: number | null; output_tokens: number | null; status: string; error_kind: string | null };
 
 export const VERSION = "1.0.0";
 const NOTE_MARKDOWN_CAP = 256 * 1024;
@@ -411,6 +414,16 @@ export function createApi(deps: ApiDeps) {
       const history = await deps.usageHistory?.read(range);
       if (!history) throw new HttpError(403, "FORBIDDEN", "Agent usage history is turned off");
       return json(UsageHistoryResponseSchema.parse(history));
+    }],
+    ["GET", /^\/api\/usage\/activity$/, (request) => {
+      const { before, limit } = UsageActivityQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
+      const runs = db.query<ProviderRunRow, [number, number]>(`SELECT id, occurred_at, task, provider, model, duration_ms,
+        input_tokens, output_tokens, status, error_kind FROM provider_runs WHERE id < ? ORDER BY id DESC LIMIT ?`)
+        .all(before ?? Number.MAX_SAFE_INTEGER, limit).map((row) => ({ id: row.id, occurredAt: row.occurred_at, task: row.task,
+          provider: row.provider, model: row.model, durationMs: row.duration_ms, inputTokens: row.input_tokens,
+          outputTokens: row.output_tokens, status: row.status, errorKind: row.error_kind }));
+      const nextBefore = runs.length === limit ? runs[runs.length - 1]?.id ?? null : null;
+      return json(UsageActivityResponseSchema.parse({ runs, nextBefore }));
     }],
     ["GET", /^\/api\/events$/, (request, _params, server) => {
       server.timeout(request, 0);
