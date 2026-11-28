@@ -91,38 +91,60 @@ export function atomicWrite(path: string, content: string | Uint8Array, options:
 
 export class PathSafetyError extends Error {}
 
+const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+const gitCmd = ({ cwd, args, literal = true }: GitStep) => ["git", ...(literal ? ["--literal-pathspecs"] : []), "-C", cwd, ...args];
+
 function git(cwd: string, args: string[], literal = true) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-    !key.startsWith("GIT_")));
-  return Bun.spawnSync({
-    cmd: ["git", ...(literal ? ["--literal-pathspecs"] : []), "-C", cwd, ...args],
-    env, stdout: "pipe", stderr: "pipe", timeout: 3000, killSignal: "SIGKILL",
-  });
+  return Bun.spawnSync({ cmd: gitCmd({ cwd, args, literal }), env: gitEnv(), stdout: "pipe", stderr: "pipe", timeout: 3000, killSignal: "SIGKILL" });
 }
 
-function isIgnored(gitRoot: string, relPath: string): boolean {
-  // check-ignore rejects literal pathspec magic; ./ keeps leading colons literal.
-  const result = git(gitRoot, ["check-ignore", "-q", "--", `./${relPath}`], false);
-  if (result.exitCode !== 0 && (result.exitCode !== 1 || result.signalCode || result.exitedDueToTimeout)) {
-    throw new PathSafetyError("Git ignore check failed");
+type GitStep = { cwd: string; args: string[]; literal?: boolean };
+type GitOutcome = { code: number | null; stdout: string };
+type GitSteps<T> = Generator<GitStep, T, GitOutcome>;
+
+function runGitSync<T>(steps: GitSteps<T>): T {
+  for (let next = steps.next(); ; ) {
+    if (next.done) return next.value;
+    const result = git(next.value.cwd, next.value.args, next.value.literal);
+    next = steps.next({ code: result.signalCode || result.exitedDueToTimeout ? null : result.exitCode, stdout: result.stdout.toString() });
   }
-  return result.exitCode === 0;
 }
 
-function gitRootOf(dir: string): string | null {
+// Same git steps without blocking the event loop; aborting the signal kills the running git child.
+async function runGitAsync<T>(steps: GitSteps<T>, signal?: AbortSignal): Promise<T> {
+  for (let next = steps.next(); ; ) {
+    if (next.done) return next.value;
+    if (signal?.aborted) throw new PathSafetyError("Git check cancelled");
+    const child = Bun.spawn({ cmd: gitCmd(next.value), env: gitEnv(), stdin: "ignore", stdout: "pipe", stderr: "ignore",
+      timeout: 3000, killSignal: "SIGKILL", ...(signal ? { signal } : {}) });
+    const [stdout, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    next = steps.next({ code: child.signalCode ? null : code, stdout });
+  }
+}
+
+function* isIgnored(gitRoot: string, relPath: string): GitSteps<boolean> {
+  // check-ignore rejects literal pathspec magic; ./ keeps leading colons literal.
+  const result = yield { cwd: gitRoot, args: ["check-ignore", "-q", "--", `./${relPath}`], literal: false };
+  if (result.code !== 0 && result.code !== 1) throw new PathSafetyError("Git ignore check failed");
+  return result.code === 0;
+}
+
+function* gitRootOf(dir: string): GitSteps<string | null> {
   if (!hasGitMarker(dir)) return null;
   let existingDir = dir;
   while (!fs.existsSync(existingDir)) existingDir = dirname(existingDir);
-  const root = git(existingDir, ["rev-parse", "--show-toplevel"]);
-  if (!root.success) throw new PathSafetyError("Cannot identify Git worktree");
-  return root.stdout.toString().replace(/\r?\n$/, "");
+  const root = yield { cwd: existingDir, args: ["rev-parse", "--show-toplevel"] };
+  if (root.code !== 0) throw new PathSafetyError("Cannot identify Git worktree");
+  return root.stdout.replace(/\r?\n$/, "");
 }
 
 export function assertGitIgnored(path: string): void {
-  const gitRoot = gitRootOf(dirname(path));
-  if (gitRoot !== null && !isIgnored(gitRoot, relative(gitRoot, path))) {
-    throw new PathSafetyError("Temporary raw transcript would not be ignored by Git");
-  }
+  runGitSync((function* () {
+    const gitRoot = yield* gitRootOf(dirname(path));
+    if (gitRoot !== null && !(yield* isIgnored(gitRoot, relative(gitRoot, path)))) {
+      throw new PathSafetyError("Temporary raw transcript would not be ignored by Git");
+    }
+  })());
 }
 
 type RawGitStatus = { kind: "safe" } | { kind: "unignored"; gitRoot: string; relDir: string };
@@ -134,19 +156,27 @@ function hasGitMarker(dir: string): boolean {
   }
 }
 
-export function inspectRawPathGit(targetFilePath: string): RawGitStatus {
+function* rawPathGitSteps(targetFilePath: string): GitSteps<RawGitStatus> {
   const target = resolveSafePath(targetFilePath, "/", ["/"]);
-  const gitRoot = gitRootOf(dirname(target));
+  const gitRoot = yield* gitRootOf(dirname(target));
   if (gitRoot === null) return { kind: "safe" };
   const relFile = relative(gitRoot, target);
   if (validateRelativeSubpath(relFile)) throw new PathSafetyError("Raw path is outside Git worktree");
-  const tracked = git(gitRoot, ["ls-files", "--error-unmatch", "--", relFile]);
-  if (tracked.success) throw new PathSafetyError("Raw transcript is already tracked in Git");
-  if (tracked.exitCode !== 1 || tracked.signalCode || tracked.exitedDueToTimeout) throw new PathSafetyError("Git index check failed");
+  const tracked = yield { cwd: gitRoot, args: ["ls-files", "--error-unmatch", "--", relFile] };
+  if (tracked.code === 0) throw new PathSafetyError("Raw transcript is already tracked in Git");
+  if (tracked.code !== 1) throw new PathSafetyError("Git index check failed");
   const relDir = dirname(relFile);
-  if (isIgnored(gitRoot, relFile) && isIgnored(gitRoot, join(relDir, TEMP_PROBE))) return { kind: "safe" };
+  if ((yield* isIgnored(gitRoot, relFile)) && (yield* isIgnored(gitRoot, join(relDir, TEMP_PROBE)))) return { kind: "safe" };
   if (validateRelativeSubpath(relDir)) throw new PathSafetyError("Cannot exclude the entire Git worktree");
   return { kind: "unignored", gitRoot, relDir };
+}
+
+export function inspectRawPathGit(targetFilePath: string): RawGitStatus {
+  return runGitSync(rawPathGitSteps(targetFilePath));
+}
+
+export function inspectRawPathGitAsync(targetFilePath: string, signal?: AbortSignal): Promise<RawGitStatus> {
+  return runGitAsync(rawPathGitSteps(targetFilePath), signal);
 }
 
 export function assertRawPathGitSafe(targetFilePath: string): void {

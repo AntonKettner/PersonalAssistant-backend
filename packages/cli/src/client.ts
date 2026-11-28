@@ -5,8 +5,8 @@ import { type z } from "zod";
 export class CliError extends Error {}
 
 // Sends one JSON request over pa.sock and parses the reply with the shared response schema.
-export async function request<T>(schema: z.ZodType<T>, method: string, path: string, body?: unknown, timeoutMs?: number): Promise<T> {
-  const socket = resolveRuntimeDirs().socketPath;
+export async function request<T>(schema: z.ZodType<T>, method: string, path: string, body?: unknown, timeoutMs?: number,
+  socket = resolveRuntimeDirs().socketPath): Promise<T> {
   let response: Response;
   try {
     response = await fetch(`http://localhost${path}`, {

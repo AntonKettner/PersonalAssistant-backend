@@ -22,6 +22,7 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 - Routes from 01 §3 that exist today; downloads, dictation, talkback and install-cli stay `404`. Settings PUTs run through the settings mutex; `config.updated` / `routes.updated` fire only on a changed content hash (routes etag = that hash).
 - Voice dispatch per 05 §1 with an in-memory one-shot launch store (5 min) and `VoiceDispatchResponseSchema` (`route` = project id or `null`, `status` = `queued | launched | rejected`, rejections answer `200`). Terminal gets only `'<paBin>' voice launch <uuid>` via `osascript` argv.
 - New `packages/cli` (`pa health | voice dispatch | voice launch | meetings sync | triage apply`), talking only over `pa.sock`.
+- Astra review (8 findings) fixed: launch cwd is canonicalized and confined at dispatch and re-checked at consume; Terminal runs `'<pa>' voice launch --socket '<pa.sock>' <uuid>`; dispatch has a 4s hard deadline (osascript killed, entry dropped, `rejected`); `GET /api/routes` git probes are async and abort on shutdown; `pa.sock` is bound under umask `0177`; stdin frames are capped in bytes and dropped through their newline; settings PUTs validate against the on-disk sibling so a valid PUT repairs an invalid file; bodies over 1 MB get a logged `413 PAYLOAD_TOO_LARGE`.
 
 ## Council Review Ledger
 

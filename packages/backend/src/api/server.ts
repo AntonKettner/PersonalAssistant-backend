@@ -1,5 +1,5 @@
 import { type Database } from "bun:sqlite";
-import { chmodSync, existsSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   type ApiError, DoctorResponseSchema, getUntrustedProviders, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
@@ -9,7 +9,7 @@ import {
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
-import { inspectRawPathGit, readText, resolveSafePath } from "../core/safety";
+import { inspectRawPathGitAsync, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
@@ -20,6 +20,7 @@ import { type EventHub } from "./events";
 
 export const VERSION = "1.0.0";
 const NOTE_MARKDOWN_CAP = 256 * 1024;
+export const MAX_BODY_BYTES = 1024 * 1024;
 
 export class HttpError extends Error {
   constructor(readonly status: number, readonly code: ApiError["error"]["code"], message: string) {
@@ -37,6 +38,7 @@ export type ApiDeps = {
   homeDir: string;
   resolveCli: (cli: string) => string | null;
   paBin: () => string | null;
+  signal?: AbortSignal;
   log?: (entry: { path: string; status: number; ms: number }) => void;
 };
 
@@ -50,8 +52,26 @@ function errorResponse(status: number, code: ApiError["error"]["code"], message:
   return json(error, status);
 }
 
+async function readBody(request: Request): Promise<string> {
+  const tooLarge = () => new HttpError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${MAX_BODY_BYTES} bytes`);
+  if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) throw tooLarge();
+  const reader = request.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+    size += chunk.value.length;
+    if (size > MAX_BODY_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw tooLarge();
+    }
+    chunks.push(chunk.value);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 async function readJson(request: Request): Promise<unknown> {
-  const text = await request.text();
+  const text = await readBody(request);
   if (!text.trim()) return {};
   try {
     return JSON.parse(text);
@@ -100,9 +120,10 @@ export function createApi(deps: ApiDeps) {
   const startedAt = performance.now();
   const allowedRoots = () => getConfiguredRoots(settings.get().config).map((root) => expandHome(root, homeDir));
 
-  function routesResponse() {
+  async function routesResponse() {
     const roots = allowedRoots();
-    const pathStatus = settings.get().routes.routes.map((route) => {
+    const { routes } = settings.get();
+    const pathStatus = await Promise.all(routes.routes.map(async (route) => {
       const root = expandHome(route.root_path, homeDir);
       let confined = false;
       let rawGitSafe = false;
@@ -110,14 +131,15 @@ export function createApi(deps: ApiDeps) {
       try {
         resolveSafePath(root, root, roots, homeDir);
         confined = true;
-        rawGitSafe = inspectRawPathGit(join(root, route.raw_transcripts_dir, "openwhispr-0.md")).kind === "safe";
+        rawGitSafe = (await inspectRawPathGitAsync(join(root, route.raw_transcripts_dir, "openwhispr-0.md"), deps.signal)).kind === "safe";
         if (!rawGitSafe) message = "Raw transcripts directory is not yet ignored by Git";
       } catch (error) {
         message = error instanceof Error ? error.message : "Path check failed";
       }
       return { routeId: route.id, exists: isDirectory(root), confined, rawGitSafe, message };
-    });
-    return RoutesResponseSchema.parse({ routes: settings.get().routes.routes, etag: settings.etag(), pathStatus });
+    }));
+    if (deps.signal?.aborted) throw new HttpError(500, "INTERNAL_ERROR", "Shutting down");
+    return RoutesResponseSchema.parse({ routes: routes.routes, etag: settings.etag(), pathStatus });
   }
 
   const meetingById = db.query<MeetingRow, [number]>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE note_id = ?`);
@@ -193,7 +215,7 @@ export function createApi(deps: ApiDeps) {
       const next = await updateSettings(() => settings.updateConfig(body));
       return json({ config: next.config });
     }],
-    ["GET", /^\/api\/routes$/, () => json(routesResponse())],
+    ["GET", /^\/api\/routes$/, async () => json(await routesResponse())],
     ["PUT", /^\/api\/routes$/, async (request) => {
       const body = await readJson(request);
       const ifMatch = request.headers.get("if-match")?.replace(/^(?:W\/)?"|"$/g, "");
@@ -201,7 +223,7 @@ export function createApi(deps: ApiDeps) {
         if (ifMatch !== settings.etag()) throw new HttpError(409, "CONFLICT", "Routes changed; reload and retry");
         return validate(body);
       }));
-      return json(routesResponse());
+      return json(await routesResponse());
     }],
     ["GET", /^\/api\/secrets\/status$/, () => json(SecretsStatusSchema.parse(secrets.status()))],
     ["GET", /^\/api\/inbox$/, () => {
@@ -268,7 +290,8 @@ export function createApi(deps: ApiDeps) {
     }],
     ["POST", /^\/api\/voice\/launch\/([^/]+)\/consume$/, (_request, [id = ""]) => {
       const entry = dispatcher.consume(id);
-      if (!entry) throw new HttpError(404, "NOT_FOUND", "Unknown or expired launch");
+      if (entry === "unknown") throw new HttpError(404, "NOT_FOUND", "Unknown or expired launch");
+      if (entry === "unconfined") throw new HttpError(409, "CONFLICT", "Launch directory is outside the configured roots");
       return json(VoiceLaunchConsumeResponseSchema.parse(entry));
     }],
     ["GET", /^\/api\/providers$/, () => {
@@ -325,8 +348,12 @@ export function createApi(deps: ApiDeps) {
 
 export type ApiHandler = ReturnType<typeof createApi>;
 
+// Binds under umask 0177 so pa.sock is 0600 from creation; body limits are enforced in the handler.
 export function serveApi(socketPath: string, handler: ApiHandler) {
-  const server = Bun.serve({ unix: socketPath, fetch: handler, maxRequestBodySize: 1024 * 1024 });
-  chmodSync(socketPath, 0o600);
-  return server;
+  const previous = process.umask(0o177);
+  try {
+    return Bun.serve({ unix: socketPath, fetch: handler });
+  } finally {
+    process.umask(previous);
+  }
 }

@@ -15,8 +15,8 @@ function script(name: string, body: string) {
   return path;
 }
 
-async function pa(args: string[], extraEnv: Record<string, string> = {}) {
-  const child = Bun.spawn([process.execPath, cli, ...args], { env: { ...env, ...extraEnv }, stdout: "pipe", stderr: "pipe" });
+async function pa(args: string[], extraEnv: Record<string, string> = {}, baseEnv: Record<string, string> = env) {
+  const child = Bun.spawn([process.execPath, cli, ...args], { env: { ...baseEnv, ...extraEnv }, stdout: "pipe", stderr: "pipe" });
   const [stdout, stderr, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
   return { stdout, stderr, code };
 }
@@ -52,13 +52,18 @@ test("pa voice dispatch launches Terminal and pa voice launch consumes once", as
   expect(dispatched.code).toBe(0);
   expect(JSON.parse(dispatched.stdout)).toEqual({ route: null, status: "launched", message: "Opening Terminal for computer use" });
   const command = readFileSync(join(root, "terminal-command"), "utf8");
-  const id = /^'(.+)' voice launch ([0-9a-f-]{36})$/.exec(command);
-  expect(id?.[1]).toBe(cli);
+  const parts = /^'(.+)' voice launch --socket '(.+)' ([0-9a-f-]{36})$/.exec(command);
+  expect(parts?.[1]).toBe(cli);
+  expect(parts?.[2]).toBe(join(root, "state", "pa.sock"));
+  const id = parts?.[3] ?? "";
 
-  const launched = await pa(["voice", "launch", id?.[2] ?? ""], { PA_TALKBACK_SUPPRESS: "1" });
+  const terminalEnv = { PATH: process.env.PATH ?? "", HOME: join(root, "terminal-home"), PA_TALKBACK_SUPPRESS: "1" };
+  const withoutSocket = await pa(["voice", "launch", id], {}, terminalEnv);
+  expect(withoutSocket.stderr).toContain("not reachable");
+  const launched = await pa(["voice", "launch", "--socket", parts?.[2] ?? "", id], {}, terminalEnv);
   expect(launched.code).toBe(0);
   expect(launched.stdout.trim().split("\n")).toEqual([realpathSync(root), "--model", "claude-opus-5-5", "--", "open notes", "suppress=unset"]);
-  const again = await pa(["voice", "launch", id?.[2] ?? ""]);
+  const again = await pa(["voice", "launch", id]);
   expect(again.code).toBe(1);
   expect(again.stderr).toContain("Unknown or expired launch");
 });

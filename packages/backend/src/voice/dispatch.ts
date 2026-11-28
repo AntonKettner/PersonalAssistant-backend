@@ -1,11 +1,14 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { type ProjectRoute, type Secrets, type VoiceDispatchResponse, type VoiceLaunchConsumeResponse } from "@pa/shared";
-import { expandHome } from "@pa/shared/paths";
+import { getConfiguredRoots } from "@pa/shared/paths";
+import { resolveSafePath } from "../core/safety";
 import { type Settings } from "../core/settings";
 import { type Notify } from "../core/state";
 
 export const LAUNCH_TTL_MS = 300_000;
+export const DISPATCH_DEADLINE_MS = 4000;
+const QUOTABLE_PATH = /^\/[^'\x00-\x1f\x7f]*$/;
 
 export type DispatchPlan =
   | { kind: "computer_use"; prompt: string }
@@ -54,13 +57,25 @@ export function terminalScriptArgs(command: string): string[] {
     "-e", "do script (item 1 of argv)", "-e", "end tell", "-e", "end run", command];
 }
 
-export async function runOsascript(args: string[], bin = "/usr/bin/osascript"): Promise<boolean> {
+export async function runOsascript(args: string[], bin = "/usr/bin/osascript", signal?: AbortSignal): Promise<boolean> {
   try {
-    const child = Bun.spawn([bin, ...args], { stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 10_000, killSignal: "SIGKILL" });
+    const child = Bun.spawn([bin, ...args], {
+      stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 10_000, killSignal: "SIGKILL", ...(signal ? { signal } : {}),
+    });
     return (await child.exited) === 0;
   } catch {
     return false;
   }
+}
+
+// Resolves to "timeout" once the signal aborts, even if the work ignores the signal.
+function beforeDeadline<T>(work: Promise<T>, signal: AbortSignal): Promise<T | "timeout"> {
+  return new Promise((resolve, reject) => {
+    const onAbort = () => resolve("timeout");
+    if (signal.aborted) return onAbort();
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }
 
 function isDirectory(path: string): boolean {
@@ -76,14 +91,16 @@ export function createVoiceDispatcher(options: {
   secrets: () => Secrets;
   paBin: () => string | null;
   resolveCli: (cli: string) => string | null;
+  socketPath: string;
   notify?: Notify;
   homeDir?: string;
-  osascript?: (args: string[]) => Promise<boolean>;
+  osascript?: (args: string[], signal: AbortSignal) => Promise<boolean>;
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   now?: () => number;
+  deadlineMs?: number;
 }) {
-  const { notify, homeDir, now = Date.now } = options;
-  const osascript = options.osascript ?? ((args: string[]) => runOsascript(args));
+  const { notify, homeDir, socketPath, now = Date.now, deadlineMs = DISPATCH_DEADLINE_MS } = options;
+  const osascript = options.osascript ?? ((args: string[], signal: AbortSignal) => runOsascript(args, undefined, signal));
   const post = options.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
   const launches = new Map<string, VoiceLaunchConsumeResponse & { expiresAt: number }>();
 
@@ -96,26 +113,35 @@ export function createVoiceDispatcher(options: {
   };
   const reject = (message: string, route: ProjectRoute | undefined = undefined) =>
     alert({ route: route?.id ?? null, status: "rejected", message });
+  const confine = (path: string) => resolveSafePath(path, path, getConfiguredRoots(options.settings().config), homeDir);
 
-  async function launch(prompt: string, cwd: string, route: ProjectRoute | undefined, message: string) {
+  async function launch(prompt: string, cwd: string, route: ProjectRoute | undefined, message: string, signal: AbortSignal) {
     if (!prompt) return reject("Nothing to dispatch", route);
     const { cli_path, model } = options.settings().config.providers.definitions.anthropic;
     const cli = options.resolveCli(cli_path);
     if (!cli) return reject("Claude CLI not found", route);
-    const directory = expandHome(cwd, homeDir);
+    let directory: string;
+    try {
+      directory = confine(cwd);
+    } catch {
+      return reject("Launch directory is outside the configured roots", route);
+    }
     if (!isDirectory(directory)) return reject("Launch directory does not exist", route);
     const bin = options.paBin();
-    if (!bin || !/^\/[^'\x00-\x1f\x7f]*$/.test(bin)) return reject("pa CLI not found", route);
+    if (!bin || !QUOTABLE_PATH.test(bin)) return reject("pa CLI not found", route);
+    if (!QUOTABLE_PATH.test(socketPath)) return reject("pa.sock path cannot be passed to Terminal", route);
     sweep();
     const id = randomUUID();
     launches.set(id, { argv: [cli, "--model", model, "--", prompt], cwd: directory, expiresAt: now() + LAUNCH_TTL_MS });
     const result = alert({ route: route?.id ?? null, status: "launched", message });
-    if (await osascript(terminalScriptArgs(`'${bin}' voice launch ${id}`))) return result;
+    const command = `'${bin}' voice launch --socket '${socketPath}' ${id}`;
+    const launched = await beforeDeadline(osascript(terminalScriptArgs(command), signal), signal).catch(() => false);
+    if (launched === true) return result;
     launches.delete(id);
-    return reject("Terminal launch failed", route);
+    return reject(launched === "timeout" ? "Timed out opening Terminal" : "Terminal launch failed", route);
   }
 
-  async function webhook(url: string, payload: { target_thread_query?: string; route?: ProjectRoute; message: string }, success: string) {
+  async function webhook(url: string, payload: { target_thread_query?: string; route?: ProjectRoute; message: string }, success: string, signal: AbortSignal) {
     const { route, message } = payload;
     const secret = options.secrets().t3_webhook_secret;
     if (!secret) return reject("T3 webhook secret is missing", route);
@@ -126,11 +152,12 @@ export function createVoiceDispatcher(options: {
     });
     const signature = `sha256=${createHmac("sha256", secret).update(body).digest("hex")}`;
     try {
-      const response = await post(url, {
-        method: "POST", body, redirect: "error", signal: AbortSignal.timeout(5000),
+      const response = await beforeDeadline(post(url, {
+        method: "POST", body, redirect: "error", signal,
         headers: { "content-type": "application/json", "x-pa-signature": signature },
-      });
-      await response.body?.cancel();
+      }), signal);
+      if (response === "timeout") return reject("T3 webhook timed out", route);
+      void response.body?.cancel().catch(() => {});
       if (!response.ok) return reject(`T3 webhook returned ${response.status}`, route);
     } catch {
       return reject("T3 webhook is unreachable", route);
@@ -141,27 +168,34 @@ export function createVoiceDispatcher(options: {
   async function dispatch(text: string): Promise<VoiceDispatchResponse> {
     const settings = options.settings();
     const plan = planDispatch(text, settings);
+    const signal = AbortSignal.timeout(deadlineMs);
     const privat = settings.config.roots.privat;
-    if (plan.kind === "computer_use") return launch(plan.prompt, privat, undefined, "Opening Terminal for computer use");
+    if (plan.kind === "computer_use") return launch(plan.prompt, privat, undefined, "Opening Terminal for computer use", signal);
     const url = options.secrets().t3_webhook_url;
     if (plan.kind === "thread") {
-      if (url) return webhook(url, { target_thread_query: plan.query, route: plan.route, message: plan.message }, `Queued for T3 thread "${plan.query}"`);
+      if (url) return webhook(url, { target_thread_query: plan.query, route: plan.route, message: plan.message }, `Queued for T3 thread "${plan.query}"`, signal);
       if (!plan.route) return reject(`No project matches thread "${plan.query}" and no T3 webhook is configured`);
-      return launch(plan.message, plan.route.root_path, plan.route, `Opening Terminal Claude in ${plan.route.name ?? plan.route.id}`);
+      return launch(plan.message, plan.route.root_path, plan.route, `Opening Terminal Claude in ${plan.route.name ?? plan.route.id}`, signal);
     }
     if (plan.kind === "project") {
-      if (url) return webhook(url, { route: plan.route, message: plan.message }, `Queued for T3 (${plan.route.name ?? plan.route.id})`);
-      return launch(plan.message, plan.route.root_path, plan.route, `Opening Terminal Claude in ${plan.route.name ?? plan.route.id}`);
+      if (url) return webhook(url, { route: plan.route, message: plan.message }, `Queued for T3 (${plan.route.name ?? plan.route.id})`, signal);
+      return launch(plan.message, plan.route.root_path, plan.route, `Opening Terminal Claude in ${plan.route.name ?? plan.route.id}`, signal);
     }
-    if (url) return webhook(url, { message: plan.message }, "Queued for T3 Code");
-    return launch(plan.message, privat, undefined, "Opening Terminal Claude in Privat");
+    if (url) return webhook(url, { message: plan.message }, "Queued for T3 Code", signal);
+    return launch(plan.message, privat, undefined, "Opening Terminal Claude in Privat", signal);
   }
 
-  function consume(id: string): VoiceLaunchConsumeResponse | undefined {
+  function consume(id: string): VoiceLaunchConsumeResponse | "unknown" | "unconfined" {
     sweep();
     const entry = launches.get(id);
     launches.delete(id);
-    return entry && { argv: entry.argv, cwd: entry.cwd };
+    if (!entry) return "unknown";
+    try {
+      if (confine(entry.cwd) !== entry.cwd) return "unconfined";
+    } catch {
+      return "unconfined";
+    }
+    return { argv: entry.argv, cwd: entry.cwd };
   }
 
   return { dispatch, consume };

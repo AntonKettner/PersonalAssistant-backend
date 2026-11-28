@@ -121,13 +121,13 @@ async function main() {
     const paBin = () => resolvePaBin(baseEnv.PATH);
     const dispatcher = createVoiceDispatcher({
       settings: settings.get, secrets: secrets.get, paBin, resolveCli: cli, notify: events.notify, homeDir: dirs.homeDir,
-      osascript: (args) => runOsascript(args, osascriptBin),
+      socketPath: dirs.socketPath, osascript: (args, signal) => runOsascript(args, osascriptBin, signal),
     });
     const socketStat = lstatSync(dirs.socketPath, { throwIfNoEntry: false });
     if (socketStat && !socketStat.isSocket()) throw new Error("Invalid socket path");
     if (socketStat) unlinkSync(dirs.socketPath);
     server = serveApi(dirs.socketPath, createApi({
-      db: state, settings, watcher, dispatcher, secrets, events, homeDir: dirs.homeDir, resolveCli: cli, paBin,
+      db: state, settings, watcher, dispatcher, secrets, events, homeDir: dirs.homeDir, resolveCli: cli, paBin, signal: shutdown.signal,
       log: (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`),
     }));
     process.stdout.write(`${JSON.stringify({ socket: dirs.socketPath, pid: process.pid })}\n`);

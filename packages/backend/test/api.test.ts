@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -8,7 +8,7 @@ import {
 } from "@pa/shared";
 import { stringify } from "yaml";
 import { createEventHub } from "../src/api/events";
-import { createApi, serveApi } from "../src/api/server";
+import { createApi, MAX_BODY_BYTES, serveApi } from "../src/api/server";
 import { createProviderRunner } from "../src/core/providers";
 import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings } from "../src/core/settings";
@@ -52,16 +52,18 @@ function harness() {
   const watcher = createOpenWhisprWatcher({ db, settings: settings.get, read, providers, stateDir, homeDir: root, notify, micInUse: async () => [] });
   const secrets = createSecretsStore({ PA_TEST_MODE: "1", PA_TEST_SONIOX_API_KEY: "k", PA_TEST_T3_WEBHOOK_URL: "https://t3.example.test/hook" });
   const scripts: string[][] = [];
-  const dispatcher = createVoiceDispatcher({
+  const socket = join(stateDir, "pa.sock");
+  const logs: { path: string; status: number }[] = [];
+  const dispatcher = createVoiceDispatcher({ socketPath: socket,
     settings: settings.get, secrets: secrets.get, paBin: () => "/opt/pa/bin/pa", resolveCli: (cli) => `/usr/local/bin/${cli}`,
     notify, homeDir: root, osascript: async (args) => {
       scripts.push(args);
       return true;
     },
   });
-  const socket = join(stateDir, "pa.sock");
   const server = serveApi(socket, createApi({
     db, settings, watcher, dispatcher, secrets, events, homeDir: root, resolveCli: () => null, paBin: () => "/opt/pa/bin/pa",
+    log: ({ path, status }) => logs.push({ path, status }),
   }));
   cleanups.push(async () => {
     events.close();
@@ -71,7 +73,7 @@ function harness() {
   const call = (path: string, init: RequestInit = {}) => fetch(`http://localhost${path}`, { ...init, unix: socket });
   const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
     call(path, { method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
-  return { root, alpha, stateDir, configPath, routesPath, socket, db, seen, scripts, call, send };
+  return { root, alpha, stateDir, configPath, routesPath, socket, db, seen, scripts, logs, call, send };
 }
 
 async function expectError(response: Response, status: number, code: ApiError["error"]["code"]) {
@@ -80,7 +82,49 @@ async function expectError(response: Response, status: number, code: ApiError["e
 }
 
 describe("pa.sock API", () => {
-  test("socket is 0600 and health reflects onboarding", async () => {
+  test("socket is 0600 from creation under a permissive umask, which is restored", async () => {
+    const previous = process.umask(0);
+    try {
+      const h = harness();
+      expect(lstatSync(h.socket).mode & 0o777).toBe(0o600);
+      expect(process.umask()).toBe(0);
+    } finally {
+      process.umask(previous);
+    }
+  });
+
+  test("bodies over the limit get a structured, logged 413 with or without content-length", async () => {
+    const h = harness();
+    const big = JSON.stringify({ text: "x".repeat(MAX_BODY_BYTES) });
+    await expectError(await h.call("/api/voice/dispatch", { method: "POST", body: big }), 413, "PAYLOAD_TOO_LARGE");
+    const chunk = new TextEncoder().encode("y".repeat(256 * 1024));
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < 5; i++) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    await expectError(await h.call("/api/config", { method: "PUT", body: stream }), 413, "PAYLOAD_TOO_LARGE");
+    expect(h.logs).toEqual([{ path: "/api/voice/dispatch", status: 413 }, { path: "/api/config", status: 413 }]);
+    expect(h.scripts).toHaveLength(0);
+  });
+
+  test("a valid PUT repairs an invalid file on disk, validated against the on-disk sibling", async () => {
+    const h = harness();
+    writeFileSync(h.configPath, "version: [");
+    const fixed = await h.send("PUT", "/api/config", { version: 1, roots: { privat: h.root }, self_label: "Fixed" });
+    expect(fixed.status).toBe(200);
+    expect(readFileSync(h.configPath, "utf8")).toContain("self_label: Fixed");
+    const { etag } = RoutesResponseSchema.parse(await (await h.call("/api/routes")).json());
+    writeFileSync(h.routesPath, "routes: [");
+    const routes = await h.send("PUT", "/api/routes", { version: 1, routes: [{ id: "gamma", root_path: join(h.root, "gamma") }] }, { "if-match": etag });
+    expect(routes.status).toBe(200);
+    expect(readFileSync(h.routesPath, "utf8")).toContain("gamma");
+    writeFileSync(h.routesPath, stringify({ version: 1, routes: [{ id: "alpha", root_path: h.alpha }] }));
+    await expectError(await h.send("PUT", "/api/config", { version: 1, roots: { privat: join(h.root, "elsewhere") } }), 400, "VALIDATION_ERROR");
+  });
+
+  test("health reflects onboarding", async () => {
     const h = harness();
     expect(lstatSync(h.socket).isSocket()).toBe(true);
     expect(lstatSync(h.socket).mode & 0o777).toBe(0o600);
@@ -226,12 +270,33 @@ describe("pa.sock API", () => {
     const h = harness();
     const result = await (await h.send("POST", "/api/voice/dispatch", { text: "computer: open notes" })).json();
     expect(result).toEqual({ route: null, status: "launched", message: "Opening Terminal for computer use" });
-    const id = /voice launch (\S+)$/.exec(h.scripts[0]?.at(-1) ?? "")?.[1];
+    const id = / ([0-9a-f-]{36})$/.exec(h.scripts[0]?.at(-1) ?? "")?.[1];
     const consumed = await (await h.call(`/api/voice/launch/${id}/consume`, { method: "POST" })).json();
-    expect(consumed).toEqual({ argv: ["/usr/local/bin/claude", "--model", "claude-opus-5-5", "--", "open notes"], cwd: h.root });
+    expect(consumed).toEqual({ argv: ["/usr/local/bin/claude", "--model", "claude-opus-5-5", "--", "open notes"], cwd: realpathSync(h.root) });
     await expectError(await h.call(`/api/voice/launch/${id}/consume`, { method: "POST" }), 404, "NOT_FOUND");
     await expectError(await h.send("POST", "/api/voice/dispatch", { text: "" }), 400, "VALIDATION_ERROR");
   });
+});
+
+test("oversized stdin frames are dropped through their newline, counted in bytes", async () => {
+  const store = createSecretsStore({});
+  const encoder = new TextEncoder();
+  const frame = (key: string) => JSON.stringify({ type: "secrets", secrets: { soniox_api_key: key }, vault_available: true });
+  const chunks = [
+    encoder.encode("z".repeat(40_000)),
+    encoder.encode(`${"z".repeat(40_000)}${frame("suffix")}\n`),
+    encoder.encode(`${frame("é".repeat(40_000))}\n${frame("ok")}`),
+  ];
+  let invalid = 0;
+  await store.readFrames(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  }), () => invalid++);
+  expect(invalid).toBe(2);
+  expect(store.get()).toEqual({ soniox_api_key: "ok" });
+  expect(store.status().vault_available).toBe(true);
 });
 
 describe("pa-backend startup", () => {
@@ -282,6 +347,26 @@ describe("pa-backend startup", () => {
     expect(await first.exited).toBe(0);
     expect(performance.now() - started).toBeLessThan(1500);
     expect(existsSync(ready.socket)).toBe(false);
+  }, 15000);
+
+  test.skipIf(process.platform !== "darwin")("stdin EOF exits within 1s while a routes git probe hangs", async () => {
+    const root = temp();
+    const bin = join(root, "bin");
+    const alpha = join(root, "alpha");
+    for (const dir of [bin, join(root, "config"), join(alpha, ".git")]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(bin, "git"), "#!/bin/sh\nexec sleep 30\n", { mode: 0o700 });
+    writeFileSync(join(root, "config", "config.yaml"), stringify({ version: 1, roots: { privat: root } }));
+    writeFileSync(join(root, "config", "routes.yaml"), stringify({ version: 1, routes: [{ id: "alpha", root_path: alpha }] }));
+    const child = spawnBackend(root, { PA_SUPERVISED: "1", PATH: `${bin}:${process.env.PATH ?? ""}` });
+    const { socket } = await handshake(child);
+    const pending = fetch("http://localhost/api/routes", { unix: socket }).catch(() => undefined);
+    await Bun.sleep(200);
+    expect((await fetch("http://localhost/api/health", { unix: socket, signal: AbortSignal.timeout(500) })).ok).toBe(true);
+    const started = performance.now();
+    child.stdin.end();
+    expect(await child.exited).toBe(0);
+    expect(performance.now() - started).toBeLessThan(1500);
+    await pending;
   }, 15000);
 
   test.skipIf(process.platform !== "darwin")("a stale socket is replaced and an overlong socket path is refused", async () => {

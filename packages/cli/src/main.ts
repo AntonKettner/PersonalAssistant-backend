@@ -10,7 +10,7 @@ import { CliError, request } from "./client";
 const USAGE = `Usage:
   pa health
   pa voice dispatch --text "<command>"
-  pa voice launch <uuid>
+  pa voice launch [--socket <path>] <uuid>
   pa meetings sync [--note-id <id>] [--force]
   pa triage apply <id> (--attach <project> | --new <name> [--parent privat|projects] [--git-init] | --dismiss)`;
 
@@ -18,9 +18,12 @@ class UsageError extends Error {}
 
 const print = (data: unknown) => process.stdout.write(`${JSON.stringify(data, null, 2)}\n`);
 
-async function launch(id: string | undefined): Promise<number> {
-  if (!z.uuid().safeParse(id).success) throw new UsageError("Invalid launch id");
-  const { argv, cwd } = await request(VoiceLaunchConsumeResponseSchema, "POST", `/api/voice/launch/${id}/consume`, undefined, 5000);
+async function launch(args: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { socket: { type: "string" } } });
+  const [id] = positionals;
+  if (positionals.length !== 1 || !z.uuid().safeParse(id).success) throw new UsageError("Invalid launch id");
+  if (values.socket !== undefined && !values.socket.startsWith("/")) throw new UsageError("--socket must be an absolute path");
+  const { argv, cwd } = await request(VoiceLaunchConsumeResponseSchema, "POST", `/api/voice/launch/${id}/consume`, undefined, 5000, values.socket);
   process.chdir(cwd);
   const env = { ...process.env };
   delete env.PA_TALKBACK_SUPPRESS;
@@ -65,7 +68,7 @@ export async function run(argv: string[]): Promise<number> {
     print(result);
     return result.status === "rejected" ? 1 : 0;
   }
-  if (group === "voice" && command === "launch" && rest.length === 1) return launch(rest[0]);
+  if (group === "voice" && command === "launch") return launch(rest);
   if (group === "meetings" && command === "sync") {
     const { values } = parseArgs({ args: rest, options: { "note-id": { type: "string" }, force: { type: "boolean" } } });
     const noteId = values["note-id"] === undefined ? undefined : Number(values["note-id"]);

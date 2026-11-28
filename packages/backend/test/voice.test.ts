@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Secrets, type SseEvent } from "@pa/shared";
@@ -12,7 +12,9 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
-function setup(secrets: Secrets = {}, options: { paBin?: string; claude?: string | null; status?: number } = {}) {
+type SetupOptions = { paBin?: string; claude?: string | null; status?: number; socketPath?: string; hang?: boolean };
+
+function setup(secrets: Secrets = {}, options: SetupOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), "pa-voice-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const alpha = join(root, "alpha");
@@ -26,23 +28,28 @@ function setup(secrets: Secrets = {}, options: { paBin?: string; claude?: string
   const posts: { url: string; init: RequestInit }[] = [];
   const events: SseEvent[] = [];
   let osascriptOk = true;
+  const aborted: boolean[] = [];
+  const hang = (signal: AbortSignal | null | undefined) => new Promise<never>(() => {
+    signal?.addEventListener("abort", () => aborted.push(true));
+  });
+  const socketPath = options.socketPath ?? join(root, "state", "pa.sock");
   const dispatcher = createVoiceDispatcher({
-    settings: () => settings, secrets: () => secrets, homeDir: root, now: () => time,
+    settings: () => settings, secrets: () => secrets, homeDir: root, now: () => time, socketPath, deadlineMs: 100,
     paBin: () => options.paBin ?? "/opt/pa tools/bin/pa",
     resolveCli: () => options.claude === undefined ? "/usr/local/bin/claude" : options.claude,
     notify: (event) => events.push(event),
-    osascript: async (args) => {
+    osascript: async (args, signal) => {
       scripts.push(args);
-      return osascriptOk;
+      return options.hang ? hang(signal) : osascriptOk;
     },
     fetch: async (url, init) => {
       posts.push({ url, init });
-      return new Response(null, { status: options.status ?? 202 });
+      return options.hang ? hang(init.signal) : new Response(null, { status: options.status ?? 202 });
     },
   });
-  const launchId = () => /voice launch (\S+)$/.exec(scripts.at(-1)?.at(-1) ?? "")?.[1] ?? "";
+  const launchId = () => / (\S+)$/.exec(scripts.at(-1)?.at(-1) ?? "")?.[1] ?? "";
   return {
-    root, alpha, settings, dispatcher, scripts, posts, events, launchId,
+    root, alpha, settings, dispatcher, scripts, posts, events, launchId, socketPath, aborted,
     advance: (ms: number) => { time += ms; },
     failOsascript: () => { osascriptOk = false; },
   };
@@ -94,15 +101,15 @@ describe("dispatcher", () => {
     expect(result).toEqual({ route: "alpha", status: "launched", message: "Opening Terminal Claude in Alpha Project" });
     expect(h.scripts).toHaveLength(1);
     const id = h.launchId();
-    expect(h.scripts[0]).toEqual(terminalScriptArgs(`'/opt/pa tools/bin/pa' voice launch ${id}`));
+    expect(h.scripts[0]).toEqual(terminalScriptArgs(`'/opt/pa tools/bin/pa' voice launch --socket '${h.socketPath}' ${id}`));
     expect(id).toMatch(/^[0-9a-f-]{36}$/);
     expect(h.scripts[0]?.join(" ")).not.toContain("login");
     expect(h.posts).toHaveLength(0);
     expect(h.events).toEqual([{ type: "hud.alert", message: result.message, level: "info" }]);
     expect(h.dispatcher.consume(id)).toEqual({
-      argv: ["/usr/local/bin/claude", "--model", "claude-opus-5-5", "--", "fix the 'login' \"bug\"; rm -rf ~"], cwd: h.alpha,
+      argv: ["/usr/local/bin/claude", "--model", "claude-opus-5-5", "--", "fix the 'login' \"bug\"; rm -rf ~"], cwd: realpathSync(h.alpha),
     });
-    expect(h.dispatcher.consume(id)).toBeUndefined();
+    expect(h.dispatcher.consume(id)).toBe("unknown");
   });
 
   test("computer use always launches at roots.privat, even with a webhook", async () => {
@@ -110,14 +117,14 @@ describe("dispatcher", () => {
     const result = await h.dispatcher.dispatch("hey screen: check mail");
     expect(result.status).toBe("launched");
     expect(h.posts).toHaveLength(0);
-    expect(h.dispatcher.consume(h.launchId())?.cwd).toBe(h.root);
+    expect(h.dispatcher.consume(h.launchId())).toMatchObject({ cwd: realpathSync(h.root) });
   });
 
   test("launch entries expire after five minutes", async () => {
     const h = setup();
     await h.dispatcher.dispatch("computer: open notes");
     h.advance(LAUNCH_TTL_MS);
-    expect(h.dispatcher.consume(h.launchId())).toBeUndefined();
+    expect(h.dispatcher.consume(h.launchId())).toBe("unknown");
   });
 
   test("webhook posts a signed body with thread and project hints", async () => {
@@ -171,6 +178,43 @@ describe("dispatcher", () => {
     const h = setup();
     h.failOsascript();
     expect((await h.dispatcher.dispatch("computer: hi")).message).toBe("Terminal launch failed");
-    expect(h.dispatcher.consume(h.launchId())).toBeUndefined();
+    expect(h.dispatcher.consume(h.launchId())).toBe("unknown");
+  });
+
+  test("a symlinked route root outside the configured roots is refused at dispatch and at consume", async () => {
+    const outside = mkdtempSync(join(tmpdir(), "pa-outside-"));
+    cleanups.push(() => rmSync(outside, { recursive: true, force: true }));
+    const linked = setup();
+    rmSync(linked.alpha, { recursive: true });
+    symlinkSync(outside, linked.alpha);
+    expect(await linked.dispatcher.dispatch("alpha: fix login")).toMatchObject({ status: "rejected", message: "Launch directory is outside the configured roots" });
+    expect(linked.scripts).toHaveLength(0);
+
+    const swapped = setup();
+    expect((await swapped.dispatcher.dispatch("alpha: fix login")).status).toBe("launched");
+    rmSync(swapped.alpha, { recursive: true });
+    symlinkSync(outside, swapped.alpha);
+    expect(swapped.dispatcher.consume(swapped.launchId())).toBe("unconfined");
+  });
+
+  test("the Terminal command carries a quoted socket path and refuses unquotable ones", async () => {
+    const spaced = setup({}, { socketPath: "/tmp/pa state/pa.sock" });
+    await spaced.dispatcher.dispatch("computer: hi");
+    expect(spaced.scripts[0]?.at(-1)).toMatch(/^'\/opt\/pa tools\/bin\/pa' voice launch --socket '\/tmp\/pa state\/pa.sock' [0-9a-f-]{36}$/);
+    const quoted = setup({}, { socketPath: "/tmp/it's/pa.sock" });
+    expect((await quoted.dispatcher.dispatch("computer: hi")).message).toBe("pa.sock path cannot be passed to Terminal");
+    expect(quoted.scripts).toHaveLength(0);
+  });
+
+  test("a hanging osascript or webhook is cut off at the dispatch deadline", async () => {
+    const terminal = setup({}, { hang: true });
+    const started = performance.now();
+    expect(await terminal.dispatcher.dispatch("computer: hi")).toMatchObject({ status: "rejected", message: "Timed out opening Terminal" });
+    expect(performance.now() - started).toBeLessThan(1000);
+    expect(terminal.aborted).toEqual([true]);
+    expect(terminal.dispatcher.consume(terminal.launchId())).toBe("unknown");
+    const webhook = setup({ t3_webhook_url: "https://t3.example.test/hook", t3_webhook_secret: "s" }, { hang: true });
+    expect(await webhook.dispatcher.dispatch("alpha: deploy")).toMatchObject({ status: "rejected", message: "T3 webhook timed out" });
+    expect(webhook.aborted).toEqual([true]);
   });
 });
