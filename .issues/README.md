@@ -12,10 +12,13 @@ Source: user voice notes of 2026-11-28 after first look at the installed OpenWhi
 | MTG-3 | Meetings | [Live preview, intermediate summaries and custom commands](02-meetings/MTG-3-live-preview-intermediate.md) | P1 |
 | MTG-4 | Meetings | [Stereo dual-mic mode with auto-selection and separation pipeline](02-meetings/MTG-4-stereo-dual-mic.md) | P0 |
 | MTG-5 | Meetings | [Rolling cache: record up to 2 h into the past (opt-in)](02-meetings/MTG-5-rolling-cache.md) | P1 |
+| MTG-6 | Meetings | [Short automatic meeting titles with an AI marker](02-meetings/MTG-6-auto-title.md) | P1 |
+| MTG-7 | Meetings | [Outlook attendees and automatic speaker names](02-meetings/MTG-7-attendees-speaker-names.md) | P1 |
 | NAV-1 | Navigation | [Main tabs Meetings + Threads, everything else under Platform](03-navigation/NAV-1-navigation.md) | P0 |
 | THR-1 | Threads | [Voice commands attach to an existing or a new thread](04-threads/THR-1-voice-threads.md) | P1 |
 | THR-2 | Threads | [T3-style threads view with per-project categories](04-threads/THR-2-thread-categories.md) | P1 |
 | INS-1 | Insights | [Insights with STT, LLM and subscription telemetry](05-insights/INS-1-insights-telemetry.md) | P1 |
+| LLM-1 | Language models | [Use existing Claude / Codex subscriptions for app LLM features](08-language-models/LLM-1-subscription-providers.md) | P1 |
 | BRD-1 | Branding/UI | [Rename to Personal Assistant + new logo](06-branding-ui/BRD-1-rename-logo.md) | P0 |
 | BRD-2 | Branding/UI | [Own look, accessible relevant tabs, better animations](06-branding-ui/BRD-2-look-animations.md) | P2 |
 | REL-1 | Release | [Staging build with all issues verified](07-release/REL-1-staging.md) | P0 |
