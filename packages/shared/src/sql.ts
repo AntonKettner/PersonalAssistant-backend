@@ -207,4 +207,8 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       );
     `,
   },
+  {
+    version: 3,
+    sql: "ALTER TABLE note_sync_state ADD COLUMN attempted_rev INTEGER;",
+  },
 ];

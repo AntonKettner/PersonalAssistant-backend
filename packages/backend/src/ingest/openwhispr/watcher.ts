@@ -26,6 +26,7 @@ type SyncState = {
   attempts: number;
   next_retry_at: number | null;
   applied_rev: number | null;
+  attempted_rev: number | null;
 };
 
 export type PendingTriage = { id: string; note_id: number; staged_path: string };
@@ -98,7 +99,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   const claimed = new Set<number>();
   const queue = new SynthesisQueue();
   const queryState = db.query<SyncState, [number]>(`SELECT note_id, status, transcript_sha256, last_seen_change_at,
-    routed_project_id, attempts, next_retry_at, applied_rev FROM note_sync_state WHERE note_id = ?`);
+    routed_project_id, attempts, next_retry_at, applied_rev, attempted_rev FROM note_sync_state WHERE note_id = ?`);
   const pendingFor = db.query<PendingTriage, [number]>(`SELECT id, note_id, staged_path FROM triage_items
     WHERE note_id = ? AND status = 'pending'`);
   const stagedFor = db.query<{ staged_path: string }, [number]>("SELECT staged_path FROM triage_items WHERE note_id = ?");
@@ -151,12 +152,14 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   function observe(note: OpenWhisprNote, seed: boolean, time: number): SyncState | null {
     const hash = transcriptHash(note);
     const state = queryState.get(note.id);
-    const republished = state?.status === "done" && note.session !== null && note.session.publishedRev > (state.applied_rev ?? 0);
+    const lastRev = Math.max(state?.applied_rev ?? 0, state?.attempted_rev ?? 0);
+    const republished = (state?.status === "done" || state?.status === "failed") && note.session !== null && note.session.publishedRev > lastRev;
     if (!state) {
       insert.run(note.id, note.space_id, note.account_id, note.title, note.created_at, seed && note.session === null ? "preexisting" : "active", hash, time, time);
     } else if (republished) {
       db.run(`UPDATE note_sync_state SET status = 'active', transcript_sha256 = ?, last_seen_change_at = ?, attempts = 0,
         next_retry_at = NULL, last_error = NULL, updated_at = ? WHERE note_id = ?`, [hash, time, time, note.id]);
+      if (state.status === "failed") notifyInbox(db, notify);
     } else if (state.transcript_sha256 !== hash) {
       if (state.status === "needs_triage") {
         const pending = pendingFor.get(note.id);
@@ -176,7 +179,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     return queryState.get(note.id);
   }
 
-  function recordError(noteId: number, state: SyncState, error: unknown): void {
+  function recordError(noteId: number, state: SyncState, error: unknown, rev: number | null): void {
     const kind = error instanceof ProviderError ? error.kind : "apply_failed";
     if (kind === "cancelled" || signal?.aborted) return;
     const time = now();
@@ -188,8 +191,9 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     const attempts = state.attempts + 1;
     const failed = attempts >= settings().config.openwhispr.max_attempts;
     const delay = RETRY_SECONDS[attempts - 1] ?? 900;
-    db.run(`UPDATE note_sync_state SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?
-      WHERE note_id = ?`, [failed ? "failed" : "active", attempts, failed ? null : time + delay * 1000, kind, time, noteId]);
+    db.run(`UPDATE note_sync_state SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?, attempted_rev = ?
+      WHERE note_id = ?`, [failed ? "failed" : "active", attempts, failed ? null : time + delay * 1000, kind, time,
+      failed ? rev : state.attempted_rev, noteId]);
     if (failed) notifyInbox(db, notify);
   }
 
@@ -223,7 +227,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       const stillCurrent = () => {
         if (signal?.aborted || !settings().config.openwhispr.enabled || queryState.get(noteId)?.transcript_sha256 !== state.transcript_sha256) return false;
         const live = readNote(noteId);
-        return live !== undefined && transcriptHash(live) === state.transcript_sha256;
+        return live !== undefined && transcriptHash(live) === state.transcript_sha256 && (live.session?.finalized ?? true) &&
+          live.session?.publishedRev === note.session?.publishedRev;
       };
       let route: ProjectRoute | undefined = routes.routes.find((item) => item.id === state.routed_project_id);
       let classification = defaultClassification(note.title, state.routed_project_id, "Previously selected project");
@@ -264,7 +269,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           stage(note, classification, error.message);
           return "needs_triage";
         }
-        recordError(noteId, state, error);
+        recordError(noteId, state, error, note.session?.publishedRev ?? null);
         return queryState.get(noteId)?.status;
       }
     }).finally(() => claimed.delete(noteId));

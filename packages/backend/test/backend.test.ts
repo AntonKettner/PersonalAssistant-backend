@@ -45,7 +45,8 @@ if (fixture.pause) await Bun.sleep(fixture.pause);
 if (fixture.updateDb) {
   const { Database } = require("bun:sqlite");
   const db = new Database(fixture.updateDb);
-  db.query("UPDATE notes SET transcript = ? WHERE id = 2").run("replacement transcript");
+  if (fixture.updateSql) db.run(fixture.updateSql);
+  else db.query("UPDATE notes SET transcript = ? WHERE id = 2").run("replacement transcript");
   db.close();
 }
 if (fixture.auto) {
@@ -173,7 +174,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });
@@ -787,6 +788,47 @@ describe("PA ingest contract for app meeting sessions", () => {
     await h.poll();
     expect(h.state(1)).toMatchObject({ status: "done", applied_rev: 2 });
     expect(h.fake.calls()).toHaveLength(2);
+  });
+
+  test("a higher published_rev re-activates a failed note once; the same failed revision never loops", async () => {
+    const h = harness({ max_attempts: 1 });
+    const session = sessions(h);
+    h.source.add(1, { folder: 2 });
+    session("s1", 1, "finalized", 1);
+    h.fake.reply({ stdout: { is_error: true, result: "invalid" }, exit: 1 });
+    await h.poll();
+    h.advance(11_000);
+    await h.poll();
+    expect(h.state(1)?.status).toBe("failed");
+    h.advance(1_000_000);
+    await h.poll();
+    expect(h.state(1)?.status).toBe("failed");
+    expect(h.fake.calls()).toHaveLength(1);
+    expect(await h.watcher.retry(1)).toBe("failed");
+    expect(h.fake.calls()).toHaveLength(2);
+    session("s1", 1, "finalized", 2);
+    h.source.change(1, "corrected meeting words");
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    await h.poll();
+    expect(h.state(1)?.status).toBe("active");
+    h.advance(11_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "done", applied_rev: 2 });
+  });
+
+  test("a session reopened during synthesis keeps the note active instead of committing", async () => {
+    const h = harness();
+    const session = sessions(h);
+    h.source.add(1, { folder: 2 });
+    session("s1", 1, "finalized", 1);
+    await h.poll();
+    h.advance(11_000);
+    h.fake.reply({ stdout: { structured_output: synthesis }, updateDb: h.dbPath,
+      updateSql: "INSERT INTO meeting_sessions (id, note_id, state, created_at) VALUES ('s2', 1, 'recording', '2026-01-01')" });
+    await h.poll();
+    expect(h.fake.calls()).toHaveLength(1);
+    expect(h.state(1)).toMatchObject({ status: "active", applied_rev: null });
+    expect(existsSync(join(h.project, ".meetings"))).toBe(false);
   });
 
   test("a fresh heartbeat replaces mic-in-use for the app's own bundle; the cache alone never defers", async () => {
