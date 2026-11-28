@@ -14,11 +14,11 @@ Optional rolling audio cache: when starting a meeting the user can say "record n
 - Clear privacy indicator while the cache is active; cache wiped on disable/quit.
 
 ## Technical spec
-- Setting `rollingCacheMinutes`: 0 (off, default) or 5–120.
-- **Capture**: a hidden `BrowserWindow` (`show:false`, `backgroundThrottling:false`) captures the selected meeting mic (AEC/NS/AGC off, stereo kept) and encodes continuous Opus with WebCodecs `AudioEncoder` (gap-free); encoded packets go to main.
-- **Storage (main)**: per-minute chunk files of length-prefixed Opus packets, AES-256-GCM encrypted with a key derived from the existing secret master key (`secretCrypto.js`), in `userData/rolling-cache/` (0700/0600), excluded from Time Machine (`tmutil addexclusion` / backup-exclude xattr); chunks beyond the window deleted. **Wiped** on startup, disable, quit, and sleep longer than the window.
-- **Include past**: Start-meeting menu offers "Include last 5 / 15 / 30 / 60 / 120 min" (bounded by what exists); chunks are decrypted, decoded (WebCodecs `AudioDecoder` in the hidden window) and fed to the MeetingEngine as leading audio (sectionized offline).
-- **No double capture**: paused while a meeting or dictation uses the same device, and when the selected mic is Bluetooth (holding it would force HFP).
-- **PA ingest compatibility**: PA currently defers ingest while the app holds the mic (`watcher.ts` ~l.45–57, spec 03). The app writes a heartbeat file `userData/pa-recording-state.json` `{recording, pid, noteId, updatedAt}` while a meeting records; PA uses it for the app's own bundle ids (stale > 30 s = not recording) and falls back to mic-in-use only when the file is absent. PA spec 03 updated.
+- Setting `rollingCacheMinutes`: 0 (off, default) or 5–120. Probe `AudioEncoder.isConfigSupported({codec:'opus'})` at enable; unsupported -> visible error, stays off.
+- **Capture**: hidden `BrowserWindow` loaded from `file://` (`show:false`, `backgroundThrottling:false`; WebCodecs needs a secure context) captures the selected meeting mic (AEC/NS/AGC off). Mono -> one Opus stream; dual-mic stereo -> **two independent mono Opus streams** (no joint stereo, keeps L/R for Pedersen). Continuous `AudioEncoder` output (gap-free) sent to main with capture timestamps.
+- **Storage (main)**: per-minute chunk files containing decoder config + timestamped packets, AES-256-GCM with a random per-boot key held only in memory (the cache is wiped on startup anyway), under `userData/rolling-cache/` (0700/0600, Time Machine excluded). Chunks beyond the window deleted; wiped on startup, disable and quit.
+- **Include past**: Start-meeting menu offers "Include last 5 / 15 / 30 / 60 / 120 min" (bounded by what exists, selected by wall clock). Chunks decoded (`AudioDecoder` in the hidden window) and fed to the MeetingEngine as timestamped leading audio; gaps (pause, sleep, device change) are preserved as gaps; offline sectionizing runs on the sample clock.
+- **No double capture**: paused while a meeting or dictation uses the same device, and when the selected mic looks like Bluetooth (label heuristic: AirPods / Bluetooth / Hands-Free / Headset; documented limitation).
+- Heartbeat `rollingCache: true` per README so PA ingest is never blocked by the cache.
 - Privacy indicator in tray + sidebar while the cache runs.
-- Tests: retention math (fake clock), encryption round-trip, wipe on startup/disable, heartbeat staleness in PA watcher.
+- Tests: retention math (fake clock), wall-clock selection with gaps, encryption round-trip, wipe on startup/disable.

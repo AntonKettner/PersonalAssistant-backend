@@ -13,9 +13,9 @@ For meetings the user can choose whether to see a live transcript preview, wheth
 - Defaults follow New Media Sprachassistenten (per-section processing).
 
 ## Technical spec
-- Settings (Meetings tab): `meetingLivePreview` (default off; on = realtime streaming runs in parallel only for display, final text still from sections; off = star bubble), `meetingSummaryUpdates: "off" | "per_section" | "every_n_min"` (default `per_section`), `meetingSummaryEveryMin` (5–60).
-- Actions get a run mode via idempotent migration: `actions.run_mode TEXT NOT NULL DEFAULT 'on_demand'` (`'on_demand' | 'per_section'`); action editor shows it.
-- **During recording** the `!isRecording` guards on summary generation and action chips (`NoteEditor.tsx` ~l.518, ~l.1019) are lifted for meeting notes; "Update summary now" works mid-meeting.
-- **Outputs**: intermediate summary = template over committed sections (previous summary + new section). `per_section` action outputs go to new table `meeting_section_outputs(id, section_id, action_id, output, created_at)` and are shown per section — never into `enhanced_content` or the note chat.
-- **Edit safety**: automatic summary writes set `notes.enhanced_content` only if it still equals the last auto-written value (stored hash `enhanced_auto_hash`, idempotent column); if the user edited the summary, the update is offered as "New summary available — replace?" instead of overwriting.
+- Settings (Meetings tab): `meetingLivePreview` (default off; on = realtime streaming in parallel for display only; off = star bubble), `meetingSummaryUpdates: "off" | "per_section" | "every_n_min"` (default `per_section`), `meetingSummaryEveryMin` (5–60).
+- `actions.run_mode` (`'on_demand' | 'per_section'`, idempotent column, default `on_demand`); action editor shows it.
+- **Material while recording**: a meeting-transcript selector returns committed `meeting_sections` segments while the session is recording/draining and `notes.transcript` once finalized. `NoteEditor` (`hasMeetingTranscript`, `displaySegments`, `hasNoteMaterial`, `shouldOfferMeetingSummary`) and the action runner (`actionProcessingStore.ts`) use it; the `!isRecording` guards on summary and action chips are lifted for meeting notes.
+- **Outputs**: intermediate summary = template over committed sections (previous summary + new section). `per_section` action outputs go to `meeting_section_outputs(id, section_id, action_id, output, created_at)`, shown per section — never into `enhanced_content` or the note chat.
+- **Concurrency + edit safety**: summary generation is serialized per note; the write transaction checks the section revision it was computed from and `enhanced_auto_hash` (idempotent column): it writes only if `enhanced_content` still equals the last auto-written value, else offers "New summary available — replace?". Manual runs update `enhanced_auto_hash`.
 - Failures never block recording.
