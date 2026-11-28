@@ -38,6 +38,12 @@ export const PROVIDER_ERROR_KINDS = [
 
 export type ProviderErrorKind = (typeof PROVIDER_ERROR_KINDS)[number];
 
+export const PROVIDER_RUN_STATUSES = ["ok", "error", "timeout", "cancelled"] as const;
+
+export type ProviderRunStatus = (typeof PROVIDER_RUN_STATUSES)[number];
+
+export const PROVIDER_RUNS_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
 const sqlInList = (values: readonly string[]): string =>
   values.map((v) => `'${v}'`).join(",");
 
@@ -210,5 +216,24 @@ export const MIGRATIONS: readonly SqlMigration[] = [
   {
     version: 3,
     sql: "ALTER TABLE note_sync_state ADD COLUMN attempted_rev INTEGER;",
+  },
+  {
+    version: 4,
+    sql: `
+      CREATE TABLE IF NOT EXISTS provider_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        occurred_at INTEGER NOT NULL,
+        task TEXT NOT NULL,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        duration_ms INTEGER NOT NULL,
+        input_tokens INTEGER,
+        output_tokens INTEGER,
+        status TEXT NOT NULL CHECK(status IN (${sqlInList(PROVIDER_RUN_STATUSES)})),
+        error_kind TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_provider_runs_occurred_at ON provider_runs(occurred_at);
+    `,
   },
 ];

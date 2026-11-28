@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { PROVIDER_RUN_STATUSES } from "./sql";
 
 // Raw `t3 thread list --json` row (README Verified facts); unknown extra fields are ignored.
 export const T3ThreadRowSchema = z.object({
@@ -149,3 +150,25 @@ export type UsageHistoryResponse = z.infer<typeof UsageHistoryResponseSchema>;
 export const UsageSettingsSchema = z.object({ subscriptionUsage: z.boolean(), agentUsageHistory: z.boolean() });
 export type UsageSettings = z.infer<typeof UsageSettingsSchema>;
 export const UsageSettingsPatchSchema = UsageSettingsSchema.partial();
+
+export const ProviderRunSchema = z.object({
+  id: z.number().int().positive(),
+  occurredAt: z.number().int(),
+  task: z.string(),
+  provider: z.string(),
+  model: z.string(),
+  durationMs: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative().nullable(),
+  outputTokens: z.number().int().nonnegative().nullable(),
+  status: z.enum(PROVIDER_RUN_STATUSES),
+  errorKind: z.string().nullable(),
+});
+export type ProviderRun = z.infer<typeof ProviderRunSchema>;
+
+export const UsageActivityQuerySchema = z.object({
+  before: z.coerce.number().int().positive().optional(),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+});
+
+export const UsageActivityResponseSchema = z.object({ runs: z.array(ProviderRunSchema), nextBefore: z.number().int().nullable() });
+export type UsageActivityResponse = z.infer<typeof UsageActivityResponseSchema>;

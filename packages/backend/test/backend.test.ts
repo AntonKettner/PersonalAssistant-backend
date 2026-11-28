@@ -174,7 +174,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });
@@ -513,7 +513,7 @@ function providerHarness(chain: ProviderId[] = ["google", "anthropic", "codex"])
     baseEnv: { PATH: process.env.PATH, TEST_SECRET: "synthetic" }, notify: (event) => events.push(event),
   });
   const health = (id: ProviderId) => db.query("SELECT * FROM provider_health WHERE provider_id = ?").get(id);
-  return { fake, providers, health, events, advance: (delta: number) => { time += delta; } };
+  return { fake, db, providers, health, events, advance: (delta: number) => { time += delta; } };
 }
 
 test("provider exact argv, empty cwd, stdin and allowlisted env for all three CLIs", async () => {
@@ -573,6 +573,26 @@ test("provider deadline kills the child without a health update or fallback", as
   expect(h.health("google")).toBeNull();
   expect(h.events).toHaveLength(0);
 });
+
+test("provider_runs records every attempt with tokens, failures and timeouts but no content", async () => {
+  const h = providerHarness(["anthropic"]);
+  const runs = () => h.db.query("SELECT task, provider, model, input_tokens, output_tokens, status, error_kind FROM provider_runs ORDER BY id").all();
+  h.fake.reply({ stdout: { structured_output: { text: "SECRET" }, usage: { input_tokens: 12, output_tokens: 3 } } });
+  await h.providers.complete("synthesis", "SECRET prompt", DictationCleanupSchema, 2000);
+  h.fake.reply({ stderr: { error: { type: "rate_limit_error" } }, exit: 1 });
+  await expect(h.providers.complete("classification", "", DictationCleanupSchema, 2000)).rejects.toMatchObject({ kind: "quota" });
+  h.advance(10_000_000);
+  h.fake.reply({ pause: 4000 });
+  await expect(h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 500)).rejects.toMatchObject({ kind: "timeout" });
+  expect(runs()).toEqual([
+    { task: "synthesis", provider: "anthropic", model: "claude-opus-5-5", input_tokens: 12, output_tokens: 3, status: "ok", error_kind: null },
+    { task: "classification", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, status: "error", error_kind: "quota" },
+    { task: "dictation_cleanup", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, status: "timeout", error_kind: "timeout" },
+  ]);
+  const columns = h.db.query<{ name: string }, []>("PRAGMA table_info(provider_runs)").all().map((column) => column.name);
+  expect(columns).toEqual(["id", "occurred_at", "task", "provider", "model", "duration_ms", "input_tokens", "output_tokens", "status", "error_kind"]);
+  expect(JSON.stringify(h.db.query("SELECT * FROM provider_runs").all())).not.toContain("SECRET");
+}, 8000);
 
 test.skipIf(process.platform !== "darwin")("headless entry locks state, seeds the fixture, and releases the lock on SIGTERM", async () => {
   const h = harness();
