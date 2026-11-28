@@ -61,11 +61,11 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
     atomicWrite(configPath, text);
     disk = { ...disk, configText: text };
   }
-  const reloadForWrite = () => {
+  const reloadForWrite = (replacesInvalid: boolean) => {
     try {
       reloadNow();
-    } catch {
-      return;
+    } catch (error) {
+      if (!replacesInvalid) throw error;
     }
   };
   chmodSync(configPath, 0o600);
@@ -105,16 +105,16 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
         return current;
       }
     }),
-    updateRoutes(prepare: (validate: (routes: unknown) => Settings) => Settings) {
+    updateRoutes(prepare: (validate: (routes: unknown) => Settings) => Settings, replacesInvalid = false) {
       return serialize(() => {
-        reloadForWrite();
+        reloadForWrite(replacesInvalid);
         const config = readConfigFile();
         return commit(writeRoutes(prepare((routes) => loadValidated(config.raw, routes, dirs.homeDir)), config));
       });
     },
     updateConfig(rawConfig: unknown) {
       return serialize(() => {
-        reloadForWrite();
+        reloadForWrite(true);
         const routes = readRoutesFile();
         const validated = loadValidated(rawConfig, routes.raw, dirs.homeDir);
         const text = stringify(rawConfig);

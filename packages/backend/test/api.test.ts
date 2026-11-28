@@ -105,7 +105,9 @@ describe("pa.sock API", () => {
       },
     });
     await expectError(await h.call("/api/config", { method: "PUT", body: stream }), 413, "PAYLOAD_TOO_LARGE");
-    expect(h.logs).toEqual([{ path: "/api/voice/dispatch", status: 413 }, { path: "/api/config", status: 413 }]);
+    await expectError(await h.call("/api/onboarding/complete", { method: "POST", body: big }), 413, "PAYLOAD_TOO_LARGE");
+    expect(h.logs).toEqual([{ path: "/api/voice/dispatch", status: 413 }, { path: "/api/config", status: 413 },
+      { path: "/api/onboarding/complete", status: 413 }]);
     expect(h.scripts).toHaveLength(0);
   });
 

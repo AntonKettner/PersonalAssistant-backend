@@ -725,5 +725,8 @@ describe("Slice 1 review regressions", () => {
       return validate({ ...current, routes: [...current.routes, { id: "delta", root_path: join(h.root, "delta") }] });
     });
     expect(h.settings.get().routes.routes.map(({ id }) => id)).toEqual(["gamma", "delta"]);
+    writeFileSync(routesPath, "routes: [");
+    await expect(h.settings.updateRoutes((validate) => validate(h.settings.get().routes))).rejects.toThrow();
+    expect(readFileSync(routesPath, "utf8")).toBe("routes: [");
   });
 });

@@ -123,6 +123,7 @@ export function createApi(deps: ApiDeps) {
   async function routesResponse() {
     const roots = allowedRoots();
     const { routes } = settings.get();
+    const etag = settings.etag();
     const pathStatus = await Promise.all(routes.routes.map(async (route) => {
       const root = expandHome(route.root_path, homeDir);
       let confined = false;
@@ -139,7 +140,7 @@ export function createApi(deps: ApiDeps) {
       return { routeId: route.id, exists: isDirectory(root), confined, rawGitSafe, message };
     }));
     if (deps.signal?.aborted) throw new HttpError(500, "INTERNAL_ERROR", "Shutting down");
-    return RoutesResponseSchema.parse({ routes: routes.routes, etag: settings.etag(), pathStatus });
+    return RoutesResponseSchema.parse({ routes: routes.routes, etag, pathStatus });
   }
 
   const meetingById = db.query<MeetingRow, [number]>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE note_id = ?`);
@@ -222,7 +223,7 @@ export function createApi(deps: ApiDeps) {
       await updateSettings(() => settings.updateRoutes((validate) => {
         if (ifMatch !== settings.etag()) throw new HttpError(409, "CONFLICT", "Routes changed; reload and retry");
         return validate(body);
-      }));
+      }, true));
       return json(await routesResponse());
     }],
     ["GET", /^\/api\/secrets\/status$/, () => json(SecretsStatusSchema.parse(secrets.status()))],
@@ -335,6 +336,9 @@ export function createApi(deps: ApiDeps) {
     const { pathname } = new URL(request.url);
     let response: Response;
     try {
+      if (Number(request.headers.get("content-length") ?? 0) > MAX_BODY_BYTES) {
+        throw new HttpError(413, "PAYLOAD_TOO_LARGE", `Request body exceeds ${MAX_BODY_BYTES} bytes`);
+      }
       response = await route(request, pathname, server);
     } catch (error) {
       if (error instanceof HttpError) response = errorResponse(error.status, error.code, error.message);
