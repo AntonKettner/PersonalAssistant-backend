@@ -33,5 +33,9 @@ In Settings > Language Model, the user can sign in with (or reuse) their existin
 - **Activity (PA):** `provider_runs(id, occurred_at, task, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)` written in `complete()`'s finally for every attempt; `GET /api/usage/activity?before=&limit=` (not gated by the history opt-in); 90-day retention.
 - **Tests:** stream mapping from recorded fixtures, cancel -> interrupt/kill, approval auto-decline, no session files written, an API-key source disables Claude, scope enforcement, ledger rows without tokens, `provider_runs` on success/failure/timeout, no content columns. Measure cold and warm time-to-first-text in the installed build.
 
+## Follow-ups (not in v1)
+- Voice quick reply: the Fast-role API (`quickReply`) exists, but the fork has no spoken-reply path yet; wiring it to Talk-Back belongs to PA Slice 3 (spec 05 §2+).
+- Agent SDK instead of `claude -p` once the SDK is a fork dependency.
+
 ## Council
 Round 1 (2026-11-28): Opus 4, Sol 4, Gemini 4. All findings are folded in above; the split (Electron main vs PA proxy; cleanup in scope) was decided by majority.
