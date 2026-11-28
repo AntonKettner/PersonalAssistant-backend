@@ -130,3 +130,12 @@ voice:
     - screen
     - desktop
     - bildschirm
+
+# Optional T3 Code bridge; t3_state_db defaults to <t3_base_dir or ~/.t3>/userdata/statev2.sqlite.
+threads:
+  t3_cli: t3
+
+# Opt-in usage telemetry; both stay off unless enabled.
+insights:
+  subscription_usage: false
+  agent_usage_history: false

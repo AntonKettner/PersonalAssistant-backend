@@ -5,7 +5,10 @@ import {
   type ApiError, DoctorResponseSchema, getUntrustedProviders, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
   MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus,
   type ProviderErrorKind, type ProviderId, ProviderIdSchema, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
-  VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema,
+  VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema, CategoriesResponseSchema, CategoryAssignSchema,
+  CategoryCreateSchema, CategoryPatchSchema, ThreadCategorySchema, ThreadDetailResponseSchema, ThreadSendRequestSchema, ThreadSendResponseSchema,
+  ThreadsResponseSchema, ThreadStartRequestSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
+  UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
@@ -15,6 +18,9 @@ import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
 import { applyTriage } from "../core/triage";
 import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
+import { ThreadsError, type ThreadService } from "../threads/service";
+import { type UsageHistory } from "../usage/history";
+import { type UsageLimits } from "../usage/limits";
 import { type VoiceDispatcher } from "../voice/dispatch";
 import { type EventHub } from "./events";
 
@@ -38,6 +44,9 @@ export type ApiDeps = {
   homeDir: string;
   resolveCli: (cli: string) => string | null;
   paBin: () => string | null;
+  threads?: ThreadService;
+  usageLimits?: UsageLimits;
+  usageHistory?: UsageHistory;
   signal?: AbortSignal;
   log?: (entry: { path: string; status: number; ms: number }) => void;
 };
@@ -198,6 +207,31 @@ export function createApi(deps: ApiDeps) {
     return DoctorResponseSchema.parse({ checks });
   }
 
+  const threadsService = () => {
+    if (!deps.threads) throw new HttpError(503, "UNAVAILABLE", "Threads are not available");
+    return deps.threads;
+  };
+  const threadCall = async <T>(work: () => T | Promise<T>): Promise<T> => {
+    try {
+      return await work();
+    } catch (error) {
+      if (error instanceof ThreadsError) {
+        throw new HttpError(error.status, error.status === 404 ? "NOT_FOUND" : error.status === 409 ? "CONFLICT" : "UNAVAILABLE", error.message);
+      }
+      throw error;
+    }
+  };
+
+  // Toggles read false on any doubt, so both usage endpoints fail closed.
+  function usageSettings(): UsageSettings {
+    try {
+      const { insights } = settings.get().config;
+      return { subscriptionUsage: insights.subscription_usage === true, agentUsageHistory: insights.agent_usage_history === true };
+    } catch {
+      return { subscriptionUsage: false, agentUsageHistory: false };
+    }
+  }
+
   type HealthRow = { provider_id: ProviderId; cooldown_until: number | null; consecutive_failures: number;
     last_error_kind: ProviderErrorKind | null; last_error_message: string | null; last_success_at: number | null; updated_at: number };
 
@@ -315,6 +349,69 @@ export function createApi(deps: ApiDeps) {
       return json({ ok: true });
     }],
     ["GET", /^\/api\/doctor$/, () => json(doctor())],
+    ["GET", /^\/api\/threads$/, async () => json(ThreadsResponseSchema.parse(await threadCall(() => threadsService().list())))],
+    ["POST", /^\/api\/threads$/, async (request) => {
+      const { root, text } = ThreadStartRequestSchema.parse(await readJson(request));
+      return json(ThreadSendResponseSchema.parse(await threadCall(() => threadsService().startThread(root, text))));
+    }],
+    ["PUT", /^\/api\/threads\/voice-target$/, async (request) => {
+      const { threadId } = VoiceTargetRequestSchema.parse(await readJson(request));
+      return json({ voiceTarget: VoiceTargetSchema.nullable().parse(await threadCall(() => threadsService().setVoiceTarget(threadId))) });
+    }],
+    ["GET", /^\/api\/threads\/([^/]+)$/, async (_request, [id = ""]) =>
+      json(ThreadDetailResponseSchema.parse(await threadCall(() => threadsService().detail(decodeURIComponent(id)))))],
+    ["POST", /^\/api\/threads\/([^/]+)\/messages$/, async (request, [id = ""]) => {
+      const { text } = ThreadSendRequestSchema.parse(await readJson(request));
+      return json(ThreadSendResponseSchema.parse(await threadCall(() => threadsService().sendMessage(decodeURIComponent(id), text))));
+    }],
+    ["PUT", /^\/api\/threads\/([^/]+)\/category$/, async (request, [id = ""]) => {
+      const { categoryId } = CategoryAssignSchema.parse(await readJson(request));
+      await threadCall(() => threadsService().assignCategory(decodeURIComponent(id), categoryId));
+      return json({ ok: true });
+    }],
+    ["GET", /^\/api\/thread-categories$/, (request) => {
+      const projectId = new URL(request.url).searchParams.get("projectId") ?? undefined;
+      return json(CategoriesResponseSchema.parse({ categories: threadsService().categories(projectId) }));
+    }],
+    ["POST", /^\/api\/thread-categories$/, async (request) => {
+      const { projectId, name } = CategoryCreateSchema.parse(await readJson(request));
+      return json(ThreadCategorySchema.parse(await threadCall(() => threadsService().createCategory(projectId, name))), 201);
+    }],
+    ["PATCH", /^\/api\/thread-categories\/([^/]+)$/, async (request, [id = ""]) => {
+      const patch = CategoryPatchSchema.parse(await readJson(request));
+      return json(ThreadCategorySchema.parse(await threadCall(() => threadsService().updateCategory(decodeURIComponent(id), patch))));
+    }],
+    ["DELETE", /^\/api\/thread-categories\/([^/]+)$/, async (_request, [id = ""]) => {
+      await threadCall(() => threadsService().deleteCategory(decodeURIComponent(id)));
+      return json({ ok: true });
+    }],
+    ["GET", /^\/api\/usage\/settings$/, () => json(UsageSettingsSchema.parse(usageSettings()))],
+    ["PUT", /^\/api\/usage\/settings$/, async (request) => {
+      const patch = UsageSettingsPatchSchema.parse(await readJson(request));
+      await updateSettings(() => settings.patchConfig((raw) => {
+        const insights = typeof raw.insights === "object" && raw.insights !== null ? raw.insights : {};
+        return { ...raw, insights: { ...insights,
+          ...(patch.subscriptionUsage === undefined ? {} : { subscription_usage: patch.subscriptionUsage }),
+          ...(patch.agentUsageHistory === undefined ? {} : { agent_usage_history: patch.agentUsageHistory }) } };
+      }));
+      const next = usageSettings();
+      if (!next.subscriptionUsage) deps.usageLimits?.clear();
+      if (!next.agentUsageHistory) deps.usageHistory?.wipe();
+      return json(UsageSettingsSchema.parse(next));
+    }],
+    ["GET", /^\/api\/usage\/limits$/, async () => {
+      if (!usageSettings().subscriptionUsage) throw new HttpError(403, "FORBIDDEN", "Subscription usage is turned off");
+      const limits = await deps.usageLimits?.read();
+      if (!limits) throw new HttpError(403, "FORBIDDEN", "Subscription usage is turned off");
+      return json(UsageLimitsResponseSchema.parse(limits));
+    }],
+    ["GET", /^\/api\/usage\/history$/, async (request) => {
+      if (!usageSettings().agentUsageHistory) throw new HttpError(403, "FORBIDDEN", "Agent usage history is turned off");
+      const range = UsageHistoryQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
+      const history = await deps.usageHistory?.read(range);
+      if (!history) throw new HttpError(403, "FORBIDDEN", "Agent usage history is turned off");
+      return json(UsageHistoryResponseSchema.parse(history));
+    }],
     ["GET", /^\/api\/events$/, (request, _params, server) => {
       server.timeout(request, 0);
       return new Response(events.stream(request.signal), {

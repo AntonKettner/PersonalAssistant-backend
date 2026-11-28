@@ -385,7 +385,20 @@ describe("pa-backend startup", () => {
     expect(await second.exited).toBe(0);
 
     const long = spawnBackend(root, { PA_STATE_DIR: join(root, "x".repeat(110)) });
-    expect(await long.exited).toBe(1);
+    expect(await long.exited).toBe(78);
     expect(await new Response(long.stderr).text()).toContain("socket_path_too_long");
+  }, 15000);
+
+  test("--version exits 0 before any lock or socket work, and an invalid config exits 78", async () => {
+    const root = temp();
+    const version = Bun.spawn([process.execPath, entry, "--version"], { env: { PATH: process.env.PATH ?? "", HOME: root, PA_STATE_DIR: join(root, "state") }, stdout: "pipe" });
+    expect(await version.exited).toBe(0);
+    expect((await new Response(version.stdout).text()).trim()).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(existsSync(join(root, "state"))).toBe(false);
+    mkdirSync(join(root, "config"), { recursive: true });
+    writeFileSync(join(root, "config", "config.yaml"), "version: 1\nunknown_key: true\n");
+    const invalid = spawnBackend(root, { PA_SUPERVISED: "1" });
+    expect(await invalid.exited).toBe(78);
+    expect(await new Response(invalid.stderr).text()).toContain("config_invalid");
   }, 15000);
 });

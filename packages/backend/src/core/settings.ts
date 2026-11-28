@@ -94,6 +94,15 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
     return commit(next.settings);
   };
 
+  const writeConfig = (rawConfig: unknown) => {
+    const routes = readRoutesFile();
+    const validated = loadValidated(rawConfig, routes.raw, dirs.homeDir);
+    const text = stringify(rawConfig);
+    atomicWrite(configPath, text);
+    disk = { configText: text, routesText: routes.text, rawConfig, settings: validated };
+    return commit(validated);
+  };
+
   return {
     get: () => current,
     etag: () => hashes.routes,
@@ -115,12 +124,14 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
     updateConfig(rawConfig: unknown) {
       return serialize(() => {
         reloadForWrite(true);
-        const routes = readRoutesFile();
-        const validated = loadValidated(rawConfig, routes.raw, dirs.homeDir);
-        const text = stringify(rawConfig);
-        atomicWrite(configPath, text);
-        disk = { configText: text, routesText: routes.text, rawConfig, settings: validated };
-        return commit(validated);
+        return writeConfig(rawConfig);
+      });
+    },
+    patchConfig(patch: (raw: Record<string, unknown>) => Record<string, unknown>) {
+      return serialize(() => {
+        reloadForWrite(true);
+        const raw = readConfigFile().raw;
+        return writeConfig(patch(typeof raw === "object" && raw !== null && !Array.isArray(raw) ? { ...raw } : { version: 1 }));
       });
     },
     watch(signal: AbortSignal) {
