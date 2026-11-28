@@ -1,18 +1,25 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
-import { type ProjectRoute, type Secrets, type VoiceDispatchResponse, type VoiceLaunchConsumeResponse } from "@pa/shared";
+import { buildChildEnv, type ProjectRoute, type Secrets, type VoiceDispatchResponse, type VoiceLaunchConsumeResponse } from "@pa/shared";
 import { getConfiguredRoots } from "@pa/shared/paths";
 import { resolveSafePath } from "../core/safety";
 import { type Settings } from "../core/settings";
 import { type Notify } from "../core/state";
+import { threadRoots } from "../threads/binding";
+import { ThreadsError, type ThreadService } from "../threads/service";
+import { T3Error, type T3Cli } from "../threads/t3";
 
 export const LAUNCH_TTL_MS = 300_000;
 export const DISPATCH_DEADLINE_MS = 4000;
+export const THREAD_DISPATCH_DEADLINE_MS = 10_000;
+export const UNKNOWN_DELIVERY_NOTICE = "may have been delivered — check Threads";
+const TITLE_MAX_CHARS = 80;
 const QUOTABLE_PATH = /^\/[^'\x00-\x1f\x7f]*$/;
 
 export type DispatchPlan =
   | { kind: "computer_use"; prompt: string }
   | { kind: "thread"; query: string; message: string; route: ProjectRoute | undefined }
+  | { kind: "continue"; message: string }
   | { kind: "project"; route: ProjectRoute; message: string }
   | { kind: "fallback"; message: string };
 
@@ -43,6 +50,8 @@ export function planDispatch(text: string, settings: Settings): DispatchPlan {
   if (thread?.[1] !== undefined) {
     return { kind: "thread", query: thread[1], message: (thread[2] ?? "").trim(), route: threadRoute(thread[1], settings.routes.routes) };
   }
+  const resume = /^(?:weiter|continue|noch was)\s*[,:]\s*([\s\S]*)$/i.exec(body);
+  if (resume) return { kind: "continue", message: (resume[1] ?? "").trim() };
   const aliases = settings.routes.routes.flatMap((route) => aliasesOf(route).map((alias) => ({ alias, route })))
     .sort((a, b) => b.alias.length - a.alias.length);
   for (const { alias, route } of aliases) {
@@ -60,12 +69,18 @@ export function terminalScriptArgs(command: string): string[] {
 export async function runOsascript(args: string[], bin = "/usr/bin/osascript", signal?: AbortSignal): Promise<boolean> {
   try {
     const child = Bun.spawn([bin, ...args], {
-      stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 10_000, killSignal: "SIGKILL", ...(signal ? { signal } : {}),
+      env: buildChildEnv(), stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 10_000, killSignal: "SIGKILL", ...(signal ? { signal } : {}),
     });
     return (await child.exited) === 0;
   } catch {
     return false;
   }
+}
+
+// T3 titles a new thread after the first line of its message, capped at 80 characters.
+export function titleFromMessage(message: string): string {
+  const first = message.trim().split(/[\r\n\u2028\u2029]/, 1)[0]?.trim() ?? "";
+  return first.length <= TITLE_MAX_CHARS ? first : `${first.slice(0, TITLE_MAX_CHARS - 1).trimEnd()}…`;
 }
 
 // Resolves to "timeout" once the signal aborts, even if the work ignores the signal.
@@ -98,8 +113,10 @@ export function createVoiceDispatcher(options: {
   fetch?: (url: string, init: RequestInit) => Promise<Response>;
   now?: () => number;
   deadlineMs?: number;
+  threadDeadlineMs?: number;
+  threads?: { service: ThreadService; t3: T3Cli; available: () => boolean };
 }) {
-  const { notify, homeDir, socketPath, now = Date.now, deadlineMs = DISPATCH_DEADLINE_MS } = options;
+  const { notify, homeDir, socketPath, now = Date.now, deadlineMs = DISPATCH_DEADLINE_MS, threadDeadlineMs = THREAD_DISPATCH_DEADLINE_MS } = options;
   const osascript = options.osascript ?? ((args: string[], signal: AbortSignal) => runOsascript(args, undefined, signal));
   const post = options.fetch ?? ((url: string, init: RequestInit) => fetch(url, init));
   const launches = new Map<string, VoiceLaunchConsumeResponse & { expiresAt: number }>();
@@ -108,7 +125,8 @@ export function createVoiceDispatcher(options: {
     for (const [id, entry] of launches) if (entry.expiresAt <= now()) launches.delete(id);
   };
   const alert = (result: VoiceDispatchResponse) => {
-    notify?.({ type: "hud.alert", message: result.message, level: result.status === "rejected" ? "error" : "info" });
+    const level = result.status === "rejected" ? "error" : result.status === "unknown" ? "warning" : "info";
+    notify?.({ type: "hud.alert", message: result.message, level });
     return result;
   };
   const reject = (message: string, route: ProjectRoute | undefined = undefined) =>
@@ -165,24 +183,103 @@ export function createVoiceDispatcher(options: {
     return alert({ route: route?.id ?? null, status: "queued", message: success });
   }
 
+  async function legacy(plan: Exclude<DispatchPlan, { kind: "computer_use" }>, signal: AbortSignal, prefix = ""): Promise<VoiceDispatchResponse> {
+    const privat = options.settings().config.roots.privat;
+    const url = options.secrets().t3_webhook_url;
+    const label = (route: ProjectRoute) => route.name ?? route.id;
+    if (plan.kind === "thread") {
+      if (url) return webhook(url, { target_thread_query: plan.query, route: plan.route, message: plan.message }, `${prefix}Queued for T3 thread "${plan.query}"`, signal);
+      if (!plan.route) return reject(`${prefix}No project matches thread "${plan.query}" and no T3 webhook is configured`);
+      return launch(plan.message, plan.route.root_path, plan.route, `${prefix}Opening Terminal Claude in ${label(plan.route)}`, signal);
+    }
+    if (plan.kind === "project") {
+      if (url) return webhook(url, { route: plan.route, message: plan.message }, `${prefix}Queued for T3 (${label(plan.route)})`, signal);
+      return launch(plan.message, plan.route.root_path, plan.route, `${prefix}Opening Terminal Claude in ${label(plan.route)}`, signal);
+    }
+    if (url) return webhook(url, { message: plan.message }, `${prefix}Queued for T3 Code`, signal);
+    return launch(plan.message, privat, undefined, `${prefix}Opening Terminal Claude in Privat`, signal);
+  }
+
+  async function viaThreads(plan: Exclude<DispatchPlan, { kind: "computer_use" }>, threads: NonNullable<typeof options.threads>, signal: AbortSignal) {
+    const { service, t3 } = threads;
+    const settings = options.settings();
+    const roots = threadRoots(settings, homeDir);
+    const routeOf = (root: string) => roots.find((item) => item.root === root)?.routeId ?? null;
+    const fallback = () => legacy(plan.kind === "continue" ? { kind: "fallback", message: plan.message } : plan, signal, "T3 Code not running — ");
+    const failed = (error: unknown, root: string, thread?: { id: string; title: string; created: boolean }) => {
+      if (error instanceof ThreadsError) return reject(error.message);
+      if (!(error instanceof T3Error)) return reject("Thread dispatch failed");
+      if (error.submitted) {
+        const message = `${thread ? `"${thread.title}" ` : "New thread "}${UNKNOWN_DELIVERY_NOTICE}`;
+        return alert({ route: routeOf(root), status: "unknown", message, ...(thread ? { thread: { ...thread, root } } : {}) });
+      }
+      if (error.kind === "not_running" || error.kind === "unavailable") return fallback();
+      return reject(error.kind === "timeout" ? "T3 did not answer in time" : error.message);
+    };
+
+    async function send(target: { threadId: string; projectId: string; root: string; title: string }, message: string) {
+      if (!message) return reject("Nothing to dispatch");
+      const thread = { id: target.threadId, title: target.title, created: false };
+      try {
+        if (service.requireBound(target.projectId) !== target.root) throw new ThreadsError(409, "Thread project binding changed");
+        await t3.send(target.threadId, message, signal, threadDeadlineMs);
+        service.rememberTarget(target);
+        return alert({ route: routeOf(target.root), status: "queued", message: `Sent to ${target.title}`, thread: { ...thread, root: target.root } });
+      } catch (error) {
+        if (error instanceof T3Error && error.submitted) service.rememberTarget(target);
+        return failed(error, target.root, thread);
+      }
+    }
+
+    async function startIn(root: string, message: string) {
+      if (!message) return reject("Nothing to dispatch");
+      const title = titleFromMessage(message);
+      let projectId: string;
+      try {
+        projectId = await service.ensureBound(root, signal);
+      } catch (error) {
+        return failed(error, root);
+      }
+      try {
+        const ack = await t3.start(projectId, message, signal, threadDeadlineMs);
+        service.rememberTarget({ threadId: ack.threadId, projectId, root, title });
+        void service.refresh();
+        return alert({ route: routeOf(root), status: "queued", message: `Started thread "${title}"`, thread: { id: ack.threadId, title, root, created: true } });
+      } catch (error) {
+        return failed(error, root);
+      }
+    }
+
+    if (plan.kind === "thread") {
+      const match = service.titleMatch(plan.query);
+      if (match.kind === "none") return reject(`No thread matches "${plan.query}"`);
+      if (match.kind === "ambiguous") return reject(`Several threads match "${plan.query}": ${match.candidates.join(", ")}`);
+      const { row, root } = match.thread;
+      return send({ threadId: row.threadId, projectId: row.projectId, root, title: row.title }, plan.message);
+    }
+    if (plan.kind === "continue") {
+      const target = service.currentTarget();
+      return target ? send(target, plan.message) : reject("No current voice thread; say \"thread <name>, …\" first");
+    }
+    if (plan.kind === "project") {
+      const root = roots.find((item) => item.routeId === plan.route.id)?.root;
+      return root ? startIn(root, plan.message) : reject("Project root is not available for threads");
+    }
+    const pinned = service.pinnedTarget();
+    if (pinned) return send(pinned, plan.message);
+    const privat = roots.find((item) => item.routeId === null)?.root;
+    return privat ? startIn(privat, plan.message) : reject("Privat root is not available for threads");
+  }
+
   async function dispatch(text: string): Promise<VoiceDispatchResponse> {
     const settings = options.settings();
     const plan = planDispatch(text, settings);
-    const signal = AbortSignal.timeout(deadlineMs);
-    const privat = settings.config.roots.privat;
-    if (plan.kind === "computer_use") return launch(plan.prompt, privat, undefined, "Opening Terminal for computer use", signal);
-    const url = options.secrets().t3_webhook_url;
-    if (plan.kind === "thread") {
-      if (url) return webhook(url, { target_thread_query: plan.query, route: plan.route, message: plan.message }, `Queued for T3 thread "${plan.query}"`, signal);
-      if (!plan.route) return reject(`No project matches thread "${plan.query}" and no T3 webhook is configured`);
-      return launch(plan.message, plan.route.root_path, plan.route, `Opening Terminal Claude in ${plan.route.name ?? plan.route.id}`, signal);
-    }
-    if (plan.kind === "project") {
-      if (url) return webhook(url, { route: plan.route, message: plan.message }, `Queued for T3 (${plan.route.name ?? plan.route.id})`, signal);
-      return launch(plan.message, plan.route.root_path, plan.route, `Opening Terminal Claude in ${plan.route.name ?? plan.route.id}`, signal);
-    }
-    if (url) return webhook(url, { message: plan.message }, "Queued for T3 Code", signal);
-    return launch(plan.message, privat, undefined, "Opening Terminal Claude in Privat", signal);
+    if (plan.kind === "computer_use") return launch(plan.prompt, settings.config.roots.privat, undefined, "Opening Terminal for computer use", AbortSignal.timeout(deadlineMs));
+    const threads = options.threads;
+    if (!threads?.available()) return legacy(plan.kind === "continue" ? { kind: "fallback", message: plan.message } : plan, AbortSignal.timeout(deadlineMs));
+    const signal = AbortSignal.timeout(threadDeadlineMs);
+    if (threads.service.isRunning() === false) return legacy(plan.kind === "continue" ? { kind: "fallback", message: plan.message } : plan, signal, "T3 Code not running — ");
+    return viaThreads(plan, threads, signal);
   }
 
   function consume(id: string): VoiceLaunchConsumeResponse | "unknown" | "unconfined" {

@@ -1,6 +1,6 @@
 import { mkdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { TriageApplySchema } from "@pa/shared";
+import { buildChildEnv, TriageApplySchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { preflightMeeting } from "../ingest/openwhispr/executor";
 import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
@@ -60,7 +60,7 @@ export async function applyTriage(options: {
       write("README.md", `# ${name.replace(/\s+/g, " ")}\n`);
       write(".gitignore", "/.meetings/raw/\n");
       if (request.git_init) {
-        const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+        const env = buildChildEnv();
         const git = Bun.spawnSync({ cmd: ["git", "init", "-b", "main"], cwd: project, env,
           stdout: "ignore", stderr: "ignore", timeout: 3000, killSignal: "SIGKILL" });
         if (!git.success) throw new Error("Git initialization failed");

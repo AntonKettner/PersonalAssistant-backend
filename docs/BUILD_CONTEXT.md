@@ -60,3 +60,9 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 **Stop criterion (user, R7):** one round with no blocker and no in-scope major, tests green; then implement and review code.
 
 **Reviewer brief rule from R7 on:** every finding must name an in-scope actor (per `00 §3`) and a user-visible consequence; otherwise it is a nit and does not move the score.
+
+### App rework track "pa" (THR-1, THR-2, INS-1 server, ingest contract, MTG-4 render, REL-1 CLI)
+- **Threads:** `threads/t3.ts` (argv-only `t3` wrapper, stdin text, Zod JSON, 2 concurrent, pre/post-submission errors), `threads/binding.ts` (exact `workspace_root` binding from the read-only T3 state DB), `threads/service.ts` (30 s index, categories, voice target). Dispatch picks `thread <query>` / `weiter|continue|noch was` / alias / pinned / new thread; post-submission failures return `unknown` without webhook replay.
+- **Insights:** `usage/limits.ts` (Agent SDK `usage_EXPERIMENTAL_…({ skipBehaviors: true })` with a never-yielding prompt; `codex app-server` `account/rateLimits/read`), `usage/scan.ts` + `usage/history.ts` (numeric per-file/day/model aggregates keyed by path hash), `usage/pricing.ts` (daily LiteLLM cache). Both toggles live in `config.insights`, default off, enforced server-side (403). T3 Code ports carry `packages/backend/LICENSE-T3CODE.txt`.
+- **Ingest:** `meeting_sessions` read via `sqlite_master`; every session must be `finalized`; `applied_rev` re-activates republished notes; app heartbeat replaces mic-in-use for its own bundle while fresh.
+- **Process:** every child process gets `buildChildEnv`/`buildProviderEnv`; `pa-backend --version`, `pa --help`; deterministic startup errors exit 78.

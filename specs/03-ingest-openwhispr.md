@@ -6,6 +6,8 @@ Targets the OpenWhispr PA fork ([07](./07-openwhispr-fork.md), upstream `v1.12.2
 
 - **Open & Close Per Poll:** Never hold a persistent reader handle across intervals. Each poll opens `new Database(dbPath, { readonly: true })`, sets `PRAGMA busy_timeout = 500` (inside the `1s` supervised exit budget), reads inside a short transaction, and closes immediately. On busy/open error, log and skip cleanly without copying WAL files.
 - **Startup Schema Check:** `PRAGMA table_info` verifies `folders` (`id, name, space_id, account_id, deleted_at`), `notes` (`id, title, content, enhanced_content, transcript, note_type, folder_id, space_id, account_id, created_at, updated_at, deleted_at`), and `speaker_mappings` (`note_id, speaker_id, display_name`).
+- **Optional Meeting Sessions (app sections mode):** Each read checks `sqlite_master` for `meeting_sessions` (stock DBs without it keep working). When present (`note_id`, `state`, `published_rev` required, else the read fails closed), every scoped note gets `session = { finalized: <every row of the note is 'finalized'>, publishedRev: MAX(published_rev) }`, or `null` without rows.
+- **Recording Heartbeat:** `userData/pa-recording-state.json` (next to `transcriptions.db`) `{ meeting: { noteId, sessionId, state } | null, rollingCache, bundleId, pid, updatedAt }`, written by the app every 5 s while a meeting records/drains or the rolling cache runs; fresh when `updatedAt` is < 30 s old.
 - **Consistent Account & Folder Scope:** Target folders = configured `folder_id` (or `folders.name = openwhispr.meetings_folder`) **UNION** all `route.openwhispr_folders`, filtering `deleted_at IS NULL` and optional `space_id` / `account_id` across every OpenWhispr read path.
 
 ---
@@ -14,27 +16,27 @@ Targets the OpenWhispr PA fork ([07](./07-openwhispr-fork.md), upstream `v1.12.2
 
 In-memory `Set<number>` tracks active synthesis runs (`note_sync_state` persists resting states only).
 
-1. **Per-Folder First-Run Seeding:** Controlled per matched folder via `kv_state('openwhispr_seeded_folder:<folder_id>')`. When unset, insert existing matched notes in that folder as `preexisting` (`attempts = 0`), then set `'1'`.
-2. **Note-Status Transition Table (Only `unseen` and `active` transition automatically; `preexisting`, `done`, `failed`, and `needs_triage` change only on explicit user action):**
+1. **Per-Folder First-Run Seeding:** Controlled per matched folder via `kv_state('openwhispr_seeded_folder:<folder_id>')`. When unset, insert existing matched notes in that folder as `preexisting` (`attempts = 0`), then set `'1'`. Notes with a `meeting_sessions` row are never seeded `preexisting`; they start `active`.
+2. **Note-Status Transition Table (Only `unseen`, `active` and a republished `done` transition automatically; `preexisting`, `failed`, and `needs_triage` change only on explicit user action):**
 
 | Current Status | Automatic Poll Event | Result | Explicit User Action |
 | --- | --- | --- | --- |
 | `unseen` | In matched folder | Upsert `active`, `attempts = 0` | — |
 | `active` | Transcript hash changed | Update hash, `attempts = 0`, keep `routed_project_id` | `/retry` -> run immediately |
 | `preexisting` | Poll / hash change | Update `transcript_sha256` only; stay `preexisting` | `/meetings/sync { noteId }` -> `active` |
-| `done` | Poll / hash change | Update `transcript_sha256` only; stay `done` | `/meetings/sync { forceResync: true }` -> `active` |
+| `done` | Poll / hash change | Update `transcript_sha256` only; stay `done` — **except** when `MAX(published_rev)` of its sessions exceeds `note_sync_state.applied_rev`: -> `active`, `attempts = 0`, re-synthesized | `/meetings/sync { forceResync: true }` -> `active` |
 | `failed` | Poll / hash change | Update `transcript_sha256` only; stay `failed` | `/meetings/:noteId/retry` -> `active`, `attempts = 0` |
 | `needs_triage` | Poll / hash change | Re-stage if hash changed; stay `needs_triage` | `/triage/:id/apply` -> `active` / `preexisting` |
 
-3. **Eligibility & Backoff:** `active` notes run when `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `activeBundleIds` from `macos-helper mic-in-use` excludes every `openwhispr.bundle_ids` entry (default `com.gizmolabs.openwhispr`, `com.personalassistant.openwhispr`), and `next_retry_at <= now`. Notes wait out a provider cooldown without incrementing `attempts`; every [01 §4](./01-config-state-middleware.md) error kind except `quota` increments `attempts` (`60s`, `300s`, `900s`) until `max_attempts` (`3`) -> `failed` + `inbox.updated` (surfaced in `failedMeetings`).
+3. **Eligibility & Backoff:** `active` notes run when every `meeting_sessions` row of the note is `finalized` (checked for polling, `/meetings/sync` and `/retry` alike; explicit actions skip only the quiet window), `wordCount >= min_words`, `now - last_seen_change_at >= quiet_window_sec * 1000`, `activeBundleIds` from `macos-helper mic-in-use` excludes every `openwhispr.bundle_ids` entry (default `com.gizmolabs.openwhispr`, `com.personalassistant.openwhispr`), and `next_retry_at <= now`. While the heartbeat is fresh it replaces mic-in-use for its own `bundleId`: `meeting != null` defers all ingest, `meeting = null` ignores that bundle's mic use (the rolling cache alone never defers); other bundle ids still use mic-in-use. A successful apply stores the note's `MAX(published_rev)` as `applied_rev`. Notes wait out a provider cooldown without incrementing `attempts`; every [01 §4](./01-config-state-middleware.md) error kind except `quota` increments `attempts` (`60s`, `300s`, `900s`) until `max_attempts` (`3`) -> `failed` + `inbox.updated` (surfaced in `failedMeetings`).
 
 ---
 
 ## 3. Transcript Rendering (`render.ts`)
 
 - Parse `transcript` JSON (`[{ text, source, timestamp, speaker }]`), degrading to plain text on malformed input.
-- Map `source === "mic"` -> `config.self_label`; else `speaker_mappings.get(speaker)` -> `Speaker 1`, `Speaker 2`, etc.
-- Coalesce consecutive chunks by same speaker within `5.0s`, format `[MM:SS]` (or `[HH:MM:SS]`), and prepend YAML frontmatter (`openwhispr_id`, `created_at`, `routed_project`, `participants`).
+- `isSelfMic = source === "mic" && !speaker` -> `config.self_label`; every other chunk is labelled `speaker_mappings.get(speaker)`, else a default (`Mic L` / `Mic R` for stereo `mic-L` / `mic-R`, `Speaker 1`, `Speaker 2`, … for system diarization).
+- Coalesce consecutive chunks of the same identity (`isSelfMic ? "mic" : "<source>:<speaker>"`) within `5.0s`, so alternating `mic-L` / `mic-R` stay separate, format `[MM:SS]` (or `[HH:MM:SS]`), and prepend YAML frontmatter (`openwhispr_id`, `created_at`, `routed_project`, `participants`).
 
 ---
 

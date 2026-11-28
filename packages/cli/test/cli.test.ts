@@ -26,7 +26,7 @@ beforeAll(async () => {
   const claude = script("fake-claude", 'pwd -P\nprintf "%s\\n" "$@"\necho "suppress=${PA_TALKBACK_SUPPRESS:-unset}"');
   const osascript = script("fake-osascript", 'for last in "$@"; do :; done\nprintf "%s" "$last" > "$(dirname "$0")/terminal-command"');
   writeFileSync(join(root, "config", "config.yaml"), JSON.stringify({
-    version: 1, roots: { privat: root }, providers: { definitions: { anthropic: { cli_path: claude } } },
+    version: 1, roots: { privat: root }, providers: { definitions: { anthropic: { cli_path: claude } } }, threads: { t3_cli: join(root, "no-t3") },
   }));
   backend = Bun.spawn([process.execPath, backendEntry], {
     env: { ...env, PA_TEST_MODE: "1", PA_TEST_OSASCRIPT: osascript, PA_BIN: cli }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
@@ -75,6 +75,12 @@ test("pa meetings sync and triage apply talk to the API", async () => {
   const triage = await pa(["triage", "apply", "missing", "--dismiss"]);
   expect(triage.code).toBe(1);
   expect(triage.stderr).toContain("Unknown triage item");
+});
+
+test("pa --help prints usage and exits 0 without a backend", async () => {
+  const help = await pa(["--help"], { PA_STATE_DIR: join(root, "nowhere") });
+  expect(help.code).toBe(0);
+  expect(help.stdout).toContain("pa voice dispatch");
 });
 
 test("usage errors exit 2 and an unreachable backend exits 1", async () => {

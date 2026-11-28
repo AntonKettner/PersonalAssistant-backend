@@ -167,4 +167,44 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       );
     `,
   },
+  {
+    version: 2,
+    sql: `
+      ALTER TABLE note_sync_state ADD COLUMN applied_rev INTEGER;
+
+      CREATE TABLE IF NOT EXISTS thread_categories (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        sort_order INTEGER NOT NULL DEFAULT 0
+      );
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_thread_categories_name
+        ON thread_categories(project_id, name);
+
+      CREATE TABLE IF NOT EXISTS thread_category_assignments (
+        thread_id TEXT PRIMARY KEY,
+        category_id TEXT NOT NULL REFERENCES thread_categories(id) ON DELETE CASCADE,
+        project_id TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS usage_scan_files (
+        file_key TEXT PRIMARY KEY,
+        size INTEGER NOT NULL,
+        mtime_ms INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS usage_history (
+        file_key TEXT NOT NULL REFERENCES usage_scan_files(file_key) ON DELETE CASCADE,
+        day TEXT NOT NULL,
+        provider TEXT NOT NULL CHECK(provider IN ('claude', 'codex')),
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL,
+        cache_write_tokens INTEGER NOT NULL,
+        PRIMARY KEY (file_key, day, provider, model)
+      );
+    `,
+  },
 ];

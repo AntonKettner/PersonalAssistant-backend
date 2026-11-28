@@ -1,9 +1,10 @@
 import { existsSync, fchmodSync, ftruncateSync, lstatSync, readFileSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
-import { HealthResponseSchema } from "@pa/shared";
+import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
+import { expandHome } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
-import { createApi, serveApi } from "./api/server";
+import { createApi, serveApi, VERSION } from "./api/server";
 import { createProviderRunner, resolveCli } from "./core/providers";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
 import { createSecretsStore } from "./core/secrets";
@@ -11,17 +12,28 @@ import { loadSettings, privateDir, resolveRuntimeDirs } from "./core/settings";
 import { openState } from "./core/state";
 import { createOpenWhisprReader } from "./ingest/openwhispr/db";
 import { createOpenWhisprWatcher } from "./ingest/openwhispr/watcher";
+import { createThreadService } from "./threads/service";
+import { createT3Cli } from "./threads/t3";
+import { createUsageHistory, usageSources } from "./usage/history";
+import { createUsageLimits } from "./usage/limits";
+import { createPricing } from "./usage/pricing";
 import { createVoiceDispatcher, runOsascript } from "./voice/dispatch";
+
+export const EXIT_CONFIG = 78;
+export const EXIT_ALREADY_RUNNING = 2;
+
+// Deterministic startup failures that a supervisor restart cannot fix.
+class ConfigError extends Error {}
 
 const log = (error: string) => process.stderr.write(`${JSON.stringify({ error })}\n`);
 
-async function loginEnv(stateDir: string, signal: AbortSignal): Promise<NodeJS.ProcessEnv> {
-  const baseEnv = { ...process.env, PA_STATE_DIR: stateDir };
+async function loginEnv(stateDir: string, signal: AbortSignal): Promise<Record<string, string>> {
+  const baseEnv = { ...buildChildEnv(process.env), PA_STATE_DIR: stateDir };
   const shell = process.env.SHELL;
   if (!shell) return baseEnv;
   try {
     const child = Bun.spawn({
-      cmd: [shell, "-lc", 'printf "\\n__PA_PATH__%s__PA_END__\\n" "$PATH"'],
+      cmd: [shell, "-lc", 'printf "\\n__PA_PATH__%s__PA_END__\\n" "$PATH"'], env: baseEnv,
       stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 3000, killSignal: "SIGKILL", signal,
     });
     const [stdout, status] = await Promise.all([new Response(child.stdout).text(), child.exited]);
@@ -53,7 +65,7 @@ async function main() {
   const dirs = resolveRuntimeDirs();
   if (Buffer.byteLength(dirs.socketPath) >= 104) {
     log("socket_path_too_long");
-    process.exitCode = 1;
+    process.exitCode = EXIT_CONFIG;
     return;
   }
   const supervised = process.env.PA_SUPERVISED === "1";
@@ -77,7 +89,7 @@ async function main() {
     privateDir(dirs.stateDir);
     const lockPath = join(dirs.stateDir, "backend.lock");
     const lockStat = lstatSync(lockPath, { throwIfNoEntry: false });
-    if (lockStat && !lockStat.isFile()) throw new Error("Invalid lock file");
+    if (lockStat && !lockStat.isFile()) throw new ConfigError("Invalid lock file");
     const deadline = performance.now() + 2000;
     do {
       if (shutdown.signal.aborted) return;
@@ -95,17 +107,24 @@ async function main() {
         if (!isMissing(error)) throw error;
       }
       process.stderr.write(`${JSON.stringify({ error: "already_running", pid })}\n`);
-      process.exitCode = supervised ? 2 : 1;
+      process.exitCode = supervised ? EXIT_ALREADY_RUNNING : 1;
       return;
     }
     fchmodSync(lock, 0o600);
     ftruncateSync(lock, 0);
     writeSync(lock, String(process.pid));
     state = openState(dirs.stateDir);
-    const settings = loadSettings(dirs, () => {
-      log("settings.invalid");
-      events.notify({ type: "hud.alert", message: "Settings file is invalid; keeping the last valid settings", level: "warning" });
-    }, events.notify);
+    let settings: ReturnType<typeof loadSettings>;
+    try {
+      settings = loadSettings(dirs, () => {
+        log("settings.invalid");
+        events.notify({ type: "hud.alert", message: "Settings file is invalid; keeping the last valid settings", level: "warning" });
+      }, events.notify);
+    } catch {
+      log("config_invalid");
+      process.exitCode = EXIT_CONFIG;
+      return;
+    }
     settings.watch(shutdown.signal);
     const { config } = settings.get();
     for (const name of ["inbox", "backups", "logs"]) {
@@ -119,15 +138,35 @@ async function main() {
     const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
     const cli = (name: string) => resolveCli(name, baseEnv.PATH);
     const paBin = () => resolvePaBin(baseEnv.PATH);
+    const threadsConfig = () => settings.get().config.threads;
+    const t3Path = () => cli(threadsConfig()?.t3_cli ?? "t3");
+    const t3 = createT3Cli({
+      cli: t3Path, env: () => buildChildEnv(baseEnv),
+      baseDir: () => { const dir = threadsConfig()?.t3_base_dir; return dir ? expandHome(dir, dirs.homeDir) : undefined; },
+    });
+    const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null });
+    threads.start(shutdown.signal);
     const dispatcher = createVoiceDispatcher({
       settings: settings.get, secrets: secrets.get, paBin, resolveCli: cli, notify: events.notify, homeDir: dirs.homeDir,
       socketPath: dirs.socketPath, osascript: (args, signal) => runOsascript(args, osascriptBin, signal),
+      threads: { service: threads, t3, available: () => t3Path() !== null },
+    });
+    const insights = () => settings.get().config.insights;
+    const definitions = () => settings.get().config.providers.definitions;
+    const usageLimits = createUsageLimits({
+      enabled: () => insights().subscription_usage === true, baseEnv, version: VERSION,
+      claudeCli: () => cli(definitions().anthropic.cli_path), codexCli: () => cli(definitions().codex.cli_path),
+    });
+    const usageHistory = createUsageHistory({
+      db: state, enabled: () => insights().agent_usage_history === true, sources: () => usageSources(baseEnv, dirs.homeDir),
+      pricing: createPricing({ stateDir: dirs.stateDir }),
     });
     const socketStat = lstatSync(dirs.socketPath, { throwIfNoEntry: false });
-    if (socketStat && !socketStat.isSocket()) throw new Error("Invalid socket path");
+    if (socketStat && !socketStat.isSocket()) throw new ConfigError("Invalid socket path");
     if (socketStat) unlinkSync(dirs.socketPath);
     server = serveApi(dirs.socketPath, createApi({
       db: state, settings, watcher, dispatcher, secrets, events, homeDir: dirs.homeDir, resolveCli: cli, paBin, signal: shutdown.signal,
+      threads, usageLimits, usageHistory,
       log: (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`),
     }));
     process.stdout.write(`${JSON.stringify({ socket: dirs.socketPath, pid: process.pid })}\n`);
@@ -163,9 +202,13 @@ async function main() {
 }
 
 if (import.meta.main) {
-  await main().catch(() => {
+  if (process.argv.slice(2).includes("--version")) {
+    process.stdout.write(`${VERSION}\n`);
+    process.exit(0);
+  }
+  await main().catch((error: unknown) => {
     log("startup_failed");
-    process.exitCode = 1;
+    process.exitCode = error instanceof ConfigError ? EXIT_CONFIG : 1;
   });
   process.exit();
 }

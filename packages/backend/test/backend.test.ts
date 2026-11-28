@@ -14,7 +14,7 @@ import { applyTriage } from "../src/core/triage";
 import { createOpenWhisprReader, transcriptHash } from "../src/ingest/openwhispr/db";
 import { applySynthesis, SynthesisQueue } from "../src/ingest/openwhispr/executor";
 import { renderTranscript } from "../src/ingest/openwhispr/render";
-import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
+import { createOpenWhisprWatcher, type RecordingHeartbeat } from "../src/ingest/openwhispr/watcher";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -124,7 +124,8 @@ function harness(configExtras: { max_attempts?: number; folder_id?: number } = {
   const db = openState(stateDir);
   cleanups.push(() => db.close());
   let time = 1000;
-  let mic: boolean | null = false;
+  let mic: boolean | null | string[] = false;
+  let beat: RecordingHeartbeat | null = null;
   const now = () => time;
   const events: SseEvent[] = [];
   const notify = (event: SseEvent) => events.push(event);
@@ -132,7 +133,8 @@ function harness(configExtras: { max_attempts?: number; folder_id?: number } = {
   const read = createOpenWhisprReader({ config: () => config.openwhispr, routes: () => settings.get().routes.routes });
   const watcher = createOpenWhisprWatcher({
     db, settings: settings.get, read, providers, stateDir, now, notify,
-    micInUse: async () => mic === null ? null : mic ? ["com.gizmolabs.openwhispr"] : [],
+    micInUse: async () => mic === null ? null : Array.isArray(mic) ? mic : mic ? ["com.gizmolabs.openwhispr"] : [],
+    heartbeat: () => beat,
   });
   const poll = async () => {
     watcher.poll();
@@ -140,14 +142,15 @@ function harness(configExtras: { max_attempts?: number; folder_id?: number } = {
   };
   const state = (id: number) => db.query<{
     status: string; attempts: number; next_retry_at: number | null; routed_project_id: string | null;
-    transcript_sha256: string; applied_sha256: string | null; note_output_path: string; raw_output_path: string;
+    transcript_sha256: string; applied_sha256: string | null; note_output_path: string; raw_output_path: string; applied_rev: number | null;
   }, [number]>("SELECT * FROM note_sync_state WHERE note_id = ?").get(id);
   const triage = (id: number) => db.query<{ id: string; staged_path: string; reason: string }, [number]>(
     "SELECT id, staged_path, reason FROM triage_items WHERE note_id = ? AND status = 'pending'").get(id);
   return {
     root, db, dbPath, project, source, fake, events, config, settings, read, watcher, poll, state, triage, now,
     advance: (delta: number) => { time += delta; },
-    mic: (active: boolean | null) => { mic = active; },
+    mic: (active: boolean | null | string[]) => { mic = active; },
+    heartbeat: (next: RecordingHeartbeat | null) => { beat = next; },
   };
 }
 
@@ -170,7 +173,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });
@@ -729,4 +732,104 @@ describe("Slice 1 review regressions", () => {
     await expect(h.settings.updateRoutes((validate) => validate(h.settings.get().routes))).rejects.toThrow();
     expect(readFileSync(routesPath, "utf8")).toBe("routes: [");
   });
+});
+
+describe("PA ingest contract for app meeting sessions", () => {
+  const sessions = (h: ReturnType<typeof harness>) => {
+    h.source.db.exec(`CREATE TABLE meeting_sessions (id TEXT PRIMARY KEY, note_id INTEGER, state TEXT, base_transcript_json TEXT,
+      published_rev INTEGER, published_at TEXT, created_at TEXT)`);
+    return (id: string, noteId: number, state: string, rev: number | null) => h.source.db.run(`INSERT INTO meeting_sessions
+      (id, note_id, state, published_rev, created_at) VALUES (?, ?, ?, ?, '2026-01-01') ON CONFLICT(id) DO UPDATE SET
+      state = excluded.state, published_rev = excluded.published_rev`, [id, noteId, state, rev]);
+  };
+
+  test("session notes are never seeded preexisting and wait until every session is finalized", async () => {
+    const h = harness();
+    const session = sessions(h);
+    h.source.add(1, { folder: 2 });
+    h.source.add(2, { folder: 2 });
+    session("s1", 1, "draining", 0);
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    await h.poll();
+    expect(h.state(1)?.status).toBe("active");
+    expect(h.state(2)?.status).toBe("preexisting");
+    h.advance(11_000);
+    await h.poll();
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false })).skipped).toEqual([1]);
+    expect(await h.watcher.retry(1)).toBe("active");
+    session("s1", 1, "finalized", 1);
+    session("s2", 1, "recording", null);
+    await h.poll();
+    expect(h.fake.calls()).toHaveLength(0);
+    session("s2", 1, "finalized", 2);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "done", applied_rev: 2 });
+    expect(h.fake.calls()).toHaveLength(1);
+  });
+
+  test("a higher published_rev re-activates a done note and re-synthesizes it", async () => {
+    const h = harness();
+    const session = sessions(h);
+    h.source.add(1, { folder: 2 });
+    session("s1", 1, "finalized", 1);
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    await h.poll();
+    h.advance(11_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "done", applied_rev: 1 });
+    await h.poll();
+    expect(h.state(1)?.status).toBe("done");
+    session("s1", 1, "finalized", 2);
+    h.source.change(1, "republished meeting words");
+    await h.poll();
+    expect(h.state(1)?.status).toBe("active");
+    h.advance(11_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "done", applied_rev: 2 });
+    expect(h.fake.calls()).toHaveLength(2);
+  });
+
+  test("a fresh heartbeat replaces mic-in-use for the app's own bundle; the cache alone never defers", async () => {
+    const h = harness();
+    const own = "com.personalassistant.openwhispr";
+    await h.poll();
+    h.source.add(1, { folder: 2, transcript: "fresh meeting words" });
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    h.mic([own]);
+    await h.poll();
+    h.advance(11_000);
+    const beat = (meeting: RecordingHeartbeat["meeting"], age = 0): RecordingHeartbeat =>
+      ({ meeting, rollingCache: { running: true }, bundleId: own, pid: 1, updatedAt: h.now() - age });
+    h.heartbeat(beat(null, 31_000));
+    await h.poll();
+    expect(h.state(1)?.status).toBe("active");
+    h.heartbeat(beat({ noteId: 9, sessionId: "s9", state: "recording" }));
+    await h.poll();
+    expect(h.state(1)?.status).toBe("active");
+    h.mic([own, "com.gizmolabs.openwhispr"]);
+    h.heartbeat(beat(null));
+    await h.poll();
+    expect(h.state(1)?.status).toBe("active");
+    h.mic([own]);
+    await h.poll();
+    expect(h.state(1)?.status).toBe("done");
+  });
+});
+
+test("render keeps stereo mic speakers apart and labels them from note.speakers", () => {
+  const h = harness();
+  h.source.add(1, { transcript: JSON.stringify([
+    { text: "left one", source: "mic", timestamp: 1, speaker: "mic-L" },
+    { text: "right one", source: "mic", timestamp: 2, speaker: "mic-R" },
+    { text: "left two", source: "mic", timestamp: 3, speaker: "mic-L" },
+    { text: "right two", source: "mic", timestamp: 4, speaker: "mic-R" },
+    { text: "self", source: "mic", timestamp: 5 },
+    { text: "self again", source: "mic", timestamp: 6 },
+  ]) });
+  h.source.db.run("INSERT INTO speaker_mappings VALUES (1, 'mic-R', 'Bea')");
+  const note = h.read()?.notes[0];
+  if (!note) throw new Error("Expected fixture note");
+  const rendered = renderTranscript(note, "Self", null);
+  expect(rendered.body).toBe("[00:01] Mic L: left one\n\n[00:02] Bea: right one\n\n[00:03] Mic L: left two\n\n[00:04] Bea: right two\n\n[00:05] Self: self self again");
+  expect(rendered.markdown).toContain("- Mic L");
 });

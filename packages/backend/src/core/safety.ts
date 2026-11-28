@@ -3,7 +3,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { randomUUID } from "node:crypto";
 import { dlopen, FFIType } from "bun:ffi";
 import { assertConfinedPath } from "@pa/shared/paths";
-import { validateRelativeSubpath } from "@pa/shared";
+import { buildChildEnv, validateRelativeSubpath } from "@pa/shared";
 
 export const resolveSafePath = assertConfinedPath;
 
@@ -91,7 +91,7 @@ export function atomicWrite(path: string, content: string | Uint8Array, options:
 
 export class PathSafetyError extends Error {}
 
-const gitEnv = () => Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")));
+const gitEnv = () => buildChildEnv();
 const gitCmd = ({ cwd, args, literal = true }: GitStep) => ["git", ...(literal ? ["--literal-pathspecs"] : []), "-C", cwd, ...args];
 
 function git(cwd: string, args: string[], literal = true) {

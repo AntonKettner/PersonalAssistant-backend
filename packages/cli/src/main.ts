@@ -8,6 +8,7 @@ import { z } from "zod";
 import { CliError, request } from "./client";
 
 const USAGE = `Usage:
+  pa --help
   pa health
   pa voice dispatch --text "<command>"
   pa voice launch [--socket <path>] <uuid>
@@ -57,6 +58,10 @@ function triageRequest(args: string[]): { id: string; body: TriageApplyRequest }
 
 export async function run(argv: string[]): Promise<number> {
   const [group, command, ...rest] = argv;
+  if (argv.length === 1 && (group === "--help" || group === "-h" || group === "help")) {
+    process.stdout.write(`${USAGE}\n`);
+    return 0;
+  }
   if (group === "health" && command === undefined) {
     print(await request(HealthResponseSchema, "GET", "/api/health", undefined, 5000));
     return 0;

@@ -1,0 +1,328 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { parse, stringify } from "yaml";
+import { createEventHub } from "../src/api/events";
+import { createApi } from "../src/api/server";
+import { createProviderRunner } from "../src/core/providers";
+import { createSecretsStore } from "../src/core/secrets";
+import { loadSettings } from "../src/core/settings";
+import { openState } from "../src/core/state";
+import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
+import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
+import { createUsageHistory } from "../src/usage/history";
+import { createUsageLimits, probeClaudeUsage, probeCodexRateLimits } from "../src/usage/limits";
+import { claudeUsageResponseToLimits, codexRateLimitsToLimits } from "../src/usage/limitsMappers";
+import { costOf, createPricing, parseRateTable, rateFor } from "../src/usage/pricing";
+import { parseClaudeLine, parseCodexLine, scanUsage } from "../src/usage/scan";
+import { createVoiceDispatcher } from "../src/voice/dispatch";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()?.();
+});
+
+function temp() {
+  const dir = mkdtempSync(join(tmpdir(), "pa-usage-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+function stateIn(root: string) {
+  mkdirSync(join(root, "state"), { recursive: true });
+  const db = openState(join(root, "state"));
+  cleanups.push(() => db.close());
+  return db;
+}
+
+const checkedAt = "2026-11-28T10:00:00.000Z";
+
+describe("limit mappers", () => {
+  test("Claude windows incl. opus/sonnet, model-scoped and extra usage; unsupported plans are unavailable", () => {
+    const limits = claudeUsageResponseToLimits({
+      rate_limits_available: true,
+      rate_limits: {
+        five_hour: { utilization: 42.5, resets_at: "2026-11-28T12:00:00Z" },
+        seven_day: { utilization: 130, resets_at: null },
+        seven_day_opus: { utilization: 10, resets_at: null },
+        seven_day_sonnet: null,
+        model_scoped: [{ display_name: "Fable", utilization: 5, resets_at: null }, { display_name: 3 }],
+        extra_usage: { is_enabled: true, monthly_limit: 200, used_credits: 50, utilization: null },
+      },
+    }, checkedAt);
+    expect(limits.available).toBe(true);
+    expect(limits.windows).toEqual([
+      { id: "five_hour", kind: "session", label: "Session", usedPercent: 42.5, windowDurationMins: 300, resetsAt: "2026-11-28T12:00:00.000Z" },
+      { id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 100, windowDurationMins: 10080 },
+      { id: "seven_day_fable", kind: "weekly", label: "Weekly · Fable", usedPercent: 5, windowDurationMins: 10080 },
+      { id: "seven_day_opus", kind: "weekly", label: "Weekly · Opus", usedPercent: 10, windowDurationMins: 10080 },
+      { id: "monthly_spend", kind: "monthly", label: "Monthly spend", usedPercent: 25 },
+    ]);
+    expect(claudeUsageResponseToLimits({ rate_limits_available: false, rate_limits: null }, checkedAt))
+      .toEqual({ provider: "claude", available: false, checkedAt, windows: [], reason: "unsupported" });
+  });
+
+  test("Codex positions map by duration, Free plans use monthly, foreign limit ids are ignored", () => {
+    const limits = codexRateLimitsToLimits({ rateLimits: {
+      limitId: "codex", primary: { usedPercent: 20, resetsAt: 1_800_000_000 }, secondary: { usedPercent: 50, windowDurationMins: 10080 },
+      individualLimit: { remainingPercent: 70, resetsAt: 1_800_000_000 },
+    } }, checkedAt);
+    expect(limits.windows.map((w) => [w.id, w.kind, w.usedPercent])).toEqual([["primary", "session", 20], ["secondary", "weekly", 50], ["individual", "monthly", 30]]);
+    expect(limits.windows[0]?.resetsAt).toBe(new Date(1_800_000_000_000).toISOString());
+    expect(codexRateLimitsToLimits({ rateLimits: { planType: "free", primary: { usedPercent: 1 } } }, checkedAt).windows[0]?.kind).toBe("monthly");
+    expect(codexRateLimitsToLimits({ rateLimits: { limitId: "other", primary: { usedPercent: 1 } } }, checkedAt).windows).toEqual([]);
+    expect(codexRateLimitsToLimits({ rateLimits: { limitId: "other" }, rateLimitsByLimitId: { codex: { primary: { usedPercent: 9 } } } }, checkedAt)
+      .windows.map((w) => w.usedPercent)).toEqual([9]);
+  });
+});
+
+describe("subscription probes", () => {
+  test("Claude probe never yields a prompt, asks usage with skipBehaviors and aborts; a missing method is unsupported", async () => {
+    let seen: { options: Options; yielded: number; usageArgs: unknown } | undefined;
+    const fakeQuery = (params: { prompt: AsyncIterable<SDKUserMessage>; options: Options }) => {
+      const state = { options: params.options, yielded: 0, usageArgs: undefined as unknown };
+      seen = state;
+      void (async () => {
+        for await (const _message of params.prompt) state.yielded++;
+      })();
+      return {
+        usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async (args: unknown) => {
+          state.usageArgs = args;
+          return { rate_limits_available: true, rate_limits: { five_hour: { utilization: 1, resets_at: null } } };
+        },
+      };
+    };
+    const response = await probeClaudeUsage({ cliPath: "/opt/claude", baseEnv: { PATH: "/bin", HOME: "/h", TEST_SECRET: "x" }, query: fakeQuery });
+    expect(claudeUsageResponseToLimits(response, checkedAt).windows).toHaveLength(1);
+    expect(seen?.usageArgs).toEqual({ skipBehaviors: true });
+    expect(seen?.options).toMatchObject({ pathToClaudeCodeExecutable: "/opt/claude", persistSession: false, allowedTools: [] });
+    expect(seen?.options.abortController?.signal.aborted).toBe(true);
+    expect(Object.keys(seen?.options.env ?? {})).not.toContain("TEST_SECRET");
+    await Bun.sleep(5);
+    expect(seen?.yielded).toBe(0);
+    expect(await probeClaudeUsage({ cliPath: "/opt/claude", baseEnv: {}, query: () => ({}) })).toBe("unsupported");
+  });
+
+  test("Codex probe speaks app-server JSON-RPC and terminates the server", async () => {
+    const dir = temp();
+    const cli = join(dir, "codex");
+    writeFileSync(cli, `#!${process.execPath}
+const { appendFileSync } = require("node:fs");
+appendFileSync(${JSON.stringify(join(dir, "log"))}, JSON.stringify(process.argv.slice(2)) + "\\n");
+const decoder = new TextDecoder();
+let buffer = "";
+for await (const chunk of Bun.stdin.stream()) {
+  buffer += decoder.decode(chunk);
+  for (const line of buffer.split("\\n").slice(0, -1)) {
+    const message = JSON.parse(line);
+    appendFileSync(${JSON.stringify(join(dir, "log"))}, line + "\\n");
+    if (message.method === "initialize") console.log(JSON.stringify({ id: message.id, result: { userAgent: "fake" } }));
+    if (message.method === "account/rateLimits/read") {
+      console.log(JSON.stringify({ method: "noise" }));
+      console.log(JSON.stringify({ id: message.id, result: { rateLimits: { primary: { usedPercent: 33 } } } }));
+    }
+  }
+  buffer = buffer.split("\\n").at(-1);
+}
+await Bun.sleep(60000);
+`, { mode: 0o700 });
+    const result = await probeCodexRateLimits({ cliPath: cli, baseEnv: { PATH: process.env.PATH }, version: "1.0.0", timeoutMs: 5000 });
+    expect(codexRateLimitsToLimits(result, checkedAt).windows[0]?.usedPercent).toBe(33);
+    const log = readFileSync(join(dir, "log"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(log[0]).toEqual(["app-server"]);
+    expect(log.slice(1).map((m: { method: string }) => m.method)).toEqual(["initialize", "initialized", "account/rateLimits/read"]);
+  });
+
+  test("limits fail closed when off, cache for 60 s, and report probe failures as unavailable", async () => {
+    let enabled = false;
+    let time = 0;
+    let probes = 0;
+    const limits = createUsageLimits({
+      enabled: () => enabled, claudeCli: () => "/opt/claude", codexCli: () => null, baseEnv: {}, version: "1", now: () => time,
+      probeClaude: async () => {
+        probes++;
+        throw new Error("boom");
+      },
+    });
+    expect(await limits.read()).toBeNull();
+    expect(probes).toBe(0);
+    enabled = true;
+    const first = await limits.read();
+    expect(first?.providers).toEqual([
+      { provider: "claude", available: false, checkedAt: new Date(0).toISOString(), windows: [], reason: "probeFailed" },
+      { provider: "codex", available: false, checkedAt: new Date(0).toISOString(), windows: [], reason: "cliNotFound" },
+    ]);
+    time = 59_000;
+    await limits.read();
+    expect(probes).toBe(1);
+    time = 61_000;
+    await limits.read();
+    expect(probes).toBe(2);
+  });
+});
+
+describe("usage history scan", () => {
+  const SECRET = "TOPSECRET-CONTENT";
+  const claudeLine = (id: string, output: number, ts = "2026-11-27T10:00:00Z") => JSON.stringify({
+    type: "assistant", timestamp: ts, requestId: `req-${id}`, sessionId: "s",
+    message: { id, model: "claude-opus-4-5", content: [{ type: "text", text: SECRET }], usage: { input_tokens: 10, output_tokens: output, cache_read_input_tokens: 100, cache_creation_input_tokens: 5 } },
+  });
+
+  test("parsers read only usage numbers; Claude blocks dedupe, Codex carries the model and skips repeated totals", () => {
+    expect(parseClaudeLine(JSON.stringify({ type: "user", message: { content: SECRET } }))).toBeNull();
+    expect(parseClaudeLine(claudeLine("m1", 7))).toMatchObject({ model: "claude-opus-4-5", input: 10, output: 7, dedupeKey: "m1:req-m1" });
+    const state = { model: "", lastTotal: null };
+    const token = (last: object, total: object) => JSON.stringify({ timestamp: "2026-11-27T10:00:00Z", type: "event_msg", payload: { type: "token_count", info: { last_token_usage: last, total_token_usage: total } } });
+    expect(parseCodexLine(token({ input_tokens: 5, output_tokens: 5 }, { a: 1 }), state)).toBeNull();
+    parseCodexLine(JSON.stringify({ type: "turn_context", payload: { model: "gpt-6", cwd: SECRET } }), state);
+    expect(parseCodexLine(token({ input_tokens: 50, cached_input_tokens: 20, output_tokens: 5 }, { a: 2 }), state))
+      .toMatchObject({ model: "gpt-6", input: 30, cacheRead: 20, output: 5 });
+    expect(parseCodexLine(token({ input_tokens: 50, output_tokens: 5 }, { a: 2 }), state)).toBeNull();
+  });
+
+  test("scan aggregates per day and model, stores no content or paths, and rescans only changed files", async () => {
+    const root = temp();
+    const claudeDir = join(root, ".claude", "projects", "secret-project-name");
+    const codexDir = join(root, ".codex", "sessions", "2026");
+    mkdirSync(claudeDir, { recursive: true });
+    mkdirSync(codexDir, { recursive: true });
+    const claudeFile = join(claudeDir, "session.jsonl");
+    writeFileSync(claudeFile, [claudeLine("m1", 3), claudeLine("m1", 7), claudeLine("m2", 1), "not json", ""].join("\n"));
+    writeFileSync(join(codexDir, "rollout.jsonl"), [
+      JSON.stringify({ type: "turn_context", payload: { model: "gpt-6" } }),
+      JSON.stringify({ timestamp: "2026-11-27T11:00:00Z", type: "event_msg", payload: { type: "token_count", info: { last_token_usage: { input_tokens: 9, output_tokens: 1 }, total_token_usage: { t: 1 } } } }),
+    ].join("\n"));
+    const db = stateIn(root);
+    const sources = [{ provider: "claude" as const, dir: join(root, ".claude", "projects") }, { provider: "codex" as const, dir: join(root, ".codex", "sessions") }];
+    expect(await scanUsage(db, sources)).toBe(2);
+    const rows = db.query("SELECT day, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage_history ORDER BY provider").all();
+    expect(rows).toEqual([
+      { day: "2026-11-27", provider: "claude", model: "claude-opus-4-5", input_tokens: 20, output_tokens: 8, cache_read_tokens: 200, cache_write_tokens: 10 },
+      { day: "2026-11-27", provider: "codex", model: "gpt-6", input_tokens: 9, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 },
+    ]);
+    const dump = JSON.stringify([...db.query("SELECT * FROM usage_history").all(), ...db.query("SELECT * FROM usage_scan_files").all(), ...db.query("SELECT * FROM kv_state").all()]);
+    expect(dump).not.toContain(SECRET);
+    expect(dump).not.toContain("secret-project-name");
+    expect(await scanUsage(db, sources)).toBe(0);
+    appendFileSync(claudeFile, `\n${claudeLine("m3", 2)}`);
+    expect(await scanUsage(db, sources)).toBe(1);
+    expect(db.query("SELECT SUM(output_tokens) AS o FROM usage_history WHERE provider = 'claude'").get()).toEqual({ o: 10 });
+  });
+
+  test("history fails closed when off and wipes its aggregates", async () => {
+    const root = temp();
+    const dir = join(root, "projects", "p");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "a.jsonl"), claudeLine("m1", 4));
+    const db = stateIn(root);
+    let enabled = false;
+    const history = createUsageHistory({
+      db, enabled: () => enabled, sources: () => [{ provider: "claude", dir: join(root, "projects") }],
+      pricing: async () => parseRateTable({ "anthropic/claude-opus-4-5": { input_cost_per_token: 0.001, output_cost_per_token: 0.002 } }),
+    });
+    expect(await history.read()).toBeNull();
+    expect(db.query("SELECT COUNT(*) AS n FROM usage_scan_files").get()).toEqual({ n: 0 });
+    enabled = true;
+    const result = await history.read({ from: "2026-11-01" });
+    expect(result?.rows[0]).toMatchObject({ model: "claude-opus-4-5", inputTokens: 10, outputTokens: 4, cacheReadTokens: 100 });
+    expect(result?.rows[0]?.costUsd).toBeCloseTo(10 * 0.001 + 4 * 0.002 + 100 * 0.001 + 5 * 0.001);
+    history.wipe();
+    expect(db.query("SELECT COUNT(*) AS n FROM usage_history").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("pricing", () => {
+  test("parses LiteLLM rates with aliases and falls back to input for cache rates", () => {
+    const table = parseRateTable({
+      "anthropic/claude-x": { input_cost_per_token: 1, output_cost_per_token: 2, cache_read_input_token_cost: 0.1 },
+      "bedrock/claude-x": { input_cost_per_token: 9, output_cost_per_token: 9 },
+      "gpt-6": { input_cost_per_token: 3, output_cost_per_token: 4 },
+      "broken": { input_cost_per_token: 1 },
+      sample_spec: "x",
+    });
+    expect(rateFor(table, "claude-x-20251101")).toEqual({ input: 1, output: 2, cacheRead: 0.1, cacheWrite: 1 });
+    expect(rateFor(table, "openai/gpt-6")?.input).toBe(3);
+    expect(rateFor(table, "broken")).toBeUndefined();
+    expect(costOf(undefined, { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 })).toBeNull();
+  });
+
+  test("caches the table daily on disk and keeps a stale copy when a refresh fails", async () => {
+    const stateDir = temp();
+    let time = 0;
+    let fetches = 0;
+    let fail = false;
+    const fetcher = async () => {
+      fetches++;
+      if (fail) throw new Error("offline");
+      return Response.json({ "gpt-6": { input_cost_per_token: 3, output_cost_per_token: 4 } });
+    };
+    const pricing = createPricing({ stateDir, fetch: fetcher, now: () => time });
+    expect((await pricing()).size).toBe(1);
+    time = 1000;
+    await pricing();
+    expect(fetches).toBe(1);
+    fail = true;
+    time = 2 * 24 * 60 * 60 * 1000;
+    const reloaded = createPricing({ stateDir, fetch: fetcher, now: () => time });
+    expect(rateFor(await reloaded(), "gpt-6")?.output).toBe(4);
+    expect(fetches).toBe(2);
+  });
+});
+
+describe("usage API toggles", () => {
+  function api() {
+    const root = temp();
+    const stateDir = join(root, "state");
+    const configDir = join(root, "config");
+    for (const dir of [stateDir, configDir, join(stateDir, "inbox")]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(configDir, "config.yaml"), "# keep\nversion: 1\nroots:\n  privat: " + JSON.stringify(root) + "\n");
+    writeFileSync(join(configDir, "routes.yaml"), stringify({ version: 1, routes: [] }));
+    const settings = loadSettings({ configDir, stateDir, homeDir: root });
+    const db = openState(stateDir);
+    cleanups.push(() => db.close());
+    const providers = createProviderRunner({ db, config: () => settings.get().config });
+    const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes });
+    const watcher = createOpenWhisprWatcher({ db, settings: settings.get, read, providers, stateDir, homeDir: root, micInUse: async () => [] });
+    const secrets = createSecretsStore({});
+    const events = createEventHub();
+    cleanups.push(() => events.close());
+    const dispatcher = createVoiceDispatcher({ socketPath: join(stateDir, "pa.sock"), settings: settings.get, secrets: secrets.get, paBin: () => null, resolveCli: () => null });
+    let probes = 0;
+    let wiped = 0;
+    const usageLimits = createUsageLimits({
+      enabled: () => settings.get().config.insights.subscription_usage, claudeCli: () => "/opt/claude", codexCli: () => null, baseEnv: {}, version: "1",
+      probeClaude: async () => {
+        probes++;
+        return { rate_limits_available: true, rate_limits: { five_hour: { utilization: 3, resets_at: null } } };
+      },
+    });
+    const history = createUsageHistory({ db, enabled: () => settings.get().config.insights.agent_usage_history, sources: () => [], pricing: async () => new Map() });
+    const usageHistory = { ...history, wipe: () => { wiped++; history.wipe(); } };
+    const handler = createApi({ db, settings, watcher, dispatcher, secrets, events, homeDir: root, resolveCli: () => null, paBin: () => null, usageLimits, usageHistory });
+    const call = (method: string, path: string, body?: unknown) => handler(new Request(`http://localhost${path}`, {
+      method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
+    }), { timeout: () => {} });
+    return { call, configPath: join(configDir, "config.yaml"), probes: () => probes, wiped: () => wiped };
+  }
+
+  test("both endpoints are 403 until enabled; settings persist in config.yaml and turning history off wipes it", async () => {
+    const h = api();
+    expect((await h.call("GET", "/api/usage/limits")).status).toBe(403);
+    expect((await h.call("GET", "/api/usage/history")).status).toBe(403);
+    expect(h.probes()).toBe(0);
+    expect(await (await h.call("GET", "/api/usage/settings")).json()).toEqual({ subscriptionUsage: false, agentUsageHistory: false });
+    expect(await (await h.call("PUT", "/api/usage/settings", { subscriptionUsage: true, agentUsageHistory: true })).json())
+      .toEqual({ subscriptionUsage: true, agentUsageHistory: true });
+    expect(parse(readFileSync(h.configPath, "utf8")).insights).toEqual({ subscription_usage: true, agent_usage_history: true });
+    const limits = await (await h.call("GET", "/api/usage/limits")).json();
+    expect(limits.providers[0].windows[0].usedPercent).toBe(3);
+    expect((await h.call("GET", "/api/usage/history?from=2026-01-01")).status).toBe(200);
+    expect((await h.call("GET", "/api/usage/history?from=yesterday")).status).toBe(400);
+    await h.call("PUT", "/api/usage/settings", { agentUsageHistory: false });
+    expect(h.wiped()).toBe(1);
+    expect((await h.call("GET", "/api/usage/history")).status).toBe(403);
+    expect((await h.call("GET", "/api/usage/limits")).status).toBe(200);
+  });
+});
