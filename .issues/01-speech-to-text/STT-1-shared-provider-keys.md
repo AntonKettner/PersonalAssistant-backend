@@ -21,3 +21,4 @@ The speech-to-text category has two sections: **Dictation** and **Meetings**. A 
 - `TranscriptionModelPicker` lists, per surface and model kind (realtime/file), each provider whose key is present and which supports it. One shared "Provider keys" dialog reachable from every picker.
 - Deep links: settings ids `speechDictation`, `speechMeetings` (avoid the existing `"meetings"` -> `llms/noteFormatting` alias in `src/lib/settingsNav.ts`); stored `speechToTextTab` values `noteRecording`/`upload` migrate to `meetings`.
 - Tests: picker shows Soniox for meetings + upload after only `sonioxApiKey` is set; removing it hides it; migration keeps configured upload; resolver error for streaming-only provider; deep-link mapping.
+- `selectResolvedUploadTranscription` (`settingsStore.ts` ~l.3282) is replaced by the resolver; `UploadAudioView` `checkProviderReady` includes `sonioxApiKey`.
