@@ -1,7 +1,7 @@
 ---
 id: INS-1
 title: Insights with STT, LLM and subscription telemetry
-status: specced
+status: verified (staging 2026-11-28)
 priority: P1
 repo: openwhispr-pa + PersonalAssistant
 ---

@@ -1,7 +1,7 @@
 ---
 id: MTG-6
 title: "Short automatic meeting titles with an AI marker"
-status: specced
+status: verified (staging 2026-11-28)
 priority: P1
 repo: openwhispr-pa
 ---

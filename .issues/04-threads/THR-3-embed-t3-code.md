@@ -1,7 +1,7 @@
 ---
 id: THR-3
 title: "Threads tab embeds T3 Code with a slim voice rail"
-status: specced
+status: verified (staging 2026-11-28)
 priority: P1
 repo: openwhispr-pa
 supersedes: the THR-1 native thread list/reader (THR-1 delivery and the voice target stay)

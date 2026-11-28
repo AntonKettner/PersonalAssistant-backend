@@ -1,7 +1,7 @@
 ---
 id: MTG-5
 title: "Rolling cache: record up to 2 h into the past (opt-in)"
-status: specced
+status: verified (staging 2026-11-28)
 priority: P1
 repo: openwhispr-pa
 ---

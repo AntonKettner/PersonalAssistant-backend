@@ -1,7 +1,7 @@
 ---
 id: THR-1
 title: Voice commands attach to an existing or a new thread
-status: specced
+status: verified (staging 2026-11-28)
 priority: P1
 repo: openwhispr-pa + PersonalAssistant
 ---

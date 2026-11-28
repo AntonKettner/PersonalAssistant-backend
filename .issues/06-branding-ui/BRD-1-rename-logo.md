@@ -1,7 +1,7 @@
 ---
 id: BRD-1
 title: Rename to Personal Assistant + new logo
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa
 ---

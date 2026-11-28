@@ -1,7 +1,7 @@
 ---
 id: THR-2
 title: T3-style threads view with per-project categories
-status: specced
+status: verified (staging 2026-11-28)
 priority: P1
 repo: openwhispr-pa + PersonalAssistant
 ---

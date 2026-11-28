@@ -1,7 +1,7 @@
 ---
 id: REL-1
 title: Staging build with all issues verified
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa + PersonalAssistant
 ---

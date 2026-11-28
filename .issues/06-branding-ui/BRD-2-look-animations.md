@@ -1,7 +1,7 @@
 ---
 id: BRD-2
 title: Own look, accessible relevant tabs, better animations
-status: specced
+status: verified (staging 2026-11-28)
 priority: P2
 repo: openwhispr-pa
 ---

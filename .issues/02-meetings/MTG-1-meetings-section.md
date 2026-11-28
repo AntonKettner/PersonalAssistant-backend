@@ -1,7 +1,7 @@
 ---
 id: MTG-1
 title: Note recording becomes the Meetings section
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa
 ---

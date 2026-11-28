@@ -1,7 +1,7 @@
 ---
 id: MTG-3
 title: Live preview, intermediate summaries and custom commands
-status: specced
+status: verified (staging 2026-11-28)
 priority: P1
 repo: openwhispr-pa
 ---

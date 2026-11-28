@@ -1,7 +1,7 @@
 ---
 id: LLM-1
 title: "Background LLM features on the installed Claude / Codex CLIs"
-status: specced
+status: verified (staging 2026-11-28)
 priority: P1
 repo: openwhispr-pa (+ PersonalAssistant for activity data)
 ---

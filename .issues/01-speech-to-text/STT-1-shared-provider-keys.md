@@ -1,7 +1,7 @@
 ---
 id: STT-1
 title: Dictation + Meetings STT settings with one shared provider key
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa
 ---

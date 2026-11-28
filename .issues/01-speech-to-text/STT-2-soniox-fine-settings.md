@@ -1,7 +1,7 @@
 ---
 id: STT-2
 title: Soniox fine-grained settings everywhere
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa
 ---

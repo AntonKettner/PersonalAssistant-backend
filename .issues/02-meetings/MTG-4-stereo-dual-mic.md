@@ -1,7 +1,7 @@
 ---
 id: MTG-4
 title: Stereo dual-mic mode with auto-selection and separation pipeline
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa
 ---

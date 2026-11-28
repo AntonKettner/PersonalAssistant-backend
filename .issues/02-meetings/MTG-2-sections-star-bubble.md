@@ -1,7 +1,7 @@
 ---
 id: MTG-2
 title: Sectioned recording (3–10 min) + star bubble
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa
 ---

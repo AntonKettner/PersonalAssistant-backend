@@ -1,7 +1,7 @@
 ---
 id: STT-3
 title: Soniox for audio upload (async)
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa
 ---

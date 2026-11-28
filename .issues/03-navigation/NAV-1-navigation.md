@@ -1,7 +1,7 @@
 ---
 id: NAV-1
 title: Main tabs Meetings + Threads, everything else under Platform
-status: specced
+status: verified (staging 2026-11-28)
 priority: P0
 repo: openwhispr-pa
 ---
