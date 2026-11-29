@@ -341,8 +341,55 @@ test("the thread index shows a running thread with pending requests as waiting",
     show: { stdout: { thread: { threadId: "t-plan", projectId: "p-alpha", status: "running", pendingRequestCount: 1 }, messages: [] } },
   });
   await h.service.refresh();
+  await h.service.checkPending();
   const threads = (await h.service.list()).projects.flatMap((project) => project.threads);
   expect(Object.fromEntries(threads.map((thread) => [thread.id, thread.status]))).toMatchObject({ "t-plan": "waiting", "t-login": "completed" });
+});
+
+const statuses = async (h: ReturnType<typeof dispatchHarness>) =>
+  Object.fromEntries((await h.service.list()).projects.flatMap((project) => project.threads).map((thread) => [thread.id, thread.status]));
+const showReply = (pendingRequestCount: number, status = "running") =>
+  ({ stdout: { thread: { threadId: "t-plan", projectId: "p-alpha", status, pendingRequestCount }, messages: [] } });
+
+test("the thread index publishes before pending-request probes answer", async () => {
+  const h = dispatchHarness();
+  h.fake.reply({ list: { stdout: [{ ...row("t-plan", "p-alpha", "Release plan"), status: "running" }] }, show: { ...showReply(1), sleep: 1500 } });
+  const started = Date.now();
+  await h.service.refresh();
+  expect(Date.now() - started).toBeLessThan(1000);
+  expect((await statuses(h))["t-plan"]).toBe("running");
+  await h.service.checkPending();
+  expect((await statuses(h))["t-plan"]).toBe("waiting");
+});
+
+test("pending-request probes reach every running thread in turn", async () => {
+  const h = dispatchHarness();
+  const ids = Array.from({ length: 9 }, (_, i) => `t-run${i}`);
+  h.fake.reply({ list: { stdout: ids.map((id) => ({ ...row(id, "p-alpha", id), status: "running" })) }, show: showReply(1) });
+  await h.service.refresh();
+  await h.service.checkPending();
+  expect((await statuses(h))["t-run8"]).toBe("running");
+  await h.service.refresh();
+  await h.service.checkPending();
+  expect(Object.values(await statuses(h)).filter((status) => status === "waiting")).toHaveLength(9);
+});
+
+test("waiting clears when a probe finds no pending request or the thread stops running", async () => {
+  const h = dispatchHarness();
+  h.fake.reply({ list: { stdout: [{ ...row("t-plan", "p-alpha", "Release plan"), status: "running" }] }, show: showReply(1) });
+  await h.service.refresh();
+  await h.service.checkPending();
+  expect((await statuses(h))["t-plan"]).toBe("waiting");
+  h.fake.reply({ show: showReply(0) });
+  await h.service.refresh();
+  await h.service.checkPending();
+  expect((await statuses(h))["t-plan"]).toBe("running");
+  h.fake.reply({ show: showReply(1) });
+  await h.service.refresh();
+  await h.service.checkPending();
+  h.fake.reply({ list: { stdout: [row("t-plan", "p-alpha", "Release plan")] } });
+  await h.service.refresh();
+  expect((await statuses(h))["t-plan"]).toBe("completed");
 });
 
 test("thread API routes map service errors to HTTP codes", async () => {

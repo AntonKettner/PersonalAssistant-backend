@@ -9,7 +9,7 @@ import { type Binding, bindRoots, defaultStateDb, threadRoots } from "./binding"
 import { T3Error, type T3Cli } from "./t3";
 
 export const INDEX_TTL_MS = 30_000;
-// `thread list` carries no pending requests, so the index reads them for this many running threads per project.
+// `thread list` carries no pending requests, so each refresh probes this many running threads in turn, in the background.
 const PENDING_CHECKS = 8;
 const PINNED_KEY = "threads.voice_target";
 const LAST_KEY = "threads.last_target";
@@ -50,6 +50,8 @@ export function createThreadService(options: {
   let running: boolean | null = null;
   let message: string | null = null;
   let inflight: Promise<void> | null = null;
+  let probing: Promise<void> | null = null;
+  let cursor = 0;
 
   const roots = () => threadRoots(options.settings(), homeDir);
   const rebind = () => {
@@ -71,7 +73,6 @@ export function createThreadService(options: {
       if (binding.status !== "verified") continue;
       try {
         const threads = (await t3.listThreads(binding.projectId)).filter((row) => row.projectId === binding.projectId);
-        await readPending(threads);
         index.set(binding.projectId, { threads, refreshedAt: now() });
         running = true;
         message = null;
@@ -85,15 +86,29 @@ export function createThreadService(options: {
       }
     }
     for (const id of index.keys()) if (!boundIds().has(id)) index.delete(id);
+    void checkPending();
   }
 
-  async function readPending(threads: T3ThreadRow[]): Promise<void> {
-    for (const row of threads) if (row.status !== "running") pending.delete(row.threadId);
-    const active = threads.filter((row) => row.status === "running").slice(0, PENDING_CHECKS);
-    await Promise.all(active.map(async (row) => {
-      const count = await t3.showThread(row.threadId, 1).then((shown) => shown.thread.pendingRequestCount, () => undefined);
-      if (count !== undefined) pending.set(row.threadId, count ?? 0);
-    }));
+  // One probe at a time, so a delegation always finds a free CLI slot.
+  function checkPending(): Promise<void> {
+    probing ??= probePending().finally(() => {
+      probing = null;
+    });
+    return probing;
+  }
+
+  async function probePending(): Promise<void> {
+    const active = [...index.values()].flatMap((entry) => entry.threads.filter((row) => row.status === "running").map((row) => row.threadId));
+    for (const id of pending.keys()) if (!active.includes(id)) pending.delete(id);
+    const start = active.length ? cursor % active.length : 0;
+    const batch = [...active.slice(start), ...active.slice(0, start)].slice(0, PENDING_CHECKS);
+    cursor = start + batch.length;
+    for (const id of batch) {
+      const shown = await t3.showThread(id, 1).catch(() => null);
+      if (!shown) continue;
+      if (shown.thread.status && shown.thread.status !== "running") pending.delete(id);
+      else pending.set(id, shown.thread.pendingRequestCount ?? 0);
+    }
   }
 
   function refresh(): Promise<void> {
@@ -116,7 +131,7 @@ export function createThreadService(options: {
 
   function summary(row: T3ThreadRow, categories = assignments()): ThreadSummary {
     return {
-      id: row.threadId, projectId: row.projectId, title: row.title, status: threadStatus(row.status, pending.get(row.threadId)), link: row.link ?? null,
+      id: row.threadId, projectId: row.projectId, title: row.title, status: threadStatus(row.status, row.status === "running" ? pending.get(row.threadId) : 0), link: row.link ?? null,
       createdAt: row.createdAt, updatedAt: row.updatedAt, pinned: row.pinned ?? false, categoryId: categories.get(row.threadId) ?? null,
     };
   }
@@ -317,7 +332,7 @@ export function createThreadService(options: {
   }
 
   return {
-    sendMessage, startThread, start, refresh, list, detail, ensureBound, titleMatch, findThread, requireBound, rootOf, rememberTarget, setVoiceTarget,
+    sendMessage, startThread, start, refresh, checkPending, list, detail, ensureBound, titleMatch, findThread, requireBound, rootOf, rememberTarget, setVoiceTarget,
     pinnedTarget: () => usableTarget(readTarget(PINNED_KEY)),
     currentTarget: () => usableTarget(readTarget(PINNED_KEY)) ?? usableTarget(readTarget(LAST_KEY)),
     isRunning: () => running,
