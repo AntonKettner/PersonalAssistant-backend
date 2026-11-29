@@ -14,7 +14,7 @@ Concept §8–§9 and `.chat-wishes.md` → "Meeting recognizer". Today it only 
 ## Detection v2
 - **Signal A — the meeting app itself holds the mic.** macOS 14.4+: CoreAudio process objects (`kAudioHardwarePropertyProcessObjectList`, `kAudioProcessPropertyIsRunningInput`, bundle id) in the existing native helper; map bundle ids of Teams (both), Zoom, Webex, Slack huddles, FaceTime, and browsers (Chrome, Safari, Arc, Edge, Firefox). Older macOS: fall back to today's generic mic signal.
 - **Signal B — a call window.** Window titles via Accessibility (permission already used for paste) for the meeting apps and browser tabs whose title matches Teams web / Google Meet / Zoom web. Titles are read locally and only used for prefill.
-- **Signal C — a calendar event overlaps now** (± 10 min) from Apple Calendar (EventKit; the Outlook account arrives via macOS Internet Accounts).
+- **Signal C — a calendar event overlaps now** (± 10 min) from any connected calendar (Google, Microsoft, Apple Calendar).
 - **Prompt rule:** A for ≥ 5 s, or B and C together. A browser holding the mic counts only with a matching B title. Ignore Personal Assistant's own mic use, dictation, and an ignore list.
 - **Prefill:** title from C's summary, else a cleaned B title ("Weekly | Microsoft Teams" → "Weekly"); attendees from C. Mark a prefilled title as AI-sourced only when it came from B (so MTG-6 may still improve it).
 - **App allowlist:** Settings → Meetings lists the apps that may trigger detection (defaults: the meeting apps above; browsers only with a matching tab title).
@@ -24,7 +24,7 @@ Concept §8–§9 and `.chat-wishes.md` → "Meeting recognizer". Today it only 
 
 ## Attendees and speaker names
 - After the meeting, the Full role suggests a name per diarized speaker from attendees and how people address each other (reuse the existing `speakerNames` subscription scope and the transcript speaker-state "suggestedName" machinery). Suggestions show as chips; one click confirms; nothing is renamed without a click. "You" stays for the recorder's mic voice.
-- Microsoft sign-in stays hidden without a client ID (done); Apple Calendar is the documented Outlook path.
+- Calendars: Outlook through browser sign-in (Microsoft public client, no app registration) or Apple Calendar; Google through browser sign-in with the user's own OAuth client (guided dialog). Signal C reads whichever calendars are connected.
 
 ## Acceptance
 - Unit tests: rule table (A/B/C combos, browser rule, ignore list), title cleaning, auto-stop timer, suggestion parsing.
