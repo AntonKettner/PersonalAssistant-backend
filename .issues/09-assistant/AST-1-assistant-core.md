@@ -1,6 +1,6 @@
 ---
 id: AST-1
-status: specced (council round 1: Opus 6, Sol 6.5, Gemini 5.5 → blockers resolved below)
+status: verified (staging 2026-11-29)
 priority: P0
 repo: openwhispr-pa (+ PersonalAssistant backend only if a route endpoint is missing)
 workstream: W3

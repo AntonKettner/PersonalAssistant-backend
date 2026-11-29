@@ -1,6 +1,6 @@
 ---
 id: AST-2
-status: specced (council round 1; stage 2 kept by user decision, opt-in)
+status: verified (staging 2026-11-29; wake word experimental, English pronunciation only)
 priority: P0 (stage 1) · P1 (stage 2)
 repo: openwhispr-pa
 workstream: W4

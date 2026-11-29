@@ -1,6 +1,6 @@
 ---
 id: CONCEPT-1
-status: draft
+status: verified (staging 2026-11-29)
 priority: P0
 repo: openwhispr-pa, PersonalAssistant
 ---

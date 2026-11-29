@@ -1,6 +1,6 @@
 ---
 id: MTG-8
-status: specced (council round 1)
+status: implemented (staging 2026-11-29; live call detection not yet tried with a real call)
 priority: P1
 repo: openwhispr-pa
 workstream: W5
