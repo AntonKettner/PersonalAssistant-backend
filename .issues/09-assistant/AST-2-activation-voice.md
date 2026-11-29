@@ -24,6 +24,9 @@ Concept §3 "Ways to start it" + user decisions: spoken answers are a setting wi
 - **TTS**: macOS speech (`say` / AVSpeechSynthesizer) with the voice matching the answer language; Esc or the assistant hotkey stops speech.
 - **Overlay (top-right)**: a small transparent always-on-top window, click-through except its buttons, showing the live `step` events ("Searching meetings…", "Asking Haiku…", "Thread created"), then the short answer; auto-hides after ~8 s; click opens the session in Home (`assistant-open-session`). Shown for every assistant request that did not come from the Home view itself.
 
+## Thread-finished ping
+- When a T3 thread started from voice or the assistant finishes, play a short ping and deliver the result through the same output rule: spoken (Clever/Always) or the overlay. Quick intermediate replies use the Fast role. Source of truth for completion: the PA backend thread status the app already polls for the Threads strip.
+
 ## Contract
 Consumes AST-1: `assistant-ask` / `createAssistantService().ask()` and its `event` stream. Until the service is wired, code takes the assistant as an injected dependency `{ ask(request), on("event", cb) }`, so it is testable with a fake.
 
