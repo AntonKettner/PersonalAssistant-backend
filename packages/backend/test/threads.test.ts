@@ -334,6 +334,17 @@ describe("categories and voice target", () => {
   });
 });
 
+test("the thread index shows a running thread with pending requests as waiting", async () => {
+  const h = dispatchHarness();
+  h.fake.reply({
+    list: { stdout: [{ ...row("t-plan", "p-alpha", "Release plan"), status: "running" }, row("t-login", "p-alpha", "Login bug")] },
+    show: { stdout: { thread: { threadId: "t-plan", projectId: "p-alpha", status: "running", pendingRequestCount: 1 }, messages: [] } },
+  });
+  await h.service.refresh();
+  const threads = (await h.service.list()).projects.flatMap((project) => project.threads);
+  expect(Object.fromEntries(threads.map((thread) => [thread.id, thread.status]))).toMatchObject({ "t-plan": "waiting", "t-login": "completed" });
+});
+
 test("thread API routes map service errors to HTTP codes", async () => {
   const h = dispatchHarness();
   await h.service.refresh();

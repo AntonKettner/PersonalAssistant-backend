@@ -9,6 +9,8 @@ import { type Binding, bindRoots, defaultStateDb, threadRoots } from "./binding"
 import { T3Error, type T3Cli } from "./t3";
 
 export const INDEX_TTL_MS = 30_000;
+// `thread list` carries no pending requests, so the index reads them for this many running threads per project.
+const PENDING_CHECKS = 8;
 const PINNED_KEY = "threads.voice_target";
 const LAST_KEY = "threads.last_target";
 const UNKNOWN_NOTICE = "May have been delivered — check Threads";
@@ -43,6 +45,7 @@ export function createThreadService(options: {
 }) {
   const { db, t3, homeDir, now = Date.now, ttlMs = INDEX_TTL_MS } = options;
   const index = new Map<string, IndexEntry>();
+  const pending = new Map<string, number>();
   let bindings = new Map<string, Binding>();
   let running: boolean | null = null;
   let message: string | null = null;
@@ -67,8 +70,9 @@ export function createThreadService(options: {
     for (const binding of bindings.values()) {
       if (binding.status !== "verified") continue;
       try {
-        const threads = await t3.listThreads(binding.projectId);
-        index.set(binding.projectId, { threads: threads.filter((row) => row.projectId === binding.projectId), refreshedAt: now() });
+        const threads = (await t3.listThreads(binding.projectId)).filter((row) => row.projectId === binding.projectId);
+        await readPending(threads);
+        index.set(binding.projectId, { threads, refreshedAt: now() });
         running = true;
         message = null;
       } catch (error) {
@@ -81,6 +85,15 @@ export function createThreadService(options: {
       }
     }
     for (const id of index.keys()) if (!boundIds().has(id)) index.delete(id);
+  }
+
+  async function readPending(threads: T3ThreadRow[]): Promise<void> {
+    for (const row of threads) if (row.status !== "running") pending.delete(row.threadId);
+    const active = threads.filter((row) => row.status === "running").slice(0, PENDING_CHECKS);
+    await Promise.all(active.map(async (row) => {
+      const count = await t3.showThread(row.threadId, 1).then((shown) => shown.thread.pendingRequestCount, () => undefined);
+      if (count !== undefined) pending.set(row.threadId, count ?? 0);
+    }));
   }
 
   function refresh(): Promise<void> {
@@ -103,7 +116,7 @@ export function createThreadService(options: {
 
   function summary(row: T3ThreadRow, categories = assignments()): ThreadSummary {
     return {
-      id: row.threadId, projectId: row.projectId, title: row.title, status: threadStatus(row.status), link: row.link ?? null,
+      id: row.threadId, projectId: row.projectId, title: row.title, status: threadStatus(row.status, pending.get(row.threadId)), link: row.link ?? null,
       createdAt: row.createdAt, updatedAt: row.updatedAt, pinned: row.pinned ?? false, categoryId: categories.get(row.threadId) ?? null,
     };
   }
