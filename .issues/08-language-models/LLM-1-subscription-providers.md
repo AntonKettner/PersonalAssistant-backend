@@ -39,3 +39,5 @@ In Settings > Language Model, the user can sign in with (or reuse) their existin
 
 ## Council
 Round 1 (2026-11-28): Opus 4, Sol 4, Gemini 4. All findings are folded in above; the split (Electron main vs PA proxy; cleanup in scope) was decided by majority.
+
+> Amended 2026-11-29: the in-app assistant (AST-1) adds scopes `assistantQuick` (Fast) and `assistantFull` (Full); "no in-app chat" is superseded by the assistant Home.

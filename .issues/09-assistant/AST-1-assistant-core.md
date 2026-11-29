@@ -1,34 +1,40 @@
 ---
 id: AST-1
-status: draft
+status: specced (council round 1: Opus 6, Sol 6.5, Gemini 5.5 → blockers resolved below)
 priority: P0
-repo: openwhispr-pa (+ PersonalAssistant backend if the delegate lane needs it)
+repo: openwhispr-pa (+ PersonalAssistant backend only if a route endpoint is missing)
 workstream: W3
 ---
 
 # AST-1 — Personal Assistant Home: assistant core, lanes, history
 
-Concept §3 (CONCEPT-1). User decision: assistant history is kept by Personal Assistant; delegated work is a normal T3 Code thread linked from the session.
+Concept §3 (CONCEPT-1). User decision: assistant history is kept by Personal Assistant; delegated work is a normal T3 Code thread linked from the session. Amends LLM-1's "no in-app chat".
+
+## Shared contract (landed as a stub on the base branch before W3/W4/W5 start)
+- **Ask:** IPC `assistant-ask` with `{ text: string; source: "home" | "meeting" | "panel" | "dictation" | "wakeword"; noteId?: number; sessionId?: string; spoken?: boolean; lane?: "quick" | "full" | "delegate" }` → resolves **immediately on acceptance** with `{ ok: true, sessionId, requestId }` or `{ ok: false, error }`. Preload: `window.electronAPI.assistantAsk`.
+- **Events:** main → all windows on channel `assistant-event`, preload `onAssistantEvent(cb) → unsubscribe`. Payload `{ sessionId, requestId, type: "status" | "delta" | "done" | "error" | "thread", lane?, model?, step?, text?, thread?: { threadId, link, title, delivery: "created" | "unknown" } }`. Exactly one terminal event (`done` or `error`) per request.
+- **Cancel:** IPC `assistant-cancel(requestId)` (reuse the agent stream request registry pattern).
+- **Open a session from any window:** IPC `assistant-open-session(sessionId)` → main shows the control panel, stores a pending focus and sends `assistant-focus-session`; the Home view calls `assistant-consume-focus` on mount (same pattern as `pa-threads-open` / `pa-threads-consume-focus` in `src/helpers/paThreadsIpc.js`). The renderer-only DOM event from W2's `assistantBridge.ts` is replaced by this IPC at integration.
+- **Main module:** `src/helpers/assistant/service.js` → `createAssistantService(deps)` with `ask(request) → { sessionId, requestId }`, `cancel(requestId)`, `on("event", cb)`. W4 consumes it in main; until wired it takes an injected `{ ask, cancel, on }`.
+- **Input bar:** the vendored `src/vendor/text-and-speech-input/` (one commit from W2, cherry-picked onto base).
 
 ## Behaviour
-- The Home view (opened from the sidebar logo) becomes the assistant: a **Today strip** (next 3 calendar events with "Record" / "Brief me", the meeting recording now, threads waiting for input, last 3 dictations), the **conversation** of the current session, a **history** list (collapsible, newest first, rename/delete), and the **input bar** (`text-and-speech-input`, variant `chat`, vendored under `src/vendor/text-and-speech-input/` exactly like W2 does — same files, so the merge is clean).
-- One request flows through **lanes**:
-  - **Quick** (role from setting `assistantQuickRole`, default Fast/Haiku): look-ups and one-liners, < 3 s target.
-  - **Full** (`assistantFullRole`, default Full/Opus 5.5): composing across sources; streams.
-  - **Delegate**: work in repos/tools or anything long → a T3 Code thread through the PA backend (reuse the existing thread-start / voice-dispatch path; the session shows a thread card with status and "Open", which opens it in the Threads tab).
-  - Routing: one Fast call with a router prompt returns `{ lane, answer? }`; if the lane is quick it answers in the same call; full re-asks the Full role with the same context; delegate never answers itself. The user can force a lane with chips. Every answer shows a chip `Model · seconds`.
-- **Context, not tools.** The subscription CLIs run with tools disabled (LLM-1), so the service retrieves context before the call: the top meetings/dictations for the question from the existing local search (FTS / vector search in `database.js`), the calendar window (today ± 1 day), thread titles and states, the current meeting when `noteId` is given. Cap the context (e.g. 12k chars), cite sources as links (meeting id + timestamp) in the answer.
-- **Actions** (v1 only these, each confirmed in the UI): start/stop a meeting recording, delegate to a thread. Other actions are follow-ups.
-- History lives in the app's SQLite (new tables or the existing chat-conversation storage if it fits; the old Chat view is retired by W1). Sessions survive restarts.
-
-## Contract used by other workstreams
-- Renderer → main IPC `assistant-ask` with `{ text: string; source: "home" | "meeting" | "panel" | "dictation" | "wakeword"; noteId?: number; sessionId?: string; spoken?: boolean; lane?: "quick" | "full" | "delegate" }` → `{ ok: boolean; sessionId?: string; error?: string }`. Exposed in preload as `window.electronAPI.assistantAsk` (W2 already calls it from the meeting input bar via `src/utils/assistantBridge.ts`).
-- Main process module `src/helpers/assistant/service.js` exporting `createAssistantService(deps)` with `ask(request) → Promise<{ sessionId }>` and an EventEmitter-style `on("event", cb)`; events `{ sessionId, requestId, type: "status" | "delta" | "done" | "error" | "thread", lane?, model?, text?, step?, thread? }`. `step` is a short human string ("Searching meetings…", "Asking Haiku…", "Starting a thread…"). W4 (panel, overlay, talk-back) consumes exactly this.
-- Renderer event `assistant-open-session` (`detail.sessionId`) navigates to Home and opens that session.
-
-## Usage and visibility
-- New subscription scopes `assistantQuick` (fast) and `assistantFull` (full) in `subscriptionLlm.js`, recorded in the usage ledger, so Insights → AI activity lists every assistant call.
+- **Home view** (opened from the sidebar logo; W1 owns the nav entry): Today strip (next 3 calendar events with "Record" / "Brief me", the meeting recording now, threads waiting for input, last 3 dictations), the conversation of the current session, a collapsible history list (rename/delete), and the input bar (variant `chat`).
+- **Lanes** — fixed roles from LLM-1, no new role settings:
+  - **Quick** → Fast role (new scope `assistantQuick`), **Full** → Full role (new scope `assistantFull`). Add both scopes everywhere scopes are declared (`SCOPE_ROLES`/`SCOPE_SURFACES` in `subscriptionLlm.js`, `src/config/subscriptionModels.ts`, `src/types/electron.ts`, the usage-ledger surface list).
+  - **Routing:** forced lane chip or obvious verbs ("draft", "write", "brief me", "summarize" → Full; "fix", "implement", "in repo …" → Delegate) skip the router. Otherwise one streaming Fast call whose **first line is `LANE: quick | full | delegate:<routeId>`** followed by the answer; abort at once when the line is not `quick`, re-ask Full with the same context, or delegate. No JSON wrapper, so Quick answers stream (and TTS can start early).
+  - **Delegate:** the router gets the PA routes table (aliases/projects from the PA backend; add a small read endpoint only if none exists) and returns a `routeId`; start the thread with the existing thread-start API for that route (`POST /api/threads` / `startIn`). Show a thread card; if the backend cannot confirm a thread id, show `delivery: "unknown"` ("may have been delivered — check Threads") and never retry automatically.
+- **Context before the call** (the subscription CLIs run with tools off), account-scoped and bounded per source, total ≤ 12k chars, skipped entirely for Delegate:
+  - Calendar: deterministic lookup (today ± 1 day; "next meeting" answered from data, the model only phrases it).
+  - Meetings: notes FTS with stopwords dropped and remaining tokens **OR-ed, bm25-ranked** (today's query ANDs every token), plus a transcript search — add an FTS5 index over `notes.transcript` text (or segment text) so hits carry a segment timestamp.
+  - Dictations: add an FTS5 index (or a bounded `LIKE` fallback) over `transcriptions`; recent-N when the query has no hit.
+  - Vector search only when the semantic sidecar is already warm.
+  - Threads: titles and states; the current meeting when `noteId` is given.
+  - **Citations:** answers cite `[meeting:<id>@<ms>]` / `[dictation:<id>]`; the renderer only links ids that were in the retrieved set.
+- **Latency:** cache the Claude `auth status` result for 5 min in `subscriptionLlm.js` (invalidate on an auth error). Target: first words < 3 s warm; measure and report cold and warm time-to-first-token.
+- **Actions in v1:** delegate only (start/stop recording already lives in the Today strip and top bar).
+- **History storage:** reuse the existing `agent_conversations` / `agent_messages` tables (`database.js` ~1489) with a `kind = 'assistant'` marker if the schema fits; otherwise new tables — decide in the first commit and say why.
 
 ## Acceptance
-- Unit tests: lane router parsing and fallbacks, context assembly caps, session persistence, IPC validation.
-- In the running app: ask "When is my next meeting?" → quick answer with model chip; ask for a draft → full answer streams; ask "fix the README typo in repo X" → thread card that opens the T3 thread.
+- Unit tests: lane header parsing and fallbacks (missing/garbled header → quick answer as text), verb shortcuts, context caps and OR-query building, citation filtering, session persistence, IPC validation, one terminal event per request, cancel.
+- In the running app: "When is my next meeting?" → quick answer with model chip; "Draft the follow-up mail for today's meeting" → Full streams with citations; "fix the README typo in <route>" → thread card that opens the T3 thread.
