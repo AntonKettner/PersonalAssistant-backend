@@ -1,6 +1,6 @@
 ---
 id: AST-3
-status: draft
+status: decided (connector route), waiting on connector sign-in
 priority: P1
 repo: openwhispr-pa
 ---
@@ -19,3 +19,9 @@ The user's Microsoft 365 tenant requires admin approval for Mail/Calendar scopes
 
 ## Open
 - Which tools the hub connector exposes (search, read message, thread).
+
+## Decision (2026-11-29)
+- Tried: Microsoft Graph Command Line Tools public client and Apple Internet Accounts — both need tenant admin approval.
+- Chosen: the already admin-approved connector (Microsoft 365 or HUB in the user's claude.ai connectors). Mail and calendar questions go through the delegate lane to a Claude-based T3 thread that uses the connector; the result returns through the thread-finished ping and the normal output rule.
+- Not now: reading the local new-Outlook cache (undocumented format), asking the admin for a dedicated app.
+
