@@ -2,7 +2,7 @@ import { type Database } from "bun:sqlite";
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { buildProviderEnv, getUntrustedProviders, PROVIDER_RUNS_RETENTION_MS, type AppConfig, type ProviderErrorKind, type ProviderId, type ProviderRunStatus, type TaskKind } from "@pa/shared";
+import { buildProviderEnv, getUntrustedProviders, PROVIDER_RUNS_RETENTION_MS, type AppConfig, type ProviderErrorKind, type ProviderId, type ProviderRunStatus, type TaskKind, type UsageFeature } from "@pa/shared";
 import { z } from "zod";
 import { type Notify } from "./state";
 
@@ -12,7 +12,7 @@ export class ProviderError extends Error {
   }
 }
 
-export type Complete = <T>(task: TaskKind, prompt: string, schema: z.ZodType<T>, deadlineMs: number) =>
+export type Complete = <T>(task: TaskKind, prompt: string, schema: z.ZodType<T>, deadlineMs: number, feature: UsageFeature) =>
   Promise<{ data: T; providerId: ProviderId; model: string }>;
 
 export function resolveCli(cli: string, path?: string): string | null {
@@ -130,11 +130,11 @@ export function createProviderRunner(options: {
     "SELECT cooldown_until FROM provider_health WHERE provider_id = ?");
   const getCooldown = (provider: ProviderId) => cooldown.get(provider)?.cooldown_until ?? 0;
 
-  function recordRun(run: { at: number; task: TaskKind; provider: ProviderId; model: string; durationMs: number;
+  function recordRun(run: { at: number; task: TaskKind; feature: UsageFeature; provider: ProviderId; model: string; durationMs: number;
     tokens: { input: number; output: number } | null; status: ProviderRunStatus; errorKind: string | null }) {
     try {
-      db.run(`INSERT INTO provider_runs (occurred_at, task, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, [run.at, run.task, run.provider, run.model, Math.round(run.durationMs),
+      db.run(`INSERT INTO provider_runs (occurred_at, task, feature, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [run.at, run.task, run.feature, run.provider, run.model, Math.round(run.durationMs),
         run.tokens?.input ?? null, run.tokens?.output ?? null, run.status, run.errorKind]);
       pruneProviderRuns(db, run.at);
     } catch {
@@ -157,7 +157,7 @@ export function createProviderRunner(options: {
     return new ProviderError(kind, cooldownUntil ?? undefined);
   }
 
-  const complete: Complete = async (task, prompt, schema, deadlineMs) => {
+  const complete: Complete = async (task, prompt, schema, deadlineMs, feature) => {
     if (signal?.aborted) throw new ProviderError("cancelled");
     const config = options.config();
     const providers = task === "dictation_cleanup"
@@ -237,7 +237,7 @@ export function createProviderRunner(options: {
       signal?.removeEventListener("abort", kill);
       clearTimeout(timer);
       rmSync(temp, { recursive: true, force: true });
-      recordRun({ at: time, task, provider, model, durationMs: performance.now() - started, ...run });
+      recordRun({ at: time, task, feature, provider, model, durationMs: performance.now() - started, ...run });
     }
   };
 

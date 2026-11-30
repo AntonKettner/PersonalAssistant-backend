@@ -257,4 +257,9 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       DELETE FROM usage_scan_files;
     `,
   },
+  {
+    // The app feature a model call ran for; rows from before stay NULL and read as "other".
+    version: 6,
+    sql: "ALTER TABLE provider_runs ADD COLUMN feature TEXT;",
+  },
 ];

@@ -23,7 +23,8 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean 
   const rows: T3ThreadRow[] = [];
   const shows = new Map<string, T3ThreadShow>();
   const prompts: string[] = [];
-  const complete = (async (_task, prompt, schema) => {
+  const complete = (async (_task, prompt, schema, _deadline, feature) => {
+    expect(feature).toBe("automation:chatWishes");
     prompts.push(prompt);
     return { data: schema.parse({ markdown: options.reply?.(prompt) ?? "# Chat wishes\n\n- ⬜ folded\n" }), providerId: "anthropic", model: "m" };
   }) as Complete;

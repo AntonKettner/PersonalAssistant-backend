@@ -10,6 +10,7 @@ import {
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
   UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
+import { UsageFeaturesResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
 import { inspectRawPathGitAsync, readText, resolveSafePath } from "../core/safety";
@@ -19,6 +20,7 @@ import { getKv, setKv } from "../core/state";
 import { applyTriage } from "../core/triage";
 import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
 import { ThreadsError, type ThreadService } from "../threads/service";
+import { type FeatureUsage } from "../usage/features";
 import { type UsageHistory } from "../usage/history";
 import { type UsageLimits } from "../usage/limits";
 import { type VoiceDispatcher } from "../voice/dispatch";
@@ -50,6 +52,7 @@ export type ApiDeps = {
   threads?: ThreadService;
   usageLimits?: UsageLimits;
   usageHistory?: UsageHistory;
+  featureUsage?: FeatureUsage;
   signal?: AbortSignal;
   log?: (entry: { path: string; status: number; ms: number }) => void;
 };
@@ -427,6 +430,10 @@ export function createApi(deps: ApiDeps) {
       const last = runs.length === limit ? runs[runs.length - 1] : undefined;
       const nextBefore = last ? { occurredAt: last.occurredAt, id: last.id } : null;
       return json(UsageActivityResponseSchema.parse({ runs, nextBefore }));
+    }],
+    ["GET", /^\/api\/usage\/features$/, async (request) => {
+      const range = UsageHistoryQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
+      return json(UsageFeaturesResponseSchema.parse(await deps.featureUsage?.(range) ?? { rows: [] }));
     }],
     ["GET", /^\/api\/events$/, (request, _params, server) => {
       server.timeout(request, 0);

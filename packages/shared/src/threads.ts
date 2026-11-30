@@ -174,3 +174,20 @@ export const UsageActivityQuerySchema = z.object({
 export const UsageActivityCursorSchema = z.object({ occurredAt: z.number().int(), id: z.number().int().positive() });
 export const UsageActivityResponseSchema = z.object({ runs: z.array(ProviderRunSchema), nextBefore: UsageActivityCursorSchema.nullable() });
 export type UsageActivityResponse = z.infer<typeof UsageActivityResponseSchema>;
+
+// Which app feature a model call ran for; each automation is its own feature ("automation:<id>").
+export const UsageFeatureSchema = z.string().regex(/^(assistant|meetings|threads|dictation|other|automation:[a-z][A-Za-z0-9_]{0,39})$/);
+export type UsageFeature = "assistant" | "meetings" | "threads" | "dictation" | "other" | `automation:${string}`;
+
+export const UsageFeatureRowSchema = z.object({
+  day: z.iso.date(),
+  feature: UsageFeatureSchema,
+  provider: z.string(),
+  model: z.string(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  costUsd: z.number().nonnegative().nullable(),
+});
+export type UsageFeatureRow = z.infer<typeof UsageFeatureRowSchema>;
+export const UsageFeaturesResponseSchema = z.object({ rows: z.array(UsageFeatureRowSchema) });
+export type UsageFeaturesResponse = z.infer<typeof UsageFeaturesResponseSchema>;

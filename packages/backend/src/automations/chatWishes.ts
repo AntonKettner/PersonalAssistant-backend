@@ -182,7 +182,7 @@ export function createChatWishes(options: {
     const cache = readFileSync(cachePath, "utf8");
     const wishesBefore = existsSync(wishesPath) ? readFileSync(wishesPath, "utf8") : TEMPLATE;
     const wishesMtime = existsSync(wishesPath) ? statSync(wishesPath).mtimeMs : null;
-    const { data } = await complete("synthesis", foldPrompt(wishesBefore, cache), FoldSchema, FOLD_DEADLINE_MS);
+    const { data } = await complete("synthesis", foldPrompt(wishesBefore, cache), FoldSchema, FOLD_DEADLINE_MS, "automation:chatWishes");
     const markdown = data.markdown.endsWith("\n") ? data.markdown : `${data.markdown}\n`;
     if (wishesMtime !== null && markdown.length < wishesBefore.length * MIN_KEPT_RATIO) return "rejected";
     // Someone edited the list while the model ran; their edit wins and the cache waits for the next fold.
