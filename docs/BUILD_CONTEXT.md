@@ -68,3 +68,5 @@ Sanitized engineering log tracking specifications, Council reviews, architecture
 - **Process:** every child process gets `buildChildEnv`/`buildProviderEnv`; `pa-backend --version`, `pa --help`; deterministic startup errors exit 78.
 
 - 2026-11-30: Chat wishes automation (backend slice 1): every T3 project gets `.chat-wishes/`; new user messages and final answers of completed threads are appended to `cache.md` without an LLM, and the synthesis provider folds a quiet cache into `wishes.md` at most every 30 min (history kept, shrinking rewrites rejected, concurrent edits win). Config `automations.chat_wishes` (on by default). Settings switch and setup question still open.
+
+- Chat wishes view backend now exposes parsed wish lists, cache backlog and fold status through the local API. A shared per-root guard coordinates scheduled and manual folds. Provider cooldowns preserve the previous attempt time, and busy caches fold when the oldest entry reaches the configured interval.

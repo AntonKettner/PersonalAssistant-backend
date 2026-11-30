@@ -13,6 +13,7 @@ import {
 import { UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
+import { type ChatWishes } from "../automations/chatWishes";
 import { projectSummaries } from "../core/catalog";
 import { ProviderError } from "../core/providers";
 import { inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
@@ -52,6 +53,7 @@ export type ApiDeps = {
   resolveCli: (cli: string) => string | null;
   paBin: () => string | null;
   threads?: ThreadService;
+  chatWishes?: ChatWishes;
   usageLimits?: UsageLimits;
   usageHistory?: UsageHistory;
   featureUsage?: FeatureUsage;
@@ -238,6 +240,11 @@ export function createApi(deps: ApiDeps) {
     } catch {
       return { subscriptionUsage: false, agentUsageHistory: false };
     }
+  }
+
+  function chatWishesDeps() {
+    if (!deps.chatWishes) throw new HttpError(404, "NOT_FOUND", "Not found");
+    return deps.chatWishes;
   }
 
   const automationSettings = () => ({ chatWishes: settings.get().config.automations.chat_wishes.enabled,
@@ -429,6 +436,16 @@ export function createApi(deps: ApiDeps) {
     ["DELETE", /^\/api\/thread-categories\/([^/]+)$/, async (_request, [id = ""]) => {
       await threadCall(() => threadsService().deleteCategory(decodeURIComponent(id)));
       return json({ ok: true });
+    }],
+    ["GET", /^\/api\/chat-wishes$/, () => {
+      return json(chatWishesDeps().snapshot());
+    }],
+    ["POST", /^\/api\/chat-wishes\/fold$/, async (request) => {
+      const automation = chatWishesDeps();
+      const { root } = z.object({ root: z.string() }).parse(await readJson(request));
+      const result = automation.requestFold(root);
+      if (result === "accepted") return json({ accepted: true }, 202);
+      return json({ error: result }, result === "unknown_root" ? 404 : 409);
     }],
     ["GET", /^\/api\/automations\/settings$/, () => json(AutomationSettingsSchema.parse(automationSettings()))],
     ["PUT", /^\/api\/automations\/settings$/, async (request) => {
