@@ -134,6 +134,9 @@ voice:
 # Optional T3 Code bridge; t3_state_db defaults to <t3_base_dir or ~/.t3>/userdata/statev2.sqlite.
 threads:
   t3_cli: t3
+  # Model for threads PA starts; defaults to Claude Opus 5.5. A different provider needs its own t3_model.
+  # t3_provider: claudeAgent
+  # t3_model: claude-opus-5-5
 
 # Opt-in usage telemetry; both stay off unless enabled.
 insights:

@@ -33,9 +33,14 @@ function semaphore(limit: number) {
   };
 }
 
+// New threads pin a model; without one T3 falls back to its own default, which may be another provider.
+export const DEFAULT_T3_PROVIDER = "claudeAgent";
+export const DEFAULT_T3_MODEL = "claude-opus-5-5";
+
 export function createT3Cli(options: {
   cli: () => string | null;
   baseDir?: () => string | undefined;
+  model?: () => { t3_provider?: string; t3_model?: string } | undefined;
   env: () => Record<string, string>;
   readTimeoutMs?: number;
 }) {
@@ -108,7 +113,11 @@ export function createT3Cli(options: {
       return parse(T3SendAckSchema, await run(["thread", "send", threadId, "-", "--json"], text, timeoutMs, signal), true);
     },
     async start(projectId: string, text: string, signal?: AbortSignal, timeoutMs = T3_WRITE_TIMEOUT_MS) {
-      return parse(T3StartAckSchema, await run(["thread", "start", projectId, "-", "--json"], text, timeoutMs, signal), true);
+      const pick = options.model?.();
+      const provider = pick?.t3_provider ?? DEFAULT_T3_PROVIDER;
+      const model = pick?.t3_model ?? DEFAULT_T3_MODEL;
+      const args = ["thread", "start", projectId, "-", "--provider", provider, "--model", model, "--json"];
+      return parse(T3StartAckSchema, await run(args, text, timeoutMs, signal), true);
     },
     async addProject(root: string, signal?: AbortSignal): Promise<void> {
       const result = await run(["project", "add", root], undefined, readTimeout, signal);

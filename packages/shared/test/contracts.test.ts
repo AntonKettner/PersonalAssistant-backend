@@ -67,6 +67,12 @@ describe("packages/shared contracts", () => {
     expect(cfg.downloads.enabled).toBe(false);
   });
 
+  test("threads.t3_provider other than claudeAgent needs its own t3_model", () => {
+    expect(ConfigSchema.safeParse({ version: 1, threads: { t3_provider: "codex" } }).success).toBe(false);
+    expect(ConfigSchema.safeParse({ version: 1, threads: { t3_provider: "codex", t3_model: "gpt-6.1-sol" } }).success).toBe(true);
+    expect(ConfigSchema.safeParse({ version: 1, threads: { t3_model: "claude-sonnet-5-5" } }).success).toBe(true);
+  });
+
   test("DefaultModes are isolated across config parses and YAML empty sections parse", () => {
     const cfg1 = ConfigSchema.parse({ version: 1 });
     const emptyYaml: unknown = parseYaml("version: 1\ndictation:\nproviders:\ntalkback:\n");
