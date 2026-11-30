@@ -174,7 +174,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });
@@ -519,7 +519,7 @@ function providerHarness(chain: ProviderId[] = ["google", "anthropic", "codex"])
 test("provider exact argv, empty cwd, stdin and allowlisted env for all three CLIs", async () => {
   const google = providerHarness(["google"]);
   google.fake.reply({ stdout: { response: JSON.stringify({ text: "clean" }) } });
-  await expect(google.providers.complete("dictation_cleanup", "input", DictationCleanupSchema, 2000))
+  await expect(google.providers.complete("dictation_cleanup", "input", DictationCleanupSchema, 2000, "dictation"))
     .resolves.toMatchObject({ providerId: "google", data: { text: "clean" } });
   const googleCall = google.fake.calls()[0];
   expect(googleCall).toMatchObject({ prompt: "input", files: [], secret: null, suppress: "1" });
@@ -528,7 +528,7 @@ test("provider exact argv, empty cwd, stdin and allowlisted env for all three CL
 
   const claude = providerHarness();
   claude.fake.reply({ stdout: { result: '{"text":"clean"}' } });
-  await expect(claude.providers.complete("classification", "input", DictationCleanupSchema, 2000))
+  await expect(claude.providers.complete("classification", "input", DictationCleanupSchema, 2000, "meetings"))
     .resolves.toMatchObject({ providerId: "anthropic" });
   expect(claude.fake.calls()[0]?.args).toEqual(["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config",
     "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--output-format", "json", "--json-schema",
@@ -536,7 +536,7 @@ test("provider exact argv, empty cwd, stdin and allowlisted env for all three CL
 
   const codex = providerHarness(["codex"]);
   codex.fake.reply({ outFile: { text: "clean" } });
-  await expect(codex.providers.complete("dictation_cleanup", "input", DictationCleanupSchema, 2000))
+  await expect(codex.providers.complete("dictation_cleanup", "input", DictationCleanupSchema, 2000, "dictation"))
     .resolves.toMatchObject({ providerId: "codex", data: { text: "clean" } });
   expect(codex.fake.calls()[0]?.args).toEqual(["exec", "-m", "gpt-6.2-sol", "-s", "read-only", "--ephemeral",
     "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules", "--output-schema", expect.stringMatching(/schema\.json$/),
@@ -545,7 +545,7 @@ test("provider exact argv, empty cwd, stdin and allowlisted env for all three CL
 
 test("provider classifies structured errors, avoids prose matching, and only falls over across calls", async () => {
   const h = providerHarness();
-  const complete = () => h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 2000);
+  const complete = () => h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 2000, "dictation");
   h.fake.reply({ stdout: "quota exceeded", exit: 1 });
   await expect(complete()).rejects.toMatchObject({ kind: "unavailable" });
   expect(h.fake.calls()).toHaveLength(1);
@@ -553,7 +553,7 @@ test("provider classifies structured errors, avoids prose matching, and only fal
   h.fake.reply({ stderr: { error: { type: "overloaded_error" } }, exit: 1 });
   await expect(complete()).rejects.toMatchObject({ kind: "transient" });
   expect(h.health("anthropic")).toMatchObject({ last_error_kind: "transient", cooldown_until: 61_000 });
-  await expect(h.providers.complete("synthesis", "", DictationCleanupSchema, 2000)).rejects.toMatchObject({ kind: "cooldown" });
+  await expect(h.providers.complete("synthesis", "", DictationCleanupSchema, 2000, "meetings")).rejects.toMatchObject({ kind: "cooldown" });
   expect(h.fake.calls()).toHaveLength(2);
   h.advance(60_000);
   h.fake.reply({ stdout: { result: { text: 1 } } });
@@ -567,7 +567,7 @@ test("provider classifies structured errors, avoids prose matching, and only fal
 test("provider deadline kills the child without a health update or fallback", async () => {
   const h = providerHarness();
   h.fake.reply({ pause: 4000 });
-  await expect(h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 1000))
+  await expect(h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 1000, "dictation"))
     .rejects.toMatchObject({ kind: "timeout" });
   expect(h.fake.calls()).toHaveLength(1);
   expect(h.health("google")).toBeNull();
@@ -576,21 +576,21 @@ test("provider deadline kills the child without a health update or fallback", as
 
 test("provider_runs records every attempt with tokens, failures and timeouts but no content", async () => {
   const h = providerHarness(["anthropic"]);
-  const runs = () => h.db.query("SELECT task, provider, model, input_tokens, output_tokens, status, error_kind FROM provider_runs ORDER BY id").all();
-  h.fake.reply({ stdout: { structured_output: { text: "SECRET" }, usage: { input_tokens: 12, output_tokens: 3 } } });
-  await h.providers.complete("synthesis", "SECRET prompt", DictationCleanupSchema, 2000);
+  const runs = () => h.db.query("SELECT task, feature, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, status, error_kind FROM provider_runs ORDER BY id").all();
+  h.fake.reply({ stdout: { structured_output: { text: "SECRET" }, usage: { input_tokens: 12, output_tokens: 3, cache_read_input_tokens: 400 } } });
+  await h.providers.complete("synthesis", "SECRET prompt", DictationCleanupSchema, 2000, "meetings");
   h.fake.reply({ stderr: { error: { type: "rate_limit_error" } }, exit: 1 });
-  await expect(h.providers.complete("classification", "", DictationCleanupSchema, 2000)).rejects.toMatchObject({ kind: "quota" });
+  await expect(h.providers.complete("classification", "", DictationCleanupSchema, 2000, "meetings")).rejects.toMatchObject({ kind: "quota" });
   h.advance(10_000_000);
   h.fake.reply({ pause: 4000 });
-  await expect(h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 500)).rejects.toMatchObject({ kind: "timeout" });
+  await expect(h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 500, "dictation")).rejects.toMatchObject({ kind: "timeout" });
   expect(runs()).toEqual([
-    { task: "synthesis", provider: "anthropic", model: "claude-opus-5-5", input_tokens: 12, output_tokens: 3, status: "ok", error_kind: null },
-    { task: "classification", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, status: "error", error_kind: "quota" },
-    { task: "dictation_cleanup", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, status: "timeout", error_kind: "timeout" },
+    { task: "synthesis", feature: "meetings", provider: "anthropic", model: "claude-opus-5-5", input_tokens: 12, output_tokens: 3, cache_read_tokens: 400, cache_write_tokens: 0, status: "ok", error_kind: null },
+    { task: "classification", feature: "meetings", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, status: "error", error_kind: "quota" },
+    { task: "dictation_cleanup", feature: "dictation", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, status: "timeout", error_kind: "timeout" },
   ]);
   const columns = h.db.query<{ name: string }, []>("PRAGMA table_info(provider_runs)").all().map((column) => column.name);
-  expect(columns).toEqual(["id", "occurred_at", "task", "provider", "model", "duration_ms", "input_tokens", "output_tokens", "status", "error_kind"]);
+  expect(columns).toEqual(["id", "occurred_at", "task", "provider", "model", "duration_ms", "input_tokens", "output_tokens", "status", "error_kind", "feature", "cache_read_tokens", "cache_write_tokens"]);
   expect(JSON.stringify(h.db.query("SELECT * FROM provider_runs").all())).not.toContain("SECRET");
 }, 8000);
 

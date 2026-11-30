@@ -199,7 +199,7 @@ export async function synthesizeMeeting(options: {
     untrustedBlock(rendered.markdown),
     "Current todos:", JSON.stringify((readText(paths.todos) ?? "").slice(0, 8000)),
     "Current timeline:", JSON.stringify((readText(paths.timeline) ?? "").slice(-8000)),
-  ].join("\n\n"), SynthesisOutputSchema, config.providers.definitions.anthropic.timeout_sec * 1000)).data;
+  ].join("\n\n"), SynthesisOutputSchema, config.providers.definitions.anthropic.timeout_sec * 1000, "meetings")).data;
 
   if (!options.stillCurrent()) return null;
   replay.save(output);

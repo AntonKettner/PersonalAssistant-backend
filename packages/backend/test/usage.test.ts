@@ -14,6 +14,7 @@ import { loadSettings } from "../src/core/settings";
 import { openState } from "../src/core/state";
 import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
+import { createFeatureUsage, readFeature } from "../src/usage/features";
 import { createUsageHistory } from "../src/usage/history";
 import { createUsageLimits, probeClaudeUsage, probeCodexRateLimits } from "../src/usage/limits";
 import { claudeUsageResponseToLimits, codexRateLimitsToLimits } from "../src/usage/limitsMappers";
@@ -322,7 +323,8 @@ describe("usage API toggles", () => {
     });
     const history = createUsageHistory({ db, enabled: () => settings.get().config.insights.agent_usage_history, sources: () => [], pricing: async () => new Map() });
     const usageHistory = { ...history, wipe: () => { wiped++; history.wipe(); } };
-    const handler = createApi({ db, settings, watcher, dispatcher, secrets, events, homeDir: root, resolveCli: () => null, paBin: () => null, usageLimits, usageHistory });
+    const handler = createApi({ db, settings, watcher, dispatcher, secrets, events, homeDir: root, resolveCli: () => null, paBin: () => null, usageLimits, usageHistory,
+      featureUsage: createFeatureUsage({ db, pricing: async () => new Map() }) });
     const call = (method: string, path: string, body?: unknown) => handler(new Request(`http://localhost${path}`, {
       method, ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "content-type": "application/json" } }),
     }), { timeout: () => {} });
@@ -376,6 +378,18 @@ describe("usage API toggles", () => {
     expect((await h.call("GET", "/api/usage/activity?beforeId=2")).status).toBe(400);
   });
 
+  test("features lists the backend's calls by feature without the history opt-in", async () => {
+    const h = api();
+    h.db.run(`INSERT INTO provider_runs (occurred_at, task, feature, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
+      VALUES (?, 'synthesis', 'automation:chatWishes', 'anthropic', 'claude-opus-5-5', 10, 40, 4, 'ok', NULL)`, [Date.now()]);
+    const body = await (await h.call("GET", "/api/usage/features")).json();
+    expect(body.rows).toMatchObject([{ feature: "automation:chatWishes", inputTokens: 40, outputTokens: 4, costUsd: null }]);
+    expect((await (await h.call("GET", "/api/usage/features?byHour=1")).json()).rows[0].hour).toBe(new Date().getHours());
+    expect((await h.call("GET", "/api/usage/features?from=yesterday")).status).toBe(400);
+    expect(await (await h.call("GET", "/api/usage/rates?model=a&model=b")).json()).toEqual({ rates: { a: null, b: null } });
+    expect((await h.call("GET", "/api/usage/rates")).status).toBe(400);
+  });
+
   test("activity pages by (occurred_at, id), so a run recorded late with an earlier time keeps its place", async () => {
     const h = api();
     const now = Date.now();
@@ -407,5 +421,48 @@ describe("usage API toggles", () => {
     scheduleProviderRunPruning(h.db, stop.signal, () => now);
     stop.abort();
     expect(h.db.query("SELECT occurred_at FROM provider_runs").all()).toEqual([{ occurred_at: now - 1000 }]);
+  });
+});
+
+describe("feature usage", () => {
+  test("sums the backend's own calls per day, feature, provider and model, cache traffic included; old rows read as other", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pa-features-"));
+    const db = openState(dir);
+    try {
+      const at = new Date(2026, 10, 29, 15).getTime();
+      const insert = (feature: string | null, input: number | null, output: number | null, when = at, cache: [number | null, number | null] = [null, null]) =>
+        db.run(`INSERT INTO provider_runs (occurred_at, task, feature, provider, model, duration_ms, input_tokens, output_tokens,
+          cache_read_tokens, cache_write_tokens, status, error_kind) VALUES (?, 'synthesis', ?, 'anthropic', 'claude-opus-5-5', 10, ?, ?, ?, ?, 'ok', NULL)`,
+        [when, feature, input, output, cache[0], cache[1]]);
+      insert("automation:chatWishes", 100, 10, at, [500, 100]);
+      insert("automation:chatWishes", 50, 5);
+      insert("meetings", 7, 1);
+      insert(null, 3, 1);
+      insert("bogus", 2, 0);
+      insert("meetings", null, null);
+      insert("meetings", 1000, 1000, at + 24 * 60 * 60 * 1000);
+      const rate = { input: 0.001, output: 0.01, cacheRead: 0.0001, cacheWrite: 0.002 };
+      let priced = 0;
+      const usage = createFeatureUsage({ db, pricing: async () => { priced++; return new Map([["claude-opus-5-5", rate]]); }, now: () => at });
+      const { rows } = await usage.read({ from: "2026-11-29", to: "2026-11-29" });
+      const byFeature = Object.fromEntries(rows.map((row) => [row.feature, row]));
+      expect(rows.every((row) => row.day === "2026-11-29" && row.provider === "anthropic" && row.hour === undefined)).toBe(true);
+      expect(byFeature["automation:chatWishes"]).toMatchObject({ inputTokens: 150, outputTokens: 15, cacheReadTokens: 500, cacheWriteTokens: 100 });
+      expect(byFeature["automation:chatWishes"]?.costUsd).toBeCloseTo(0.15 + 0.15 + 0.05 + 0.2, 6);
+      expect(byFeature.meetings).toMatchObject({ inputTokens: 7, outputTokens: 1, cacheReadTokens: 0 });
+      expect(byFeature.other).toMatchObject({ inputTokens: 5, outputTokens: 1 });
+      expect(rows).toHaveLength(3);
+      const hourly = await usage.read({ from: "2026-11-30", byHour: true });
+      expect(hourly.rows).toEqual([{ day: "2026-11-30", hour: 15, feature: "meetings", provider: "anthropic", model: "claude-opus-5-5",
+        inputTokens: 1000, outputTokens: 1000, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: expect.closeTo(11, 6) }]);
+      const calls = priced;
+      expect(await usage.read({ from: "2027-01-01" })).toEqual({ rows: [] });
+      expect(priced).toBe(calls);
+      expect(await usage.rates(["claude-opus-5-5", "unknown"])).toEqual({ "claude-opus-5-5": rate, unknown: null });
+      expect(readFeature("automation:")).toBe("other");
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

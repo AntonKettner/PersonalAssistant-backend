@@ -257,4 +257,13 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       DELETE FROM usage_scan_files;
     `,
   },
+  {
+    // The app feature a model call ran for (older rows stay NULL and read as "other"), and Claude's cache traffic.
+    version: 6,
+    sql: `
+      ALTER TABLE provider_runs ADD COLUMN feature TEXT;
+      ALTER TABLE provider_runs ADD COLUMN cache_read_tokens INTEGER;
+      ALTER TABLE provider_runs ADD COLUMN cache_write_tokens INTEGER;
+    `,
+  },
 ];
