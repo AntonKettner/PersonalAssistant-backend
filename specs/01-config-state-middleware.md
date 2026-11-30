@@ -20,6 +20,7 @@ All Zod schemas, config/route validators, allowlists, lock helpers, path helpers
   2. Acquires non-blocking `tryAcquireLock(stateDir/backend.lock)` (`flock` via `@pa/shared/lock`), polling `100ms` up to `2000ms` during restarts. If still unacquired: when `PA_SUPERVISED=1`, exits a distinct non-zero code with stderr `{"error":"already_running","pid":<pid>}` (Electron surfaces the error without restart-looping or adopting an unreachable backend lacking stdin secrets); otherwise exits `0` iff `GET /api/health` on `pa.sock` succeeds, else non-zero.
   3. Once holding `backend.lock`, opens `state.db` running `STATE_DB_OPEN_PRAGMAS` (`WAL`, `foreign_keys = ON`) + `MIGRATIONS`, unlinks stale `pa.sock`, binds `Bun.serve({ unix: sockPath })` (`0600`), resolves `$SHELL` login `$PATH` once (sentinel-wrapped, `3s` timeout), loads settings via pure lexical `loadValidated()` (auto-seeding `personal` if `routes.yaml` absent), prints `{"socket":"<path>","pid":<pid>}` on stdout, and when `PA_SUPERVISED=1` exits within `1s` of `stdin` EOF, killing its child processes (in-flight work re-runs idempotently). Invalid config/routes at startup exits non-zero (no Electron restart loop).
 - **Unified Settings Choke Point (`loadValidated`):** One async mutex serializes `PUT /api/config`, `PUT /api/routes` (`If-Match` `409`), `fs.watch` reloads of either file, and `new_project` validation. Every mutation validates both documents via pure `loadValidated()` before atomic `0600` temp-write + re-parse + `renameSync`. Invalid PUTs return `400` without writes; invalid `fs.watch` keeps the last-good pair and emits `hud.alert`. Whenever commit replaces the in-memory pair with a changed content hash (PUT or valid `fs.watch`), emit `config.updated` and/or `routes.updated { etag }` (no-op watch echoes emit nothing).
+- `routes.yaml` stores explicit routes, including projects scaffolded by meeting triage. The meeting catalog also caches eligible active T3 projects for 60 seconds and refreshes when settings change. It keeps discovered routes in memory. `router.discovery.t3` defaults to `true`, and `router.discovery.exclude` accepts absolute path prefixes. An explicit route takes precedence at the same canonical path.
 - **Secrets Handoff:** Electron Main writes `StdinSecretsFrameSchema` (`{ type: "secrets", secrets, vault_available }`) on `pa-backend` `stdin` at boot/update (`t3_webhook_url` requires `https:` or loopback `http:`). In `PA_TEST_MODE=1`, secrets fall back to `PA_TEST_SONIOX_API_KEY`, `PA_TEST_ELEVENLABS_API_KEY`, `PA_TEST_T3_WEBHOOK_URL`, and `PA_TEST_T3_WEBHOOK_SECRET`.
 
 ---
@@ -42,9 +43,11 @@ Renderer never opens `pa.sock`; Electron Main proxies typed IPC requests and `Me
 | `POST /api/dictation/sessions/:id/stop` | — | `DictationResultSchema` | `dictation.completed`, `dictation.state` |
 | `POST /api/dictation/sessions/:id/cancel` | — | `{ ok: true }` | `dictation.state` |
 | `POST /api/dictation/test-text` | `DictationTestTextSchema` | `{ rawText, processedText, deliveredOutput }` | — |
-| `GET /api/inbox` | — | `InboxResponseSchema` *(incl. `failedMeetings`, no Dismiss in v1.0)* | — |
+| `GET /api/inbox` | — | `InboxResponseSchema` *(includes `triage` and `failedMeetings`)* | — |
 | `GET /api/history` | `?q=&type=all\|dictation\|meeting&limit=50&offset=0` | `HistoryResponseSchema` | — |
 | `GET /api/meetings/:noteId` | — | `MeetingDetailResponseSchema` (`noteMarkdown` capped `256 KB`, `null` if missing/unconfined, `404` unknown id) | — |
+| `GET /api/meetings/projects` | — | `MeetingsProjectsResponseSchema` | — |
+| `POST /api/meetings/dry-run` | `MeetingsDryRunSchema` | `MeetingsDryRunResponseSchema` | — |
 | `POST /api/meetings/sync` | `MeetingsSyncSchema` | `MeetingsSyncResponseSchema` | `inbox.updated` |
 | `POST /api/meetings/:noteId/retry` | — | `{ status }` | `inbox.updated` |
 | `POST /api/triage/:id/apply` | `TriageApplySchema` | `{ status, route? }` | `inbox.updated`, `routes.updated` |

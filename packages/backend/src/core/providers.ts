@@ -84,6 +84,12 @@ function tokensOf(provider: ProviderId, stdout: string): Tokens | null {
   return { input: usage.input_tokens, output: usage.output_tokens, cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0 };
 }
 
+// The claude CLI rejects a draft-2020-12 `$schema` reference, so the key is dropped for every provider.
+export function providerSchemaJson(schema: z.ZodType): string {
+  const { $schema: _draft, ...rest } = z.toJSONSchema(schema, { io: "input" });
+  return JSON.stringify(rest);
+}
+
 function providerArgs(provider: ProviderId, model: string, schemaJson: string, temp: string, timeoutMs: number) {
   if (provider === "anthropic") {
     return ["-p", "--model", model, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--settings",
@@ -163,7 +169,7 @@ export function createProviderRunner(options: {
     return new ProviderError(kind, cooldownUntil ?? undefined);
   }
 
-  const complete: Complete = async (task, prompt, schema, deadlineMs, feature) => {
+  const completion = (readOnly: boolean): Complete => async (task, prompt, schema, deadlineMs, feature) => {
     if (signal?.aborted) throw new ProviderError("cancelled");
     const config = options.config();
     const providers = task === "dictation_cleanup"
@@ -189,7 +195,7 @@ export function createProviderRunner(options: {
     signal?.addEventListener("abort", kill, { once: true });
     try {
       mkdirSync(cwd);
-      const args = providerArgs(provider, model, JSON.stringify(z.toJSONSchema(schema, { io: "input" })), temp, budget);
+      const args = providerArgs(provider, model, providerSchemaJson(schema), temp, budget);
       const timeout = Math.floor(budget - (performance.now() - started));
       if (timeout <= 0) throw new ProviderError("timeout");
       const stdoutPath = join(temp, "stdout");
@@ -224,12 +230,14 @@ export function createProviderRunner(options: {
       if (!result.success) throw new ProviderError("invalid_output");
       run = { status: "ok", errorKind: null, tokens: tokensOf(provider, stdout) };
 
-      const successAt = now();
-      db.run(`INSERT INTO provider_health (provider_id, last_success_at, updated_at) VALUES (?, ?, ?)
-        ON CONFLICT(provider_id) DO UPDATE SET cooldown_until = NULL, consecutive_failures = 0,
-        last_error_kind = NULL, last_error_message = NULL, last_success_at = excluded.last_success_at,
-        updated_at = excluded.updated_at`, [provider, successAt, successAt]);
-      notify?.({ type: "provider.health", providerId: provider, cooldownUntil: null, errorKind: null });
+      if (!readOnly) {
+        const successAt = now();
+        db.run(`INSERT INTO provider_health (provider_id, last_success_at, updated_at) VALUES (?, ?, ?)
+          ON CONFLICT(provider_id) DO UPDATE SET cooldown_until = NULL, consecutive_failures = 0,
+          last_error_kind = NULL, last_error_message = NULL, last_success_at = excluded.last_success_at,
+          updated_at = excluded.updated_at`, [provider, successAt, successAt]);
+        notify?.({ type: "provider.health", providerId: provider, cooldownUntil: null, errorKind: null });
+      }
       return { data: result.data, providerId: provider, model };
     } catch (error) {
       kill();
@@ -238,17 +246,18 @@ export function createProviderRunner(options: {
       run = { status: kind === "timeout" || kind === "cancelled" ? kind : "error", errorKind: kind === "cancelled" ? null : kind, tokens: null };
       if (kind === "cancelled") throw new ProviderError("cancelled");
       if (kind === "timeout" || kind === "cooldown") throw error;
-      throw recordFailure(provider, kind);
+      throw readOnly ? new ProviderError(kind) : recordFailure(provider, kind);
     } finally {
       signal?.removeEventListener("abort", kill);
       clearTimeout(timer);
       rmSync(temp, { recursive: true, force: true });
-      recordRun({ at: time, task, feature, provider, model, durationMs: performance.now() - started, ...run });
+      if (!readOnly) recordRun({ at: time, task, feature, provider, model, durationMs: performance.now() - started, ...run });
     }
   };
 
   return {
-    complete,
+    complete: completion(false),
+    previewComplete: completion(true),
     untrustedReadyAt: () => Math.min(...getUntrustedProviders(options.config()).map(getCooldown)),
   };
 }

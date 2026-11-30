@@ -1,13 +1,16 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { validateConfig, DictationCleanupSchema, type AppConfig, type ProviderId, type SseEvent } from "@pa/shared";
+import { ApiErrorSchema, InboxResponseSchema, validateConfig, DictationCleanupSchema, type AppConfig, type ProviderId, type SseEvent } from "@pa/shared";
 import { stringify } from "yaml";
+import { createEventHub } from "../src/api/events";
+import { createApi } from "../src/api/server";
 import { createProviderRunner } from "../src/core/providers";
 import { routeDocument } from "../src/core/router";
 import { appendGitExclude, assertRawPathGitSafe, atomicWrite, ensureRawPathGitSafe, WriteConflictError } from "../src/core/safety";
+import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings, resolveRuntimeDirs } from "../src/core/settings";
 import { getKv, openState, setKv } from "../src/core/state";
 import { applyTriage } from "../src/core/triage";
@@ -15,6 +18,7 @@ import { createOpenWhisprReader, transcriptHash } from "../src/ingest/openwhispr
 import { applySynthesis, SynthesisQueue } from "../src/ingest/openwhispr/executor";
 import { renderTranscript } from "../src/ingest/openwhispr/render";
 import { createOpenWhisprWatcher, type RecordingHeartbeat } from "../src/ingest/openwhispr/watcher";
+import { createVoiceDispatcher } from "../src/voice/dispatch";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -113,6 +117,7 @@ function harness(configExtras: { max_attempts?: number; folder_id?: number } = {
   const rawConfig = {
     version: 1,
     roots: { privat: root },
+    threads: { t3_state_db: join(root, "t3.db") },
     openwhispr: { enabled: true, db_path: dbPath, account_id: "a", space_id: 10, quiet_window_sec: 10, min_words: 2, ...configExtras },
   };
   writeFileSync(join(configDir, "config.yaml"), stringify(rawConfig));
@@ -133,7 +138,7 @@ function harness(configExtras: { max_attempts?: number; folder_id?: number } = {
   const providers = createProviderRunner({ db, config: () => config, cliPaths: { anthropic: fake.cli }, now, notify });
   const read = createOpenWhisprReader({ config: () => config.openwhispr, routes: () => settings.get().routes.routes });
   const watcher = createOpenWhisprWatcher({
-    db, settings: settings.get, read, providers, stateDir, now, notify,
+    db, settings, read, providers, stateDir, homeDir: root, now, notify,
     micInUse: async () => mic === null ? null : Array.isArray(mic) ? mic : mic ? ["com.gizmolabs.openwhispr"] : [],
     heartbeat: () => beat,
   });
@@ -145,8 +150,8 @@ function harness(configExtras: { max_attempts?: number; folder_id?: number } = {
     status: string; attempts: number; next_retry_at: number | null; routed_project_id: string | null;
     transcript_sha256: string; applied_sha256: string | null; note_output_path: string; raw_output_path: string; applied_rev: number | null;
   }, [number]>("SELECT * FROM note_sync_state WHERE note_id = ?").get(id);
-  const triage = (id: number) => db.query<{ id: string; staged_path: string; reason: string }, [number]>(
-    "SELECT id, staged_path, reason FROM triage_items WHERE note_id = ? AND status = 'pending'").get(id);
+  const triage = (id: number) => db.query<{ id: string; staged_path: string; reason: string; kind: string; filed_project_id: string | null; confidence: number }, [number]>(
+    "SELECT id, staged_path, reason, kind, filed_project_id, confidence FROM triage_items WHERE note_id = ? AND status = 'pending'").get(id);
   return {
     root, db, dbPath, project, source, fake, events, config, settings, read, watcher, poll, state, triage, now,
     advance: (delta: number) => { time += delta; },
@@ -158,6 +163,21 @@ function harness(configExtras: { max_attempts?: number; folder_id?: number } = {
 function runGit(dir: string, ...args: string[]) {
   const result = Bun.spawnSync(["git", "-C", dir, ...args], { stdout: "pipe", stderr: "pipe" });
   if (!result.success) throw new Error(result.stderr.toString());
+}
+
+function discoverProject(h: ReturnType<typeof harness>, subpath = "fresh") {
+  const project = join(h.root, subpath);
+  mkdirSync(project, { recursive: true });
+  using t3 = new Database(join(h.root, "t3.db"));
+  t3.exec("CREATE TABLE IF NOT EXISTS projection_projects (project_id TEXT, workspace_root TEXT, archived_at TEXT, deleted_at TEXT)");
+  t3.run("INSERT INTO projection_projects VALUES ('fresh', ?, NULL, NULL)", [project]);
+  return project;
+}
+
+async function syncToDiscoveredProject(h: ReturnType<typeof harness>) {
+  h.source.add(1);
+  h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.8, project_id: "fresh" }, synthesis });
+  return h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false });
 }
 
 test("settings precedence, personal seeding, and state migrations on reopen", () => {
@@ -174,7 +194,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });
@@ -301,6 +321,382 @@ describe("OpenWhispr", () => {
     expect(h.settings.get().routes.routes.map(({ id }) => id)).toContain("study-group");
     expect(existsSync(join(h.root, "study-group", ".git", "HEAD"))).toBe(true);
     expect(h.db.query("SELECT resolved_action FROM triage_items WHERE note_id = 2").get()).toEqual({ resolved_action: "new_project" });
+  });
+
+  test("a new project that cannot be filed yet is removed, so the same name works on retry", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification, synthesis });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    const item = h.triage(1);
+    if (!item) throw new Error("Expected a staged item");
+    await h.settings.updateRoutes((validate) => {
+      const { routes } = h.settings.get();
+      return validate({ ...routes, routes: [...routes.routes, { id: "later-sub", root_path: "~/Projects/later/subproject" },
+        { id: "stale", root_path: "~/stale/sub" }, { id: "under-scaffold", root_path: "~/Projects/later/README.md/sub" }] });
+    });
+    writeFileSync(join(h.root, "stale"), "");
+    const create = () => applyTriage({ watcher: h.watcher, settings: h.settings, id: item.id,
+      input: { action: "new_project", name: "Later", parent: "projects", git_init: true }, homeDir: h.root });
+
+    h.mic(true);
+    await expect(create()).rejects.toThrow("not ready to file");
+    expect(h.settings.get().routes.routes.map(({ id }) => id)).not.toContain("later");
+    expect(existsSync(join(h.root, "Projects", "later"))).toBe(false);
+    h.mic(false);
+    await expect(create()).resolves.toMatchObject({ status: "done" });
+    expect(existsSync(join(h.root, "Projects", "later", ".git", "HEAD"))).toBe(true);
+  });
+
+  test("a failed Git init after filing still reports the filing, with a warning", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification, synthesis });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    const item = h.triage(1);
+    if (!item) throw new Error("Expected a staged item");
+    const spawnSync = Bun.spawnSync;
+    const spy = spyOn(Bun, "spawnSync").mockImplementation(((options: { cmd?: unknown }) =>
+      Array.isArray(options.cmd) && options.cmd[1] === "init" ? { success: false } : spawnSync(options as Parameters<typeof spawnSync>[0])) as typeof Bun.spawnSync);
+    cleanups.push(() => spy.mockRestore());
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: item.id,
+      input: { action: "new_project", name: "Gitless", git_init: true }, homeDir: h.root }))
+      .resolves.toMatchObject({ status: "done", warning: "The meeting was filed, but Git initialization failed" });
+    expect(h.state(1)?.routed_project_id).toBe("gitless");
+  });
+
+  test("a new project never takes the folder of a configured route that does not exist yet", async () => {
+    const h = harness();
+    await h.settings.updateRoutes((validate) => {
+      const { routes } = h.settings.get();
+      return validate({ ...routes, routes: [...routes.routes, { id: "client-x", root_path: "~/acme" }] });
+    });
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification, synthesis });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    const item = h.triage(1);
+    if (!item) throw new Error("Expected a staged item");
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: item.id,
+      input: { action: "new_project", name: "Acme" }, homeDir: h.root })).rejects.toThrow("Project folder is already in use");
+    expect(h.settings.get().routes.routes.map(({ id }) => id)).not.toContain("acme");
+  });
+
+  test("discovered projects that share a folder name are told apart by their parent folder", () => {
+    const h = harness();
+    discoverProject(h, "client-a/api");
+    discoverProject(h, "client-b/api");
+    expect(h.watcher.projects(true).filter(({ source }) => source === "discovered").map(({ route }) => route.name).sort())
+      .toEqual(["client-a/api", "client-b/api"]);
+  });
+
+  test("dry run includes preexisting meetings and leaves settings, project files, and database state alone", async () => {
+    const h = harness();
+    h.source.add(1, { title: "New topic", transcript: "private synthetic text" });
+    h.source.add(2, { title: "Route-specific folder", folder: 2 });
+    h.source.add(3, { title: "[plan] Existing project" });
+    await h.poll();
+    expect(h.state(1)?.status).toBe("preexisting");
+    expect(h.state(3)?.status).toBe("preexisting");
+    const snapshot = () => ({
+      rows: ["note_sync_state", "triage_items", "kv_state", "provider_health", "provider_runs"].map((table) =>
+        h.db.query(`SELECT * FROM ${table}`).all()),
+      settings: readFileSync(join(h.root, "config", "routes.yaml"), "utf8"),
+      projectFiles: readdirSync(h.project, { recursive: true }).sort(),
+      inbox: existsSync(join(h.root, "state", "inbox")),
+      scaffold: existsSync(join(h.root, "planning")),
+    });
+    const before = snapshot();
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.05 }, synthesis });
+    const limited = await h.watcher.dryRun({ limit: 1 });
+    expect(limited.results.map(({ noteId }) => noteId)).toEqual([3]);
+    const result = await h.watcher.dryRun({});
+    expect(result).toEqual({ results: [
+      { noteId: 3, title: "[plan] Existing project", decision: "auto", projectId: "alpha", confidence: 1,
+        candidates: [{ id: "alpha", name: "alpha" }] },
+      { noteId: 1, title: "New topic", decision: "new_project", projectId: "planning", confidence: 0.05,
+        candidates: [{ id: "alpha", name: "alpha" }] },
+    ] });
+    expect(JSON.stringify(result)).not.toContain("private synthetic text");
+    expect(h.fake.calls()).toHaveLength(1);
+    expect(snapshot()).toEqual(before);
+    h.fake.reply({ exit: 1, stdout: { error: { code: 429 } } });
+    await expect(h.watcher.dryRun({})).rejects.toThrow("quota");
+    expect(snapshot()).toEqual(before);
+  });
+
+  test("discovered destinations are rechecked before writing and can be selected through triage", async () => {
+    const h = harness();
+    const t3Path = join(h.root, "t3.db");
+    using t3 = new Database(t3Path);
+    t3.exec("CREATE TABLE IF NOT EXISTS projection_projects (project_id TEXT, workspace_root TEXT, archived_at TEXT, deleted_at TEXT)");
+    const fresh = join(h.root, "fresh");
+    mkdirSync(fresh);
+    runGit(fresh, "init", "-q");
+    t3.run("INSERT INTO projection_projects VALUES ('fresh', ?, NULL, NULL)", [fresh]);
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.8, project_id: "fresh" }, synthesis });
+    await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false });
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "fresh" });
+    const exclude = readFileSync(join(fresh, ".git", "info", "exclude"), "utf8");
+    expect(exclude).toContain("/.meetings/\n");
+    expect(exclude).toContain("/.todos/\n");
+
+    h.source.add(2);
+    h.fake.reply({ auto: true, classification, synthesis });
+    await h.watcher.sync({ dryRun: false, noteId: 2, forceResync: false });
+    const pending = h.triage(2);
+    if (!pending) throw new Error("Expected fixture triage");
+    h.fake.reply({ stdout: { structured_output: synthesis }, updateDb: t3Path,
+      updateSql: "UPDATE projection_projects SET archived_at = 'now'" });
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: pending.id,
+      input: { action: "attach", project_id: "fresh" } })).rejects.toThrow("no longer available");
+    expect(existsSync(join(fresh, ".meetings", "openwhispr-2.md"))).toBe(false);
+    expect(h.triage(2)?.id).toBe(pending.id);
+    expect(h.watcher.projects().map(({ route }) => route.id)).toEqual(["alpha", "beta"]);
+    t3.run("UPDATE projection_projects SET archived_at = NULL");
+    const restored = h.triage(2);
+    if (!restored) throw new Error("Expected restaged triage");
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: restored.id,
+      input: { action: "attach", project_id: "fresh" } })).resolves.toMatchObject({ status: "done" });
+  }, 15000);
+
+  test("a discovered project with tracked todos sends the meeting to the Inbox", async () => {
+    const h = harness();
+    const project = discoverProject(h);
+    runGit(project, "init", "-q");
+    const todos = join(project, ".todos", "README.md");
+    mkdirSync(join(project, ".todos"));
+    writeFileSync(todos, "# Tracked tasks\n");
+    runGit(project, "add", "--", todos);
+
+    expect((await syncToDiscoveredProject(h)).triage).toEqual([1]);
+    expect(h.triage(1)).toMatchObject({ kind: "choose_project", reason: expect.stringContaining("tracked") });
+    expect(readFileSync(todos, "utf8")).toBe("# Tracked tasks\n");
+    expect(existsSync(join(project, ".meetings"))).toBe(false);
+  });
+
+  test("a discovered project with symlinked todos sends the meeting to the Inbox", async () => {
+    const h = harness();
+    const project = discoverProject(h);
+    const readme = join(project, "README.md");
+    mkdirSync(join(project, ".todos"));
+    writeFileSync(readme, "# Project README\n");
+    symlinkSync("../README.md", join(project, ".todos", "README.md"));
+
+    expect((await syncToDiscoveredProject(h)).triage).toEqual([1]);
+    expect(h.triage(1)).toMatchObject({ kind: "choose_project", reason: expect.stringContaining("redirected") });
+    expect(readFileSync(readme, "utf8")).toBe("# Project README\n");
+    expect(existsSync(join(project, ".meetings"))).toBe(false);
+  });
+
+  test("a discovered project inside a Git worktree uses the enclosing worktree's exclude file", async () => {
+    const h = harness();
+    const project = discoverProject(h, "parent/fresh");
+    const parent = join(h.root, "parent");
+    runGit(parent, "init", "-q");
+
+    expect((await syncToDiscoveredProject(h)).processed).toEqual([1]);
+    const exclude = readFileSync(join(parent, ".git", "info", "exclude"), "utf8");
+    expect(exclude).toContain("/fresh/.meetings/\n");
+    expect(exclude).toContain("/fresh/.todos/\n");
+    for (const path of [".meetings/raw/openwhispr-1.md", ".meetings/openwhispr-1.md", ".meetings/timeline.md", ".todos/README.md"]) {
+      expect(existsSync(join(project, path))).toBe(true);
+      runGit(parent, "check-ignore", "-q", "--", join("fresh", path));
+    }
+  });
+
+  test("a Git ignore negation for temporary files sends a discovered meeting to the Inbox before writing", async () => {
+    const h = harness();
+    const project = discoverProject(h);
+    runGit(project, "init", "-q");
+    writeFileSync(join(project, ".gitignore"), "!/.todos/\n/.todos/*\n!/.todos/.pa-*.tmp\n");
+
+    expect((await syncToDiscoveredProject(h)).triage).toEqual([1]);
+    expect(h.triage(1)).toMatchObject({ kind: "choose_project", reason: expect.stringContaining("not ignored") });
+    expect(readdirSync(project).sort()).toEqual([".git", ".gitignore"]);
+  });
+
+  test("low confidence files an auto-created project, with a pending review and a safe merge", async () => {
+    const h = harness();
+    const low = { ...classification, confidence: 0.05, project_id: null };
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification: low, synthesis });
+    await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false });
+    const original = join(h.root, "planning");
+    const review = h.triage(1);
+    if (!review) throw new Error("Expected review for auto-created project");
+    expect(review).toMatchObject({ kind: "review_new_project", filed_project_id: "planning", confidence: 0 });
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "planning" });
+    expect(readFileSync(join(original, ".meetings", "openwhispr-1.md"), "utf8")).toContain("one_line_summary: Planning");
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: review.id,
+      input: { action: "attach", project_id: "alpha" } })).rejects.toThrow("unavailable");
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: review.id,
+      input: { action: "merge", project_id: "planning" } })).rejects.toThrow("different project");
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: review.id,
+      input: { action: "merge", project_id: "alpha" } })).resolves.toMatchObject({ status: "done" });
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "alpha" });
+    expect(h.triage(1)).toBeNull();
+    expect(existsSync(join(h.project, ".meetings", "openwhispr-1.md"))).toBe(true);
+    expect(existsSync(original)).toBe(false);
+    expect(h.settings.get().routes.routes.map(({ id }) => id)).toEqual(["alpha", "beta"]);
+  });
+
+  test("auto-created projects use fresh IDs and folders when meetings share a suggested slug", async () => {
+    const h = harness();
+    const existing = join(h.root, "planning");
+    mkdirSync(existing);
+    writeFileSync(join(existing, "README.md"), "# Existing project\n");
+    h.source.add(1);
+    h.source.add(2);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.05 }, synthesis });
+
+    expect((await h.watcher.sync({ dryRun: false, forceResync: false })).processed.sort()).toEqual([1, 2]);
+    const filed = [1, 2].map((noteId) => {
+      const item = h.triage(noteId);
+      expect(item).toMatchObject({ kind: "review_new_project" });
+      expect(h.state(noteId)?.routed_project_id).toBe(item?.filed_project_id ?? undefined);
+      expect(existsSync(join(h.root, item?.filed_project_id ?? "", ".meetings", `openwhispr-${noteId}.md`))).toBe(true);
+      return item?.filed_project_id;
+    });
+    expect(filed.sort()).toEqual(["planning-2", "planning-3"]);
+    expect(readdirSync(existing)).toEqual(["README.md"]);
+  });
+
+  test("auto-created projects skip configured roots and configured or discovered IDs", async () => {
+    const h = harness();
+    await h.settings.updateRoutes((validate) => {
+      const { routes } = h.settings.get();
+      return validate({ ...routes, routes: [...routes.routes,
+        { id: "future", root_path: "~/Planning" },
+        { id: "planning-2", name: "Reserved ID", root_path: join(h.root, "reserved") },
+      ] });
+    });
+    discoverProject(h, "nested/planning-3");
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.05 }, synthesis });
+
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false })).processed).toEqual([1]);
+    expect(h.state(1)?.routed_project_id).toBe("planning-4");
+    expect(existsSync(join(h.root, "planning"))).toBe(false);
+    expect(existsSync(join(h.root, "planning-4", ".meetings", "openwhispr-1.md"))).toBe(true);
+  });
+
+  test("merge preserves source edits, added files, and tasks belonging to another note", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.01 }, synthesis });
+    await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false });
+    const original = join(h.root, "planning");
+    const review = h.triage(1);
+    if (!review) throw new Error("Expected review for auto-created project");
+    const edited = join(original, ".meetings", "openwhispr-1.md");
+    const todos = join(original, ".todos", "README.md");
+    const timeline = join(original, ".meetings", "timeline.md");
+    writeFileSync(edited, "user-edited note");
+    writeFileSync(join(original, "user-file.txt"), "custom content");
+    writeFileSync(todos, "- [ ] Unrelated task <!-- pa:n2 -->\n", { flag: "a" });
+    writeFileSync(timeline, "- A user added this\n", { flag: "a" });
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: review.id,
+      input: { action: "merge", project_id: "alpha" } })).resolves.toMatchObject({ status: "done" });
+    expect(readFileSync(edited, "utf8")).toBe("user-edited note");
+    expect(readFileSync(join(original, "user-file.txt"), "utf8")).toBe("custom content");
+    expect(readFileSync(todos, "utf8")).toBe("# Tasks\n- [ ] Unrelated task <!-- pa:n2 -->\n");
+    expect(readFileSync(timeline, "utf8")).toBe("# Timeline\n- A user added this\n");
+    expect(existsSync(join(original, ".meetings", "raw", "openwhispr-1.md"))).toBe(false);
+    expect(h.settings.get().routes.routes.map(({ id }) => id)).toContain("planning");
+  });
+
+  test("a settings write failure during merge cleanup leaves the destination filed and the review resolved", async () => {
+    const h = harness();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.01 }, synthesis });
+    await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false });
+    const review = h.triage(1);
+    if (!review) throw new Error("Expected review for auto-created project");
+    const original = join(h.root, "planning", ".meetings", "openwhispr-1.md");
+    expect(existsSync(original)).toBe(true);
+    writeFileSync(join(h.root, "config", "routes.yaml"), "routes: [");
+
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: review.id,
+      input: { action: "merge", project_id: "alpha" } })).resolves.toMatchObject({ status: "done" });
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "alpha" });
+    expect(h.db.query("SELECT status, resolved_action FROM triage_items WHERE id = ?").get(review.id))
+      .toEqual({ status: "resolved", resolved_action: "merge" });
+    expect(existsSync(join(h.project, ".meetings", "openwhispr-1.md"))).toBe(true);
+    expect(existsSync(original)).toBe(false);
+    expect(existsSync(join(h.root, "planning", "README.md"))).toBe(true);
+  });
+
+  test("failed triage filings return a conflict and keep the same Inbox item pending", async () => {
+    const h = harness({ max_attempts: 1 });
+    for (const id of [1, 2, 3]) h.source.add(id);
+    const sync = (noteId: number) => h.watcher.sync({ dryRun: false, noteId, forceResync: false });
+    h.fake.reply({ auto: true, classification, synthesis });
+    await sync(1);
+    await sync(2);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.05 }, synthesis });
+    await sync(3);
+
+    const events = createEventHub();
+    cleanups.push(() => events.close());
+    const secrets = createSecretsStore({ PA_TEST_MODE: "1" });
+    const dispatcher = createVoiceDispatcher({ settings: h.settings.get, secrets: secrets.get, homeDir: h.root,
+      socketPath: join(h.root, "state", "pa.sock"), paBin: () => null, resolveCli: () => null });
+    const api = createApi({ db: h.db, settings: h.settings, watcher: h.watcher, dispatcher, secrets, events, homeDir: h.root,
+      paBin: () => null, resolveCli: () => null });
+    const timeouts: number[] = [];
+    const server = { timeout: (_request: Request, seconds: number) => timeouts.push(seconds) };
+    const apply = (id: string, body: object) => api(new Request(`http://localhost/api/triage/${id}/apply`, {
+      method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
+    }), server);
+    const cases = [
+      [1, { action: "attach", project_id: "alpha" }],
+      [2, { action: "new_project", name: "New fixture" }],
+      [3, { action: "merge", project_id: "alpha" }],
+    ] as const;
+    h.fake.reply({ stdout: { structured_output: {} } });
+    for (const [noteId, action] of cases) {
+      const item = h.triage(noteId);
+      if (!item) throw new Error("Expected pending triage");
+      const response = await apply(item.id, action);
+      expect(response.status).toBe(409);
+      expect(ApiErrorSchema.parse(await response.json()).error.code).toBe("CONFLICT");
+      expect(h.triage(noteId)).toEqual(item);
+      expect(h.state(noteId)?.status).toBe(noteId === 3 ? "done" : "needs_triage");
+      if (item.staged_path) expect(existsSync(item.staged_path)).toBe(true);
+    }
+    expect(timeouts).toEqual([0, 0, 0]);
+    expect(existsSync(join(h.root, "planning", ".meetings", "openwhispr-3.md"))).toBe(true);
+    const inbox = await api(new Request("http://localhost/api/inbox"), server);
+    expect(InboxResponseSchema.parse(await inbox.json()).triage.map(({ noteId }) => noteId).sort()).toEqual([1, 2, 3]);
+  }, 8000);
+
+  test("dismissing a review keeps the filed meeting and its route", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.01 }, synthesis });
+    await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false });
+    const pending = h.triage(1);
+    if (!pending) throw new Error("Expected review for auto-created project");
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: pending.id,
+      input: { action: "dismiss" } })).resolves.toEqual({ status: "done" });
+    expect(h.triage(1)).toBeNull();
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "planning" });
+    expect(existsSync(join(h.root, "planning", ".meetings", "openwhispr-1.md"))).toBe(true);
   });
 
   test("confinement failure stages triage without calling synthesis or spending an attempt", async () => {
@@ -533,6 +929,7 @@ test("provider exact argv, empty cwd, stdin and allowlisted env for all three CL
   expect(claude.fake.calls()[0]?.args).toEqual(["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config",
     "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--output-format", "json", "--json-schema",
     expect.stringContaining('"text"'), "--disable-slash-commands", "--no-session-persistence"]);
+  expect(claude.fake.calls()[0]?.args[13]).not.toContain("$schema");
 
   const codex = providerHarness(["codex"]);
   codex.fake.reply({ outFile: { text: "clean" } });
@@ -834,6 +1231,24 @@ describe("PA ingest contract for app meeting sessions", () => {
     h.advance(11_000);
     await h.poll();
     expect(h.state(1)).toMatchObject({ status: "done", applied_rev: 2 });
+  });
+
+  test("a republish refused under a pending new-project review stays retryable", async () => {
+    const h = harness({ max_attempts: 1 });
+    const session = sessions(h);
+    h.source.add(1);
+    session("s1", 1, "finalized", 1);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.05 }, synthesis });
+    await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false });
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "planning", applied_rev: 1 });
+    writeFileSync(join(h.root, "planning", ".todos", "README.md"), "# Tasks\n```\n");
+    session("s1", 1, "finalized", 2);
+    h.source.change(1, "republished meeting words");
+    await h.poll();
+    h.advance(11_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "failed", applied_rev: 1 });
+    expect(h.triage(1)).toMatchObject({ kind: "review_new_project" });
   });
 
   test("a session reopened during synthesis keeps the note active instead of committing", async () => {

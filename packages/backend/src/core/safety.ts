@@ -11,12 +11,14 @@ export function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
-function readRegularFile(path: string): Buffer | undefined {
+function readRegularFile(path: string, maxBytes?: number): Buffer | undefined {
   try {
     const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {
       if (!fs.fstatSync(fd).isFile()) throw new Error("Expected a regular file");
-      return fs.readFileSync(fd);
+      if (maxBytes === undefined) return fs.readFileSync(fd);
+      const bytes = Buffer.alloc(maxBytes);
+      return bytes.subarray(0, fs.readSync(fd, bytes));
     } finally {
       fs.closeSync(fd);
     }
@@ -25,8 +27,8 @@ function readRegularFile(path: string): Buffer | undefined {
   }
 }
 
-export function readText(path: string): string | undefined {
-  return readRegularFile(path)?.toString("utf8");
+export function readText(path: string, maxBytes?: number): string | undefined {
+  return readRegularFile(path, maxBytes)?.toString("utf8");
 }
 
 export const TEMP_PROBE = ".pa-probe.tmp";
@@ -43,7 +45,10 @@ function renameX(from: string, to: string, flags: number): boolean {
   return libSystem.symbols.renamex_np(Buffer.from(`${from}\0`), Buffer.from(`${to}\0`), flags) === 0;
 }
 
+export const atomicTempName = () => `.pa-${randomUUID()}.tmp`;
+
 type WriteOptions = {
+  tempName?: string;
   validate?: () => void;
   beforeWrite?: (temp: string) => void;
   expected?: string | null;
@@ -71,7 +76,7 @@ export function atomicWrite(path: string, content: string | Uint8Array, options:
   const dir = dirname(path);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const existing = fs.lstatSync(path, { throwIfNoEntry: false });
-  const temp = join(dir, `.pa-${randomUUID()}.tmp`);
+  const temp = join(dir, options.tempName ?? atomicTempName());
   const fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600);
   try {
     try {
@@ -138,12 +143,29 @@ function* gitRootOf(dir: string): GitSteps<string | null> {
   return root.stdout.replace(/\r?\n$/, "");
 }
 
+export function gitWorktreeRoot(dir: string): string | null {
+  return runGitSync(gitRootOf(dir));
+}
+
 export function assertGitIgnored(path: string): void {
   runGitSync((function* () {
     const gitRoot = yield* gitRootOf(dirname(path));
     if (gitRoot !== null && !(yield* isIgnored(gitRoot, relative(gitRoot, path)))) {
-      throw new PathSafetyError("Temporary raw transcript would not be ignored by Git");
+      throw new PathSafetyError("Meeting output is not ignored by Git");
     }
+  })());
+}
+
+function* assertUntracked(gitRoot: string, relPath: string, label: string): GitSteps<void> {
+  const tracked = yield { cwd: gitRoot, args: ["ls-files", "--error-unmatch", "--", relPath] };
+  if (tracked.code === 0) throw new PathSafetyError(`${label} is already tracked in Git`);
+  if (tracked.code !== 1) throw new PathSafetyError("Git index check failed");
+}
+
+export function assertGitUntracked(path: string): void {
+  runGitSync((function* () {
+    const gitRoot = yield* gitRootOf(dirname(path));
+    if (gitRoot !== null) yield* assertUntracked(gitRoot, relative(gitRoot, path), "Meeting output");
   })());
 }
 
@@ -162,9 +184,7 @@ function* rawPathGitSteps(targetFilePath: string): GitSteps<RawGitStatus> {
   if (gitRoot === null) return { kind: "safe" };
   const relFile = relative(gitRoot, target);
   if (validateRelativeSubpath(relFile)) throw new PathSafetyError("Raw path is outside Git worktree");
-  const tracked = yield { cwd: gitRoot, args: ["ls-files", "--error-unmatch", "--", relFile] };
-  if (tracked.code === 0) throw new PathSafetyError("Raw transcript is already tracked in Git");
-  if (tracked.code !== 1) throw new PathSafetyError("Git index check failed");
+  yield* assertUntracked(gitRoot, relFile, "Raw transcript");
   const relDir = dirname(relFile);
   if ((yield* isIgnored(gitRoot, relFile)) && (yield* isIgnored(gitRoot, join(relDir, TEMP_PROBE)))) return { kind: "safe" };
   if (validateRelativeSubpath(relDir)) throw new PathSafetyError("Cannot exclude the entire Git worktree");

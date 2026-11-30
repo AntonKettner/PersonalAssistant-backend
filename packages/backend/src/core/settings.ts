@@ -118,7 +118,8 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
       return serialize(() => {
         reloadForWrite(replacesInvalid);
         const config = readConfigFile();
-        return commit(writeRoutes(prepare((routes) => loadValidated(config.raw, routes, dirs.homeDir)), config));
+        const candidate = prepare((routes) => loadValidated(config.raw, routes, dirs.homeDir));
+        return candidate === current ? current : commit(writeRoutes(candidate, config));
       });
     },
     updateConfig(rawConfig: unknown) {

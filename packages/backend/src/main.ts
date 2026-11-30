@@ -138,7 +138,7 @@ async function main() {
     const providers = createProviderRunner({ db: state, config: () => settings.get().config, baseEnv, signal: shutdown.signal, notify: events.notify });
     scheduleProviderRunPruning(state, shutdown.signal);
     const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes, homeDir: dirs.homeDir, log });
-    const watcher = createOpenWhisprWatcher({ db: state, settings: settings.get, read, providers, ...dirs, signal: shutdown.signal, log, notify: events.notify });
+    const watcher = createOpenWhisprWatcher({ db: state, settings, read, providers, ...dirs, signal: shutdown.signal, log, notify: events.notify });
     const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
     const threadsConfig = () => settings.get().config.threads;
     // CLIs installed after startup or outside the login PATH (T3 Code uses <base dir>/bin).

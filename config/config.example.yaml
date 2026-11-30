@@ -113,7 +113,11 @@ downloads:
   max_preview_chars: 2000
 
 router:
-  min_confidence: 0.85
+  min_confidence: 0.5
+  new_project_below: 0.1
+  discovery:
+    t3: true
+    exclude: []
 
 talkback:
   pipeline: speak
