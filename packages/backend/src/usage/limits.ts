@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { type Options, query as sdkQuery, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { buildChildEnv, buildProviderEnv, type ProviderLimits, type UsageLimitsResponse } from "@pa/shared";
@@ -122,12 +123,13 @@ async function agyAnswersUsage(cliPath: string, env: Record<string, string>, dea
   return (major ?? 0) * 1_000_000 + (minor ?? 0) * 1_000 + (patch ?? 0) >= AGY_PRINT_USAGE_SINCE;
 }
 
-// Runs agy's read-only /usage command in print mode, which answers from the account without a model turn.
+// Runs agy's read-only /usage command in print mode without a model turn; one resolved path serves both launches.
 export async function probeGeminiUsage(input: { cliPath: string; baseEnv: Record<string, string | undefined>; timeoutMs?: number }) {
   const deadline = Date.now() + (input.timeoutMs ?? GEMINI_PROBE_TIMEOUT_MS);
   const env = { ...buildChildEnv(input.baseEnv), AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-  if (!(await agyAnswersUsage(input.cliPath, env, deadline))) return "unsupported";
-  const { stdout, exitCode } = await runCapped([input.cliPath, "-p", "/usage", "--output-format", "json"], env, deadline);
+  const cliPath = realpathSync(input.cliPath);
+  if (!(await agyAnswersUsage(cliPath, env, deadline))) return "unsupported";
+  const { stdout, exitCode } = await runCapped([cliPath, "-p", "/usage", "--output-format", "json"], env, deadline);
   const body = lastJsonLine(stdout);
   const command = body?.command;
   const usage = typeof command === "object" && command !== null ? command as { name?: unknown; data?: unknown } : undefined;

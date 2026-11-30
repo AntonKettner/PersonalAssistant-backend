@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Database } from "bun:sqlite";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -192,6 +192,21 @@ ${body}
     const downgraded = fakeAgy(dir, "agy-same-path", "1.1.10", `console.log(${JSON.stringify(usageReply)});`);
     expect(await probeGeminiUsage({ cliPath: downgraded.cli, baseEnv: env, timeoutMs: 5000 })).toBe("unsupported");
     expect(downgraded.calls()).toEqual([["--version"]]);
+  });
+
+  test("the real agy --version output passes the gate, and a symlink swapped after it never reaches an older build", async () => {
+    const dir = temp();
+    const realVersion = readFileSync(join(import.meta.dir, "fixtures", "agy-version-1.5.15.txt"), "utf8");
+    const link = join(dir, "agy-link");
+    const old = fakeAgy(dir, "agy-old", "1.1.10", `console.log(${JSON.stringify(usageReply)});`);
+    const current = fakeAgy(dir, "agy-new", realVersion, `console.log(${JSON.stringify(usageReply)});`);
+    writeFileSync(current.cli, readFileSync(current.cli, "utf8").replace('process.exit(0); }',
+      `require("node:fs").rmSync(${JSON.stringify(link)}); require("node:fs").symlinkSync(${JSON.stringify(old.cli)}, ${JSON.stringify(link)}); process.exit(0); }`));
+    symlinkSync(current.cli, link);
+    const data = await probeGeminiUsage({ cliPath: link, baseEnv: env, timeoutMs: 5000 });
+    expect(geminiUsageToLimits(data, checkedAt).available).toBe(true);
+    expect(current.calls()).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+    expect(existsSync(join(dir, "agy-old.log"))).toBe(false);
   });
 
   test("Gemini probe rejects model turns, failed runs and nonzero exits", async () => {
