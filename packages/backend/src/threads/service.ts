@@ -72,7 +72,7 @@ export function createThreadService(options: {
     for (const binding of bindings.values()) {
       if (binding.status !== "verified") continue;
       try {
-        const threads = (await t3.listThreads(binding.projectId)).filter((row) => row.projectId === binding.projectId);
+        const threads = (await t3.background(() => t3.listThreads(binding.projectId))).filter((row) => row.projectId === binding.projectId);
         index.set(binding.projectId, { threads, refreshedAt: now() });
         running = true;
         message = null;

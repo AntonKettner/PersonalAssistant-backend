@@ -18,6 +18,8 @@ const SEEN_MAX = 200;
 const QUIET_MS = 2 * 60_000;
 // Bounds one fold's prompt; a longer backlog is folded over several runs.
 const BATCH_MAX_CHARS = 60_000;
+// Starts every cache entry; message text can hold Markdown headings, so batches cut only here.
+const ENTRY_MARK = "\n<!-- chat-wishes entry -->\n";
 const FOLD_DEADLINE_MS = 5 * 60_000;
 // A rewrite this much shorter than the current list is treated as lost content.
 const MIN_KEPT_RATIO = 0.6;
@@ -44,7 +46,7 @@ const clip = (text: string) => text.length > ENTRY_MAX_CHARS ? `${text.slice(0, 
 
 function entry(kind: "user" | "final", row: T3ThreadRow, text: string, at: string): string {
   const label = kind === "user" ? "User message" : "Final answer (thread completed)";
-  return `\n## ${at} · ${label} · ${row.title || "Untitled"} (${row.threadId})\n\n${clip(text.trim())}\n`;
+  return `${ENTRY_MARK}## ${at} · ${label} · ${row.title || "Untitled"} (${row.threadId})\n\n${clip(text.trim())}\n`;
 }
 
 // Output never follows a symlink, so a planted link can't send writes outside the project.
@@ -64,7 +66,7 @@ const wishesDir = (root: string) => ownDir(join(root, WISHES_DIR));
 
 export function firstEntries(cache: string): string {
   if (cache.length <= BATCH_MAX_CHARS) return cache;
-  const cut = cache.lastIndexOf("\n## ", BATCH_MAX_CHARS);
+  const cut = cache.lastIndexOf(ENTRY_MARK, BATCH_MAX_CHARS - ENTRY_MARK.length);
   return cut > 0 ? cache.slice(0, cut) : cache.slice(0, BATCH_MAX_CHARS);
 }
 
@@ -72,6 +74,7 @@ export function firstEntries(cache: string): string {
 function excludeFromGit(root: string): void {
   const exclude = join(root, ".git", "info", "exclude");
   if (!existsSync(join(root, ".git", "info"))) return;
+  ownFile(exclude);
   const current = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
   if (current.split("\n").some((line) => line.trim() === `${WISHES_DIR}/`)) return;
   appendFileSync(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}${WISHES_DIR}/\n`);
@@ -219,7 +222,11 @@ export function createChatWishes(options: {
       if (error instanceof WriteConflictError) return "skipped";
       throw error;
     }
-    if (existing !== null) keepHistory(dir, existing);
+    try {
+      if (existing !== null) keepHistory(dir, existing);
+    } catch {
+      log("chat_wishes.history");
+    }
     const after = readFileSync(cachePath, "utf8");
     atomicWrite(cachePath, after.startsWith(batch) ? after.slice(batch.length) : after);
     return "folded";
@@ -229,6 +236,7 @@ export function createChatWishes(options: {
   async function fold(): Promise<void> {
     if (!options.config().enabled) return;
     for (const { root } of projects()) {
+      if (!options.config().enabled) return;
       try {
         if (await foldProject(root) === "rejected") log("chat_wishes.fold_rejected");
       } catch {

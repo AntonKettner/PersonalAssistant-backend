@@ -117,11 +117,12 @@ describe("chat wishes automation", () => {
   });
 
   test("a long backlog is folded in bounded batches of whole entries", () => {
-    const entries = Array.from({ length: 40 }, (_, i) => `\n## e${i}\n\n${"y".repeat(2900)}\n`).join("");
+    const mark = "\n<!-- chat-wishes entry -->\n";
+    const entries = Array.from({ length: 40 }, (_, i) => `${mark}## e${i}\n\n${"y".repeat(1400)}\n## Acceptance criteria\n${"z".repeat(1400)}\n`).join("");
     const batch = firstEntries(entries);
     expect(batch.length).toBeLessThanOrEqual(60_000);
     expect(entries.startsWith(batch)).toBe(true);
-    expect(entries.slice(batch.length).startsWith("\n## ")).toBe(true);
+    expect(entries.slice(batch.length).startsWith(mark)).toBe(true);
   });
 
   test("fold waits for a quiet cache, writes the list, keeps history and empties the cache", async () => {
