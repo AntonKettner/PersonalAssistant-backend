@@ -110,3 +110,30 @@ export function codexRateLimitsToLimits(result: unknown, checkedAt: string): Pro
   }
   return { provider: "codex", available: true, checkedAt, windows: sortWindows(windows) };
 }
+
+const GEMINI_WINDOWS = { "5h": ["session", "Session", SESSION_MINS], weekly: ["weekly", "Weekly", WEEK_MINS] } as const;
+
+// agy /usage reports remaining fractions per model group, kept in its order; disabled buckets and unknown windows are left out.
+export function geminiUsageToLimits(response: unknown, checkedAt: string): ProviderLimits {
+  const groups = record(response)?.groups;
+  if (!Array.isArray(groups)) return unavailable("gemini", checkedAt, "probeFailed");
+  const windows: UsageWindow[] = [];
+  for (const rawGroup of groups) {
+    const group = record(rawGroup);
+    const name = typeof group?.name === "string" && group.name.trim() ? group.name.trim() : "Gemini";
+    const own: UsageWindow[] = [];
+    for (const rawBucket of Array.isArray(group?.buckets) ? group.buckets : []) {
+      const bucket = record(rawBucket);
+      const remaining = finite(bucket?.remaining_fraction);
+      const spec = typeof bucket?.window === "string" && Object.hasOwn(GEMINI_WINDOWS, bucket.window)
+        ? GEMINI_WINDOWS[bucket.window as keyof typeof GEMINI_WINDOWS] : undefined;
+      if (!bucket || bucket.disabled === true || typeof bucket.id !== "string" || !bucket.id || remaining === undefined || !spec) continue;
+      const resetsAt = isoFromString(bucket.reset_time);
+      const [kind, label, mins] = spec;
+      const used = (1 - Math.max(0, Math.min(1, remaining))) * 100;
+      own.push(window(bucket.id, kind, `${name} · ${label}`, used, resetsAt && Date.parse(resetsAt) > 0 ? resetsAt : undefined, mins));
+    }
+    windows.push(...sortWindows(own));
+  }
+  return { provider: "gemini", available: true, checkedAt, windows };
+}

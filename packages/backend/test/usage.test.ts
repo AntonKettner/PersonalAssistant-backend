@@ -16,8 +16,8 @@ import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
 import { createFeatureUsage, readFeature } from "../src/usage/features";
 import { createUsageHistory } from "../src/usage/history";
-import { createUsageLimits, probeClaudeUsage, probeCodexRateLimits } from "../src/usage/limits";
-import { claudeUsageResponseToLimits, codexRateLimitsToLimits } from "../src/usage/limitsMappers";
+import { createUsageLimits, probeClaudeUsage, probeCodexRateLimits, probeGeminiUsage } from "../src/usage/limits";
+import { claudeUsageResponseToLimits, codexRateLimitsToLimits, geminiUsageToLimits } from "../src/usage/limitsMappers";
 import { costOf, createPricing, parseRateTable, rateFor } from "../src/usage/pricing";
 import { parseClaudeLine, parseCodexLine, scanUsage } from "../src/usage/scan";
 import { createVoiceDispatcher } from "../src/voice/dispatch";
@@ -79,6 +79,24 @@ describe("limit mappers", () => {
     expect(codexRateLimitsToLimits({ rateLimits: { limitId: "other" }, rateLimitsByLimitId: { codex: { primary: { usedPercent: 9 } } } }, checkedAt)
       .windows.map((w) => w.usedPercent)).toEqual([9]);
   });
+
+  test("Gemini groups map remaining fractions to used percent, skipping disabled buckets and epoch resets", () => {
+    const limits = geminiUsageToLimits({ groups: [
+      { name: "Gemini Models", buckets: [
+        { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.25, reset_time: "2026-12-03T09:04:36Z" },
+        { id: "gemini-5h", window: "5h", disabled: true, remaining_fraction: 0.99 },
+      ] },
+      { name: "Claude and GPT models", buckets: [
+        { id: "3p-5h", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+        { id: "3p-daily", window: "daily", remaining_fraction: 0.5 },
+      ] },
+    ] }, checkedAt);
+    expect(limits.windows).toEqual([
+      { id: "gemini-weekly", kind: "weekly", label: "Gemini Models · Weekly", usedPercent: 75, windowDurationMins: 10080, resetsAt: "2026-12-03T09:04:36.000Z" },
+      { id: "3p-5h", kind: "session", label: "Claude and GPT models · Session", usedPercent: 0, windowDurationMins: 300 },
+    ]);
+    expect(geminiUsageToLimits({}, checkedAt)).toEqual({ provider: "gemini", available: false, checkedAt, windows: [], reason: "probeFailed" });
+  });
 });
 
 describe("subscription probes", () => {
@@ -138,12 +156,29 @@ await Bun.sleep(60000);
     expect(log.slice(1).map((m: { method: string }) => m.method)).toEqual(["initialize", "initialized", "account/rateLimits/read"]);
   });
 
+  test("Gemini probe runs agy's /usage in JSON print mode and rejects a reply that is not the usage command", async () => {
+    const dir = temp();
+    const cli = join(dir, "agy");
+    writeFileSync(cli, `#!${process.execPath}
+require("node:fs").writeFileSync(${JSON.stringify(join(dir, "args"))}, JSON.stringify(process.argv.slice(2)));
+console.log(JSON.stringify({ response: "", num_turns: 0, command: { name: "usage", data: { groups: [{ name: "Gemini Models", buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.6 }] }] } } }));
+`, { mode: 0o700 });
+    const promptCli = join(dir, "agy-old");
+    writeFileSync(promptCli, `#!${process.execPath}
+console.log(JSON.stringify({ response: "hi", usage: { input_tokens: 3 } }));
+`, { mode: 0o700 });
+    const data = await probeGeminiUsage({ cliPath: cli, baseEnv: { PATH: process.env.PATH }, timeoutMs: 5000 });
+    expect(geminiUsageToLimits(data, checkedAt).windows.map((w) => w.usedPercent)).toEqual([40]);
+    expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))).toEqual(["-p", "/usage", "--output-format", "json"]);
+    await expect(probeGeminiUsage({ cliPath: promptCli, baseEnv: { PATH: process.env.PATH }, timeoutMs: 5000 })).rejects.toThrow();
+  });
+
   test("limits fail closed when off, cache for 60 s, and report probe failures as unavailable", async () => {
     let enabled = false;
     let time = 0;
     let probes = 0;
     const limits = createUsageLimits({
-      enabled: () => enabled, claudeCli: () => "/opt/claude", codexCli: () => null, baseEnv: {}, version: "1", now: () => time,
+      enabled: () => enabled, claudeCli: () => "/opt/claude", codexCli: () => null, geminiCli: () => null, baseEnv: {}, version: "1", now: () => time,
       probeClaude: async () => {
         probes++;
         throw new Error("boom");
@@ -156,6 +191,7 @@ await Bun.sleep(60000);
     expect(first?.providers).toEqual([
       { provider: "claude", available: false, checkedAt: new Date(0).toISOString(), windows: [], reason: "probeFailed" },
       { provider: "codex", available: false, checkedAt: new Date(0).toISOString(), windows: [], reason: "cliNotFound" },
+      { provider: "gemini", available: false, checkedAt: new Date(0).toISOString(), windows: [], reason: "cliNotFound" },
     ]);
     time = 59_000;
     await limits.read();
@@ -315,7 +351,7 @@ describe("usage API toggles", () => {
     let probes = 0;
     let wiped = 0;
     const usageLimits = createUsageLimits({
-      enabled: () => settings.get().config.insights.subscription_usage, claudeCli: () => "/opt/claude", codexCli: () => null, baseEnv: {}, version: "1",
+      enabled: () => settings.get().config.insights.subscription_usage, claudeCli: () => "/opt/claude", codexCli: () => null, geminiCli: () => null, baseEnv: {}, version: "1",
       probeClaude: async () => {
         probes++;
         return { rate_limits_available: true, rate_limits: { five_hour: { utilization: 3, resets_at: null } } };

@@ -119,7 +119,7 @@ export const UsageWindowSchema = z.object({
 export type UsageWindow = z.infer<typeof UsageWindowSchema>;
 
 export const ProviderLimitsSchema = z.object({
-  provider: z.enum(["claude", "codex"]),
+  provider: z.enum(["claude", "codex", "gemini"]),
   available: z.boolean(),
   checkedAt: z.string(),
   windows: z.array(UsageWindowSchema),

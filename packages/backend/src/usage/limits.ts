@@ -1,7 +1,8 @@
 import { type Options, query as sdkQuery, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
+import { tmpdir } from "node:os";
 import { buildChildEnv, buildProviderEnv, type ProviderLimits, type UsageLimitsResponse } from "@pa/shared";
 import { streamLines } from "./scan";
-import { claudeUsageResponseToLimits, codexRateLimitsToLimits, unavailable } from "./limitsMappers";
+import { claudeUsageResponseToLimits, codexRateLimitsToLimits, geminiUsageToLimits, unavailable } from "./limitsMappers";
 
 export const LIMITS_CACHE_MS = 60_000;
 export const PROBE_TIMEOUT_MS = 15_000;
@@ -75,17 +76,34 @@ export async function probeCodexRateLimits(input: { cliPath: string; baseEnv: Re
   }
 }
 
+// Runs agy's built-in /usage command in print mode, which answers from the account without a model turn.
+export async function probeGeminiUsage(input: { cliPath: string; baseEnv: Record<string, string | undefined>; timeoutMs?: number }) {
+  const child = Bun.spawn([input.cliPath, "-p", "/usage", "--output-format", "json"], {
+    cwd: tmpdir(), stdin: "ignore", stdout: "pipe", stderr: "ignore", env: buildChildEnv(input.baseEnv),
+  });
+  try {
+    const body: unknown = JSON.parse(await withTimeout(new Response(child.stdout).text(), input.timeoutMs ?? PROBE_TIMEOUT_MS));
+    const command = typeof body === "object" && body !== null ? (body as { command?: { name?: unknown; data?: unknown } }).command : undefined;
+    if (command?.name !== "usage") throw new Error("no usage command result");
+    return command.data;
+  } finally {
+    child.kill("SIGKILL");
+  }
+}
+
 export function createUsageLimits(options: {
   enabled: () => boolean;
   claudeCli: () => string | null;
   codexCli: () => string | null;
+  geminiCli: () => string | null;
   baseEnv: Record<string, string | undefined>;
   version: string;
   probeClaude?: typeof probeClaudeUsage;
   probeCodex?: typeof probeCodexRateLimits;
+  probeGemini?: typeof probeGeminiUsage;
   now?: () => number;
 }) {
-  const { now = Date.now, probeClaude = probeClaudeUsage, probeCodex = probeCodexRateLimits } = options;
+  const { now = Date.now, probeClaude = probeClaudeUsage, probeCodex = probeCodexRateLimits, probeGemini = probeGeminiUsage } = options;
   let cache: { at: number; value: UsageLimitsResponse } | undefined;
   let inflight: Promise<UsageLimitsResponse> | undefined;
 
@@ -110,13 +128,23 @@ export function createUsageLimits(options: {
     }
   }
 
+  async function gemini(checkedAt: string): Promise<ProviderLimits> {
+    const cliPath = options.geminiCli();
+    if (!cliPath) return unavailable("gemini", checkedAt, "cliNotFound");
+    try {
+      return geminiUsageToLimits(await probeGemini({ cliPath, baseEnv: options.baseEnv }), checkedAt);
+    } catch {
+      return unavailable("gemini", checkedAt, "probeFailed");
+    }
+  }
+
   // Callers must check `enabled()` first; this re-checks so a disabled toggle never spawns a probe.
   async function read(): Promise<UsageLimitsResponse | null> {
     if (!options.enabled()) return null;
     if (cache && now() - cache.at < LIMITS_CACHE_MS) return cache.value;
     inflight ??= (async () => {
       const checkedAt = new Date(now()).toISOString();
-      const value = { providers: await Promise.all([claude(checkedAt), codex(checkedAt)]) };
+      const value = { providers: await Promise.all([claude(checkedAt), codex(checkedAt), gemini(checkedAt)]) };
       cache = { at: now(), value };
       return value;
     })().finally(() => {
