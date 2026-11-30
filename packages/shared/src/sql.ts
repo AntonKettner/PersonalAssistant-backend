@@ -236,4 +236,25 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       CREATE INDEX IF NOT EXISTS idx_provider_runs_occurred_at ON provider_runs(occurred_at);
     `,
   },
+  {
+    // Claude Code copies earlier messages into resumed and forked sessions; each message counts once.
+    version: 5,
+    sql: `
+      CREATE TABLE IF NOT EXISTS usage_claude_messages (
+        dedupe_key TEXT PRIMARY KEY,
+        file_key TEXT NOT NULL REFERENCES usage_scan_files(file_key) ON DELETE CASCADE,
+        day TEXT NOT NULL,
+        model TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cache_read_tokens INTEGER NOT NULL,
+        cache_write_tokens INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_usage_claude_messages_file ON usage_claude_messages(file_key);
+
+      DELETE FROM usage_history;
+      DELETE FROM usage_scan_files;
+    `,
+  },
 ];

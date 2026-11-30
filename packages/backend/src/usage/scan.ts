@@ -116,9 +116,10 @@ export async function* streamLines(stream: ReadableStream<Uint8Array>): AsyncGen
 const lines = (path: string) => streamLines(Bun.file(path).stream());
 
 type Aggregate = Omit<UsageRecord, "timestampMs" | "model">;
+export type FileUsage = { sums: Map<string, Aggregate>; messages: Map<string, UsageRecord> };
 
-// Aggregates one transcript into per-day/model token sums; each line is dropped right after its numbers are read.
-export async function aggregateFile(path: string, provider: UsageProvider): Promise<Map<string, Aggregate>> {
+// Per-day/model sums of one transcript, plus its Claude messages by dedupe key, which other files may repeat.
+export async function aggregateFile(path: string, provider: UsageProvider): Promise<FileUsage> {
   const sums = new Map<string, Aggregate>();
   const add = (record: UsageRecord) => {
     const key = `${localDay(record.timestampMs)}\u0000${record.model}`;
@@ -135,7 +136,7 @@ export async function aggregateFile(path: string, provider: UsageProvider): Prom
       const record = parseCodexLine(line, state);
       if (record) add(record);
     }
-    return sums;
+    return { sums, messages: new Map() };
   }
   const seen = new Map<string, UsageRecord>();
   for await (const line of lines(path)) {
@@ -151,8 +152,7 @@ export async function aggregateFile(path: string, provider: UsageProvider): Prom
       cacheRead: Math.max(previous.cacheRead, record.cacheRead), cacheWrite: Math.max(previous.cacheWrite, record.cacheWrite),
     } : record);
   }
-  for (const record of seen.values()) add(record);
-  return sums;
+  return { sums, messages: seen };
 }
 
 const fileKey = (path: string) => Bun.CryptoHasher.hash("sha256", path, "hex");
@@ -173,9 +173,9 @@ export async function scanUsage(db: Database, sources: readonly { provider: Usag
       const mtime = Math.floor(stat.mtimeMs);
       const previous = known.get(key);
       if (previous?.size === stat.size && previous.mtime_ms === mtime) continue;
-      let sums: Map<string, Aggregate>;
+      let usage: FileUsage;
       try {
-        sums = await aggregateFile(path, provider);
+        usage = await aggregateFile(path, provider);
       } catch {
         continue;
       }
@@ -183,10 +183,17 @@ export async function scanUsage(db: Database, sources: readonly { provider: Usag
         db.run(`INSERT INTO usage_scan_files (file_key, size, mtime_ms) VALUES (?, ?, ?)
           ON CONFLICT(file_key) DO UPDATE SET size = excluded.size, mtime_ms = excluded.mtime_ms`, [key, stat.size, mtime]);
         db.run("DELETE FROM usage_history WHERE file_key = ?", [key]);
-        for (const [group, sum] of sums) {
+        db.run("DELETE FROM usage_claude_messages WHERE file_key = ?", [key]);
+        for (const [group, sum] of usage.sums) {
           const [day, model] = group.split("\u0000");
           db.run(`INSERT INTO usage_history (file_key, day, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, [key, day ?? "", provider, model ?? "", sum.input, sum.output, sum.cacheRead, sum.cacheWrite]);
+        }
+        // A message another transcript already counted keeps that file's row.
+        for (const [dedupeKey, m] of usage.messages) {
+          db.run(`INSERT INTO usage_claude_messages (dedupe_key, file_key, day, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(dedupe_key) DO NOTHING`,
+          [dedupeKey, key, localDay(m.timestampMs), m.model, m.input, m.output, m.cacheRead, m.cacheWrite]);
         }
       })();
       scanned++;

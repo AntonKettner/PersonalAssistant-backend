@@ -45,7 +45,10 @@ export function createUsageHistory(options: {
     if (!options.enabled()) return null;
     const table = await options.pricing();
     const rows = db.query<Row, [string | null, string | null]>(`SELECT day, provider, model, SUM(input_tokens) AS input,
-      SUM(output_tokens) AS output, SUM(cache_read_tokens) AS cache_read, SUM(cache_write_tokens) AS cache_write FROM usage_history
+      SUM(output_tokens) AS output, SUM(cache_read_tokens) AS cache_read, SUM(cache_write_tokens) AS cache_write FROM (
+        SELECT day, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage_history
+        UNION ALL
+        SELECT day, 'claude', model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage_claude_messages)
       WHERE (?1 IS NULL OR day >= ?1) AND (?2 IS NULL OR day <= ?2) GROUP BY day, provider, model ORDER BY day, provider, model`)
       .all(range.from ?? null, range.to ?? null);
     return {
@@ -61,6 +64,7 @@ export function createUsageHistory(options: {
   function wipe(): void {
     db.transaction(() => {
       db.run("DELETE FROM usage_history");
+      db.run("DELETE FROM usage_claude_messages");
       db.run("DELETE FROM usage_scan_files");
     })();
     scannedAt = null;

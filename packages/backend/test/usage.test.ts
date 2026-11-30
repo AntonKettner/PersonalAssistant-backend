@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { type Database } from "bun:sqlite";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -171,6 +172,13 @@ describe("usage history scan", () => {
     message: { id, model: "claude-opus-4-5", content: [{ type: "text", text: SECRET }], usage: { input_tokens: 10, output_tokens: output, cache_read_input_tokens: 100, cache_creation_input_tokens: 5 } },
   });
 
+  type Totals = { day: string; provider: string; model: string; input_tokens: number; output_tokens: number; cache_read_tokens: number; cache_write_tokens: number };
+  const totals = (db: Database) => db.query<Totals, []>(`SELECT day, provider, model, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+    SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens FROM (
+      SELECT day, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage_history
+      UNION ALL SELECT day, 'claude', model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage_claude_messages)
+    GROUP BY day, provider, model ORDER BY provider`).all();
+
   test("parsers read only usage numbers; Claude blocks dedupe, Codex carries the model and skips repeated totals", () => {
     expect(parseClaudeLine(JSON.stringify({ type: "user", message: { content: SECRET } }))).toBeNull();
     expect(parseClaudeLine(claudeLine("m1", 7))).toMatchObject({ model: "claude-opus-4-5", input: 10, output: 7, dedupeKey: "m1:req-m1" });
@@ -198,18 +206,31 @@ describe("usage history scan", () => {
     const db = stateIn(root);
     const sources = [{ provider: "claude" as const, dir: join(root, ".claude", "projects") }, { provider: "codex" as const, dir: join(root, ".codex", "sessions") }];
     expect(await scanUsage(db, sources)).toBe(2);
-    const rows = db.query("SELECT day, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens FROM usage_history ORDER BY provider").all();
+    const rows = totals(db);
     expect(rows).toEqual([
       { day: "2026-11-27", provider: "claude", model: "claude-opus-4-5", input_tokens: 20, output_tokens: 8, cache_read_tokens: 200, cache_write_tokens: 10 },
       { day: "2026-11-27", provider: "codex", model: "gpt-6", input_tokens: 9, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 },
     ]);
-    const dump = JSON.stringify([...db.query("SELECT * FROM usage_history").all(), ...db.query("SELECT * FROM usage_scan_files").all(), ...db.query("SELECT * FROM kv_state").all()]);
+    const dump = JSON.stringify([...db.query("SELECT * FROM usage_history").all(), ...db.query("SELECT * FROM usage_claude_messages").all(), ...db.query("SELECT * FROM usage_scan_files").all(), ...db.query("SELECT * FROM kv_state").all()]);
     expect(dump).not.toContain(SECRET);
     expect(dump).not.toContain("secret-project-name");
     expect(await scanUsage(db, sources)).toBe(0);
     appendFileSync(claudeFile, `\n${claudeLine("m3", 2)}`);
     expect(await scanUsage(db, sources)).toBe(1);
-    expect(db.query("SELECT SUM(output_tokens) AS o FROM usage_history WHERE provider = 'claude'").get()).toEqual({ o: 10 });
+    expect(totals(db).find((row) => row.provider === "claude")?.output_tokens).toBe(10);
+  });
+
+  test("a Claude message repeated in a resumed session's file counts once", async () => {
+    const root = temp();
+    const dir = join(root, "projects", "p");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "original.jsonl"), [claudeLine("m1", 4), claudeLine("m2", 6)].join("\n"));
+    writeFileSync(join(dir, "resumed.jsonl"), [claudeLine("m1", 4), claudeLine("m2", 6), claudeLine("m3", 5)].join("\n"));
+    const db = stateIn(root);
+    expect(await scanUsage(db, [{ provider: "claude", dir: join(root, "projects") }])).toBe(2);
+    expect(totals(db)).toEqual([
+      { day: "2026-11-27", provider: "claude", model: "claude-opus-4-5", input_tokens: 30, output_tokens: 15, cache_read_tokens: 300, cache_write_tokens: 15 },
+    ]);
   });
 
   test("history fails closed when off and wipes its aggregates", async () => {
