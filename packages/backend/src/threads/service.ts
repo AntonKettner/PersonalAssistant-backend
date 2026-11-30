@@ -104,7 +104,7 @@ export function createThreadService(options: {
     const batch = [...active.slice(start), ...active.slice(0, start)].slice(0, PENDING_CHECKS);
     cursor = start + batch.length;
     for (const id of batch) {
-      const shown = await t3.showThread(id, 1).catch(() => null);
+      const shown = await t3.background(() => t3.showThread(id, 1)).catch(() => null);
       if (!shown) continue;
       if (shown.thread.status && shown.thread.status !== "running") pending.delete(id);
       else pending.set(id, shown.thread.pendingRequestCount ?? 0);

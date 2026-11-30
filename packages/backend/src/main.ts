@@ -154,7 +154,11 @@ async function main() {
     const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null });
     threads.start(shutdown.signal);
     createChatWishes({
-      db: state, t3, complete: providers.complete, log,
+      db: state, complete: providers.complete, log,
+      t3: {
+        listThreads: (projectId) => t3.background(() => t3.listThreads(projectId)),
+        showThread: (threadId, messages) => t3.background(() => t3.showThread(threadId, messages)),
+      },
       config: () => settings.get().config.automations.chat_wishes,
       projects: () => {
         const read = readT3Projects(defaultStateDb(settings.get(), dirs.homeDir));

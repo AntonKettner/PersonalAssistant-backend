@@ -1,10 +1,10 @@
 import { type Database } from "bun:sqlite";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { z } from "zod";
 import { type Complete } from "../core/providers";
-import { atomicWrite } from "../core/safety";
+import { atomicWrite, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
 
 export const WISHES_DIR = ".chat-wishes";
@@ -16,6 +16,8 @@ const SHOW_MESSAGES = 20;
 const ENTRY_MAX_CHARS = 3000;
 const SEEN_MAX = 200;
 const QUIET_MS = 2 * 60_000;
+// Bounds one fold's prompt; a longer backlog is folded over several runs.
+const BATCH_MAX_CHARS = 60_000;
 const FOLD_DEADLINE_MS = 5 * 60_000;
 // A rewrite this much shorter than the current list is treated as lost content.
 const MIN_KEPT_RATIO = 0.6;
@@ -43,6 +45,27 @@ const clip = (text: string) => text.length > ENTRY_MAX_CHARS ? `${text.slice(0, 
 function entry(kind: "user" | "final", row: T3ThreadRow, text: string, at: string): string {
   const label = kind === "user" ? "User message" : "Final answer (thread completed)";
   return `\n## ${at} · ${label} · ${row.title || "Untitled"} (${row.threadId})\n\n${clip(text.trim())}\n`;
+}
+
+// Output never follows a symlink, so a planted link can't send writes outside the project.
+function ownDir(path: string): string {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat && !stat.isDirectory()) throw new Error(`${path} is not a plain directory`);
+  return path;
+}
+
+function ownFile(path: string): string {
+  const stat = lstatSync(path, { throwIfNoEntry: false });
+  if (stat && !stat.isFile()) throw new Error(`${path} is not a plain file`);
+  return path;
+}
+
+const wishesDir = (root: string) => ownDir(join(root, WISHES_DIR));
+
+export function firstEntries(cache: string): string {
+  if (cache.length <= BATCH_MAX_CHARS) return cache;
+  const cut = cache.lastIndexOf("\n## ", BATCH_MAX_CHARS);
+  return cut > 0 ? cache.slice(0, cut) : cache.slice(0, BATCH_MAX_CHARS);
 }
 
 // Keeps the cache out of `git status` without touching tracked files.
@@ -120,18 +143,20 @@ export function createChatWishes(options: {
     if (seen) {
       const known = new Set(seen.hashes);
       for (const message of users) if (!known.has(hash(message.text))) added += entry("user", row, message.text, at);
+    } else if (row.createdAt > since) {
+      for (const message of users) added += entry("user", row, message.text, at);
     } else if (row.updatedAt > since) {
-      // First sight of a thread active since enabling: without timestamps only its newest request is surely new.
+      // An older thread active again: without message timestamps only its newest request is surely new.
       const newest = users.at(-1);
       if (newest) added += entry("user", row, newest.text, at);
     }
     if (final && last && final !== seen?.final && (seen || row.updatedAt > since)) added += entry("final", row, last.text, at);
     const hashes = [...new Set([...(seen?.hashes ?? []), ...users.map((m) => hash(m.text))])].slice(-SEEN_MAX);
-    if (added) {
-      const dir = join(root, WISHES_DIR);
+    if (added && options.config().enabled) {
+      const dir = wishesDir(root);
       mkdirSync(dir, { recursive: true });
       excludeFromGit(root);
-      appendFileSync(join(dir, CACHE_FILE), added);
+      appendFileSync(ownFile(join(dir, CACHE_FILE)), added);
     }
     setKv(db, seenKey(row.threadId), JSON.stringify({ updatedAt: row.updatedAt, hashes, final: final ?? seen?.final ?? null }));
     return added;
@@ -171,26 +196,32 @@ export function createChatWishes(options: {
   }
 
   async function foldProject(root: string): Promise<"folded" | "skipped" | "rejected"> {
-    const dir = join(root, WISHES_DIR);
-    const cachePath = join(dir, CACHE_FILE);
-    const wishesPath = join(dir, WISHES_FILE);
+    const dir = wishesDir(root);
+    const cachePath = ownFile(join(dir, CACHE_FILE));
+    const wishesPath = ownFile(join(dir, WISHES_FILE));
+    ownDir(join(dir, HISTORY_DIR));
     const cacheStat = lstatSync(cachePath, { throwIfNoEntry: false });
     if (!cacheStat?.isFile() || cacheStat.size === 0 || now() - cacheStat.mtimeMs < QUIET_MS) return "skipped";
     const lastFold = Number(getKv(db, foldKey(root)) ?? 0);
     if (now() - lastFold < options.config().fold_interval_min * 60_000) return "skipped";
     setKv(db, foldKey(root), String(now()));
-    const cache = readFileSync(cachePath, "utf8");
-    const wishesBefore = existsSync(wishesPath) ? readFileSync(wishesPath, "utf8") : TEMPLATE;
-    const wishesMtime = existsSync(wishesPath) ? statSync(wishesPath).mtimeMs : null;
-    const { data } = await complete("synthesis", foldPrompt(wishesBefore, cache), FoldSchema, FOLD_DEADLINE_MS);
+    const batch = firstEntries(readFileSync(cachePath, "utf8"));
+    const existing = existsSync(wishesPath) ? readFileSync(wishesPath, "utf8") : null;
+    const wishesBefore = existing ?? TEMPLATE;
+    const { data } = await complete("synthesis", foldPrompt(wishesBefore, batch), FoldSchema, FOLD_DEADLINE_MS);
+    if (!options.config().enabled) return "skipped";
     const markdown = data.markdown.endsWith("\n") ? data.markdown : `${data.markdown}\n`;
-    if (wishesMtime !== null && markdown.length < wishesBefore.length * MIN_KEPT_RATIO) return "rejected";
-    // Someone edited the list while the model ran; their edit wins and the cache waits for the next fold.
-    if ((existsSync(wishesPath) ? statSync(wishesPath).mtimeMs : null) !== wishesMtime) return "skipped";
-    if (existsSync(wishesPath)) keepHistory(dir, wishesBefore);
-    atomicWrite(wishesPath, markdown);
+    if (existing !== null && markdown.length < existing.length * MIN_KEPT_RATIO) return "rejected";
+    try {
+      atomicWrite(wishesPath, markdown, { expected: existing });
+    } catch (error) {
+      // Someone edited the list while the model ran; their edit wins and the cache waits for the next fold.
+      if (error instanceof WriteConflictError) return "skipped";
+      throw error;
+    }
+    if (existing !== null) keepHistory(dir, existing);
     const after = readFileSync(cachePath, "utf8");
-    atomicWrite(cachePath, after.startsWith(cache) ? after.slice(cache.length) : after);
+    atomicWrite(cachePath, after.startsWith(batch) ? after.slice(batch.length) : after);
     return "folded";
   }
 
