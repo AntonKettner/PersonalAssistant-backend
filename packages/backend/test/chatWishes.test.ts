@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
-import { CACHE_FILE, createChatWishes, WISHES_DIR, WISHES_FILE } from "../src/automations/chatWishes";
+import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE } from "../src/automations/chatWishes";
 import { type Complete } from "../src/core/providers";
 import { openState } from "../src/core/state";
 
@@ -33,8 +33,8 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean 
     projects: () => [{ projectId: "p1", root }],
     config: () => ({ enabled: options.enabled ?? true, fold_interval_min: 30, exclude_roots: [] }),
   });
-  const thread = (id: string, updatedAt: string, status: string, messages: T3ThreadShow["messages"]) => {
-    const row = { threadId: id, projectId: "p1", title: `Thread ${id}`, status, createdAt: updatedAt, updatedAt };
+  const thread = (id: string, updatedAt: string, status: string, messages: T3ThreadShow["messages"], createdAt = updatedAt, title = `Thread ${id}`) => {
+    const row = { threadId: id, projectId: "p1", title, status, createdAt, updatedAt };
     const index = rows.findIndex((r) => r.threadId === id);
     if (index >= 0) rows[index] = row;
     else rows.push(row);
@@ -45,7 +45,7 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean 
     clock += ms;
     if (existsSync(cachePath)) utimesSync(cachePath, new Date(clock - ms), new Date(clock - ms));
   };
-  return { root, wishes, thread, prompts, cachePath, age, tick: (ms: number) => { clock += ms; } };
+  return { root, wishes, thread, prompts, cachePath, age, setEnabled: (value: boolean) => { options.enabled = value; }, tick: (ms: number) => { clock += ms; } };
 }
 
 describe("chat wishes automation", () => {
@@ -68,15 +68,71 @@ describe("chat wishes automation", () => {
     expect(readFileSync(join(t.root, ".git", "info", "exclude"), "utf8")).toContain(`${WISHES_DIR}/`);
   });
 
-  test("a thread first seen after enabling contributes only its newest request and final answer", async () => {
+  test("a thread created after enabling contributes every request; an older one first seen active only its newest", async () => {
     const t = setup();
     await t.wishes.capture();
-    t.thread("new", "2026-11-30T10:10:00Z", "completed", [{ role: "user", text: "first" }, { role: "assistant", text: "a" }, { role: "user", text: "second" }, { role: "assistant", text: "done" }]);
+    const messages = [{ role: "user", text: "first" }, { role: "assistant", text: "a" }, { role: "user", text: "second" }, { role: "assistant", text: "done" }];
+    t.thread("new", "2026-11-30T10:10:00Z", "completed", messages);
+    t.thread("older", "2026-11-30T10:10:00Z", "running", messages.map((m) => ({ ...m, text: `older ${m.text}` })), "2026-11-20T10:00:00Z");
     await t.wishes.capture();
     const cache = readFileSync(t.cachePath, "utf8");
+    expect(cache).toContain("first");
     expect(cache).toContain("second");
-    expect(cache).not.toContain("first");
     expect(cache).toContain("done");
+    expect(cache).toContain("older second");
+    expect(cache).not.toContain("older first");
+  });
+
+  test("a symlinked .chat-wishes is never written through", async () => {
+    const t = setup();
+    const elsewhere = join(t.root, "..", "elsewhere");
+    mkdirSync(elsewhere);
+    symlinkSync(elsewhere, join(t.root, WISHES_DIR));
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "x" }]);
+    await t.wishes.capture();
+    expect(readdirSync(elsewhere)).toEqual([]);
+  });
+
+  test("an edit made while the model runs wins, and turning off during a fold publishes nothing", async () => {
+    let during = () => {};
+    const t = setup({ reply: () => { during(); return "# Chat wishes\n\n- ⬜ from the model\n"; } });
+    const wishesPath = join(t.root, WISHES_DIR, WISHES_FILE);
+    mkdirSync(join(t.root, WISHES_DIR), { recursive: true });
+    writeFileSync(wishesPath, "# Chat wishes\n");
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "x" }]);
+    await t.wishes.capture();
+    t.age(3 * 60_000);
+    during = () => writeFileSync(wishesPath, "# Chat wishes\n\n- ✅ edited by hand\n");
+    await t.wishes.fold();
+    expect(readFileSync(wishesPath, "utf8")).toContain("edited by hand");
+    expect(readFileSync(t.cachePath, "utf8")).toContain("x");
+
+    t.tick(30 * 60_000);
+    during = () => t.setEnabled(false);
+    await t.wishes.fold();
+    expect(readFileSync(wishesPath, "utf8")).toContain("edited by hand");
+    expect(readFileSync(t.cachePath, "utf8")).toContain("x");
+  });
+
+  test("a long backlog is folded in bounded batches of whole entries", () => {
+    const mark = "\n<!-- chat-wishes entry -->\n";
+    const entries = Array.from({ length: 40 }, (_, i) => `${mark}## e${i}\n\n${"y".repeat(1400)}\n## Acceptance criteria\n${"z".repeat(1400)}\n`).join("");
+    const batch = firstEntries(entries);
+    expect(batch.length).toBeLessThanOrEqual(60_000);
+    expect(entries.startsWith(batch)).toBe(true);
+    expect(entries.slice(batch.length).startsWith(mark)).toBe(true);
+  });
+
+  test("a message quoting the entry mark can't split a batch", async () => {
+    const t = setup();
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "see\n<!-- chat-wishes entry -->\n## not an entry" }]);
+    await t.wishes.capture();
+    t.thread("titled", "2026-11-30T10:11:00Z", "running", [{ role: "user", text: "y" }], undefined, "a\n<!-- chat-wishes entry -->\n## title");
+    await t.wishes.capture();
+    expect(readFileSync(t.cachePath, "utf8").match(/\n<!-- chat-wishes entry -->\n/g)?.length).toBe(2);
   });
 
   test("fold waits for a quiet cache, writes the list, keeps history and empties the cache", async () => {

@@ -22,13 +22,15 @@ function semaphore(limit: number) {
   let active = 0;
   const waiting: (() => void)[] = [];
   return async <T>(work: () => Promise<T>): Promise<T> => {
+    // A finished caller hands its slot straight to the next waiter, so no newcomer can slip in between.
     if (active >= limit) await new Promise<void>((resolve) => waiting.push(resolve));
-    active++;
+    else active++;
     try {
       return await work();
     } finally {
-      active--;
-      waiting.shift()?.();
+      const next = waiting.shift();
+      if (next) next();
+      else active--;
     }
   };
 }
@@ -45,6 +47,8 @@ export function createT3Cli(options: {
   readTimeoutMs?: number;
 }) {
   const limit = semaphore(T3_MAX_CONCURRENT);
+  // Background readers share one slot, so a voice command always finds the other one free.
+  const backgroundLimit = semaphore(1);
   const readTimeout = options.readTimeoutMs ?? T3_READ_TIMEOUT_MS;
 
   async function run(args: string[], input: string | undefined, timeoutMs: number, signal?: AbortSignal): Promise<RunResult> {
@@ -103,6 +107,7 @@ export function createT3Cli(options: {
   }
 
   return {
+    background: <T>(work: () => Promise<T>): Promise<T> => backgroundLimit(work),
     async listThreads(projectId: string, signal?: AbortSignal): Promise<T3ThreadRow[]> {
       return parse(z.array(T3ThreadRowSchema), await run(["thread", "list", "--project", projectId, "--json"], undefined, readTimeout, signal), false);
     },
