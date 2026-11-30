@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE } from "../src/automations/chatWishes";
-import { type Complete } from "../src/core/providers";
+import { type Complete, ProviderError } from "../src/core/providers";
 import { openState } from "../src/core/state";
 
 const cleanups: (() => void)[] = [];
@@ -159,6 +159,34 @@ describe("chat wishes automation", () => {
     await t.wishes.fold();
     expect(t.prompts.length).toBe(2);
     expect(readdirSync(join(t.root, WISHES_DIR, "history")).length).toBe(1);
+  });
+
+  test("a busy cache folds once the oldest entry reaches the interval", async () => {
+    const t = setup();
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "oldest" }]);
+    await t.wishes.capture();
+    t.tick(31 * 60_000);
+    t.age(0);
+    await t.wishes.fold();
+    expect(readFileSync(t.cachePath, "utf8")).toBe("");
+  });
+
+  test("a provider cooldown does not start another fold interval", async () => {
+    let attempts = 0;
+    const t = setup({ reply: () => {
+      attempts++;
+      if (attempts === 1) throw new ProviderError("cooldown", Date.parse("2026-11-30T10:05:00Z"));
+      return "# Chat wishes\n\n- ⬜ folded\n";
+    } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    t.age(3 * 60_000);
+    await t.wishes.fold();
+    t.tick(2 * 60_000);
+    await t.wishes.fold();
+    expect(readFileSync(t.cachePath, "utf8")).toBe("");
   });
 
   test("a rewrite that drops most of the list is rejected and the cache kept", async () => {

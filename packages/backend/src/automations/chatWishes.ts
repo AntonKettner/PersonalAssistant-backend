@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFile
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { z } from "zod";
-import { type Complete } from "../core/providers";
+import { type Complete, ProviderError } from "../core/providers";
 import { atomicWrite, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
 
@@ -70,6 +70,19 @@ export function firstEntries(cache: string): string {
   if (cache.length <= BATCH_MAX_CHARS) return cache;
   const cut = cache.lastIndexOf(ENTRY_MARK, BATCH_MAX_CHARS - ENTRY_MARK.length);
   return cut > 0 ? cache.slice(0, cut) : cache.slice(0, BATCH_MAX_CHARS);
+}
+
+function cacheEntries(cache: string): { pending: number; oldest: number } {
+  const entries = cache.split(ENTRY_MARK).slice(1);
+  let oldest = Infinity;
+  for (const entry of entries) {
+    const at = /^## (\S+) · /.exec(entry)?.[1];
+    if (at) {
+      const time = Date.parse(at);
+      if (Number.isFinite(time)) oldest = Math.min(oldest, time);
+    }
+  }
+  return { pending: entries.length || Number(cache.length > 0), oldest };
 }
 
 // Keeps the cache out of `git status` without touching tracked files.
@@ -210,14 +223,23 @@ export function createChatWishes(options: {
     const cachePath = ownFile(join(dir, CACHE_FILE));
     const wishesPath = ownFile(join(dir, WISHES_FILE));
     const cacheStat = lstatSync(cachePath, { throwIfNoEntry: false });
-    if (!cacheStat?.isFile() || cacheStat.size === 0 || now() - cacheStat.mtimeMs < QUIET_MS) return "skipped";
+    if (!cacheStat?.isFile() || cacheStat.size === 0) return "skipped";
+    const at = now();
+    const interval = options.config().fold_interval_min * 60_000;
     const lastFold = Number(getKv(db, foldKey(root)) ?? 0);
-    if (now() - lastFold < options.config().fold_interval_min * 60_000) return "skipped";
-    setKv(db, foldKey(root), String(now()));
-    const batch = firstEntries(readFileSync(cachePath, "utf8"));
+    if (at - lastFold < interval) return "skipped";
+    const cache = readFileSync(cachePath, "utf8");
+    if (at - cacheStat.mtimeMs < QUIET_MS && at - cacheEntries(cache).oldest < interval) return "skipped";
+    const batch = firstEntries(cache);
     const existing = existsSync(wishesPath) ? readFileSync(wishesPath, "utf8") : null;
     const wishesBefore = existing ?? TEMPLATE;
-    const { data } = await complete("synthesis", foldPrompt(wishesBefore, batch), FoldSchema, FOLD_DEADLINE_MS, "automation:chatWishes");
+    const { data } = await complete("synthesis", foldPrompt(wishesBefore, batch), FoldSchema, FOLD_DEADLINE_MS, "automation:chatWishes").then((reply) => {
+      setKv(db, foldKey(root), String(at));
+      return reply;
+    }, (error: unknown) => {
+      if (!(error instanceof ProviderError && error.kind === "cooldown")) setKv(db, foldKey(root), String(at));
+      throw error;
+    });
     if (!options.config().enabled) return "skipped";
     const markdown = data.markdown.endsWith("\n") ? data.markdown : `${data.markdown}\n`;
     if (existing !== null && markdown.length < existing.length * MIN_KEPT_RATIO) return "rejected";
