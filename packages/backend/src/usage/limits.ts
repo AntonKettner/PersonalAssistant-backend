@@ -1,7 +1,9 @@
+import { realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { type Options, query as sdkQuery, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
 import { buildChildEnv, buildProviderEnv, type ProviderLimits, type UsageLimitsResponse } from "@pa/shared";
 import { streamLines } from "./scan";
-import { claudeUsageResponseToLimits, codexRateLimitsToLimits, unavailable } from "./limitsMappers";
+import { claudeUsageResponseToLimits, codexRateLimitsToLimits, geminiUsageToLimits, unavailable } from "./limitsMappers";
 
 export const LIMITS_CACHE_MS = 60_000;
 export const PROBE_TIMEOUT_MS = 15_000;
@@ -75,17 +77,79 @@ export async function probeCodexRateLimits(input: { cliPath: string; baseEnv: Re
   }
 }
 
+export const GEMINI_PROBE_TIMEOUT_MS = 8_000;
+const GEMINI_MAX_OUTPUT_BYTES = 256 * 1024;
+const AGY_PRINT_USAGE_SINCE = 1_001_011;
+
+// Runs one command under a deadline, keeping at most maxBytes of stdout; the timeout kills it and stops reading.
+async function runCapped(argv: string[], env: Record<string, string>, deadline: number) {
+  const child = Bun.spawn(argv, { cwd: tmpdir(), stdin: "ignore", stdout: "pipe", stderr: "ignore", env });
+  const reader = child.stdout.getReader();
+  const read = (async () => {
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+      size += chunk.value.byteLength;
+      if (size > GEMINI_MAX_OUTPUT_BYTES) throw new Error("output too large");
+      chunks.push(chunk.value);
+    }
+    return { stdout: Buffer.concat(chunks).toString("utf8"), exitCode: await child.exited };
+  })();
+  read.catch(() => {});
+  try {
+    return await withTimeout(read, Math.max(0, deadline - Date.now()));
+  } finally {
+    child.kill("SIGKILL");
+    void reader.cancel().catch(() => {});
+  }
+}
+
+function lastJsonLine(stdout: string): Record<string, unknown> | undefined {
+  for (const line of stdout.split("\n").reverse()) {
+    if (!line.trim().startsWith("{")) continue;
+    try {
+      const value: unknown = JSON.parse(line);
+      if (typeof value === "object" && value !== null && !Array.isArray(value)) return value as Record<string, unknown>;
+    } catch {}
+  }
+}
+
+// Older agy builds would send "/usage" to the model, so each probe first needs a plain version of at least 1.1.11.
+async function agyAnswersUsage(cliPath: string, env: Record<string, string>, deadline: number): Promise<boolean> {
+  const { stdout, exitCode } = await runCapped([cliPath, "--version"], env, deadline);
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(stdout.trim());
+  if (exitCode !== 0 || !match) return false;
+  const [major, minor, patch] = match.slice(1, 4).map(Number);
+  return (major ?? 0) * 1_000_000 + (minor ?? 0) * 1_000 + (patch ?? 0) >= AGY_PRINT_USAGE_SINCE;
+}
+
+// Runs agy's read-only /usage command in print mode without a model turn; one resolved path serves both launches.
+export async function probeGeminiUsage(input: { cliPath: string; baseEnv: Record<string, string | undefined>; timeoutMs?: number }) {
+  const deadline = Date.now() + (input.timeoutMs ?? GEMINI_PROBE_TIMEOUT_MS);
+  const env = { ...buildChildEnv(input.baseEnv), AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+  const cliPath = realpathSync(input.cliPath);
+  if (!(await agyAnswersUsage(cliPath, env, deadline))) return "unsupported";
+  const { stdout, exitCode } = await runCapped([cliPath, "-p", "/usage", "--output-format", "json"], env, deadline);
+  const body = lastJsonLine(stdout);
+  const command = body?.command;
+  const usage = typeof command === "object" && command !== null ? command as { name?: unknown; data?: unknown } : undefined;
+  if (exitCode !== 0 || body?.status !== "SUCCESS" || body.num_turns !== 0 || usage?.name !== "usage") throw new Error("no usage command result");
+  return usage.data;
+}
+
 export function createUsageLimits(options: {
   enabled: () => boolean;
   claudeCli: () => string | null;
   codexCli: () => string | null;
+  geminiCli: () => string | null;
   baseEnv: Record<string, string | undefined>;
   version: string;
   probeClaude?: typeof probeClaudeUsage;
   probeCodex?: typeof probeCodexRateLimits;
+  probeGemini?: typeof probeGeminiUsage;
   now?: () => number;
 }) {
-  const { now = Date.now, probeClaude = probeClaudeUsage, probeCodex = probeCodexRateLimits } = options;
+  const { now = Date.now, probeClaude = probeClaudeUsage, probeCodex = probeCodexRateLimits, probeGemini = probeGeminiUsage } = options;
   let cache: { at: number; value: UsageLimitsResponse } | undefined;
   let inflight: Promise<UsageLimitsResponse> | undefined;
 
@@ -110,13 +174,24 @@ export function createUsageLimits(options: {
     }
   }
 
+  async function gemini(checkedAt: string): Promise<ProviderLimits> {
+    const cliPath = options.geminiCli();
+    if (!cliPath) return unavailable("gemini", checkedAt, "cliNotFound");
+    try {
+      const response = await probeGemini({ cliPath, baseEnv: options.baseEnv });
+      return response === "unsupported" ? unavailable("gemini", checkedAt, "unsupported") : geminiUsageToLimits(response, checkedAt);
+    } catch {
+      return unavailable("gemini", checkedAt, "probeFailed");
+    }
+  }
+
   // Callers must check `enabled()` first; this re-checks so a disabled toggle never spawns a probe.
   async function read(): Promise<UsageLimitsResponse | null> {
     if (!options.enabled()) return null;
     if (cache && now() - cache.at < LIMITS_CACHE_MS) return cache.value;
     inflight ??= (async () => {
       const checkedAt = new Date(now()).toISOString();
-      const value = { providers: await Promise.all([claude(checkedAt), codex(checkedAt)]) };
+      const value = { providers: await Promise.all([claude(checkedAt), codex(checkedAt), gemini(checkedAt)]) };
       cache = { at: now(), value };
       return value;
     })().finally(() => {

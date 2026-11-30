@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { type Database } from "bun:sqlite";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Options, type SDKUserMessage } from "@anthropic-ai/claude-agent-sdk";
@@ -16,8 +16,8 @@ import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
 import { createFeatureUsage, readFeature } from "../src/usage/features";
 import { createUsageHistory } from "../src/usage/history";
-import { createUsageLimits, probeClaudeUsage, probeCodexRateLimits } from "../src/usage/limits";
-import { claudeUsageResponseToLimits, codexRateLimitsToLimits } from "../src/usage/limitsMappers";
+import { createUsageLimits, probeClaudeUsage, probeCodexRateLimits, probeGeminiUsage } from "../src/usage/limits";
+import { claudeUsageResponseToLimits, codexRateLimitsToLimits, geminiUsageToLimits } from "../src/usage/limitsMappers";
 import { costOf, createPricing, parseRateTable, rateFor } from "../src/usage/pricing";
 import { parseClaudeLine, parseCodexLine, scanUsage } from "../src/usage/scan";
 import { createVoiceDispatcher } from "../src/voice/dispatch";
@@ -79,6 +79,24 @@ describe("limit mappers", () => {
     expect(codexRateLimitsToLimits({ rateLimits: { limitId: "other" }, rateLimitsByLimitId: { codex: { primary: { usedPercent: 9 } } } }, checkedAt)
       .windows.map((w) => w.usedPercent)).toEqual([9]);
   });
+
+  test("Gemini groups map remaining fractions to used percent, skipping disabled buckets and epoch resets", () => {
+    const limits = geminiUsageToLimits({ groups: [
+      { name: "Gemini Models", buckets: [
+        { id: "gemini-weekly", window: "weekly", remaining_fraction: 0.25, reset_time: "2026-12-03T09:04:36Z" },
+        { id: "gemini-5h", window: "5h", disabled: true, remaining_fraction: 0.99 },
+      ] },
+      { name: "Claude and GPT models", buckets: [
+        { id: "3p-5h", window: "5h", remaining_fraction: 1, reset_time: "1970-01-01T00:00:00Z" },
+        { id: "3p-daily", window: "daily", remaining_fraction: 0.5 },
+      ] },
+    ] }, checkedAt);
+    expect(limits.windows).toEqual([
+      { id: "gemini-weekly", kind: "weekly", label: "Gemini Models · Weekly", usedPercent: 75, windowDurationMins: 10080, resetsAt: "2026-12-03T09:04:36.000Z" },
+      { id: "3p-5h", kind: "session", label: "Claude and GPT models · Session", usedPercent: 0, windowDurationMins: 300 },
+    ]);
+    expect(geminiUsageToLimits({}, checkedAt)).toEqual({ provider: "gemini", available: false, checkedAt, windows: [], reason: "probeFailed" });
+  });
 });
 
 describe("subscription probes", () => {
@@ -138,12 +156,92 @@ await Bun.sleep(60000);
     expect(log.slice(1).map((m: { method: string }) => m.method)).toEqual(["initialize", "initialized", "account/rateLimits/read"]);
   });
 
+  const fakeAgy = (dir: string, name: string, version: string, body: string) => {
+    const cli = join(dir, name);
+    writeFileSync(cli, `#!${process.execPath}
+const args = process.argv.slice(2);
+require("node:fs").appendFileSync(${JSON.stringify(join(dir, `${name}.log`))}, JSON.stringify(args) + "\\n");
+if (args[0] === "--version") { console.log(${JSON.stringify(version)}); process.exit(0); }
+${body}
+`, { mode: 0o700 });
+    return { cli, calls: () => readFileSync(join(dir, `${name}.log`), "utf8").trim().split("\n").map((line) => JSON.parse(line)) };
+  };
+  const usageReply = readFileSync(join(import.meta.dir, "fixtures", "agy-usage-1.5.15.json"), "utf8").trim();
+  const env = { PATH: process.env.PATH };
+
+  test("Gemini probe checks the agy version, then runs /usage in JSON print mode past any notice lines", async () => {
+    const dir = temp();
+    const agy = fakeAgy(dir, "agy", "1.5.15", `console.log("Update available"); console.log(${JSON.stringify(usageReply)});`);
+    const data = await probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 });
+    expect(geminiUsageToLimits(data, checkedAt).windows.map((w) => [w.id, w.usedPercent, w.resetsAt])).toEqual([
+      ["gemini-weekly", 100, "2026-12-03T09:04:36.000Z"], ["3p-5h", 0, undefined], ["3p-weekly", 0, undefined],
+    ]);
+    expect(agy.calls()).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+  });
+
+  test("Gemini probe never sends /usage unless every run proves a plain agy version of at least 1.1.11", async () => {
+    const dir = temp();
+    for (const [i, version] of ["1.1.10", "Update to 1.6.0 available\n1.1.9", "1.1.11-rc.1"].entries()) {
+      const agy = fakeAgy(dir, `agy-old-${i}`, version, `console.log(${JSON.stringify(usageReply)});`);
+      expect(await probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 })).toBe("unsupported");
+      expect(agy.calls()).toEqual([["--version"]]);
+    }
+    const current = fakeAgy(dir, "agy-same-path", "1.1.11", `console.log(${JSON.stringify(usageReply)});`);
+    await probeGeminiUsage({ cliPath: current.cli, baseEnv: env, timeoutMs: 5000 });
+    writeFileSync(join(dir, "agy-same-path.log"), "");
+    const downgraded = fakeAgy(dir, "agy-same-path", "1.1.10", `console.log(${JSON.stringify(usageReply)});`);
+    expect(await probeGeminiUsage({ cliPath: downgraded.cli, baseEnv: env, timeoutMs: 5000 })).toBe("unsupported");
+    expect(downgraded.calls()).toEqual([["--version"]]);
+  });
+
+  test("the real agy --version output passes the gate, and a symlink swapped after it never reaches an older build", async () => {
+    const dir = temp();
+    const realVersion = readFileSync(join(import.meta.dir, "fixtures", "agy-version-1.5.15.txt"), "utf8");
+    const link = join(dir, "agy-link");
+    const old = fakeAgy(dir, "agy-old", "1.1.10", `console.log(${JSON.stringify(usageReply)});`);
+    const current = fakeAgy(dir, "agy-new", realVersion, `console.log(${JSON.stringify(usageReply)});`);
+    writeFileSync(current.cli, readFileSync(current.cli, "utf8").replace('process.exit(0); }',
+      `require("node:fs").rmSync(${JSON.stringify(link)}); require("node:fs").symlinkSync(${JSON.stringify(old.cli)}, ${JSON.stringify(link)}); process.exit(0); }`));
+    symlinkSync(current.cli, link);
+    const data = await probeGeminiUsage({ cliPath: link, baseEnv: env, timeoutMs: 5000 });
+    expect(geminiUsageToLimits(data, checkedAt).available).toBe(true);
+    expect(current.calls()).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+    expect(existsSync(join(dir, "agy-old.log"))).toBe(false);
+  });
+
+  test("Gemini probe rejects model turns, failed runs and nonzero exits", async () => {
+    const dir = temp();
+    const replies = [
+      JSON.stringify({ status: "SUCCESS", num_turns: 1, response: "hi", command: { name: "usage", data: {} } }),
+      JSON.stringify({ status: "ERROR", num_turns: 0, command: { name: "usage", data: {} } }),
+    ];
+    for (const [i, reply] of replies.entries()) {
+      const agy = fakeAgy(dir, `agy-${i}`, "1.5.15", `console.log(${JSON.stringify(reply)});`);
+      await expect(probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 })).rejects.toThrow();
+    }
+    const failing = fakeAgy(dir, "agy-exit", "1.5.15", `console.log(${JSON.stringify(usageReply)}); process.exit(2);`);
+    await expect(probeGeminiUsage({ cliPath: failing.cli, baseEnv: env, timeoutMs: 5000 })).rejects.toThrow();
+  });
+
+  test("a hung Gemini probe fails on its own deadline while the other providers still report", async () => {
+    const dir = temp();
+    const hung = fakeAgy(dir, "agy-hung", "1.5.16", `require("node:child_process").spawn("sleep", ["5"], { stdio: ["ignore", "inherit", "ignore"] }); await Bun.sleep(5000);`);
+    const limits = createUsageLimits({
+      enabled: () => true, claudeCli: () => "/opt/claude", codexCli: () => null, geminiCli: () => hung.cli, baseEnv: env, version: "1",
+      probeClaude: async () => ({ rate_limits_available: true, rate_limits: { five_hour: { utilization: 3, resets_at: null } } }),
+      probeGemini: (input) => probeGeminiUsage({ ...input, timeoutMs: 1500 }),
+    });
+    const result = await limits.read();
+    expect(hung.calls()).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+    expect(result?.providers.map((p) => [p.provider, p.available, p.reason])).toEqual([["claude", true, undefined], ["codex", false, "cliNotFound"], ["gemini", false, "probeFailed"]]);
+  });
+
   test("limits fail closed when off, cache for 60 s, and report probe failures as unavailable", async () => {
     let enabled = false;
     let time = 0;
     let probes = 0;
     const limits = createUsageLimits({
-      enabled: () => enabled, claudeCli: () => "/opt/claude", codexCli: () => null, baseEnv: {}, version: "1", now: () => time,
+      enabled: () => enabled, claudeCli: () => "/opt/claude", codexCli: () => null, geminiCli: () => null, baseEnv: {}, version: "1", now: () => time,
       probeClaude: async () => {
         probes++;
         throw new Error("boom");
@@ -156,6 +254,7 @@ await Bun.sleep(60000);
     expect(first?.providers).toEqual([
       { provider: "claude", available: false, checkedAt: new Date(0).toISOString(), windows: [], reason: "probeFailed" },
       { provider: "codex", available: false, checkedAt: new Date(0).toISOString(), windows: [], reason: "cliNotFound" },
+      { provider: "gemini", available: false, checkedAt: new Date(0).toISOString(), windows: [], reason: "cliNotFound" },
     ]);
     time = 59_000;
     await limits.read();
@@ -315,7 +414,7 @@ describe("usage API toggles", () => {
     let probes = 0;
     let wiped = 0;
     const usageLimits = createUsageLimits({
-      enabled: () => settings.get().config.insights.subscription_usage, claudeCli: () => "/opt/claude", codexCli: () => null, baseEnv: {}, version: "1",
+      enabled: () => settings.get().config.insights.subscription_usage, claudeCli: () => "/opt/claude", codexCli: () => null, geminiCli: () => null, baseEnv: {}, version: "1",
       probeClaude: async () => {
         probes++;
         return { rate_limits_available: true, rate_limits: { five_hour: { utilization: 3, resets_at: null } } };

@@ -176,6 +176,7 @@ async function main() {
     const usageLimits = createUsageLimits({
       enabled: () => insights().subscription_usage === true, baseEnv, version: VERSION,
       claudeCli: () => cli(definitions().anthropic.cli_path), codexCli: () => cli(definitions().codex.cli_path),
+      geminiCli: () => cli(definitions().google.cli_path),
     });
     const pricing = createPricing({ stateDir: dirs.stateDir });
     const usageHistory = createUsageHistory({
