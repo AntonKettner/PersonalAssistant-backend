@@ -37,7 +37,7 @@ export function threadRoots(settings: Settings, homeDir?: string): { root: strin
   return [...roots.values()];
 }
 
-type ProjectRow = { project_id: string; workspace_root: string };
+type ProjectRow = { project_id: string; workspace_root: string; title: string | null };
 
 // Reads live T3 projects read-only; any schema drift or read error disables every binding.
 export function readT3Projects(dbPath: string): { ok: true; rows: ProjectRow[] } | { ok: false; reason: string } {
@@ -48,7 +48,7 @@ export function readT3Projects(dbPath: string): { ok: true; rows: ProjectRow[] }
     db.exec("PRAGMA busy_timeout = 500");
     const columns = new Set(db.query<{ name: string }, []>("PRAGMA table_info(projection_projects)").all().map(({ name }) => name));
     if (!REQUIRED_COLUMNS.every((column) => columns.has(column))) return { ok: false, reason: "Unsupported T3 state database schema" };
-    const rows = db.query<ProjectRow, []>(`SELECT project_id, workspace_root FROM projection_projects
+    const rows = db.query<ProjectRow, []>(`SELECT project_id, workspace_root, ${columns.has("title") ? "title" : "NULL AS title"} FROM projection_projects
       WHERE deleted_at IS NULL AND archived_at IS NULL`).all();
     return { ok: true, rows: rows.filter((row) => typeof row.project_id === "string" && typeof row.workspace_root === "string") };
   } catch {

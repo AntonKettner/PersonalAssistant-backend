@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
-import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE } from "../src/automations/chatWishes";
+import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
 import { type Complete, ProviderError } from "../src/core/providers";
-import { openState } from "../src/core/state";
+import { getKv, openState, setKv } from "../src/core/state";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -23,19 +23,21 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean 
   const rows: T3ThreadRow[] = [];
   const shows = new Map<string, T3ThreadShow>();
   const prompts: string[] = [];
-  const complete = (async (_task, prompt, schema, _deadline, feature) => {
+  const complete: Complete = async (_task, prompt, schema, _deadline, feature) => {
     expect(feature).toBe("automation:chatWishes");
     prompts.push(prompt);
     return { data: schema.parse({ markdown: options.reply?.(prompt) ?? "# Chat wishes\n\n- ⬜ folded\n" }), providerId: "anthropic", model: "m" };
-  }) as Complete;
+  };
+  const discover: WishesDiscovery = () => ({ ok: true, projects: [{ projectId: "p1", name: "Project One", root }] });
+  const logs: string[] = [];
   const wishes = createChatWishes({
-    db, complete, now: () => clock,
+    db, complete, now: () => clock, log: (code) => logs.push(code),
     t3: { listThreads: async () => rows, showThread: async (id) => shows.get(id) ?? { thread: {}, messages: [] } },
-    projects: () => [{ projectId: "p1", root }],
+    discover,
     config: () => ({ enabled: options.enabled ?? true, fold_interval_min: 30, exclude_roots: [] }),
   });
   const thread = (id: string, updatedAt: string, status: string, messages: T3ThreadShow["messages"], createdAt = updatedAt, title = `Thread ${id}`) => {
-    const row = { threadId: id, projectId: "p1", title, status, createdAt, updatedAt };
+    const row = { threadId: id, projectId: "p1", title, status, createdAt, updatedAt, link: `t3-thread://v2/p1/${id}` };
     const index = rows.findIndex((r) => r.threadId === id);
     if (index >= 0) rows[index] = row;
     else rows.push(row);
@@ -46,7 +48,11 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean 
     clock += ms;
     if (existsSync(cachePath)) utimesSync(cachePath, new Date(clock - ms), new Date(clock - ms));
   };
-  return { root, wishes, thread, prompts, cachePath, age, setEnabled: (value: boolean) => { options.enabled = value; }, tick: (ms: number) => { clock += ms; } };
+  return {
+    root, wishes, thread, prompts, cachePath, age, logs, db, discover, project: () => wishes.snapshot(discover).projects[0],
+    mergeKey: `automations.chat_wishes.merge.${root}`, foldKey: `automations.chat_wishes.fold.${root}`,
+    setEnabled: (value: boolean) => { options.enabled = value; }, tick: (ms: number) => { clock += ms; },
+  };
 }
 
 describe("chat wishes automation", () => {
@@ -66,6 +72,7 @@ describe("chat wishes automation", () => {
     expect(cache.match(/add dark mode/g)?.length).toBe(1);
     expect(cache.match(/Dark mode added\./g)?.length).toBe(1);
     expect(cache).not.toContain("old wish");
+    expect(cache).toContain("(old) · <t3-thread://v2/p1/old>");
     expect(readFileSync(join(t.root, ".git", "info", "exclude"), "utf8")).toContain(`${WISHES_DIR}/`);
   });
 
@@ -115,6 +122,7 @@ describe("chat wishes automation", () => {
     await t.wishes.fold();
     expect(readFileSync(wishesPath, "utf8")).toContain("edited by hand");
     expect(readFileSync(t.cachePath, "utf8")).toContain("x");
+    expect(t.project()?.merge).toMatchObject({ result: "skipped", reason: "disabled", lastSuccessAt: null });
   });
 
   test("a long backlog is folded in bounded batches of whole entries", () => {
@@ -143,10 +151,16 @@ describe("chat wishes automation", () => {
     await t.wishes.capture();
     await t.wishes.fold();
     expect(t.prompts.length).toBe(0);
+    expect(t.project()?.merge).toMatchObject({ result: "skipped", reason: "not_quiet", lastAttemptAt: null, lastSuccessAt: null });
 
     t.age(3 * 60_000);
     await t.wishes.fold();
     expect(t.prompts[0]).toContain("add dark mode");
+    expect(t.prompts[0]).toContain("copy new source links only from the cache entry headers");
+    expect(t.project()?.merge).toEqual({
+      running: false, lastAttemptAt: "2026-11-30T10:03:00.000Z", lastSuccessAt: "2026-11-30T10:03:00.000Z",
+      result: "folded", reason: null, consecutiveFailures: 0, nextEligibleAt: null,
+    });
     expect(readFileSync(join(t.root, WISHES_DIR, WISHES_FILE), "utf8")).toContain("add dark mode");
     expect(readFileSync(t.cachePath, "utf8")).toBe("");
 
@@ -155,6 +169,7 @@ describe("chat wishes automation", () => {
     t.age(3 * 60_000);
     await t.wishes.fold();
     expect(t.prompts.length).toBe(1);
+    expect(t.project()?.merge).toMatchObject({ result: "skipped", reason: "interval", nextEligibleAt: "2026-11-30T10:33:00.000Z" });
     t.tick(30 * 60_000);
     await t.wishes.fold();
     expect(t.prompts.length).toBe(2);
@@ -184,6 +199,10 @@ describe("chat wishes automation", () => {
     await t.wishes.capture();
     t.age(3 * 60_000);
     await t.wishes.fold();
+    expect(t.project()?.merge).toMatchObject({
+      result: "failed", reason: "provider", consecutiveFailures: 0, lastAttemptAt: null, nextEligibleAt: "2026-11-30T10:05:00.000Z",
+    });
+    expect(getKv(t.db, t.foldKey)).toBeNull();
     t.tick(2 * 60_000);
     await t.wishes.fold();
     expect(readFileSync(t.cachePath, "utf8")).toBe("");
@@ -200,6 +219,71 @@ describe("chat wishes automation", () => {
     await t.wishes.fold();
     expect(readFileSync(join(t.root, WISHES_DIR, WISHES_FILE), "utf8")).toContain("- ⬜ item");
     expect(readFileSync(t.cachePath, "utf8")).toContain("x");
+    expect(t.project()?.merge).toMatchObject({ result: "rejected", reason: "too_short", consecutiveFailures: 1, lastSuccessAt: null });
+  });
+
+  test("a changed cache prefix is a retryable conflict and an appended suffix survives a successful retry", async () => {
+    const replacement = "\n<!-- chat-wishes entry -->\n## 2026-11-30T10:02:00Z · User message · Fixture\n\nreplacement\n";
+    const suffix = replacement.replace("replacement", "later");
+    let changeCache = () => {};
+    const t = setup({ reply: () => { changeCache(); return "# Chat wishes\n\n- ⬜ folded\n"; } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "secret fixture text" }]);
+    await t.wishes.capture();
+    t.age(3 * 60_000);
+    changeCache = () => writeFileSync(t.cachePath, replacement);
+    await t.wishes.fold();
+    expect(t.project()?.merge).toMatchObject({ result: "conflict", reason: "conflict", consecutiveFailures: 1, lastSuccessAt: null });
+    expect(readFileSync(t.cachePath, "utf8")).toBe(replacement);
+    expect(existsSync(join(t.root, WISHES_DIR, WISHES_FILE))).toBe(false);
+    expect(getKv(t.db, t.mergeKey)).not.toContain("secret fixture text");
+    expect(t.logs).toEqual(["chat_wishes.fold.conflict"]);
+
+    t.tick(30 * 60_000);
+    t.age(3 * 60_000);
+    changeCache = () => appendFileSync(t.cachePath, suffix);
+    await t.wishes.fold();
+    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0, lastSuccessAt: "2026-11-30T10:36:00.000Z" });
+    expect(readFileSync(t.cachePath, "utf8")).toBe(suffix);
+  });
+
+  test("a legacy fold key keeps the attempt time and repeated failures retain a reason through skipped ticks", async () => {
+    const t = setup({ reply: () => { throw new ProviderError("timeout"); } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    setKv(t.db, t.foldKey, String(Date.parse("2026-11-30T09:59:00Z")));
+    expect(t.project()?.merge).toMatchObject({ lastAttemptAt: "2026-11-30T09:59:00.000Z", lastSuccessAt: null });
+    t.age(3 * 60_000);
+    await t.wishes.fold();
+    expect(t.project()?.merge.reason).toBe("interval");
+    t.tick(30 * 60_000);
+    await t.wishes.fold();
+    expect(t.project()?.merge).toMatchObject({ result: "failed", reason: "timeout", consecutiveFailures: 1 });
+    t.tick(30 * 60_000);
+    await t.wishes.fold();
+    expect(t.project()).toMatchObject({
+      merge: { result: "failed", reason: "timeout", consecutiveFailures: 2, lastSuccessAt: null }, health: "problem", healthReason: "failed:timeout",
+    });
+    await t.wishes.fold();
+    expect(t.project()).toMatchObject({
+      merge: { result: "skipped", reason: "interval", consecutiveFailures: 2 }, health: "problem", healthReason: "failed:timeout",
+    });
+  });
+
+  test("snapshot refreshes a changed list and distinguishes unreadable from missing", () => {
+    const t = setup();
+    const dir = join(t.root, WISHES_DIR);
+    const path = join(dir, WISHES_FILE);
+    mkdirSync(dir);
+    expect(t.project()).toBeUndefined();
+    writeFileSync(path, "# Chat wishes\n\n- ⬜ first\n");
+    expect(t.project()?.list).toMatchObject({ state: "ready", counts: { open: 1, done: 0 } });
+    writeFileSync(path, "# Chat wishes\n\n- ✅ fixed\n");
+    expect(t.project()?.list).toMatchObject({ state: "ready", counts: { open: 0, done: 1 } });
+    rmSync(path);
+    symlinkSync(join(t.root, "outside.md"), path);
+    expect(t.project()).toMatchObject({ list: { state: "unreadable" }, health: "problem", healthReason: "unreadable" });
   });
 
   test("disabled does nothing", async () => {

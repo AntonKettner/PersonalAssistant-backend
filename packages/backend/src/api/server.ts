@@ -13,6 +13,7 @@ import {
 import { UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
+import { type ChatWishes, type WishesDiscovery } from "../automations/chatWishes";
 import { inspectRawPathGitAsync, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
@@ -50,6 +51,7 @@ export type ApiDeps = {
   resolveCli: (cli: string) => string | null;
   paBin: () => string | null;
   threads?: ThreadService;
+  chatWishes?: { automation: ChatWishes; discover: WishesDiscovery };
   usageLimits?: UsageLimits;
   usageHistory?: UsageHistory;
   featureUsage?: FeatureUsage;
@@ -238,6 +240,11 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
+  function chatWishesDeps() {
+    if (!deps.chatWishes) throw new HttpError(404, "NOT_FOUND", "Not found");
+    return deps.chatWishes;
+  }
+
   const automationSettings = () => ({ chatWishes: settings.get().config.automations.chat_wishes.enabled,
     meetingSync: settings.get().config.openwhispr.enabled });
   const objectAt = (raw: Record<string, unknown>, key: string): Record<string, unknown> => {
@@ -397,6 +404,17 @@ export function createApi(deps: ApiDeps) {
     ["DELETE", /^\/api\/thread-categories\/([^/]+)$/, async (_request, [id = ""]) => {
       await threadCall(() => threadsService().deleteCategory(decodeURIComponent(id)));
       return json({ ok: true });
+    }],
+    ["GET", /^\/api\/chat-wishes$/, () => {
+      const { automation, discover } = chatWishesDeps();
+      return json(automation.snapshot(discover));
+    }],
+    ["POST", /^\/api\/chat-wishes\/fold$/, async (request) => {
+      const { automation, discover } = chatWishesDeps();
+      const { root } = z.object({ root: z.string() }).parse(await readJson(request));
+      const result = automation.requestFold(root, discover);
+      if (result === "accepted") return json({ accepted: true }, 202);
+      return json({ error: result }, result === "disabled" ? 409 : 404);
     }],
     ["GET", /^\/api\/automations\/settings$/, () => json(AutomationSettingsSchema.parse(automationSettings()))],
     ["PUT", /^\/api\/automations\/settings$/, async (request) => {

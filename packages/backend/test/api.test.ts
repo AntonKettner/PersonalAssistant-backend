@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -9,10 +10,11 @@ import {
 import { stringify } from "yaml";
 import { createEventHub } from "../src/api/events";
 import { createApi, MAX_BODY_BYTES, serveApi } from "../src/api/server";
-import { createProviderRunner } from "../src/core/providers";
+import { CACHE_FILE, createChatWishes, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
+import { type Complete, createProviderRunner } from "../src/core/providers";
 import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings } from "../src/core/settings";
-import { openState } from "../src/core/state";
+import { openState, setKv } from "../src/core/state";
 import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
 import { createVoiceDispatcher } from "../src/voice/dispatch";
@@ -28,7 +30,7 @@ function temp() {
   return dir;
 }
 
-function harness() {
+function harness(wishes?: { complete: Complete; discoveryFails: () => boolean }) {
   const root = temp();
   const stateDir = join(root, "state");
   const configDir = join(root, "config");
@@ -61,9 +63,20 @@ function harness() {
       return true;
     },
   });
+  const discover: WishesDiscovery = () => wishes?.discoveryFails() ? { ok: false, reason: "t3_discovery" } : {
+    ok: true, projects: [
+      { projectId: "alpha", name: "Alpha Project", root: alpha },
+      { projectId: "excluded", name: "Excluded", root: join(root, "excluded") },
+    ],
+  };
+  const automation = wishes && createChatWishes({
+    db, discover, complete: wishes.complete, t3: { listThreads: async () => [], showThread: async () => ({ thread: {}, messages: [] }) },
+    config: () => settings.get().config.automations.chat_wishes,
+  });
+  const chatWishes = automation && { automation, discover };
   const server = serveApi(socket, createApi({
     db, settings, watcher, dispatcher, secrets, events, homeDir: root, resolveCli: () => null, paBin: () => "/opt/pa/bin/pa",
-    log: ({ path, status }) => logs.push({ path, status }),
+    log: ({ path, status }) => logs.push({ path, status }), chatWishes,
   }));
   cleanups.push(async () => {
     events.close();
@@ -73,7 +86,7 @@ function harness() {
   const call = (path: string, init: RequestInit = {}) => fetch(`http://localhost${path}`, { ...init, unix: socket });
   const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
     call(path, { method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
-  return { root, alpha, stateDir, configPath, routesPath, socket, db, seen, scripts, logs, call, send };
+  return { root, alpha, stateDir, configPath, routesPath, socket, db, seen, scripts, logs, call, send, chatWishes, settings };
 }
 
 async function expectError(response: Response, status: number, code: ApiError["error"]["code"]) {
@@ -82,6 +95,80 @@ async function expectError(response: Response, status: number, code: ApiError["e
 }
 
 describe("pa.sock API", () => {
+  test("chat wishes shows cache-only projects and shares the fold guard with the timer", async () => {
+    const model = Promise.withResolvers<void>();
+    const started = Promise.withResolvers<void>();
+    let calls = 0;
+    let discoveryFails = false;
+    const complete: Complete = async (_task, _prompt, schema) => {
+      calls++;
+      started.resolve();
+      await model.promise;
+      return { data: schema.parse({ markdown: "# Chat wishes\n\n- ⬜ pending work\n" }), providerId: "anthropic", model: "fixture" };
+    };
+    const h = harness({ complete, discoveryFails: () => discoveryFails });
+    const path = "/api/chat-wishes";
+    const requestFold = (root: string) => h.send("POST", `${path}/fold`, { root });
+    const dir = join(h.alpha, WISHES_DIR);
+    mkdirSync(dir);
+    const cache = join(dir, CACHE_FILE);
+    const at = new Date().toISOString();
+    writeFileSync(cache, `\n<!-- chat-wishes entry -->\n## ${at} · User message · Fixture (thread)\n\npending work\n`);
+    setKv(h.db, `automations.chat_wishes.fold.${h.alpha}`, String(Date.now()));
+    const initial = await h.call(path);
+    expect(initial.status).toBe(200);
+    expect(await initial.json()).toMatchObject({
+      version: 1, enabled: true, intervalMin: 30, discoveryError: null,
+      projects: [{
+        projectId: "alpha", name: "Alpha Project", root: h.alpha, eligible: true,
+        list: { state: "missing", updatedAt: null, sections: [], counts: { open: 0, partly: 0, done: 0, reopened: 0, none: 0 } },
+        cache: { pending: 1, oldestAt: at }, merge: { running: false, lastSuccessAt: null },
+        health: "queued", healthReason: null,
+      }],
+    });
+    const excluded = join(h.root, "excluded");
+    await h.settings.patchConfig((raw) => ({ ...raw, automations: { chat_wishes: { exclude_roots: [excluded] } } }));
+    for (const root of ["", excluded, `${h.alpha}/../alpha`, join(h.root, "unknown")]) {
+      const response = await requestFold(root);
+      expect(response.status).toBe(404);
+      expect(await response.json()).toEqual({ error: "unknown_root" });
+    }
+    discoveryFails = true;
+    expect(await (await h.call(path)).json()).toMatchObject({ discoveryError: "t3_discovery", projects: [] });
+    discoveryFails = false;
+
+    const response = await requestFold(h.alpha);
+    expect(response.status).toBe(202);
+    expect(await response.json()).toEqual({ accepted: true });
+    await started.promise;
+    let scheduledFinished = false;
+    const scheduled = h.chatWishes?.automation.fold().then(() => { scheduledFinished = true; });
+    try {
+      const duplicate = await requestFold(h.alpha);
+      expect(duplicate.status).toBe(202);
+      expect(await duplicate.json()).toEqual({ accepted: true });
+      expect(await (await h.call(path)).json()).toMatchObject({
+        projects: [{ merge: { running: true, lastSuccessAt: null }, health: "merging" }],
+      });
+      expect(scheduledFinished).toBe(false);
+    } finally {
+      model.resolve();
+    }
+    await scheduled;
+    expect(calls).toBe(1);
+    expect(existsSync(join(dir, WISHES_FILE))).toBe(true);
+    expect(readFileSync(cache, "utf8")).toBe("");
+    expect(await (await h.call(path)).json()).toMatchObject({
+      projects: [{ list: { state: "ready", counts: { open: 1 } }, cache: { pending: 0 }, health: "ok" }],
+    });
+
+    await h.settings.patchConfig((raw) => ({ ...raw, automations: { chat_wishes: { enabled: false } } }));
+    const disabled = await requestFold(h.alpha);
+    expect(disabled.status).toBe(409);
+    expect(await disabled.json()).toEqual({ error: "disabled" });
+    expect(await (await h.call(path)).json()).toMatchObject({ enabled: false, projects: [{ eligible: false }] });
+  });
+
   test("socket is 0600 from creation under a permissive umask, which is restored", async () => {
     const previous = process.umask(0);
     try {
@@ -349,6 +436,34 @@ describe("pa-backend startup", () => {
     expect(await first.exited).toBe(0);
     expect(performance.now() - started).toBeLessThan(1500);
     expect(existsSync(ready.socket)).toBe(false);
+  }, 15000);
+
+  test.skipIf(process.platform !== "darwin")("chat wishes startup discovers named projects through the T3 projection", async () => {
+    const root = temp();
+    const config = join(root, "config");
+    const project = join(root, "project");
+    const t3Path = join(root, "t3.sqlite");
+    mkdirSync(config);
+    mkdirSync(join(project, WISHES_DIR), { recursive: true });
+    writeFileSync(join(project, WISHES_DIR, WISHES_FILE), "# Chat wishes\n\n- ⬜ fixture\n");
+    writeFileSync(join(config, "config.yaml"), stringify({
+      version: 1, roots: { privat: root }, openwhispr: { enabled: false },
+      threads: { t3_state_db: t3Path, t3_cli: join(root, "no-t3-cli") },
+    }));
+    const child = spawnBackend(root);
+    const { socket } = await handshake(child);
+    const getWishes = async () => (await fetch("http://localhost/api/chat-wishes", { unix: socket })).json();
+    expect(await getWishes()).toMatchObject({ discoveryError: "t3_discovery", projects: [] });
+    const t3 = new Database(t3Path);
+    try {
+      t3.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, title TEXT, deleted_at TEXT, archived_at TEXT)");
+      t3.run("INSERT INTO projection_projects VALUES ('fixture', ?, 'Fixture project', NULL, NULL)", [project]);
+    } finally {
+      t3.close();
+    }
+    expect(await getWishes()).toMatchObject({
+      discoveryError: null, projects: [{ projectId: "fixture", name: "Fixture project", root: project, list: { state: "ready", counts: { open: 1 } } }],
+    });
   }, 15000);
 
   test.skipIf(process.platform !== "darwin")("stdin EOF exits within 1s while a routes git probe hangs", async () => {
