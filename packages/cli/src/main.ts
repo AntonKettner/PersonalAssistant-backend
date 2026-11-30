@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
 import {
-  HealthResponseSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
+  HealthResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
   VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema,
 } from "@pa/shared";
 import { z } from "zod";
@@ -13,6 +13,7 @@ const USAGE = `Usage:
   pa voice dispatch --text "<command>"
   pa voice launch [--socket <path>] <uuid>
   pa meetings sync [--note-id <id>] [--force]
+  pa meetings dry-run [--limit N]
   pa triage apply <id> (--attach <project> | --new <name> [--parent privat|projects] [--git-init] | --dismiss)`;
 
 class UsageError extends Error {}
@@ -80,6 +81,19 @@ export async function run(argv: string[]): Promise<number> {
     if (noteId !== undefined && (!Number.isSafeInteger(noteId) || noteId <= 0)) throw new UsageError("--note-id must be a positive integer");
     const body: Partial<MeetingsSyncRequest> = { forceResync: values.force === true, ...(noteId === undefined ? {} : { noteId }) };
     print(await request(MeetingsSyncResponseSchema, "POST", "/api/meetings/sync", body));
+    return 0;
+  }
+  if (group === "meetings" && command === "dry-run") {
+    const { values } = parseArgs({ args: rest, options: { limit: { type: "string" } } });
+    const body = MeetingsDryRunSchema.safeParse(values.limit === undefined ? {} : { limit: Number(values.limit) });
+    if (!body.success) throw new UsageError("--limit must be a positive integer");
+    const { results } = await request(MeetingsDryRunResponseSchema, "POST", "/api/meetings/dry-run", body.data);
+    const percent = new Intl.NumberFormat("en", { style: "percent", maximumFractionDigits: 1 });
+    const header = ["Title", "Decision", "Project", "Confidence"];
+    const rows = [header, ...results.map(({ title, decision, projectId, confidence }) =>
+      [title.replace(/[\x00-\x1f\x7f]/g, " "), decision, projectId ?? "", percent.format(confidence)])];
+    const widths = header.map((label, i) => rows.reduce((width, row) => Math.max(width, row[i]?.length ?? 0), label.length));
+    for (const row of rows) process.stdout.write(`${row.map((cell, i) => cell.padEnd(widths[i] ?? 0)).join("  ").trimEnd()}\n`);
     return 0;
   }
   if (group === "triage" && command === "apply") {

@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,10 +24,21 @@ async function pa(args: string[], extraEnv: Record<string, string> = {}, baseEnv
 
 beforeAll(async () => {
   mkdirSync(join(root, "config"));
+  const dbPath = join(root, "openwhispr.db");
+  using source = new Database(dbPath);
+  source.exec(`
+    CREATE TABLE folders (id INTEGER, name TEXT, space_id INTEGER, account_id TEXT, deleted_at TEXT);
+    CREATE TABLE notes (id INTEGER, title TEXT, content TEXT, enhanced_content TEXT, transcript TEXT, note_type TEXT,
+      folder_id INTEGER, space_id INTEGER, account_id TEXT, created_at TEXT, updated_at TEXT, deleted_at TEXT);
+    CREATE TABLE speaker_mappings (note_id INTEGER, speaker_id TEXT, display_name TEXT);
+    INSERT INTO folders VALUES (1, 'Meetings', NULL, NULL, NULL);
+    INSERT INTO notes VALUES (1, '[personal] Fixture meeting', '', '', 'private transcript',
+      'meeting', 1, NULL, NULL, '2026-01-01', '2026-01-01', NULL);
+  `);
   const claude = script("fake-claude", 'pwd -P\nprintf "%s\\n" "$@"\necho "suppress=${PA_TALKBACK_SUPPRESS:-unset}"');
   const osascript = script("fake-osascript", 'for last in "$@"; do :; done\nprintf "%s" "$last" > "$(dirname "$0")/terminal-command"');
   writeFileSync(join(root, "config", "config.yaml"), JSON.stringify({
-    version: 1, roots: { privat: root }, providers: { definitions: { anthropic: { cli_path: claude } } }, threads: { t3_cli: join(root, "no-t3") },
+    version: 1, roots: { privat: root }, openwhispr: { db_path: dbPath }, providers: { definitions: { anthropic: { cli_path: claude } } }, threads: { t3_cli: join(root, "no-t3") },
   }));
   backend = Bun.spawn([process.execPath, backendEntry], {
     env: { ...env, PA_TEST_MODE: "1", PA_TEST_OSASCRIPT: osascript, PA_BIN: cli }, stdin: "pipe", stdout: "pipe", stderr: "pipe",
@@ -75,6 +87,17 @@ test("pa meetings sync and triage apply talk to the API", async () => {
   const triage = await pa(["triage", "apply", "missing", "--dismiss"]);
   expect(triage.code).toBe(1);
   expect(triage.stderr).toContain("Unknown triage item");
+});
+
+test("pa meetings dry-run prints only the result table and validates --limit", async () => {
+  const result = await pa(["meetings", "dry-run", "--limit", "1"]);
+  expect(result.code).toBe(0);
+  expect(result.stdout.trimEnd().split("\n")).toEqual([
+    expect.stringMatching(/^Title\s+Decision\s+Project\s+Confidence$/),
+    expect.stringMatching(/^\[personal\] Fixture meeting\s+auto\s+personal\s+100%$/),
+  ]);
+  expect(result.stdout).not.toContain("private transcript");
+  expect((await pa(["meetings", "dry-run", "--limit", "-1"])).code).toBe(2);
 });
 
 test("pa --help prints usage and exits 0 without a backend", async () => {
