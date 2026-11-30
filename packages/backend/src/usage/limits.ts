@@ -78,8 +78,7 @@ export async function probeCodexRateLimits(input: { cliPath: string; baseEnv: Re
 
 export const GEMINI_PROBE_TIMEOUT_MS = 8_000;
 const GEMINI_MAX_OUTPUT_BYTES = 256 * 1024;
-const AGY_PRINT_USAGE_SINCE = [1, 1, 11] as const;
-const agyVersions = new Map<string, true>();
+const AGY_PRINT_USAGE_SINCE = 1_001_011;
 
 // Runs one command under a deadline, keeping at most maxBytes of stdout; the timeout kills it and stops reading.
 async function runCapped(argv: string[], env: Record<string, string>, deadline: number) {
@@ -114,17 +113,13 @@ function lastJsonLine(stdout: string): Record<string, unknown> | undefined {
   }
 }
 
-// Older agy builds would send "/usage" to the model, so the version must prove print-mode /usage before it runs.
+// Older agy builds would send "/usage" to the model, so each probe first needs a plain version of at least 1.1.11.
 async function agyAnswersUsage(cliPath: string, env: Record<string, string>, deadline: number): Promise<boolean> {
-  const known = agyVersions.get(cliPath);
-  if (known !== undefined) return known;
   const { stdout, exitCode } = await runCapped([cliPath, "--version"], env, deadline);
-  const match = exitCode === 0 ? /(\d+)\.(\d+)\.(\d+)/.exec(stdout) : null;
-  const parts = match ? match.slice(1, 4).map(Number) : [];
-  const index = parts.findIndex((part, i) => part !== AGY_PRINT_USAGE_SINCE[i]);
-  const supported = parts.length === 3 && (index === -1 || (parts[index] ?? 0) > (AGY_PRINT_USAGE_SINCE[index] ?? 0));
-  if (supported) agyVersions.set(cliPath, true);
-  return supported;
+  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(stdout.trim());
+  if (exitCode !== 0 || !match) return false;
+  const [major, minor, patch] = match.slice(1, 4).map(Number);
+  return (major ?? 0) * 1_000_000 + (minor ?? 0) * 1_000 + (patch ?? 0) >= AGY_PRINT_USAGE_SINCE;
 }
 
 // Runs agy's read-only /usage command in print mode, which answers from the account without a model turn.

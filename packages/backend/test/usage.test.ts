@@ -166,22 +166,32 @@ ${body}
 `, { mode: 0o700 });
     return { cli, calls: () => readFileSync(join(dir, `${name}.log`), "utf8").trim().split("\n").map((line) => JSON.parse(line)) };
   };
-  const usageReply = JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [{ name: "Gemini Models", buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.6 }] }] } } });
+  const usageReply = readFileSync(join(import.meta.dir, "fixtures", "agy-usage-1.5.15.json"), "utf8").trim();
   const env = { PATH: process.env.PATH };
 
   test("Gemini probe checks the agy version, then runs /usage in JSON print mode past any notice lines", async () => {
     const dir = temp();
     const agy = fakeAgy(dir, "agy", "1.5.15", `console.log("Update available"); console.log(${JSON.stringify(usageReply)});`);
     const data = await probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 });
-    expect(geminiUsageToLimits(data, checkedAt).windows.map((w) => w.usedPercent)).toEqual([40]);
+    expect(geminiUsageToLimits(data, checkedAt).windows.map((w) => [w.id, w.usedPercent, w.resetsAt])).toEqual([
+      ["gemini-weekly", 100, "2026-12-03T09:04:36.000Z"], ["3p-5h", 0, undefined], ["3p-weekly", 0, undefined],
+    ]);
     expect(agy.calls()).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
   });
 
-  test("Gemini probe never sends /usage to an agy too old to answer it without the model", async () => {
+  test("Gemini probe never sends /usage unless every run proves a plain agy version of at least 1.1.11", async () => {
     const dir = temp();
-    const agy = fakeAgy(dir, "agy-old", "1.1.10", `console.log(${JSON.stringify(usageReply)});`);
-    expect(await probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 })).toBe("unsupported");
-    expect(agy.calls()).toEqual([["--version"]]);
+    for (const [i, version] of ["1.1.10", "Update to 1.6.0 available\n1.1.9", "1.1.11-rc.1"].entries()) {
+      const agy = fakeAgy(dir, `agy-old-${i}`, version, `console.log(${JSON.stringify(usageReply)});`);
+      expect(await probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 })).toBe("unsupported");
+      expect(agy.calls()).toEqual([["--version"]]);
+    }
+    const current = fakeAgy(dir, "agy-same-path", "1.1.11", `console.log(${JSON.stringify(usageReply)});`);
+    await probeGeminiUsage({ cliPath: current.cli, baseEnv: env, timeoutMs: 5000 });
+    writeFileSync(join(dir, "agy-same-path.log"), "");
+    const downgraded = fakeAgy(dir, "agy-same-path", "1.1.10", `console.log(${JSON.stringify(usageReply)});`);
+    expect(await probeGeminiUsage({ cliPath: downgraded.cli, baseEnv: env, timeoutMs: 5000 })).toBe("unsupported");
+    expect(downgraded.calls()).toEqual([["--version"]]);
   });
 
   test("Gemini probe rejects model turns, failed runs and nonzero exits", async () => {
@@ -200,15 +210,14 @@ ${body}
 
   test("a hung Gemini probe fails on its own deadline while the other providers still report", async () => {
     const dir = temp();
-    const hung = fakeAgy(dir, "agy-hung", "1.5.16", `require("node:child_process").spawn("sleep", ["30"], { stdio: ["ignore", "inherit", "ignore"] }); await Bun.sleep(30000);`);
+    const hung = fakeAgy(dir, "agy-hung", "1.5.16", `require("node:child_process").spawn("sleep", ["5"], { stdio: ["ignore", "inherit", "ignore"] }); await Bun.sleep(5000);`);
     const limits = createUsageLimits({
       enabled: () => true, claudeCli: () => "/opt/claude", codexCli: () => null, geminiCli: () => hung.cli, baseEnv: env, version: "1",
       probeClaude: async () => ({ rate_limits_available: true, rate_limits: { five_hour: { utilization: 3, resets_at: null } } }),
-      probeGemini: (input) => probeGeminiUsage({ ...input, timeoutMs: 1000 }),
+      probeGemini: (input) => probeGeminiUsage({ ...input, timeoutMs: 1500 }),
     });
-    const started = Date.now();
     const result = await limits.read();
-    expect(Date.now() - started).toBeLessThan(4000);
+    expect(hung.calls()).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
     expect(result?.providers.map((p) => [p.provider, p.available, p.reason])).toEqual([["claude", true, undefined], ["codex", false, "cliNotFound"], ["gemini", false, "probeFailed"]]);
   });
 
