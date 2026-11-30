@@ -4,6 +4,7 @@ import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
 import { expandHome } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
+import { createChatWishes } from "./automations/chatWishes";
 import { createApi, serveApi, VERSION } from "./api/server";
 import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
@@ -12,6 +13,7 @@ import { loadSettings, privateDir, resolveRuntimeDirs } from "./core/settings";
 import { openState } from "./core/state";
 import { createOpenWhisprReader } from "./ingest/openwhispr/db";
 import { createOpenWhisprWatcher } from "./ingest/openwhispr/watcher";
+import { defaultStateDb, readT3Projects } from "./threads/binding";
 import { createThreadService } from "./threads/service";
 import { createT3Cli } from "./threads/t3";
 import { createUsageHistory, usageSources } from "./usage/history";
@@ -151,6 +153,14 @@ async function main() {
     });
     const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null });
     threads.start(shutdown.signal);
+    createChatWishes({
+      db: state, t3, complete: providers.complete, log,
+      config: () => settings.get().config.automations.chat_wishes,
+      projects: () => {
+        const read = readT3Projects(defaultStateDb(settings.get(), dirs.homeDir));
+        return read.ok ? read.rows.map((row) => ({ projectId: row.project_id, root: row.workspace_root })) : [];
+      },
+    }).start(shutdown.signal);
     const dispatcher = createVoiceDispatcher({
       settings: settings.get, secrets: secrets.get, paBin, resolveCli: cli, notify: events.notify, homeDir: dirs.homeDir,
       socketPath: dirs.socketPath, osascript: (args, signal) => runOsascript(args, osascriptBin, signal),

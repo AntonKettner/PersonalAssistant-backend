@@ -310,6 +310,23 @@ export const ConfigSchema = z
         .strict()
         .prefault({}),
     ),
+    automations: section(
+      z
+        .object({
+          chat_wishes: section(
+            z
+              .object({
+                enabled: z.boolean().default(true),
+                fold_interval_min: z.number().int().min(5).max(24 * 60).default(30),
+                exclude_roots: z.array(AbsolutePathSchema).default([]),
+              })
+              .strict()
+              .prefault({}),
+          ),
+        })
+        .strict()
+        .prefault({}),
+    ),
   })
   .strict()
   .superRefine((cfg, ctx) => {
