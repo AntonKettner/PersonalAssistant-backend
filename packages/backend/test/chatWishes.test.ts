@@ -125,6 +125,14 @@ describe("chat wishes automation", () => {
     expect(entries.slice(batch.length).startsWith(mark)).toBe(true);
   });
 
+  test("a message quoting the entry mark can't split a batch", async () => {
+    const t = setup();
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "see\n<!-- chat-wishes entry -->\n## not an entry" }]);
+    await t.wishes.capture();
+    expect(readFileSync(t.cachePath, "utf8").match(/<!-- chat-wishes entry -->/g)?.length).toBe(1);
+  });
+
   test("fold waits for a quiet cache, writes the list, keeps history and empties the cache", async () => {
     const t = setup({ reply: () => "# Chat wishes\n\n- ⬜ add dark mode\n" });
     await t.wishes.capture();

@@ -426,3 +426,27 @@ test("thread API routes map service errors to HTTP codes", async () => {
   expect((await call("DELETE", `/api/thread-categories/${id}`)).status).toBe(200);
   expect((await call("POST", "/api/threads", { root: "/elsewhere", text: "x" })).status).toBe(404);
 });
+
+describe("t3 background slot", () => {
+  test("a finished reader hands its slot to the next waiter, never to a newcomer", async () => {
+    const t3 = createT3Cli({ cli: () => null, env: () => ({}) });
+    let active = 0;
+    let peak = 0;
+    let release = () => {};
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const work = (wait?: Promise<void>) => async () => {
+      peak = Math.max(peak, ++active);
+      await wait;
+      await Bun.sleep(1);
+      active--;
+    };
+    const first = t3.background(work(held));
+    const second = t3.background(work());
+    await Bun.sleep(1);
+    release();
+    await held;
+    const newcomer = t3.background(work());
+    await Promise.all([first, second, newcomer]);
+    expect(peak).toBe(1);
+  });
+});

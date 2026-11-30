@@ -46,7 +46,8 @@ const clip = (text: string) => text.length > ENTRY_MAX_CHARS ? `${text.slice(0, 
 
 function entry(kind: "user" | "final", row: T3ThreadRow, text: string, at: string): string {
   const label = kind === "user" ? "User message" : "Final answer (thread completed)";
-  return `${ENTRY_MARK}## ${at} · ${label} · ${row.title || "Untitled"} (${row.threadId})\n\n${clip(text.trim())}\n`;
+  const body = clip(text.trim()).replaceAll(ENTRY_MARK.trim(), "<!-- chat-wishes entry (quoted) -->");
+  return `${ENTRY_MARK}## ${at} · ${label} · ${row.title || "Untitled"} (${row.threadId})\n\n${body}\n`;
 }
 
 // Output never follows a symlink, so a planted link can't send writes outside the project.
@@ -72,12 +73,17 @@ export function firstEntries(cache: string): string {
 
 // Keeps the cache out of `git status` without touching tracked files.
 function excludeFromGit(root: string): void {
-  const exclude = join(root, ".git", "info", "exclude");
-  if (!existsSync(join(root, ".git", "info"))) return;
-  ownFile(exclude);
-  const current = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
-  if (current.split("\n").some((line) => line.trim() === `${WISHES_DIR}/`)) return;
-  appendFileSync(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}${WISHES_DIR}/\n`);
+  try {
+    const info = join(root, ".git", "info");
+    if (!lstatSync(join(root, ".git"), { throwIfNoEntry: false })?.isDirectory()) return;
+    if (!lstatSync(info, { throwIfNoEntry: false })?.isDirectory()) return;
+    const exclude = ownFile(join(info, "exclude"));
+    const current = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
+    if (current.split("\n").some((line) => line.trim() === `${WISHES_DIR}/`)) return;
+    appendFileSync(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}${WISHES_DIR}/\n`);
+  } catch {
+    // Best effort: an odd .git layout only means the folder shows up in `git status`.
+  }
 }
 
 export function foldPrompt(wishes: string, cache: string): string {
@@ -192,7 +198,7 @@ export function createChatWishes(options: {
   }
 
   function keepHistory(dir: string, wishes: string): void {
-    const history = join(dir, HISTORY_DIR);
+    const history = ownDir(join(dir, HISTORY_DIR));
     atomicWrite(join(history, `wishes-${new Date(now()).toISOString().replace(/[:.]/g, "-")}.md`), wishes);
     const files = readdirSync(history).filter((name) => name.startsWith("wishes-")).sort();
     for (const name of files.slice(0, Math.max(0, files.length - HISTORY_KEEP))) rmSync(join(history, name), { force: true });
@@ -202,7 +208,6 @@ export function createChatWishes(options: {
     const dir = wishesDir(root);
     const cachePath = ownFile(join(dir, CACHE_FILE));
     const wishesPath = ownFile(join(dir, WISHES_FILE));
-    ownDir(join(dir, HISTORY_DIR));
     const cacheStat = lstatSync(cachePath, { throwIfNoEntry: false });
     if (!cacheStat?.isFile() || cacheStat.size === 0 || now() - cacheStat.mtimeMs < QUIET_MS) return "skipped";
     const lastFold = Number(getKv(db, foldKey(root)) ?? 0);
