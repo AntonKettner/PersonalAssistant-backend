@@ -71,12 +71,17 @@ function extractResult(provider: ProviderId, stdout: string, stderr: string, out
   return value === undefined ? data : value;
 }
 
-const Usage = z.object({ usage: z.object({ input_tokens: z.number().int().nonnegative(), output_tokens: z.number().int().nonnegative() }) });
+const count = z.number().int().nonnegative();
+const Usage = z.object({ usage: z.object({ input_tokens: count, output_tokens: count,
+  cache_read_input_tokens: count.optional(), cache_creation_input_tokens: count.optional() }) });
+type Tokens = { input: number; output: number; cacheRead: number; cacheWrite: number };
 
 // Token counts from a Claude JSON envelope; other CLIs report none in their output.
-function tokensOf(provider: ProviderId, stdout: string) {
-  const usage = provider === "anthropic" ? Usage.safeParse(parseJson(stdout)) : undefined;
-  return usage?.success ? { input: usage.data.usage.input_tokens, output: usage.data.usage.output_tokens } : null;
+function tokensOf(provider: ProviderId, stdout: string): Tokens | null {
+  const parsed = provider === "anthropic" ? Usage.safeParse(parseJson(stdout)) : undefined;
+  if (!parsed?.success) return null;
+  const { usage } = parsed.data;
+  return { input: usage.input_tokens, output: usage.output_tokens, cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0 };
 }
 
 function providerArgs(provider: ProviderId, model: string, schemaJson: string, temp: string, timeoutMs: number) {
@@ -131,11 +136,12 @@ export function createProviderRunner(options: {
   const getCooldown = (provider: ProviderId) => cooldown.get(provider)?.cooldown_until ?? 0;
 
   function recordRun(run: { at: number; task: TaskKind; feature: UsageFeature; provider: ProviderId; model: string; durationMs: number;
-    tokens: { input: number; output: number } | null; status: ProviderRunStatus; errorKind: string | null }) {
+    tokens: Tokens | null; status: ProviderRunStatus; errorKind: string | null }) {
     try {
-      db.run(`INSERT INTO provider_runs (occurred_at, task, feature, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [run.at, run.task, run.feature, run.provider, run.model, Math.round(run.durationMs),
-        run.tokens?.input ?? null, run.tokens?.output ?? null, run.status, run.errorKind]);
+      db.run(`INSERT INTO provider_runs (occurred_at, task, feature, provider, model, duration_ms, input_tokens, output_tokens,
+        cache_read_tokens, cache_write_tokens, status, error_kind) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, [run.at, run.task, run.feature,
+        run.provider, run.model, Math.round(run.durationMs), run.tokens?.input ?? null, run.tokens?.output ?? null,
+        run.tokens?.cacheRead ?? null, run.tokens?.cacheWrite ?? null, run.status, run.errorKind]);
       pruneProviderRuns(db, run.at);
     } catch {
       // Activity rows are best effort and never change the completion outcome.
@@ -173,7 +179,7 @@ export function createProviderRunner(options: {
     const budget = Math.min(deadlineMs, timeout_sec * 1000);
     const temp = mkdtempSync(join(tmpdir(), "pa-provider-"));
     const cwd = join(temp, "cwd");
-    let run: { status: ProviderRunStatus; errorKind: string | null; tokens: { input: number; output: number } | null } =
+    let run: { status: ProviderRunStatus; errorKind: string | null; tokens: Tokens | null } =
       { status: "error", errorKind: "unavailable", tokens: null };
     let child: ReturnType<typeof Bun.spawn<Buffer, number, number>> | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;

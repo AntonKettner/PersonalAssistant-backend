@@ -576,8 +576,8 @@ test("provider deadline kills the child without a health update or fallback", as
 
 test("provider_runs records every attempt with tokens, failures and timeouts but no content", async () => {
   const h = providerHarness(["anthropic"]);
-  const runs = () => h.db.query("SELECT task, feature, provider, model, input_tokens, output_tokens, status, error_kind FROM provider_runs ORDER BY id").all();
-  h.fake.reply({ stdout: { structured_output: { text: "SECRET" }, usage: { input_tokens: 12, output_tokens: 3 } } });
+  const runs = () => h.db.query("SELECT task, feature, provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, status, error_kind FROM provider_runs ORDER BY id").all();
+  h.fake.reply({ stdout: { structured_output: { text: "SECRET" }, usage: { input_tokens: 12, output_tokens: 3, cache_read_input_tokens: 400 } } });
   await h.providers.complete("synthesis", "SECRET prompt", DictationCleanupSchema, 2000, "meetings");
   h.fake.reply({ stderr: { error: { type: "rate_limit_error" } }, exit: 1 });
   await expect(h.providers.complete("classification", "", DictationCleanupSchema, 2000, "meetings")).rejects.toMatchObject({ kind: "quota" });
@@ -585,12 +585,12 @@ test("provider_runs records every attempt with tokens, failures and timeouts but
   h.fake.reply({ pause: 4000 });
   await expect(h.providers.complete("dictation_cleanup", "", DictationCleanupSchema, 500, "dictation")).rejects.toMatchObject({ kind: "timeout" });
   expect(runs()).toEqual([
-    { task: "synthesis", feature: "meetings", provider: "anthropic", model: "claude-opus-5-5", input_tokens: 12, output_tokens: 3, status: "ok", error_kind: null },
-    { task: "classification", feature: "meetings", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, status: "error", error_kind: "quota" },
-    { task: "dictation_cleanup", feature: "dictation", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, status: "timeout", error_kind: "timeout" },
+    { task: "synthesis", feature: "meetings", provider: "anthropic", model: "claude-opus-5-5", input_tokens: 12, output_tokens: 3, cache_read_tokens: 400, cache_write_tokens: 0, status: "ok", error_kind: null },
+    { task: "classification", feature: "meetings", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, status: "error", error_kind: "quota" },
+    { task: "dictation_cleanup", feature: "dictation", provider: "anthropic", model: "claude-opus-5-5", input_tokens: null, output_tokens: null, cache_read_tokens: null, cache_write_tokens: null, status: "timeout", error_kind: "timeout" },
   ]);
   const columns = h.db.query<{ name: string }, []>("PRAGMA table_info(provider_runs)").all().map((column) => column.name);
-  expect(columns).toEqual(["id", "occurred_at", "task", "provider", "model", "duration_ms", "input_tokens", "output_tokens", "status", "error_kind", "feature"]);
+  expect(columns).toEqual(["id", "occurred_at", "task", "provider", "model", "duration_ms", "input_tokens", "output_tokens", "status", "error_kind", "feature", "cache_read_tokens", "cache_write_tokens"]);
   expect(JSON.stringify(h.db.query("SELECT * FROM provider_runs").all())).not.toContain("SECRET");
 }, 8000);
 

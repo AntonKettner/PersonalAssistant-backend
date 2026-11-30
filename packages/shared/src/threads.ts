@@ -181,13 +181,22 @@ export type UsageFeature = "assistant" | "meetings" | "threads" | "dictation" | 
 
 export const UsageFeatureRowSchema = z.object({
   day: z.iso.date(),
+  hour: z.number().int().min(0).max(23).optional(),
   feature: UsageFeatureSchema,
   provider: z.string(),
   model: z.string(),
   inputTokens: z.number().int().nonnegative(),
   outputTokens: z.number().int().nonnegative(),
+  cacheReadTokens: z.number().int().nonnegative(),
+  cacheWriteTokens: z.number().int().nonnegative(),
   costUsd: z.number().nonnegative().nullable(),
 });
 export type UsageFeatureRow = z.infer<typeof UsageFeatureRowSchema>;
 export const UsageFeaturesResponseSchema = z.object({ rows: z.array(UsageFeatureRowSchema) });
 export type UsageFeaturesResponse = z.infer<typeof UsageFeaturesResponseSchema>;
+export const UsageFeaturesQuerySchema = UsageHistoryQuerySchema.extend({ byHour: z.enum(["1"]).optional() });
+
+// Per-token USD rates of the models asked for, from the same price table; null when a model has none.
+export const UsageRatesQuerySchema = z.object({ model: z.array(z.string().min(1).max(120)).min(1).max(50) });
+const RateSchema = z.object({ input: z.number(), output: z.number(), cacheRead: z.number(), cacheWrite: z.number() });
+export const UsageRatesResponseSchema = z.object({ rates: z.record(z.string(), RateSchema.nullable()) });

@@ -10,7 +10,7 @@ import {
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
   UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
-import { UsageFeaturesResponseSchema } from "@pa/shared";
+import { UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
 import { inspectRawPathGitAsync, readText, resolveSafePath } from "../core/safety";
@@ -432,8 +432,12 @@ export function createApi(deps: ApiDeps) {
       return json(UsageActivityResponseSchema.parse({ runs, nextBefore }));
     }],
     ["GET", /^\/api\/usage\/features$/, async (request) => {
-      const range = UsageHistoryQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
-      return json(UsageFeaturesResponseSchema.parse(await deps.featureUsage?.(range) ?? { rows: [] }));
+      const { byHour, ...range } = UsageFeaturesQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
+      return json(UsageFeaturesResponseSchema.parse(await deps.featureUsage?.read({ ...range, byHour: byHour === "1" }) ?? { rows: [] }));
+    }],
+    ["GET", /^\/api\/usage\/rates$/, async (request) => {
+      const { model } = UsageRatesQuerySchema.parse({ model: new URL(request.url).searchParams.getAll("model") });
+      return json(UsageRatesResponseSchema.parse({ rates: await deps.featureUsage?.rates(model) ?? {} }));
     }],
     ["GET", /^\/api\/events$/, (request, _params, server) => {
       server.timeout(request, 0);
