@@ -204,7 +204,7 @@ export const ConfigSchema = z
     openwhispr: section(
       z
         .object({
-          enabled: z.boolean().default(false),
+          enabled: z.boolean().default(true),
           db_path: AbsolutePathSchema.default(
             "~/Library/Application Support/open-whispr/transcriptions.db",
           ),

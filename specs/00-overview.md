@@ -73,4 +73,4 @@
 
 ## 5. Cloud Consent & Diagnostic Hygiene
 
-First-run onboarding explicitly discloses off-device text sent for **Dictation cleanup** (active cloud cleanup modes can be switched to `verbatim` anytime), **OpenWhispr ingest**, **Downloads triage**, and **Talk-Back** distillation / ElevenLabs TTS; `openwhispr.enabled` and `downloads.enabled` default to `false` until consented. `GET /api/logs/export` strips all transcripts, previews, prompts, responses, webhook URLs, and secrets.
+First-run onboarding explicitly discloses off-device text sent for **Dictation cleanup** (active cloud cleanup modes can be switched to `verbatim` anytime), **OpenWhispr ingest**, **Downloads triage**, and **Talk-Back** distillation / ElevenLabs TTS; `openwhispr.enabled` defaults to `true` (meeting sorting is the core feature) and `downloads.enabled` to `false` until consented. `GET /api/logs/export` strips all transcripts, previews, prompts, responses, webhook URLs, and secrets.

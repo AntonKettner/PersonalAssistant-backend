@@ -238,7 +238,12 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
-  const automationSettings = () => ({ chatWishes: settings.get().config.automations.chat_wishes.enabled });
+  const automationSettings = () => ({ chatWishes: settings.get().config.automations.chat_wishes.enabled,
+    meetingSync: settings.get().config.openwhispr.enabled });
+  const objectAt = (raw: Record<string, unknown>, key: string): Record<string, unknown> => {
+    const value = raw[key];
+    return typeof value === "object" && value !== null ? { ...value } : {};
+  };
 
   type HealthRow = { provider_id: ProviderId; cooldown_until: number | null; consecutive_failures: number;
     last_error_kind: ProviderErrorKind | null; last_error_message: string | null; last_success_at: number | null; updated_at: number };
@@ -396,12 +401,16 @@ export function createApi(deps: ApiDeps) {
     ["GET", /^\/api\/automations\/settings$/, () => json(AutomationSettingsSchema.parse(automationSettings()))],
     ["PUT", /^\/api\/automations\/settings$/, async (request) => {
       const patch = AutomationSettingsPatchSchema.parse(await readJson(request));
-      if (patch.chatWishes !== undefined) {
-        const enabled = patch.chatWishes;
+      const { chatWishes, meetingSync } = patch;
+      if (chatWishes !== undefined || meetingSync !== undefined) {
         await updateSettings(() => settings.patchConfig((raw) => {
-          const automations = typeof raw.automations === "object" && raw.automations !== null ? raw.automations : {};
-          const current = "chat_wishes" in automations && typeof automations.chat_wishes === "object" && automations.chat_wishes !== null ? automations.chat_wishes : {};
-          return { ...raw, automations: { ...automations, chat_wishes: { ...current, enabled } } };
+          const next = { ...raw };
+          if (chatWishes !== undefined) {
+            const automations = objectAt(raw, "automations");
+            next.automations = { ...automations, chat_wishes: { ...objectAt(automations, "chat_wishes"), enabled: chatWishes } };
+          }
+          if (meetingSync !== undefined) next.openwhispr = { ...objectAt(raw, "openwhispr"), enabled: meetingSync };
+          return next;
         }));
       }
       return json(AutomationSettingsSchema.parse(automationSettings()));
