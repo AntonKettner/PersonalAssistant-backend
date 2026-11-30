@@ -93,15 +93,18 @@ The local T3 Code embedded (done, no login), the slim strip on top (voice target
 
 ## 7. Settings (replaces the OpenWhispr structure)
 
-| Section | Contents | Comes from |
+Eight sections in three unlabelled groups (a divider between them), as built in Settings v2 (`src/lib/settingsNav.ts`). Old deep links (`integrations`, `apiKeys`, `dictionary`, `t3`, …) land on the matching block.
+
+| Group | Section | Contents |
 | --- | --- | --- |
-| **General** | Profile, language, appearance, start at login, hotkeys (dictation, assistant, record) | Profile, Preferences, Hotkeys |
-| **Speech** | Dictation engine and provider, meeting transcription provider (one shared Soniox key), languages and terms, **Dictionary**, input device, dual mic, dictation clean-up style | Speech to text, Tone & style, Dictionary page |
-| **Meetings** | Detection (apps, mic, calendar, prompts, auto start/stop), speakers (diarization, expected count), after the meeting (title, summary template, speaker names), destination (default folder, PA repo routing), rolling cache | Meeting parts of several tabs |
-| **Assistant & AI** | Subscriptions (Claude, ChatGPT sign-in state), roles **Fast** and **Full**, one table *feature → Fast / Full / Local / Off* (assistant quick, assistant full, meeting title, summary, speaker names, dictation clean-up, translation), voice output, local models; API keys under "Advanced" | The 5 Language-model tabs |
-| **Integrations** | Calendar (Apple Calendar; Microsoft only with a client ID), T3 Code (status, pairing), PA backend, MCP | Integrations page |
-| **Privacy & data** | Audio retention, clear audio, storage, export | Privacy & data |
-| **System** | Permissions, updates, troubleshooting, logs | System |
+| Setup | **General** | Profile, appearance, app language, start at login, notifications, hotkeys (dictation, assistant, translation, PA Command, meeting) |
+| Setup | **Connections** | Subscriptions (Claude, ChatGPT sign-in), calendars (Microsoft and Google by browser sign-in, Apple Calendar), Soniox key and other API keys (stored once, shared), connectors & skills, chat system prompt |
+| Setup | **LLM** | Roles **Fast** and **Full**; one table *job → engine* (subscription role, cloud API with your key, or local); local models. Features are switched on or off where they live, not here |
+| Work | **Speech & dictation** | Dictation provider, dictation language, microphone, sounds, clipboard, floating icon, cleanup, tone & style, translation, **Dictionary** (auto-learn) |
+| Work | **Meetings** | Meeting microphone (dual mic), hotkey layout, detection (apps, mic, calendar, prompts, auto stop), meeting transcription provider |
+| Work | **Assistant** | Spoken answers (Clever / Always / Never, voice, rate, camera, wake word), T3 Code threads, automations (chat wishes), PA Command socket |
+| Data | **Privacy & data** | Privacy, audio and data retention, usage history, note files, Granola import, data management |
+| Data | **System** | Permissions, PA backend, updates, Wayland paste, developer, about |
 
 ## 8. Meeting detection v2
 
