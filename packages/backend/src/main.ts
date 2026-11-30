@@ -1,10 +1,10 @@
 import { existsSync, fchmodSync, ftruncateSync, lstatSync, readFileSync, rmSync, unlinkSync, writeSync } from "node:fs";
-import { dirname, isAbsolute, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
 import { expandHome } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
-import { createChatWishes } from "./automations/chatWishes";
+import { createChatWishes, type WishesDiscovery } from "./automations/chatWishes";
 import { createApi, serveApi, VERSION } from "./api/server";
 import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
@@ -154,18 +154,24 @@ async function main() {
     });
     const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null });
     threads.start(shutdown.signal);
-    createChatWishes({
-      db: state, complete: providers.complete, log,
+    const discoverChatWishes: WishesDiscovery = () => {
+      const read = readT3Projects(defaultStateDb(settings.get(), dirs.homeDir));
+      if (!read.ok) return { ok: false, reason: "t3_discovery" };
+      return { ok: true, projects: read.rows.map((row) => ({
+        projectId: row.project_id, root: row.workspace_root,
+        name: (typeof row.title === "string" && row.title.trim()) || basename(row.workspace_root) || row.workspace_root,
+      })) };
+    };
+    const chatWishes = createChatWishes({
+      db: state, providers, log,
       t3: {
         listThreads: (projectId) => t3.background(() => t3.listThreads(projectId)),
         showThread: (threadId, messages) => t3.background(() => t3.showThread(threadId, messages)),
       },
       config: () => settings.get().config.automations.chat_wishes,
-      projects: () => {
-        const read = readT3Projects(defaultStateDb(settings.get(), dirs.homeDir));
-        return read.ok ? read.rows.map((row) => ({ projectId: row.project_id, root: row.workspace_root })) : [];
-      },
-    }).start(shutdown.signal);
+      discover: discoverChatWishes,
+    });
+    chatWishes.start(shutdown.signal);
     const dispatcher = createVoiceDispatcher({
       settings: settings.get, secrets: secrets.get, paBin, resolveCli: cli, notify: events.notify, homeDir: dirs.homeDir,
       socketPath: dirs.socketPath, osascript: (args, signal) => runOsascript(args, osascriptBin, signal),
@@ -188,7 +194,7 @@ async function main() {
     if (socketStat) unlinkSync(dirs.socketPath);
     server = serveApi(dirs.socketPath, createApi({
       db: state, settings, watcher, dispatcher, secrets, events, homeDir: dirs.homeDir, resolveCli: cli, paBin, signal: shutdown.signal,
-      threads, usageLimits, usageHistory, featureUsage,
+      threads, usageLimits, usageHistory, featureUsage, chatWishes,
       log: (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`),
     }));
     process.stdout.write(`${JSON.stringify({ socket: dirs.socketPath, pid: process.pid })}\n`);
