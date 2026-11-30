@@ -18,6 +18,7 @@ import { createThreadService } from "./threads/service";
 import { createT3Cli } from "./threads/t3";
 import { createUsageHistory, usageSources } from "./usage/history";
 import { createUsageLimits } from "./usage/limits";
+import { createFeatureUsage } from "./usage/features";
 import { createPricing } from "./usage/pricing";
 import { createVoiceDispatcher, runOsascript } from "./voice/dispatch";
 
@@ -176,16 +177,17 @@ async function main() {
       enabled: () => insights().subscription_usage === true, baseEnv, version: VERSION,
       claudeCli: () => cli(definitions().anthropic.cli_path), codexCli: () => cli(definitions().codex.cli_path),
     });
+    const pricing = createPricing({ stateDir: dirs.stateDir });
     const usageHistory = createUsageHistory({
-      db: state, enabled: () => insights().agent_usage_history === true, sources: () => usageSources(baseEnv, dirs.homeDir),
-      pricing: createPricing({ stateDir: dirs.stateDir }),
+      db: state, enabled: () => insights().agent_usage_history === true, sources: () => usageSources(baseEnv, dirs.homeDir), pricing,
     });
+    const featureUsage = createFeatureUsage({ db: state, pricing });
     const socketStat = lstatSync(dirs.socketPath, { throwIfNoEntry: false });
     if (socketStat && !socketStat.isSocket()) throw new ConfigError("Invalid socket path");
     if (socketStat) unlinkSync(dirs.socketPath);
     server = serveApi(dirs.socketPath, createApi({
       db: state, settings, watcher, dispatcher, secrets, events, homeDir: dirs.homeDir, resolveCli: cli, paBin, signal: shutdown.signal,
-      threads, usageLimits, usageHistory,
+      threads, usageLimits, usageHistory, featureUsage,
       log: (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`),
     }));
     process.stdout.write(`${JSON.stringify({ socket: dirs.socketPath, pid: process.pid })}\n`);

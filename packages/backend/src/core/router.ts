@@ -79,7 +79,7 @@ export async function routeDocument(document: RoutingDocument, routes: readonly 
       JSON.stringify(routes.map(({ id, people, keywords }) => ({ id, people, keywords }))),
       untrustedBlock(transcriptSlices(document.transcript)),
     ].join("\n\n"), meetingClassificationSchema(routes.map(({ id }) => id)),
-    config.providers.definitions.anthropic.timeout_sec * 1000)).data;
+    config.providers.definitions.anthropic.timeout_sec * 1000, "meetings")).data;
   const route = classification.confidence >= config.router.min_confidence ?
     routes.find(({ id }) => id === classification.project_id) : undefined;
   return { classification, route };

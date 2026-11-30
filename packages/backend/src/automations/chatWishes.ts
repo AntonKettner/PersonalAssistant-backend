@@ -217,7 +217,7 @@ export function createChatWishes(options: {
     const batch = firstEntries(readFileSync(cachePath, "utf8"));
     const existing = existsSync(wishesPath) ? readFileSync(wishesPath, "utf8") : null;
     const wishesBefore = existing ?? TEMPLATE;
-    const { data } = await complete("synthesis", foldPrompt(wishesBefore, batch), FoldSchema, FOLD_DEADLINE_MS);
+    const { data } = await complete("synthesis", foldPrompt(wishesBefore, batch), FoldSchema, FOLD_DEADLINE_MS, "automation:chatWishes");
     if (!options.config().enabled) return "skipped";
     const markdown = data.markdown.endsWith("\n") ? data.markdown : `${data.markdown}\n`;
     if (existing !== null && markdown.length < existing.length * MIN_KEPT_RATIO) return "rejected";
