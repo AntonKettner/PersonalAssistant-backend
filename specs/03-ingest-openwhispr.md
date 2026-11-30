@@ -45,8 +45,10 @@ In-memory `Set<number>` tracks active synthesis runs (`note_sync_state` persists
 Shared by OpenWhispr ingestion and Downloads triage:
 
 1. **Tier 1 (Deterministic, `confidence = 1.0`):** Matches ONLY (a) `route.openwhispr_folders`, (b) explicit tag `[tag]` or `(?<![#\w])#([A-Za-z0-9][A-Za-z0-9_-]*)` in `title` or first 3 lines of `content` (excluding Markdown headings), or (c) unique `route.domains` match (`WhereFroms` URLs). Multi-route ties fall through to Tier 2.
-2. **Tier 2 (`complete("classification", ..., meetingClassificationSchema(routeIds), deadlineMs)`):** Supplies `route.people` and `route.keywords` strictly as Tier-2 hints over bounded `<untrusted_transcript>` slices (start 1,500 / mid 1,000 / end 1,500 chars); `meetingClassificationSchema(routeIds)` (base `MeetingClassificationSchema`) constrains `project_id` to active route IDs.
-3. **Tier 3 (Gate):** If `project_id === null` or `confidence < config.router.min_confidence` (`0.85`), stage rendered note to `stateDir/inbox/`, upsert `triage_items` (`pending`), set `needs_triage`, and emit `inbox.updated`. Clean routing clears stale `pending` triage rows and removes `staged_path`.
+2. The classifier ranks project cards by token overlap with the title and transcript slices. Each card contains up to 600 characters drawn from the route ID, name, keywords, people, the first non-heading README or CLAUDE paragraph, and the latest three PA note summaries. The model sees up to 25 cards, and both its selected ID and candidate IDs must appear on those cards.
+3. A selected project with confidence at or above `router.min_confidence` (default `0.5`) receives the meeting automatically. Below `router.new_project_below` (default `0.1`), PA scaffolds a project under `roots.privat`, files the meeting, and adds a `review_new_project` item to the inbox. Other results create a `choose_project` item and stage the transcript in the state directory. If PA cannot create the proposed folder, it stages the meeting for project selection.
+4. Before publishing, PA refreshes the catalog and checks that the destination still matches. A vanished destination sends the meeting back to triage. For discovered Git projects, PA adds `/.meetings/` and `/.todos/` to the local Git exclude file before writing.
+5. `POST /api/meetings/dry-run` and `pa meetings dry-run [--limit N]` classify notes in the configured Meetings folder, newest note ID first, including preexisting notes. They leave project files, routes, provider run history, and the inbox unchanged.
 
 ---
 
@@ -66,7 +68,9 @@ All synthesis runs execute through a single global FIFO async queue inside `pa-b
 
 ## 6. Simplified Triage (`packages/backend/src/core/triage.ts`)
 
-`POST /api/triage/:id/apply` (`TriageApplySchema`) and `pa triage apply`:
-1. **`attach` (`project_id`):** Persists `routed_project_id`, verifies `resolveSafePath` & `assertRawPathGitSafe` (`409` if unconfined or tracked in git; auto-excludes untracked dirs via `appendGitExclude`), marks triage `resolved`, runs synthesis, and deletes `staged_path`.
-2. **`new_project` (`name`, `parent`, `git_init`):** NFC-normalizes & slugifies `name`, validates the candidate route with **`loadValidated()`** inside the settings mutex **before** creating any directories on disk, then scaffolds `.meetings/`, `.meetings/raw/`, `.todos/README.md`, `.meetings/timeline.md`, `README.md`, `.gitignore` (`git init -b main` if `git_init`), atomically saves `routes.yaml`, persists `routed_project_id`, marks triage `resolved`, runs synthesis, and deletes `staged_path`.
-3. **`dismiss`:** Marks triage `dismissed`, transitions `note_sync_state.status = 'preexisting'`, and deletes `staged_path`.
+`GET /api/meetings/projects` lists both explicit and discovered destinations. `POST /api/triage/:id/apply` accepts these actions.
+
+1. `attach` files a `choose_project` meeting in the selected catalog project. PA checks the output paths and raw transcript Git status before filing.
+2. `new_project` validates the explicit route under the settings mutex, creates the project scaffold, saves the route, and files the meeting there. `git_init` optionally initializes Git.
+3. `merge` files a `review_new_project` meeting in another catalog project. PA then removes unchanged files and entries it wrote for that note. It removes the source folder and route only if the folder contains only the original scaffold.
+4. `dismiss` keeps a reviewed project and its meeting. For a `choose_project` item, it removes the staged copy and returns the note to `preexisting`.

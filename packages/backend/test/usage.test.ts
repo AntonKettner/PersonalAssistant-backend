@@ -406,7 +406,7 @@ describe("usage API toggles", () => {
     cleanups.push(() => db.close());
     const providers = createProviderRunner({ db, config: () => settings.get().config });
     const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes });
-    const watcher = createOpenWhisprWatcher({ db, settings: settings.get, read, providers, stateDir, homeDir: root, micInUse: async () => [] });
+    const watcher = createOpenWhisprWatcher({ db, settings, read, providers, stateDir, homeDir: root, micInUse: async () => [] });
     const secrets = createSecretsStore({});
     const events = createEventHub();
     cleanups.push(() => events.close());

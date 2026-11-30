@@ -266,4 +266,15 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       ALTER TABLE provider_runs ADD COLUMN cache_write_tokens INTEGER;
     `,
   },
+  {
+    version: 7,
+    sql: `
+      ALTER TABLE note_sync_state ADD COLUMN routed_root TEXT;
+      ALTER TABLE triage_items ADD COLUMN kind TEXT NOT NULL DEFAULT 'choose_project'
+        CHECK(kind IN ('choose_project', 'review_new_project'));
+      ALTER TABLE triage_items ADD COLUMN confidence REAL NOT NULL DEFAULT 0 CHECK(confidence BETWEEN 0 AND 1);
+      ALTER TABLE triage_items ADD COLUMN filed_project_id TEXT;
+      ALTER TABLE triage_items ADD COLUMN ownership_json TEXT;
+    `,
+  },
 ];

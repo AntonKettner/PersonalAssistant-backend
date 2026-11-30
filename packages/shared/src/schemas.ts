@@ -250,7 +250,12 @@ export const ConfigSchema = z
     router: section(
       z
         .object({
-          min_confidence: z.number().min(0).max(1).default(0.85),
+          min_confidence: z.number().min(0).max(1).default(0.5),
+          new_project_below: z.number().min(0).max(1).default(0.1),
+          discovery: z.object({
+            t3: z.boolean().default(true),
+            exclude: z.array(AbsolutePathSchema).default([]),
+          }).strict().prefault({}),
         })
         .strict()
         .prefault({}),
@@ -658,13 +663,15 @@ function nullableStringEnum(values: readonly string[]) {
   return z.enum([first, ...rest]).nullable();
 }
 
+export const MAX_MEETING_CANDIDATES = 20;
+
 export const MeetingClassificationSchema = z.object({
   project_id: z.string().min(1).nullable(),
   confidence: z.number().min(0).max(1),
   slug: SlugIdSchema,
   participants: z.array(z.string().min(1).max(120)).max(50).default([]),
   one_line_summary: z.string().min(1).max(400),
-  candidate_project_ids: z.array(z.string().min(1)).max(20).default([]),
+  candidate_project_ids: z.array(z.string().min(1)).max(MAX_MEETING_CANDIDATES).default([]),
   suggested_new_folder_slug: SlugIdSchema,
   reason: z.string().min(1).max(400),
 });
@@ -683,7 +690,7 @@ export function meetingClassificationSchema(routeIds: readonly string[]) {
     candidate_project_ids:
       first === undefined
         ? z.array(z.never()).max(0).default([])
-        : z.array(z.enum([first, ...rest])).max(20).default([]),
+        : z.array(z.enum([first, ...rest])).max(MAX_MEETING_CANDIDATES).default([]),
     suggested_new_folder_slug: SlugIdSchema,
     reason: z.string().min(1).max(400),
   });
@@ -759,6 +766,10 @@ export type DistillOutput = z.infer<typeof DistillSchema>;
 export const TriageApplySchema = z.discriminatedUnion("action", [
   z.object({
     action: z.literal("attach"),
+    project_id: z.string().min(1),
+  }),
+  z.object({
+    action: z.literal("merge"),
     project_id: z.string().min(1),
   }),
   z.object({
@@ -900,12 +911,44 @@ export const RoutesResponseSchema = z.object({
 });
 export type RoutesResponse = z.infer<typeof RoutesResponseSchema>;
 
+export const MeetingProjectSummarySchema = z.object({ id: z.string(), name: z.string() });
+export const MeetingsProjectsResponseSchema = z.object({
+  projects: z.array(MeetingProjectSummarySchema.extend({ source: z.enum(["config", "discovered"]) })),
+});
+export type MeetingsProjectsResponse = z.infer<typeof MeetingsProjectsResponseSchema>;
+
+export const MeetingsDryRunSchema = z.object({ limit: z.int().positive().optional() }).strict();
+export type MeetingsDryRunRequest = z.infer<typeof MeetingsDryRunSchema>;
+
+const MeetingRoutingDecisionSchema = z.enum(["auto", "inbox", "new_project"]);
+export type MeetingRoutingDecision = z.infer<typeof MeetingRoutingDecisionSchema>;
+
+export const MeetingsDryRunResponseSchema = z.object({
+  results: z.array(z.object({
+    noteId: z.int().positive(),
+    title: z.string(),
+    decision: MeetingRoutingDecisionSchema,
+    projectId: z.string().nullable(),
+    confidence: z.number().min(0).max(1),
+    candidates: z.array(MeetingProjectSummarySchema),
+  })),
+});
+export type MeetingsDryRunResponse = z.infer<typeof MeetingsDryRunResponseSchema>;
+
+export const TriageKindSchema = z.enum(["choose_project", "review_new_project"]);
+export type TriageKind = z.infer<typeof TriageKindSchema>;
+
 export const TriageItemDtoSchema = z.object({
   id: z.string().min(1),
   noteId: z.number().int().positive(),
   summary: z.string(),
   suggestedNewFolderSlug: z.string(),
   candidateProjectIds: z.array(z.string()),
+  kind: TriageKindSchema,
+  title: z.string().nullable(),
+  confidence: z.number().min(0).max(1),
+  candidates: z.array(MeetingProjectSummarySchema),
+  filedProjectId: z.string().nullable(),
   reason: z.string(),
   status: TriageStatusSchema,
   createdAt: z.number().int(),

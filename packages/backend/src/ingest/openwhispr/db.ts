@@ -48,7 +48,8 @@ export function createOpenWhisprReader(options: {
   let checked = false;
   let checkedPath = "";
 
-  return function readOpenWhispr(noteId: number | null = null): OpenWhisprSnapshot | null {
+  return function readOpenWhispr(noteId: number | null = null,
+    scopeOptions?: { meetingsOnly: true; limit?: number }): OpenWhisprSnapshot | null {
     const config = options.config();
     const path = expandHome(config.db_path, options.homeDir);
     if (path !== checkedPath) checked = false;
@@ -65,7 +66,8 @@ export function createOpenWhisprReader(options: {
           checkedPath = path;
           schemaCheck = false;
         }
-        const folderNames = new Set(options.routes().flatMap((route) => route.openwhispr_folders.map(folderKey)));
+        const folderNames = new Set(scopeOptions?.meetingsOnly ? [] :
+          options.routes().flatMap((route) => route.openwhispr_folders.map(folderKey)));
         if (config.folder_id === null) folderNames.add(folderKey(config.meetings_folder));
         const folders = z.array(Folder).parse(reader.query(`SELECT id, name FROM folders
           WHERE deleted_at IS NULL AND (?1 IS NULL OR space_id = ?1) AND (?2 IS NULL OR account_id = ?2)
@@ -80,9 +82,11 @@ export function createOpenWhisprReader(options: {
         ];
         const noteRows = z.array(Note).parse(reader.query(`SELECT n.id, n.folder_id, f.name AS folder_name, n.space_id, n.account_id,
           CAST(n.created_at AS TEXT) AS created_at, COALESCE(n.title, '') AS title,
-          COALESCE(n.content, '') AS content, COALESCE(n.transcript, '') AS transcript ${scope} ORDER BY n.id`).all(...bindings));
+          COALESCE(n.content, '') AS content, COALESCE(n.transcript, '') AS transcript ${scope}
+          ORDER BY n.id ${scopeOptions ? "DESC" : "ASC"} LIMIT ?5`).all(...bindings, scopeOptions?.limit ?? -1));
+        const ids = JSON.stringify(noteRows.map(({ id }) => id));
         const speakerRows = z.array(Speaker).parse(reader.query(`SELECT s.note_id, s.speaker_id, s.display_name
-          FROM speaker_mappings s WHERE s.note_id IN (SELECT n.id ${scope}) ORDER BY s.speaker_id`).all(...bindings));
+          FROM speaker_mappings s WHERE s.note_id IN (SELECT value FROM json_each(?)) ORDER BY s.speaker_id`).all(ids));
         const speakers = new Map<number, Map<string, string>>();
         for (const row of speakerRows) {
           if (!row.display_name?.trim()) continue;
@@ -96,7 +100,7 @@ export function createOpenWhisprReader(options: {
           if (!SESSION_COLUMNS.every((column) => columns.has(column))) throw new Error("Unsupported OpenWhispr schema: meeting_sessions");
           const sessionRows = z.array(Session).parse(reader.query(`SELECT note_id, COUNT(*) AS sessions,
             SUM(CASE WHEN state = 'finalized' THEN 1 ELSE 0 END) AS finalized, MAX(COALESCE(published_rev, 0)) AS rev
-            FROM meeting_sessions WHERE note_id IN (SELECT n.id ${scope}) GROUP BY note_id`).all(...bindings));
+            FROM meeting_sessions WHERE note_id IN (SELECT value FROM json_each(?)) GROUP BY note_id`).all(ids));
           for (const row of sessionRows) sessions.set(row.note_id, { finalized: row.finalized === row.sessions, publishedRev: row.rev });
         }
         const notes = noteRows.map((row) => ({

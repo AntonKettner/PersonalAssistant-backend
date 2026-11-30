@@ -66,3 +66,13 @@ export function renderTranscript(note: OpenWhisprNote, selfLabel: string, routed
   const wordCount = text.trim().split(/\s+/).filter(Boolean).length;
   return { markdown: `---\n${frontmatter}---\n\n${body.trimEnd()}\n`, body, wordCount };
 }
+
+export function meetingSummaryLine(noteId: number, summary: string): string {
+  return `<!-- pa:meeting:${noteId} one_line_summary: ${toSingleLine(summary, 400)} -->`;
+}
+
+export function readMeetingSummary(noteId: string, markdown: string): string | undefined {
+  const prefix = `<!-- pa:meeting:${noteId} one_line_summary: `;
+  const line = markdown.split("\n", 1)[0]?.trimEnd();
+  if (line?.startsWith(prefix) && line.endsWith(" -->")) return line.slice(prefix.length, -4);
+}

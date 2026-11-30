@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -49,7 +50,7 @@ function harness() {
   const db = openState(stateDir);
   const providers = createProviderRunner({ db, config: () => settings.get().config });
   const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes });
-  const watcher = createOpenWhisprWatcher({ db, settings: settings.get, read, providers, stateDir, homeDir: root, notify, micInUse: async () => [] });
+  const watcher = createOpenWhisprWatcher({ db, settings, read, providers, stateDir, homeDir: root, notify, micInUse: async () => [] });
   const secrets = createSecretsStore({ PA_TEST_MODE: "1", PA_TEST_SONIOX_API_KEY: "k", PA_TEST_T3_WEBHOOK_URL: "https://t3.example.test/hook" });
   const scripts: string[][] = [];
   const socket = join(stateDir, "pa.sock");
@@ -73,7 +74,7 @@ function harness() {
   const call = (path: string, init: RequestInit = {}) => fetch(`http://localhost${path}`, { ...init, unix: socket });
   const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
     call(path, { method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
-  return { root, alpha, stateDir, configPath, routesPath, socket, db, seen, scripts, logs, call, send };
+  return { root, alpha, stateDir, configPath, routesPath, socket, db, settings, seen, scripts, logs, call, send };
 }
 
 async function expectError(response: Response, status: number, code: ApiError["error"]["code"]) {
@@ -204,11 +205,12 @@ describe("pa.sock API", () => {
     insert.run(3, "Broken", "failed", null, null, 3, "apply_failed", 2);
     insert.run(4, "Escape", "done", "alpha", "/etc/hosts", 0, null, 4);
     h.db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
-      VALUES ('t1', 1, ?, 'Summary', 'planning', '["alpha"]', 'Uncertain', 'pending', 5)`, [join(h.stateDir, "inbox", "t1.md")]);
+      VALUES ('t1', 1, ?, 'Summary', 'planning', '["alpha","unknown"]', 'Uncertain', 'pending', 5)`, [join(h.stateDir, "inbox", "t1.md")]);
 
     const inbox = InboxResponseSchema.parse(await (await h.call("/api/inbox")).json());
     expect(inbox.triage).toEqual([{ id: "t1", noteId: 1, summary: "Summary", suggestedNewFolderSlug: "planning",
-      candidateProjectIds: ["alpha"], reason: "Uncertain", status: "pending", createdAt: 5 }]);
+      candidateProjectIds: ["alpha", "unknown"], reason: "Uncertain", status: "pending", createdAt: 5,
+      kind: "choose_project", title: "Old", confidence: 0, candidates: [{ id: "alpha", name: "alpha" }], filedProjectId: null }]);
     expect(inbox.failedMeetings.map(({ noteId }) => noteId)).toEqual([3]);
 
     const history = HistoryResponseSchema.parse(await (await h.call("/api/history")).json());
@@ -242,6 +244,24 @@ describe("pa.sock API", () => {
     expect(await (await h.send("POST", "/api/triage/t1/apply", { action: "dismiss" })).json()).toEqual({ status: "preexisting" });
     expect(existsSync(staged)).toBe(false);
     expect(h.seen).toContainEqual({ type: "inbox.updated", pendingCount: 0 });
+  });
+
+  test("meetings projects exposes both sources and dry run validates the limit", async () => {
+    const h = harness();
+    const t3 = join(h.stateDir, "t3.db");
+    using source = new Database(t3);
+    source.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, archived_at TEXT, deleted_at TEXT)");
+    const project = join(h.alpha, "..", "synthetic");
+    mkdirSync(project);
+    source.run("INSERT INTO projection_projects VALUES ('fixture', ?, NULL, NULL)", [project]);
+    await h.settings.patchConfig((config) => ({ ...config, threads: { t3_state_db: t3 } }));
+    expect(await (await h.call("/api/meetings/projects")).json()).toEqual({ projects: [
+      { id: "alpha", name: "alpha", source: "config" }, { id: "synthetic", name: "synthetic", source: "discovered" },
+    ] });
+    const explicit = await (await h.call("/api/routes")).json();
+    expect(explicit).toMatchObject({ routes: [{ id: "alpha" }] });
+    await expectError(await h.send("POST", "/api/meetings/dry-run", { limit: 0 }), 400, "VALIDATION_ERROR");
+    await expectError(await h.send("POST", "/api/meetings/dry-run", { limit: 2 }), 503, "UNAVAILABLE");
   });
 
   test("providers list health and reset clears cooldown", async () => {

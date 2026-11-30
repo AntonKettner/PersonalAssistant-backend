@@ -1,14 +1,159 @@
-import { mkdirSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, readdirSync, rmdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
-import { buildChildEnv, TriageApplySchema } from "@pa/shared";
-import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
+import { buildChildEnv, DISPATCH_RESERVED_WORDS, type ProjectRoute, TriageApplySchema } from "@pa/shared";
+import { canonicalizePath, expandHome, getConfiguredRoots, isLexicallyWithinRoot } from "@pa/shared/paths";
 import { preflightMeeting } from "../ingest/openwhispr/executor";
 import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
+import { type CatalogProject } from "./catalog";
 import { slugify } from "./router";
-import { atomicWrite, resolveSafePath } from "./safety";
+import { atomicWrite, readText, resolveSafePath } from "./safety";
 import { type SettingsStore } from "./settings";
 
+export class TriageError extends Error {}
+
 const applying = new WeakMap<OpenWhisprWatcher, Set<string>>();
+
+function scaffoldFiles(name: string) {
+  return {
+    ".todos/README.md": "# Tasks\n",
+    ".meetings/timeline.md": "# Timeline\n",
+    "README.md": `# ${name.replace(/\s+/g, " ")}\n`,
+    ".gitignore": "/.meetings/raw/\n",
+  };
+}
+
+const scaffoldDirs = ["", ".meetings", ".meetings/raw", ".todos"];
+
+function removeScaffold(root: string, name: string): boolean {
+  const files = new Map(Object.entries(scaffoldFiles(name)));
+  const found: string[] = [];
+  for (const dir of scaffoldDirs) {
+    const path = join(root, dir);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) continue;
+    if (!stat.isDirectory() || resolveSafePath(path, root, [root]) !== path) return false;
+    for (const entry of readdirSync(path, { withFileTypes: true })) {
+      const subpath = join(dir, entry.name);
+      if (entry.isDirectory() && scaffoldDirs.includes(subpath)) continue;
+      if (!entry.isFile() || !files.has(subpath) || readText(join(root, subpath)) !== files.get(subpath)) return false;
+      found.push(subpath);
+    }
+  }
+  for (const subpath of found) {
+    const path = join(root, subpath);
+    if (resolveSafePath(path, root, [root]) !== path || readText(path) !== files.get(subpath)) return false;
+    unlinkSync(path);
+  }
+  for (const dir of [...scaffoldDirs].reverse()) {
+    const path = join(root, dir);
+    if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) rmdirSync(path);
+  }
+  return true;
+}
+
+export async function scaffoldProject(options: {
+  settings: SettingsStore;
+  projects: () => readonly CatalogProject[];
+  noteId: number;
+  name: string;
+  parent: "privat" | "projects";
+  unique?: boolean;
+  homeDir?: string;
+}) {
+  const { settings, projects, noteId, homeDir } = options;
+  let name = options.name.normalize("NFC");
+  const baseId = slugify(name, "project");
+  let routeId = baseId;
+  let scaffolded: string | undefined;
+  const saved = await settings.updateRoutes((validate) => {
+    const current = settings.get();
+    const parent = expandHome(current.config.roots[options.parent], homeDir);
+    const routes = [...current.routes.routes, ...projects().map(({ route }) => route)];
+    const ids = new Set(routes.map(({ id }) => id));
+    const roots = new Set(routes.map(({ root_path }) => {
+      try {
+        return canonicalizePath(root_path, homeDir).toLowerCase();
+      } catch {
+        return null;
+      }
+    }));
+    const canonicalParent = canonicalizePath(parent, homeDir);
+    const reserved = (id: string) => roots.has(join(canonicalParent, id).toLowerCase());
+    if (options.unique) {
+      const aliases = new Set([
+        ...ids, ...DISPATCH_RESERVED_WORDS, ...current.config.voice.computer_use_prefixes,
+        ...current.routes.routes.flatMap((route) => [route.name ?? route.id, ...route.tags]),
+      ].map((alias) => alias.trim().toLowerCase()));
+      for (let n = 2; aliases.has(routeId) || reserved(routeId) || lstatSync(join(parent, routeId), { throwIfNoEntry: false }); n++) {
+        routeId = `${baseId}-${n}`;
+      }
+      name = routeId;
+    }
+    if (ids.has(routeId)) throw new TriageError("Project ID is already in use");
+    if (reserved(routeId)) throw new TriageError("Project folder is already in use");
+    const root = join(parent, routeId);
+    const candidate = validate({ ...current.routes, routes: [...current.routes.routes, { id: routeId, name, root_path: root }] });
+    const project = resolveSafePath(root, parent, getConfiguredRoots(current.config), homeDir);
+    const route = candidate.routes.routes.find(({ id }) => id === routeId);
+    if (!route) throw new TriageError("Project validation failed");
+    preflightMeeting(noteId, route, candidate.config, homeDir);
+
+    mkdirSync(parent, { recursive: true, mode: 0o700 });
+    if (lstatSync(root, { throwIfNoEntry: false })) throw new TriageError("Project folder is already in use");
+    mkdirSync(root, { mode: 0o700 });
+    scaffolded = project;
+    mkdirSync(resolveSafePath(join(root, ".meetings", "raw"), root, [parent]), { recursive: true, mode: 0o700 });
+    for (const [file, content] of Object.entries(scaffoldFiles(name))) {
+      atomicWrite(resolveSafePath(join(root, file), root, [parent]), content, { expected: null });
+    }
+    return candidate;
+  }).catch((error: unknown) => {
+    try {
+      if (scaffolded) removeScaffold(scaffolded, name);
+    } catch {
+      // Preserve anything added to the scaffold after creation.
+    }
+    throw error;
+  });
+  const route = saved.routes.routes.find(({ id }) => id === routeId);
+  if (!route || !scaffolded) throw new TriageError("Project validation failed");
+  return { route, root: scaffolded, source: "config" } satisfies CatalogProject;
+}
+
+export async function removeAutoProject(settings: SettingsStore, project: { route: ProjectRoute; root: string }, homeDir?: string,
+  parentRoot: "privat" | "projects" = "privat") {
+  await settings.updateRoutes((validate) => {
+    const current = settings.get();
+    const { route, root } = project;
+    const live = current.routes.routes.find(({ id }) => id === route.id);
+    if (JSON.stringify(route) !== JSON.stringify(live)) return current;
+    const parent = expandHome(current.config.roots[parentRoot], homeDir);
+    const configured = getConfiguredRoots(current.config);
+    try {
+      if (resolveSafePath(route.root_path, parent, configured, homeDir) !== root) return current;
+    } catch {
+      return current;
+    }
+    const otherRoots = [...configured, ...current.routes.routes.filter(({ id }) => id !== route.id).map(({ root_path }) => root_path)];
+    const same = (a: string, b: string) => isLexicallyWithinRoot(a, b, homeDir) && isLexicallyWithinRoot(b, a, homeDir);
+    if (otherRoots.some((path) => same(path, root) || same(path, route.root_path))) return current;
+    const next = validate({ ...current.routes, routes: current.routes.routes.filter(({ id }) => id !== route.id) });
+    try {
+      return removeScaffold(root, route.name ?? route.id) ? next : current;
+    } catch {
+      return current;
+    }
+  });
+}
+
+function initGit(root: string): boolean {
+  try {
+    return Bun.spawnSync({ cmd: ["git", "init", "-b", "main"], cwd: root, env: buildChildEnv(),
+      stdout: "ignore", stderr: "ignore", timeout: 3000, killSignal: "SIGKILL" }).success;
+  } catch {
+    return false;
+  }
+}
 
 export async function applyTriage(options: {
   watcher: OpenWhisprWatcher;
@@ -22,57 +167,34 @@ export async function applyTriage(options: {
   const item = watcher.pendingById(id);
   const claims = applying.get(watcher) ?? new Set<string>();
   applying.set(watcher, claims);
-  if (!item || claims.has(id)) throw new Error("Triage item is no longer available");
+  if (!item || claims.has(id)) throw new TriageError("Triage item is no longer available");
   claims.add(id);
   try {
-    if (request.action !== "dismiss" && !watcher.readNote(item.note_id)) throw new Error("The OpenWhispr note no longer exists");
-    if (request.action === "dismiss") {
-      return { status: await watcher.resolveTriage(item, request) };
+    if (request.action === "dismiss") return { status: await watcher.resolveTriage(item, request) };
+    if ((request.action === "merge") !== (item.kind === "review_new_project")) {
+      throw new TriageError("Action is unavailable for this triage item");
     }
-    if (request.action === "attach") {
-      const current = settings.get();
-      const route = current.routes.routes.find(({ id }) => id === request.project_id);
-      if (!route) throw new Error("Unknown project");
-      preflightMeeting(item.note_id, route, current.config, homeDir, true);
-      return { status: await watcher.resolveTriage(item, { action: "attach", route }), route };
+    if (!watcher.readNote(item.note_id)) throw new TriageError("The OpenWhispr note no longer exists");
+    if (request.action === "attach" || request.action === "merge") {
+      const project = watcher.projects(true).find(({ route }) => route.id === request.project_id);
+      if (!project) throw new TriageError("Unknown project");
+      preflightMeeting(item.note_id, project.route, settings.get().config, homeDir);
+      return { status: await watcher.resolveTriage(item, { action: request.action, project }), route: project.route };
     }
 
-    const name = request.name.normalize("NFC");
-    const routeId = slugify(name, "project");
-    let scaffolded: string | undefined;
-    const saved = await settings.updateRoutes((validate) => {
-      const current = settings.get();
-      const parent = expandHome(current.config.roots[request.parent], homeDir);
-      const root = join(parent, routeId);
-      const candidate = validate({ ...current.routes, routes: [...current.routes.routes, { id: routeId, name, root_path: root }] });
-      const project = resolveSafePath(root, parent, getConfiguredRoots(current.config), homeDir);
-      const route = candidate.routes.routes.find(({ id }) => id === routeId);
-      if (!route) throw new Error("Project validation failed");
-      preflightMeeting(item.note_id, route, candidate.config, homeDir);
-
-      mkdirSync(parent, { recursive: true, mode: 0o700 });
-      mkdirSync(root, { mode: 0o700 });
-      scaffolded = project;
-      const write = (file: string, content: string) => atomicWrite(resolveSafePath(join(root, file), root, [parent]), content);
-      mkdirSync(resolveSafePath(join(root, ".meetings", "raw"), root, [parent]), { recursive: true, mode: 0o700 });
-      write(".todos/README.md", "# Tasks\n");
-      write(".meetings/timeline.md", "# Timeline\n");
-      write("README.md", `# ${name.replace(/\s+/g, " ")}\n`);
-      write(".gitignore", "/.meetings/raw/\n");
-      if (request.git_init) {
-        const env = buildChildEnv();
-        const git = Bun.spawnSync({ cmd: ["git", "init", "-b", "main"], cwd: project, env,
-          stdout: "ignore", stderr: "ignore", timeout: 3000, killSignal: "SIGKILL" });
-        if (!git.success) throw new Error("Git initialization failed");
-      }
-      return candidate;
-    }).catch((error: unknown) => {
-      if (scaffolded) rmSync(scaffolded, { recursive: true, force: true });
+    const project = await scaffoldProject({ settings, projects: () => watcher.projects(true), noteId: item.note_id,
+      name: request.name, parent: request.parent, homeDir });
+    let status;
+    try {
+      status = await watcher.resolveTriage(item, { action: "new_project", project });
+    } catch (error) {
+      await removeAutoProject(settings, project, homeDir, request.parent).catch(() => undefined);
       throw error;
-    });
-    const route = saved.routes.routes.find(({ id }) => id === routeId);
-    if (!route) throw new Error("Project validation failed");
-    return { status: await watcher.resolveTriage(item, { action: "new_project", route }), route };
+    }
+    if (request.git_init && !initGit(project.root)) {
+      return { status, route: project.route, warning: "The meeting was filed, but Git initialization failed" };
+    }
+    return { status, route: project.route };
   } finally {
     claims.delete(id);
   }

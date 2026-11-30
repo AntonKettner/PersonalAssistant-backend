@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   type ApiError, DoctorResponseSchema, getUntrustedProviders, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
-  MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus,
+  MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsProjectsResponseSchema, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus, type TriageKind,
   type ProviderErrorKind, type ProviderId, ProviderIdSchema, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
   VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema, CategoriesResponseSchema, CategoryAssignSchema,
   CategoryCreateSchema, CategoryPatchSchema, ThreadCategorySchema, ThreadDetailResponseSchema, ThreadSendRequestSchema, ThreadSendResponseSchema,
@@ -13,12 +13,14 @@ import {
 import { UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
-import { inspectRawPathGitAsync, readText, resolveSafePath } from "../core/safety";
+import { projectSummaries } from "../core/catalog";
+import { ProviderError } from "../core/providers";
+import { inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
-import { applyTriage } from "../core/triage";
-import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
+import { applyTriage, TriageError } from "../core/triage";
+import { DryRunError, type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
 import { ThreadsError, type ThreadService } from "../threads/service";
 import { type FeatureUsage } from "../usage/features";
 import { type UsageHistory } from "../usage/history";
@@ -161,7 +163,7 @@ export function createApi(deps: ApiDeps) {
   const meetingById = db.query<MeetingRow, [number]>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE note_id = ?`);
 
   function noteMarkdown(row: MeetingRow): string | null {
-    const route = settings.get().routes.routes.find(({ id }) => id === row.routed_project_id);
+    const route = watcher.projects().find(({ route }) => route.id === row.routed_project_id)?.route;
     if (!route || !row.note_output_path) return null;
     try {
       const path = resolveSafePath(row.note_output_path, expandHome(route.root_path, homeDir), allowedRoots(), homeDir);
@@ -275,13 +277,20 @@ export function createApi(deps: ApiDeps) {
     }],
     ["GET", /^\/api\/secrets\/status$/, () => json(SecretsStatusSchema.parse(secrets.status()))],
     ["GET", /^\/api\/inbox$/, () => {
+      const projects = watcher.projects();
       const triage = db.query<{ id: string; note_id: number; summary: string; suggested_new_folder_slug: string;
-        candidates_json: string; reason: string; status: "pending"; created_at: number }, []>(`SELECT id, note_id, summary,
-        suggested_new_folder_slug, candidates_json, reason, status, created_at FROM triage_items WHERE status = 'pending'
-        ORDER BY created_at`).all().map((row) => ({
-        id: row.id, noteId: row.note_id, summary: row.summary, suggestedNewFolderSlug: row.suggested_new_folder_slug,
-        candidateProjectIds: parseCandidates(row.candidates_json), reason: row.reason, status: row.status, createdAt: row.created_at,
-      }));
+        candidates_json: string; reason: string; status: "pending"; created_at: number; kind: TriageKind;
+        title: string | null; confidence: number; filed_project_id: string | null }, []>(`SELECT t.id, t.note_id, t.summary,
+        t.suggested_new_folder_slug, t.candidates_json, t.reason, t.status, t.created_at, t.kind, n.title, t.confidence, t.filed_project_id
+        FROM triage_items t JOIN note_sync_state n ON n.note_id = t.note_id WHERE t.status = 'pending' ORDER BY t.created_at`).all().map((row) => {
+        const candidateProjectIds = parseCandidates(row.candidates_json);
+        return {
+          id: row.id, noteId: row.note_id, summary: row.summary, suggestedNewFolderSlug: row.suggested_new_folder_slug,
+          candidateProjectIds, reason: row.reason, status: row.status, createdAt: row.created_at,
+          kind: row.kind, title: row.title, confidence: row.confidence,
+          candidates: projectSummaries(projects, candidateProjectIds), filedProjectId: row.filed_project_id,
+        };
+      });
       const downloads = db.query<{ id: string; file_path: string; file_size: number; where_from: string | null;
         suggested_project_id: string | null; suggested_dest_dir: string | null; suggested_filename: string | null;
         resolved_path: string | null; confidence: number; reason: string | null; status: "pending"; created_at: number }, []>(
@@ -307,6 +316,20 @@ export function createApi(deps: ApiDeps) {
         ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset).map(toMeeting);
       return json(HistoryResponseSchema.parse({ dictations: [], meetings }));
     }],
+    ["GET", /^\/api\/meetings\/projects$/, () => json(MeetingsProjectsResponseSchema.parse({
+      projects: watcher.projects().map(({ route, source }) => ({ id: route.id, name: route.name ?? route.id, source })),
+    }))],
+    ["POST", /^\/api\/meetings\/dry-run$/, async (request, _params, server) => {
+      const body = MeetingsDryRunSchema.parse(await readJson(request));
+      server.timeout(request, 0);
+      try {
+        return json(MeetingsDryRunResponseSchema.parse(await watcher.dryRun(body)));
+      } catch (error) {
+        if (error instanceof DryRunError) throw new HttpError(503, "UNAVAILABLE", error.message);
+        if (error instanceof ProviderError) throw new HttpError(503, "UNAVAILABLE", "Meeting classification is unavailable");
+        throw error;
+      }
+    }],
     ["GET", /^\/api\/meetings\/(\d+)$/, (_request, [id]) => {
       const row = meetingById.get(noteIdParam(id));
       if (!row) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
@@ -321,15 +344,24 @@ export function createApi(deps: ApiDeps) {
       if (status === undefined) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
       return json({ status });
     }],
-    ["POST", /^\/api\/triage\/([^/]+)\/apply$/, async (request, [id = ""]) => {
+    ["POST", /^\/api\/triage\/([^/]+)\/apply$/, async (request, [encodedId = ""], server) => {
+      let id: string;
+      try {
+        id = decodeURIComponent(encodedId);
+      } catch {
+        throw new HttpError(400, "VALIDATION_ERROR", "Invalid triage ID");
+      }
       const input = await readJson(request);
       if (!watcher.pendingById(id)) throw new HttpError(404, "NOT_FOUND", "Unknown triage item");
+      server.timeout(request, 0);
       try {
         const result = await applyTriage({ watcher, settings, id, input, homeDir });
-        return json({ status: result.status, ...("route" in result ? { route: result.route } : {}) });
+        return json({ status: result.status, ...("route" in result ? { route: result.route } : {}),
+          ...("warning" in result ? { warning: result.warning } : {}) });
       } catch (error) {
         if (error instanceof z.ZodError) throw error;
-        throw new HttpError(409, "CONFLICT", error instanceof Error ? error.message : "Triage failed");
+        const message = error instanceof TriageError || error instanceof PathSafetyError ? error.message : "Triage failed";
+        throw new HttpError(409, "CONFLICT", message);
       }
     }],
     ["POST", /^\/api\/voice\/dispatch$/, async (request) => {

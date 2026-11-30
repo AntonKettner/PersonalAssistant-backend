@@ -1,16 +1,18 @@
 import { type Database } from "bun:sqlite";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { buildChildEnv, type MeetingClassification, type MeetingsSyncRequest, type MeetingsSyncResponse, type NoteSyncStatus, type ProjectRoute, SynthesisOutputSchema, toSingleLine } from "@pa/shared";
+import { buildChildEnv, MeetingClassificationSchema, type MeetingClassification, type MeetingsDryRunRequest, type MeetingsDryRunResponse, type MeetingsSyncRequest, type MeetingsSyncResponse, type NoteSyncStatus, ProjectRouteSchema, SynthesisOutputSchema, type TriageKind, toSingleLine } from "@pa/shared";
 import { expandHome } from "@pa/shared/paths";
 import { z } from "zod";
-import { ProviderError, type ProviderRunner } from "../../core/providers";
-import { defaultClassification, routeDocument } from "../../core/router";
+import { createProjectCatalog, projectSummaries, type CatalogProject } from "../../core/catalog";
+import { type Complete, ProviderError, type ProviderRunner } from "../../core/providers";
+import { defaultClassification, routeDocument, slugify } from "../../core/router";
 import { atomicWrite, PathSafetyError, resolveSafePath } from "../../core/safety";
-import { type Settings } from "../../core/settings";
+import { type SettingsStore } from "../../core/settings";
 import { getKv, notifyInbox, setKv, type Notify } from "../../core/state";
+import { removeAutoProject, scaffoldProject, TriageError } from "../../core/triage";
 import { type OpenWhisprNote, type OpenWhisprReader, transcriptHash } from "./db";
-import { SynthesisQueue, synthesizeMeeting } from "./executor";
+import { MeetingOwnershipSchema, removeMeetingFiles, resolveMeetingPaths, SynthesisQueue, synthesizeMeeting } from "./executor";
 import { renderTranscript } from "./render";
 
 const RETRY_SECONDS = [60, 300, 900];
@@ -23,17 +25,22 @@ type SyncState = {
   transcript_sha256: string;
   last_seen_change_at: number;
   routed_project_id: string | null;
+  routed_root: string | null;
   attempts: number;
   next_retry_at: number | null;
   applied_rev: number | null;
   attempted_rev: number | null;
 };
 
-export type PendingTriage = { id: string; note_id: number; staged_path: string };
+export type PendingTriage = {
+  id: string; note_id: number; staged_path: string; kind: TriageKind; filed_project_id: string | null; ownership_json: string | null;
+};
+
+const PENDING_COLUMNS = "id, note_id, staged_path, kind, filed_project_id, ownership_json";
 
 type WatcherOptions = {
   db: Database;
-  settings: () => Settings;
+  settings: SettingsStore;
   read: OpenWhisprReader;
   providers: ProviderRunner;
   stateDir: string;
@@ -88,28 +95,45 @@ export async function activeMicBundleIds(signal?: AbortSignal): Promise<readonly
   }
 }
 
+const AutoProject = z.object({ root: z.string(), route: ProjectRouteSchema, classification: MeetingClassificationSchema });
+const FiledProject = AutoProject.extend({ ownership: MeetingOwnershipSchema });
+const autoKey = (noteId: number) => `openwhispr_auto_project:${noteId}`;
+
+function parseStored<T>(schema: z.ZodType<T>, json: string | null | undefined) {
+  try {
+    return schema.safeParse(JSON.parse(json ?? "null")).data;
+  } catch {
+    return undefined;
+  }
+}
+
 const ReplayEntry = z.object({ sha: z.string(), routeId: z.string(), output: SynthesisOutputSchema });
 
+export class DryRunError extends Error {}
+
 export function createOpenWhisprWatcher(options: WatcherOptions) {
-  const { db, settings, read, providers, homeDir, notify, signal, now = Date.now } = options;
+  const { db, settings: store, read, providers, homeDir, notify, signal, now = Date.now } = options;
+  const settings = store.get;
   const inboxDir = join(options.stateDir, "inbox");
   const backupDir = join(options.stateDir, "backups");
   const micInUse = options.micInUse ?? (() => activeMicBundleIds(signal));
   const heartbeat = options.heartbeat ?? (() => readHeartbeat(settings().config.openwhispr.db_path, homeDir));
   const claimed = new Set<number>();
   const queue = new SynthesisQueue();
+  const projects = createProjectCatalog(settings, homeDir, now);
   const queryState = db.query<SyncState, [number]>(`SELECT note_id, status, transcript_sha256, last_seen_change_at,
-    routed_project_id, attempts, next_retry_at, applied_rev, attempted_rev FROM note_sync_state WHERE note_id = ?`);
-  const pendingFor = db.query<PendingTriage, [number]>(`SELECT id, note_id, staged_path FROM triage_items
+    routed_project_id, routed_root, attempts, next_retry_at, applied_rev, attempted_rev FROM note_sync_state WHERE note_id = ?`);
+  const pendingFor = db.query<PendingTriage, [number]>(`SELECT ${PENDING_COLUMNS} FROM triage_items
     WHERE note_id = ? AND status = 'pending'`);
   const stagedFor = db.query<{ staged_path: string }, [number]>("SELECT staged_path FROM triage_items WHERE note_id = ?");
-  const pendingById = db.query<PendingTriage, [string]>(`SELECT id, note_id, staged_path FROM triage_items
+  const pendingById = db.query<PendingTriage, [string]>(`SELECT ${PENDING_COLUMNS} FROM triage_items
     WHERE id = ? AND status = 'pending'`);
   const insert = db.query(`INSERT INTO note_sync_state
     (note_id, space_id, account_id, title, note_created_at, status, transcript_sha256, last_seen_change_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
 
   function removeStaged(path: string): void {
+    if (!path) return;
     rmSync(resolveSafePath(path, inboxDir, [options.stateDir]), { force: true });
   }
 
@@ -117,12 +141,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     const key = `openwhispr_synthesis:${noteId}`;
     return {
       load() {
-        try {
-          const entry = ReplayEntry.safeParse(JSON.parse(getKv(db, key) ?? "null")).data;
-          return entry?.sha === sha && entry.routeId === routeId ? entry.output : undefined;
-        } catch {
-          return undefined;
-        }
+        const entry = parseStored(ReplayEntry, getKv(db, key));
+        return entry?.sha === sha && entry.routeId === routeId ? entry.output : undefined;
       },
       save: (output: z.infer<typeof SynthesisOutputSchema>) => setKv(db, key, JSON.stringify({ sha, routeId, output }), now()),
       clear: () => db.run("DELETE FROM kv_state WHERE key = ?", [key]),
@@ -131,19 +151,24 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
 
   function stage(note: OpenWhisprNote, classification: MeetingClassification, reason = classification.reason): void {
     const existing = pendingFor.get(note.id);
+    if (existing?.kind === "review_new_project") {
+      db.run("UPDATE note_sync_state SET status = 'done', attempted_rev = ?, updated_at = ? WHERE note_id = ?",
+        [note.session?.publishedRev ?? null, now(), note.id]);
+      return;
+    }
     const id = existing?.id ?? crypto.randomUUID();
     const path = resolveSafePath(join(inboxDir, `${id}.md`), inboxDir, [options.stateDir]);
     const rendered = renderTranscript(note, settings().config.self_label, queryState.get(note.id)?.routed_project_id ?? null, classification.participants);
     atomicWrite(path, rendered.markdown);
     const time = now();
     db.transaction(() => {
-      db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at, confidence)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
         ON CONFLICT(note_id) WHERE status = 'pending' DO UPDATE SET staged_path = excluded.staged_path,
         summary = excluded.summary, suggested_new_folder_slug = excluded.suggested_new_folder_slug,
-        candidates_json = excluded.candidates_json, reason = excluded.reason`,
+        candidates_json = excluded.candidates_json, reason = excluded.reason, confidence = excluded.confidence`,
         [id, note.id, path, toSingleLine(classification.one_line_summary, 400),
-          classification.suggested_new_folder_slug, JSON.stringify(classification.candidate_project_ids), toSingleLine(reason, 400), time]);
+          classification.suggested_new_folder_slug, JSON.stringify(classification.candidate_project_ids), toSingleLine(reason, 400), time, classification.confidence]);
       db.run("UPDATE note_sync_state SET status = 'needs_triage', updated_at = ? WHERE note_id = ?", [time, note.id]);
     })();
     notifyInbox(db, notify);
@@ -163,7 +188,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     } else if (state.transcript_sha256 !== hash) {
       if (state.status === "needs_triage") {
         const pending = pendingFor.get(note.id);
-        if (pending) {
+        if (pending?.staged_path) {
           const path = resolveSafePath(pending.staged_path, inboxDir, [options.stateDir]);
           atomicWrite(path, renderTranscript(note, settings().config.self_label, state.routed_project_id).markdown);
           notifyInbox(db, notify);
@@ -176,6 +201,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         db.run("UPDATE note_sync_state SET transcript_sha256 = ? WHERE note_id = ?", [hash, note.id]);
       }
     }
+    if (state) db.run("UPDATE note_sync_state SET title = ? WHERE note_id = ? AND title IS NOT ?", [note.title, note.id, note.title]);
     return queryState.get(note.id);
   }
 
@@ -197,9 +223,9 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     if (failed) notifyInbox(db, notify);
   }
 
-  function eligible(note: OpenWhisprNote, state: SyncState, explicit: boolean): boolean {
+  function eligible(note: OpenWhisprNote, state: SyncState, explicit: boolean, triage = false): boolean {
     if (note.session !== null && !note.session.finalized) return false;
-    if (state.status !== "active" || !settings().config.openwhispr.enabled || signal?.aborted || (state.next_retry_at ?? 0) > now() || providers.untrustedReadyAt() > now()) return false;
+    if ((!triage && state.status !== "active") || !settings().config.openwhispr.enabled || signal?.aborted || (state.next_retry_at ?? 0) > now() || providers.untrustedReadyAt() > now()) return false;
     const { config } = settings();
     return explicit || (now() - state.last_seen_change_at >= config.openwhispr.quiet_window_sec * 1000 &&
       renderTranscript(note, config.self_label, null).wordCount >= config.openwhispr.min_words);
@@ -209,63 +235,142 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     return read(noteId)?.notes[0];
   }
 
-  function schedule(noteId: number, explicit = false): Promise<NoteSyncStatus | undefined> {
+  type Filing = { item: PendingTriage; project: CatalogProject } & (
+    { action: "attach" | "new_project" } | { action: "merge"; filed: z.infer<typeof FiledProject> }
+  );
+
+  function classify(note: OpenWhisprNote, projects: readonly CatalogProject[], config: ReturnType<typeof settings>["config"], complete: Complete) {
+    return routeDocument({
+      title: note.title, content: note.content, folder: note.folder_name,
+      transcript: renderTranscript(note, config.self_label, null).body,
+    }, projects.map(({ route }) => route), config, complete, homeDir);
+  }
+
+  function schedule(noteId: number, explicit = false, filing?: Filing): Promise<NoteSyncStatus | undefined> {
     if (claimed.has(noteId) || signal?.aborted) return Promise.resolve(undefined);
     claimed.add(noteId);
     return queue.run(async () => {
       const note = readNote(noteId);
       const state = queryState.get(noteId);
-      if (!note || !state || transcriptHash(note) !== state.transcript_sha256 || !eligible(note, state, explicit)) return state?.status;
+      const idleStatus = filing ? undefined : state?.status;
+      if (!note || !state || transcriptHash(note) !== state.transcript_sha256 || !eligible(note, state, explicit, filing !== undefined)) return idleStatus;
       const beat = heartbeat();
       const fresh = heartbeatFresh(beat, now());
-      if (fresh && beat.meeting !== null) return state.status;
+      if (fresh && beat.meeting !== null) return idleStatus;
       const mic = await micInUse();
       const ownBundle = fresh ? beat.bundleId : null;
-      if (mic === null || mic.some((id) => id !== ownBundle && settings().config.openwhispr.bundle_ids.includes(id)) || signal?.aborted) return state.status;
+      if (mic === null || mic.some((id) => id !== ownBundle && settings().config.openwhispr.bundle_ids.includes(id)) || signal?.aborted) return idleStatus;
 
-      const { config, routes } = settings();
+      const { config } = settings();
+      const catalog = projects();
       const stillCurrent = () => {
         if (signal?.aborted || !settings().config.openwhispr.enabled || queryState.get(noteId)?.transcript_sha256 !== state.transcript_sha256) return false;
         const live = readNote(noteId);
         return live !== undefined && transcriptHash(live) === state.transcript_sha256 && (live.session?.finalized ?? true) &&
           live.session?.publishedRev === note.session?.publishedRev;
       };
-      let route: ProjectRoute | undefined = routes.routes.find((item) => item.id === state.routed_project_id);
-      let classification = defaultClassification(note.title, state.routed_project_id, "Previously selected project");
+      const pending = pendingFor.get(noteId);
+      const filed = parseStored(FiledProject, pending?.ownership_json);
+      let auto = filing ? undefined : parseStored(AutoProject, getKv(db, autoKey(noteId)));
+      const merge = filing?.action === "merge" ? filing : undefined;
+      const selectedId = state.routed_project_id ?? auto?.route.id;
+      const selectedRoot = state.routed_root ?? auto?.root;
+      let project = filing?.project ?? catalog.find(({ route, root }) => route.id === selectedId && (!selectedRoot || root === selectedRoot));
+      let classification = filed?.classification ?? auto?.classification ??
+        defaultClassification(note.title, filing?.project.route.id ?? state.routed_project_id, "Previously selected project");
       try {
-        if (!stillCurrent()) return "active";
-        if (!route) {
-          const routed = await routeDocument({
-            title: note.title, content: note.content, folder: note.folder_name,
-            transcript: renderTranscript(note, config.self_label, null).body,
-          }, routes.routes, config, providers.complete);
+        if (!stillCurrent()) return idleStatus;
+        if (!project && selectedId) throw new PathSafetyError("The selected project is no longer available");
+        if (!project) {
+          const routed = await classify(note, catalog, config, providers.complete);
           if (!stillCurrent()) return "active";
-          ({ classification, route } = routed);
+          classification = routed.classification;
+          project = catalog.find(({ route }) => route === routed.route);
+          if (routed.decision === "new_project") {
+            try {
+              const name = slugify(classification.suggested_new_folder_slug, "project");
+              const created = await scaffoldProject({ settings: store, projects: () => projects(true), noteId,
+                name, parent: "privat", unique: true, homeDir });
+              auto = { root: created.root, route: created.route, classification };
+              setKv(db, autoKey(noteId), JSON.stringify(auto), now());
+              project = created;
+            } catch {
+              stage(note, classification, "Could not create the suggested project");
+              return "needs_triage";
+            }
+          }
         }
-        if (!route) {
+        if (!project) {
           stage(note, classification);
           return "needs_triage";
         }
-        db.run("UPDATE note_sync_state SET routed_project_id = ? WHERE note_id = ?", [route.id, noteId]);
+        const { route, root, source } = project;
+        const validateRoute = async () => {
+          await store.reload();
+          const live = projects(true).find((entry) => entry.route.id === route.id);
+          if (!live || live.source !== source || live.root !== root || JSON.stringify(live.route) !== JSON.stringify(route)) {
+            throw new PathSafetyError("The selected project changed or is no longer available");
+          }
+        };
+        if (!filing) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
         const replay = replayFor(noteId, state.transcript_sha256, route.id);
         const paths = await synthesizeMeeting({
           note, route, classification, config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
+          discovered: source === "discovered", validateRoute, ownership: merge ? undefined : filed?.ownership,
         });
-        if (!paths) return "active";
+        if (!paths) return idleStatus;
         const staged = stagedFor.all(noteId);
-        const triaged = db.transaction(() => {
+        const review = merge ? undefined : auto ?? filed;
+        const changedInbox = db.transaction(() => {
           replay.clear();
-          db.run(`UPDATE note_sync_state SET status = 'done', applied_sha256 = ?, raw_output_path = ?, note_output_path = ?,
-            attempts = 0, next_retry_at = NULL, last_error = NULL, applied_rev = ?, updated_at = ? WHERE note_id = ?`,
-            [state.transcript_sha256, paths.raw, paths.note, note.session?.publishedRev ?? null, now(), noteId]);
+          db.run("DELETE FROM kv_state WHERE key = ?", [autoKey(noteId)]);
+          db.run(`UPDATE note_sync_state SET status = 'done', routed_project_id = ?, routed_root = ?, applied_sha256 = ?,
+            raw_output_path = ?, note_output_path = ?, attempts = 0, next_retry_at = NULL, last_error = NULL, applied_rev = ?, updated_at = ?
+            WHERE note_id = ?`, [route.id, root, state.transcript_sha256, paths.raw, paths.note, note.session?.publishedRev ?? null, now(), noteId]);
+          if (filing) {
+            db.run(`UPDATE triage_items SET status = 'resolved', resolved_action = ?, resolved_project_id = ?, resolved_at = ?
+              WHERE id = ?`, [filing.action, route.id, now(), filing.item.id]);
+            return true;
+          }
+          if (review && review.route.id === route.id && review.root === root) {
+            const saved = { ...review, ownership: paths.ownership };
+            db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason,
+              status, created_at, kind, confidence, filed_project_id, ownership_json)
+              VALUES (?, ?, '', ?, ?, ?, ?, 'pending', ?, 'review_new_project', ?, ?, ?)
+              ON CONFLICT(note_id) WHERE status = 'pending' DO UPDATE SET staged_path = '', kind = excluded.kind,
+              summary = excluded.summary, suggested_new_folder_slug = excluded.suggested_new_folder_slug,
+              candidates_json = excluded.candidates_json, reason = excluded.reason, confidence = excluded.confidence,
+              filed_project_id = excluded.filed_project_id, ownership_json = excluded.ownership_json`,
+            [pending?.id ?? crypto.randomUUID(), noteId, toSingleLine(classification.one_line_summary, 400),
+              classification.suggested_new_folder_slug, JSON.stringify(classification.candidate_project_ids),
+              toSingleLine(classification.reason, 400), now(), classification.confidence, route.id, JSON.stringify(saved)]);
+            return true;
+          }
           return db.run("DELETE FROM triage_items WHERE note_id = ? AND status = 'pending'", [noteId]).changes > 0;
         })();
-        for (const { staged_path } of staged) removeStaged(staged_path);
-        if (triaged) notifyInbox(db, notify);
+        for (const { staged_path } of staged) {
+          try {
+            removeStaged(staged_path);
+          } catch {
+            options.log?.("openwhispr.worker");
+          }
+        }
+        if (changedInbox) notifyInbox(db, notify);
+        if (merge) {
+          const original = merge.filed;
+          removeMeetingFiles({ noteId, route: original.route, root: original.root, config: settings().config,
+            ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline] });
+          await removeAutoProject(store, original, homeDir).catch(() => options.log?.("openwhispr.worker"));
+        }
         return "done";
       } catch (error) {
+        if (merge) throw new TriageError("Could not merge the meeting. The review is still pending");
+        if (filing) {
+          if (error instanceof PathSafetyError) throw error;
+          throw new TriageError("Could not file the meeting. The Inbox item is still pending");
+        }
         if (!stillCurrent()) return "active";
-        if (error instanceof PathSafetyError) {
+        if (error instanceof PathSafetyError && pendingFor.get(noteId)?.kind !== "review_new_project") {
           stage(note, classification, error.message);
           return "needs_triage";
         }
@@ -329,29 +434,73 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     return response;
   }
 
-  async function resolveTriage(item: PendingTriage, resolution:
-    { action: "attach" | "new_project"; route: ProjectRoute } | { action: "dismiss" }) {
-    const current = pendingById.get(item.id);
-    if (!current || claimed.has(current.note_id)) throw new Error("Triage item is no longer available");
-    const route = resolution.action === "dismiss" ? null : resolution.route;
-    const note = route ? readNote(item.note_id) : undefined;
-    if (route && !note) throw new Error("The OpenWhispr note no longer exists");
-    const time = now();
-    db.transaction(() => {
-      if (note) observe(note, false, time);
-      db.run(`UPDATE triage_items SET status = ?, resolved_action = ?, resolved_project_id = ?, resolved_at = ?
-        WHERE id = ?`, [route ? "resolved" : "dismissed", resolution.action, route?.id ?? null, time, current.id]);
-      db.run("UPDATE note_sync_state SET routed_project_id = ?, updated_at = ? WHERE note_id = ?", [route?.id ?? null, time, current.note_id]);
-      if (route) reactivate(current.note_id);
-      else db.run("UPDATE note_sync_state SET status = 'preexisting' WHERE note_id = ?", [current.note_id]);
-    })();
-    notifyInbox(db, notify);
-    if (route) return schedule(current.note_id, true);
-    removeStaged(current.staged_path);
-    return "preexisting";
+  async function dryRun({ limit }: MeetingsDryRunRequest): Promise<MeetingsDryRunResponse> {
+    const snapshot = read(null, { meetingsOnly: true, limit });
+    if (!snapshot) throw new DryRunError("Could not read the configured Meetings folder");
+    const { config } = settings();
+    const catalog = projects();
+    const results: MeetingsDryRunResponse["results"] = [];
+    for (const note of snapshot.notes) {
+      const { classification, decision, route } = await classify(note, catalog, config, providers.previewComplete);
+      results.push({
+        noteId: note.id, title: note.title, decision,
+        projectId: decision === "new_project" ? slugify(classification.suggested_new_folder_slug, "project") : route?.id ?? null,
+        confidence: classification.confidence, candidates: projectSummaries(catalog, classification.candidate_project_ids),
+      });
+    }
+    return { results };
   }
 
-  return { poll, retry, sync, readNote, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain() };
+  async function fileTriage(filing: Filing) {
+    const note = readNote(filing.item.note_id);
+    if (!note) throw new TriageError("The OpenWhispr note no longer exists");
+    observe(note, false, now());
+    const status = await schedule(note.id, true, filing);
+    if (status !== "done") throw new TriageError("The meeting is not ready to file. Try again when recording has stopped");
+    return status;
+  }
+
+  async function resolveTriage(item: PendingTriage, resolution:
+    { action: "attach" | "new_project" | "merge"; project: CatalogProject } | { action: "dismiss" }) {
+    const current = pendingById.get(item.id);
+    if (!current || claimed.has(current.note_id)) throw new TriageError("Triage item is no longer available");
+    if (resolution.action === "attach" || resolution.action === "new_project") {
+      return fileTriage({ action: resolution.action, project: resolution.project, item: current });
+    }
+    if (resolution.action === "merge") {
+      const filed = parseStored(FiledProject, current.ownership_json);
+      if (!filed || current.kind !== "review_new_project") throw new TriageError("The filed project is unavailable");
+      if (filed.route.id === resolution.project.route.id || filed.root === resolution.project.root) {
+        throw new TriageError("Choose a different project to merge into");
+      }
+      const paths = (route: CatalogProject["route"]) =>
+        Object.values(resolveMeetingPaths(current.note_id, route, settings().config, homeDir).paths);
+      const targets = paths(resolution.project.route);
+      let originals: string[] = [];
+      try {
+        originals = paths(filed.route);
+      } catch {
+        // Preserve any source outputs whose paths can no longer be verified.
+      }
+      if (originals.some((path) => targets.includes(path))) throw new TriageError("Meeting output paths would overlap");
+      return fileTriage({ ...resolution, item: current, filed });
+    }
+    const time = now();
+    const keep = current.kind === "review_new_project";
+    db.transaction(() => {
+      db.run(`UPDATE triage_items SET status = 'dismissed', resolved_action = 'dismiss', resolved_project_id = ?, resolved_at = ?
+        WHERE id = ?`, [current.filed_project_id, time, current.id]);
+      if (keep) return;
+      db.run("DELETE FROM kv_state WHERE key = ?", [autoKey(current.note_id)]);
+      db.run(`UPDATE note_sync_state SET status = 'preexisting', routed_project_id = NULL, routed_root = NULL, updated_at = ?
+        WHERE note_id = ?`, [time, current.note_id]);
+    })();
+    notifyInbox(db, notify);
+    removeStaged(current.staged_path);
+    return keep ? queryState.get(current.note_id)?.status : "preexisting";
+  }
+
+  return { poll, retry, sync, dryRun, readNote, projects, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain() };
 }
 
 export type OpenWhisprWatcher = ReturnType<typeof createOpenWhisprWatcher>;
