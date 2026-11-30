@@ -348,6 +348,15 @@ describe("usage API toggles", () => {
     expect((await h.call("GET", "/api/usage/limits")).status).toBe(200);
   });
 
+  test("the chat-wishes automation is on by default and its switch persists in config.yaml", async () => {
+    const h = api();
+    expect(await (await h.call("GET", "/api/automations/settings")).json()).toEqual({ chatWishes: true });
+    expect(await (await h.call("PUT", "/api/automations/settings", { chatWishes: false })).json()).toEqual({ chatWishes: false });
+    expect(parse(readFileSync(h.configPath, "utf8")).automations).toEqual({ chat_wishes: { enabled: false } });
+    expect((await h.call("PUT", "/api/automations/settings", { chatWishes: "no" })).status).toBe(400);
+    expect(await (await h.call("GET", "/api/automations/settings")).json()).toEqual({ chatWishes: false });
+  });
+
   test("activity lists provider runs newest first with paging, without the history opt-in", async () => {
     const h = api();
     const now = Date.now();
