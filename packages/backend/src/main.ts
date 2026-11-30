@@ -147,6 +147,7 @@ async function main() {
     const t3 = createT3Cli({
       cli: t3Path, env: () => buildChildEnv(baseEnv),
       baseDir: () => { const dir = threadsConfig()?.t3_base_dir; return dir ? expandHome(dir, dirs.homeDir) : undefined; },
+      model: threadsConfig,
     });
     const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null });
     threads.start(shutdown.signal);

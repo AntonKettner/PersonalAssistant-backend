@@ -82,15 +82,22 @@ const row = (threadId: string, projectId: string, title: string, updatedAt = "20
   ({ threadId, projectId, title, link: `t3://thread/${threadId}`, status: "completed", createdAt: "2026-11-27T10:00:00Z", updatedAt, pinned: false });
 
 describe("t3 CLI wrapper", () => {
-  function wrapper(extra: { baseDir?: string; readTimeoutMs?: number } = {}) {
+  function wrapper(extra: { baseDir?: string; readTimeoutMs?: number; model?: { t3_provider?: string; t3_model?: string } } = {}) {
     const dir = temp();
     const fake = fakeT3(dir);
     const t3 = createT3Cli({
       cli: () => fake.cli, env: () => buildChildEnv({ ...process.env, PATH: process.env.PATH, TEST_SECRET: "leak" }),
-      baseDir: () => extra.baseDir, readTimeoutMs: extra.readTimeoutMs,
+      baseDir: () => extra.baseDir, readTimeoutMs: extra.readTimeoutMs, model: () => extra.model,
     });
     return { dir, fake, t3 };
   }
+
+  test("start uses the provider and model the config names", async () => {
+    const configured = wrapper({ model: { t3_provider: "codex", t3_model: "gpt-6.1-sol" } });
+    configured.fake.reply({ start: { stdout: { threadId: "t9", projectId: "p1", runId: "r" } } });
+    await configured.t3.start("p1", "x");
+    expect(configured.fake.calls()[0]?.args).toEqual(["thread", "start", "p1", "-", "--provider", "codex", "--model", "gpt-6.1-sol", "--json"]);
+  });
 
   test("list, show, send and start use argv only, spoken text via stdin, and Zod-validated JSON", async () => {
     const { fake, t3 } = wrapper({ baseDir: "/tmp/t3-base" });
@@ -109,7 +116,7 @@ describe("t3 CLI wrapper", () => {
       ["thread", "list", "--project", "p1", "--json", "--base-dir", "/tmp/t3-base"],
       ["thread", "show", "t1", "--messages", "20", "--json", "--base-dir", "/tmp/t3-base"],
       ["thread", "send", "t1", "-", "--json", "--base-dir", "/tmp/t3-base"],
-      ["thread", "start", "p1", "-", "--json", "--base-dir", "/tmp/t3-base"],
+      ["thread", "start", "p1", "-", "--provider", "claudeAgent", "--model", "claude-opus-5-5", "--json", "--base-dir", "/tmp/t3-base"],
     ]);
     expect(calls[2]?.stdin).toBe("secret words; rm -rf");
     expect(calls.every((call) => !call.env.includes("TEST_SECRET"))).toBe(true);

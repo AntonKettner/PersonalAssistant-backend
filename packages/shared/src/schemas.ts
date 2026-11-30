@@ -291,8 +291,15 @@ export const ConfigSchema = z
         t3_cli: z.string().min(1).optional(),
         t3_base_dir: AbsolutePathSchema.optional(),
         t3_state_db: AbsolutePathSchema.optional(),
+        // Provider instance and model for threads PA starts (default: Claude Opus 5.5); another provider needs its own model.
+        t3_provider: z.string().min(1).optional(),
+        t3_model: z.string().min(1).optional(),
       })
       .strict()
+      .refine((t) => t.t3_provider === undefined || t.t3_provider === "claudeAgent" || t.t3_model !== undefined, {
+        message: "t3_model is required when t3_provider is not claudeAgent",
+        path: ["t3_model"],
+      })
       .optional(),
     insights: section(
       z
