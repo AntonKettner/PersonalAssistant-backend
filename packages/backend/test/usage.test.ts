@@ -156,21 +156,60 @@ await Bun.sleep(60000);
     expect(log.slice(1).map((m: { method: string }) => m.method)).toEqual(["initialize", "initialized", "account/rateLimits/read"]);
   });
 
-  test("Gemini probe runs agy's /usage in JSON print mode and rejects a reply that is not the usage command", async () => {
-    const dir = temp();
-    const cli = join(dir, "agy");
+  const fakeAgy = (dir: string, name: string, version: string, body: string) => {
+    const cli = join(dir, name);
     writeFileSync(cli, `#!${process.execPath}
-require("node:fs").writeFileSync(${JSON.stringify(join(dir, "args"))}, JSON.stringify(process.argv.slice(2)));
-console.log(JSON.stringify({ response: "", num_turns: 0, command: { name: "usage", data: { groups: [{ name: "Gemini Models", buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.6 }] }] } } }));
+const args = process.argv.slice(2);
+require("node:fs").appendFileSync(${JSON.stringify(join(dir, `${name}.log`))}, JSON.stringify(args) + "\\n");
+if (args[0] === "--version") { console.log(${JSON.stringify(version)}); process.exit(0); }
+${body}
 `, { mode: 0o700 });
-    const promptCli = join(dir, "agy-old");
-    writeFileSync(promptCli, `#!${process.execPath}
-console.log(JSON.stringify({ response: "hi", usage: { input_tokens: 3 } }));
-`, { mode: 0o700 });
-    const data = await probeGeminiUsage({ cliPath: cli, baseEnv: { PATH: process.env.PATH }, timeoutMs: 5000 });
+    return { cli, calls: () => readFileSync(join(dir, `${name}.log`), "utf8").trim().split("\n").map((line) => JSON.parse(line)) };
+  };
+  const usageReply = JSON.stringify({ status: "SUCCESS", num_turns: 0, command: { name: "usage", data: { groups: [{ name: "Gemini Models", buckets: [{ id: "gemini-weekly", window: "weekly", remaining_fraction: 0.6 }] }] } } });
+  const env = { PATH: process.env.PATH };
+
+  test("Gemini probe checks the agy version, then runs /usage in JSON print mode past any notice lines", async () => {
+    const dir = temp();
+    const agy = fakeAgy(dir, "agy", "1.5.15", `console.log("Update available"); console.log(${JSON.stringify(usageReply)});`);
+    const data = await probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 });
     expect(geminiUsageToLimits(data, checkedAt).windows.map((w) => w.usedPercent)).toEqual([40]);
-    expect(JSON.parse(readFileSync(join(dir, "args"), "utf8"))).toEqual(["-p", "/usage", "--output-format", "json"]);
-    await expect(probeGeminiUsage({ cliPath: promptCli, baseEnv: { PATH: process.env.PATH }, timeoutMs: 5000 })).rejects.toThrow();
+    expect(agy.calls()).toEqual([["--version"], ["-p", "/usage", "--output-format", "json"]]);
+  });
+
+  test("Gemini probe never sends /usage to an agy too old to answer it without the model", async () => {
+    const dir = temp();
+    const agy = fakeAgy(dir, "agy-old", "1.1.10", `console.log(${JSON.stringify(usageReply)});`);
+    expect(await probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 })).toBe("unsupported");
+    expect(agy.calls()).toEqual([["--version"]]);
+  });
+
+  test("Gemini probe rejects model turns, failed runs and nonzero exits", async () => {
+    const dir = temp();
+    const replies = [
+      JSON.stringify({ status: "SUCCESS", num_turns: 1, response: "hi", command: { name: "usage", data: {} } }),
+      JSON.stringify({ status: "ERROR", num_turns: 0, command: { name: "usage", data: {} } }),
+    ];
+    for (const [i, reply] of replies.entries()) {
+      const agy = fakeAgy(dir, `agy-${i}`, "1.5.15", `console.log(${JSON.stringify(reply)});`);
+      await expect(probeGeminiUsage({ cliPath: agy.cli, baseEnv: env, timeoutMs: 5000 })).rejects.toThrow();
+    }
+    const failing = fakeAgy(dir, "agy-exit", "1.5.15", `console.log(${JSON.stringify(usageReply)}); process.exit(2);`);
+    await expect(probeGeminiUsage({ cliPath: failing.cli, baseEnv: env, timeoutMs: 5000 })).rejects.toThrow();
+  });
+
+  test("a hung Gemini probe fails on its own deadline while the other providers still report", async () => {
+    const dir = temp();
+    const hung = fakeAgy(dir, "agy-hung", "1.5.16", `require("node:child_process").spawn("sleep", ["30"], { stdio: ["ignore", "inherit", "ignore"] }); await Bun.sleep(30000);`);
+    const limits = createUsageLimits({
+      enabled: () => true, claudeCli: () => "/opt/claude", codexCli: () => null, geminiCli: () => hung.cli, baseEnv: env, version: "1",
+      probeClaude: async () => ({ rate_limits_available: true, rate_limits: { five_hour: { utilization: 3, resets_at: null } } }),
+      probeGemini: (input) => probeGeminiUsage({ ...input, timeoutMs: 1000 }),
+    });
+    const started = Date.now();
+    const result = await limits.read();
+    expect(Date.now() - started).toBeLessThan(4000);
+    expect(result?.providers.map((p) => [p.provider, p.available, p.reason])).toEqual([["claude", true, undefined], ["codex", false, "cliNotFound"], ["gemini", false, "probeFailed"]]);
   });
 
   test("limits fail closed when off, cache for 60 s, and report probe failures as unavailable", async () => {
