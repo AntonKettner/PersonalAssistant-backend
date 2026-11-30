@@ -8,7 +8,7 @@ import {
   VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema, CategoriesResponseSchema, CategoryAssignSchema,
   CategoryCreateSchema, CategoryPatchSchema, ThreadCategorySchema, ThreadDetailResponseSchema, ThreadSendRequestSchema, ThreadSendResponseSchema,
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
-  UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
+  AutomationSettingsPatchSchema, AutomationSettingsSchema, UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
@@ -235,6 +235,8 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
+  const automationSettings = () => ({ chatWishes: settings.get().config.automations.chat_wishes.enabled });
+
   type HealthRow = { provider_id: ProviderId; cooldown_until: number | null; consecutive_failures: number;
     last_error_kind: ProviderErrorKind | null; last_error_message: string | null; last_success_at: number | null; updated_at: number };
 
@@ -387,6 +389,19 @@ export function createApi(deps: ApiDeps) {
     ["DELETE", /^\/api\/thread-categories\/([^/]+)$/, async (_request, [id = ""]) => {
       await threadCall(() => threadsService().deleteCategory(decodeURIComponent(id)));
       return json({ ok: true });
+    }],
+    ["GET", /^\/api\/automations\/settings$/, () => json(AutomationSettingsSchema.parse(automationSettings()))],
+    ["PUT", /^\/api\/automations\/settings$/, async (request) => {
+      const patch = AutomationSettingsPatchSchema.parse(await readJson(request));
+      if (patch.chatWishes !== undefined) {
+        const enabled = patch.chatWishes;
+        await updateSettings(() => settings.patchConfig((raw) => {
+          const automations = typeof raw.automations === "object" && raw.automations !== null ? raw.automations : {};
+          const current = "chat_wishes" in automations && typeof automations.chat_wishes === "object" && automations.chat_wishes !== null ? automations.chat_wishes : {};
+          return { ...raw, automations: { ...automations, chat_wishes: { ...current, enabled } } };
+        }));
+      }
+      return json(AutomationSettingsSchema.parse(automationSettings()));
     }],
     ["GET", /^\/api\/usage\/settings$/, () => json(UsageSettingsSchema.parse(usageSettings()))],
     ["PUT", /^\/api\/usage\/settings$/, async (request) => {
