@@ -533,6 +533,7 @@ test("provider exact argv, empty cwd, stdin and allowlisted env for all three CL
   expect(claude.fake.calls()[0]?.args).toEqual(["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config",
     "--setting-sources", "", "--settings", '{"disableAllHooks":true}', "--output-format", "json", "--json-schema",
     expect.stringContaining('"text"'), "--disable-slash-commands", "--no-session-persistence"]);
+  expect(claude.fake.calls()[0]?.args[13]).not.toContain("$schema");
 
   const codex = providerHarness(["codex"]);
   codex.fake.reply({ outFile: { text: "clean" } });

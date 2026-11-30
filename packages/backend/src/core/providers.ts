@@ -84,6 +84,12 @@ function tokensOf(provider: ProviderId, stdout: string): Tokens | null {
   return { input: usage.input_tokens, output: usage.output_tokens, cacheRead: usage.cache_read_input_tokens ?? 0, cacheWrite: usage.cache_creation_input_tokens ?? 0 };
 }
 
+// The claude CLI rejects a draft-2020-12 `$schema` reference, so the key is dropped for every provider.
+export function providerSchemaJson(schema: z.ZodType): string {
+  const { $schema: _draft, ...rest } = z.toJSONSchema(schema, { io: "input" });
+  return JSON.stringify(rest);
+}
+
 function providerArgs(provider: ProviderId, model: string, schemaJson: string, temp: string, timeoutMs: number) {
   if (provider === "anthropic") {
     return ["-p", "--model", model, "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--settings",
@@ -189,7 +195,7 @@ export function createProviderRunner(options: {
     signal?.addEventListener("abort", kill, { once: true });
     try {
       mkdirSync(cwd);
-      const args = providerArgs(provider, model, JSON.stringify(z.toJSONSchema(schema, { io: "input" })), temp, budget);
+      const args = providerArgs(provider, model, providerSchemaJson(schema), temp, budget);
       const timeout = Math.floor(budget - (performance.now() - started));
       if (timeout <= 0) throw new ProviderError("timeout");
       const stdoutPath = join(temp, "stdout");
