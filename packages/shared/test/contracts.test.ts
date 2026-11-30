@@ -63,7 +63,7 @@ describe("packages/shared contracts", () => {
     expect(cfg.providers.definitions.anthropic.model).toBe("claude-opus-5-5");
     expect(cfg.talkback.pipeline).toBe("speak");
     expect(cfg.talkback.hooks).toBe("toast");
-    expect(cfg.openwhispr.enabled).toBe(false);
+    expect(cfg.openwhispr.enabled).toBe(true);
     expect(cfg.downloads.enabled).toBe(false);
   });
 

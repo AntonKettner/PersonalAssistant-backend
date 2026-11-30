@@ -168,7 +168,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   expect(dirs.configDir).toBe(join(root, "config"));
   const settings = loadSettings(dirs);
   expect(settings.get().routes.routes[0]?.id).toBe("personal");
-  expect(settings.get().config.openwhispr.enabled).toBe(false);
+  expect(settings.get().config.openwhispr.enabled).toBe(true);
   expect(statSync(join(dirs.configDir, "routes.yaml")).mode & 0o777).toBe(0o600);
   mkdirSync(dirs.stateDir, { recursive: true });
   openState(dirs.stateDir).close();

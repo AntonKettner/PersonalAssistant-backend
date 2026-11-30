@@ -151,7 +151,7 @@ export const UsageSettingsSchema = z.object({ subscriptionUsage: z.boolean(), ag
 export type UsageSettings = z.infer<typeof UsageSettingsSchema>;
 export const UsageSettingsPatchSchema = UsageSettingsSchema.partial();
 
-export const AutomationSettingsSchema = z.object({ chatWishes: z.boolean() });
+export const AutomationSettingsSchema = z.object({ chatWishes: z.boolean(), meetingSync: z.boolean() });
 export type AutomationSettings = z.infer<typeof AutomationSettingsSchema>;
 export const AutomationSettingsPatchSchema = AutomationSettingsSchema.partial();
 

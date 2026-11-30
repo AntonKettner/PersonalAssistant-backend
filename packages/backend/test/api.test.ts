@@ -36,7 +36,7 @@ function harness() {
   for (const dir of [stateDir, configDir, alpha, join(stateDir, "inbox")]) mkdirSync(dir, { recursive: true });
   const configPath = join(configDir, "config.yaml");
   const routesPath = join(configDir, "routes.yaml");
-  writeFileSync(configPath, stringify({ version: 1, roots: { privat: root } }));
+  writeFileSync(configPath, stringify({ version: 1, roots: { privat: root }, openwhispr: { db_path: join(root, "no-openwhispr.db") } }));
   writeFileSync(routesPath, stringify({ version: 1, routes: [{ id: "alpha", root_path: alpha, tags: ["web"] }] }));
   const seen: SseEvent[] = [];
   const hub = createEventHub();
@@ -357,7 +357,7 @@ describe("pa-backend startup", () => {
     const alpha = join(root, "alpha");
     for (const dir of [bin, join(root, "config"), join(alpha, ".git")]) mkdirSync(dir, { recursive: true });
     writeFileSync(join(bin, "git"), "#!/bin/sh\nexec sleep 30\n", { mode: 0o700 });
-    writeFileSync(join(root, "config", "config.yaml"), stringify({ version: 1, roots: { privat: root } }));
+    writeFileSync(join(root, "config", "config.yaml"), stringify({ version: 1, roots: { privat: root }, openwhispr: { db_path: join(root, "no-openwhispr.db") } }));
     writeFileSync(join(root, "config", "routes.yaml"), stringify({ version: 1, routes: [{ id: "alpha", root_path: alpha }] }));
     const child = spawnBackend(root, { PA_SUPERVISED: "1", PATH: `${bin}:${process.env.PATH ?? ""}` });
     const { socket } = await handshake(child);

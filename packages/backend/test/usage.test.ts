@@ -350,13 +350,16 @@ describe("usage API toggles", () => {
     expect((await h.call("GET", "/api/usage/limits")).status).toBe(200);
   });
 
-  test("the chat-wishes automation is on by default and its switch persists in config.yaml", async () => {
+  test("the chat-wishes and meeting-sync automations are on by default and their switches persist in config.yaml", async () => {
     const h = api();
-    expect(await (await h.call("GET", "/api/automations/settings")).json()).toEqual({ chatWishes: true });
-    expect(await (await h.call("PUT", "/api/automations/settings", { chatWishes: false })).json()).toEqual({ chatWishes: false });
-    expect(parse(readFileSync(h.configPath, "utf8")).automations).toEqual({ chat_wishes: { enabled: false } });
+    expect(await (await h.call("GET", "/api/automations/settings")).json()).toEqual({ chatWishes: true, meetingSync: true });
+    expect(await (await h.call("PUT", "/api/automations/settings", { chatWishes: false })).json()).toEqual({ chatWishes: false, meetingSync: true });
+    expect(await (await h.call("PUT", "/api/automations/settings", { meetingSync: false })).json()).toEqual({ chatWishes: false, meetingSync: false });
+    const saved = parse(readFileSync(h.configPath, "utf8"));
+    expect(saved.automations).toEqual({ chat_wishes: { enabled: false } });
+    expect(saved.openwhispr).toEqual({ enabled: false });
     expect((await h.call("PUT", "/api/automations/settings", { chatWishes: "no" })).status).toBe(400);
-    expect(await (await h.call("GET", "/api/automations/settings")).json()).toEqual({ chatWishes: false });
+    expect(await (await h.call("GET", "/api/automations/settings")).json()).toEqual({ chatWishes: false, meetingSync: false });
   });
 
   test("activity lists provider runs newest first with paging, without the history opt-in", async () => {
