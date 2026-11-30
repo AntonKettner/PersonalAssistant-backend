@@ -47,7 +47,8 @@ const clip = (text: string) => text.length > ENTRY_MAX_CHARS ? `${text.slice(0, 
 function entry(kind: "user" | "final", row: T3ThreadRow, text: string, at: string): string {
   const label = kind === "user" ? "User message" : "Final answer (thread completed)";
   const body = clip(text.trim()).replaceAll(ENTRY_MARK.trim(), "<!-- chat-wishes entry (quoted) -->");
-  return `${ENTRY_MARK}## ${at} · ${label} · ${row.title || "Untitled"} (${row.threadId})\n\n${body}\n`;
+  const title = row.title.replace(/\s+/g, " ").trim() || "Untitled";
+  return `${ENTRY_MARK}## ${at} · ${label} · ${title} (${row.threadId})\n\n${body}\n`;
 }
 
 // Output never follows a symlink, so a planted link can't send writes outside the project.

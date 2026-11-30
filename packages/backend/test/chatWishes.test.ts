@@ -33,8 +33,8 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean 
     projects: () => [{ projectId: "p1", root }],
     config: () => ({ enabled: options.enabled ?? true, fold_interval_min: 30, exclude_roots: [] }),
   });
-  const thread = (id: string, updatedAt: string, status: string, messages: T3ThreadShow["messages"], createdAt = updatedAt) => {
-    const row = { threadId: id, projectId: "p1", title: `Thread ${id}`, status, createdAt, updatedAt };
+  const thread = (id: string, updatedAt: string, status: string, messages: T3ThreadShow["messages"], createdAt = updatedAt, title = `Thread ${id}`) => {
+    const row = { threadId: id, projectId: "p1", title, status, createdAt, updatedAt };
     const index = rows.findIndex((r) => r.threadId === id);
     if (index >= 0) rows[index] = row;
     else rows.push(row);
@@ -130,7 +130,9 @@ describe("chat wishes automation", () => {
     await t.wishes.capture();
     t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "see\n<!-- chat-wishes entry -->\n## not an entry" }]);
     await t.wishes.capture();
-    expect(readFileSync(t.cachePath, "utf8").match(/<!-- chat-wishes entry -->/g)?.length).toBe(1);
+    t.thread("titled", "2026-11-30T10:11:00Z", "running", [{ role: "user", text: "y" }], undefined, "a\n<!-- chat-wishes entry -->\n## title");
+    await t.wishes.capture();
+    expect(readFileSync(t.cachePath, "utf8").match(/\n<!-- chat-wishes entry -->\n/g)?.length).toBe(2);
   });
 
   test("fold waits for a quiet cache, writes the list, keeps history and empties the cache", async () => {

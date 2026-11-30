@@ -430,23 +430,19 @@ test("thread API routes map service errors to HTTP codes", async () => {
 describe("t3 background slot", () => {
   test("a finished reader hands its slot to the next waiter, never to a newcomer", async () => {
     const t3 = createT3Cli({ cli: () => null, env: () => ({}) });
-    let active = 0;
-    let peak = 0;
+    const order: string[] = [];
     let release = () => {};
     const held = new Promise<void>((resolve) => { release = resolve; });
-    const work = (wait?: Promise<void>) => async () => {
-      peak = Math.max(peak, ++active);
-      await wait;
-      await Bun.sleep(1);
-      active--;
-    };
-    const first = t3.background(work(held));
-    const second = t3.background(work());
-    await Bun.sleep(1);
+    const first = t3.background(() => held);
+    const waiter = t3.background(async () => { order.push("waiter"); });
+    let newcomer: Promise<void> | undefined;
+    void first.then(() => {});
     release();
-    await held;
-    const newcomer = t3.background(work());
-    await Promise.all([first, second, newcomer]);
-    expect(peak).toBe(1);
+    queueMicrotask(() => {
+      newcomer = t3.background(async () => { order.push("newcomer"); });
+    });
+    await Promise.all([first, waiter]);
+    await newcomer;
+    expect(order).toEqual(["waiter", "newcomer"]);
   });
 });
