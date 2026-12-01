@@ -7,8 +7,8 @@ import { z } from "zod";
 import { type Notify } from "./state";
 
 export class ProviderError extends Error {
-  constructor(readonly kind: ProviderErrorKind | "timeout" | "cooldown" | "cancelled", readonly retryAt?: number) {
-    super(kind);
+  constructor(readonly kind: ProviderErrorKind | "timeout" | "cooldown" | "cancelled", readonly retryAt?: number, message: string = kind) {
+    super(message);
   }
 }
 
@@ -132,11 +132,14 @@ export function createProviderRunner(options: {
   config: () => AppConfig;
   baseEnv?: NodeJS.ProcessEnv;
   cliPaths?: Partial<Record<ProviderId, string>>;
+  searchPath?: () => string | undefined;
   now?: () => number;
   notify?: Notify;
   signal?: AbortSignal;
 }) {
   const { db, notify, signal, now = Date.now } = options;
+  const baseEnv = options.baseEnv ?? process.env;
+  const searchPath = options.searchPath ?? (() => baseEnv.PATH);
   const cooldown = db.query<{ cooldown_until: number | null }, [ProviderId]>(
     "SELECT cooldown_until FROM provider_health WHERE provider_id = ?");
   const getCooldown = (provider: ProviderId) => cooldown.get(provider)?.cooldown_until ?? 0;
@@ -154,19 +157,19 @@ export function createProviderRunner(options: {
     }
   }
 
-  function recordFailure(provider: ProviderId, kind: ProviderErrorKind) {
+  function recordFailure(provider: ProviderId, kind: ProviderErrorKind, message: string) {
     const config = options.config();
     const time = now();
     const cooldownUntil = kind === "invalid_output" ? null : time + 1000 *
-      (kind === "transient" ? config.providers.cooldown_sec : config.providers.quota_cooldown_sec);
+      (kind === "transient" || kind === "cli_missing" ? config.providers.cooldown_sec : config.providers.quota_cooldown_sec);
     db.run(`INSERT INTO provider_health (provider_id, cooldown_until, consecutive_failures, last_error_kind, last_error_message, updated_at)
       VALUES (?, ?, 1, ?, ?, ?) ON CONFLICT(provider_id) DO UPDATE SET
       cooldown_until = COALESCE(excluded.cooldown_until, provider_health.cooldown_until),
       consecutive_failures = provider_health.consecutive_failures + 1,
       last_error_kind = excluded.last_error_kind, last_error_message = excluded.last_error_message, updated_at = excluded.updated_at`,
-      [provider, cooldownUntil, kind, kind, time]);
+      [provider, cooldownUntil, kind, message, time]);
     notify?.({ type: "provider.health", providerId: provider, cooldownUntil: getCooldown(provider) || null, errorKind: kind });
-    return new ProviderError(kind, cooldownUntil ?? undefined);
+    return new ProviderError(kind, cooldownUntil ?? undefined, message);
   }
 
   const completion = (readOnly: boolean): Complete => async (task, prompt, schema, deadlineMs, feature) => {
@@ -180,7 +183,6 @@ export function createProviderRunner(options: {
     if (!provider) throw new ProviderError("cooldown", Math.min(...providers.map(getCooldown)));
 
     const { model, timeout_sec, cli_path } = config.providers.definitions[provider];
-    const cli = options.cliPaths?.[provider] ?? cli_path;
     const started = performance.now();
     const budget = Math.min(deadlineMs, timeout_sec * 1000);
     const temp = mkdtempSync(join(tmpdir(), "pa-provider-"));
@@ -195,6 +197,9 @@ export function createProviderRunner(options: {
     signal?.addEventListener("abort", kill, { once: true });
     try {
       mkdirSync(cwd);
+      const path = searchPath();
+      const cli = options.cliPaths?.[provider] ?? resolveCli(cli_path, path);
+      if (cli === null) throw new ProviderError("cli_missing", undefined, `${cli_path} not found on PATH`);
       const args = providerArgs(provider, model, providerSchemaJson(schema), temp, budget);
       const timeout = Math.floor(budget - (performance.now() - started));
       if (timeout <= 0) throw new ProviderError("timeout");
@@ -204,9 +209,9 @@ export function createProviderRunner(options: {
       try {
         const stderrFd = openSync(stderrPath, "wx", 0o600);
         try {
-          child = Bun.spawn({ cmd: [cli.includes("/") ? resolve(cli) : cli, ...args], cwd,
+          child = Bun.spawn({ cmd: [cli, ...args], cwd,
             stdin: Buffer.from(prompt), stdout: stdoutFd, stderr: stderrFd,
-            env: buildProviderEnv({ baseEnv: options.baseEnv, suppressTalkback: true }) });
+            env: buildProviderEnv({ baseEnv: { ...baseEnv, PATH: path }, suppressTalkback: true }) });
         } finally {
           closeSync(stderrFd);
         }
@@ -243,10 +248,11 @@ export function createProviderRunner(options: {
       kill();
       await child?.exited;
       const kind = signal?.aborted ? "cancelled" : error instanceof ProviderError ? error.kind : "unavailable";
+      const message = error instanceof ProviderError ? error.message : kind;
       run = { status: kind === "timeout" || kind === "cancelled" ? kind : "error", errorKind: kind === "cancelled" ? null : kind, tokens: null };
       if (kind === "cancelled") throw new ProviderError("cancelled");
       if (kind === "timeout" || kind === "cooldown") throw error;
-      throw readOnly ? new ProviderError(kind) : recordFailure(provider, kind);
+      throw readOnly ? new ProviderError(kind, undefined, message) : recordFailure(provider, kind, message);
     } finally {
       signal?.removeEventListener("abort", kill);
       clearTimeout(timer);

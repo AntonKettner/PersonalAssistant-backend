@@ -886,12 +886,24 @@ export const TriageStatusSchema = z.enum(TRIAGE_STATUSES);
 export const DownloadStatusSchema = z.enum(DOWNLOAD_STATUSES);
 
 // Compiled API response DTOs for array-bearing UI endpoints and health probing.
+export const ProviderHealthDtoSchema = z.object({
+  providerId: ProviderIdSchema,
+  cooldownUntil: z.number().int().nullable(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  lastErrorKind: ProviderErrorKindSchema.nullable(),
+  lastErrorMessage: z.string().nullable(),
+  lastSuccessAt: z.number().int().nullable(),
+  updatedAt: z.number().int(),
+});
+export type ProviderHealthDto = z.infer<typeof ProviderHealthDtoSchema>;
+
 export const HealthResponseSchema = z.object({
   ok: z.literal(true),
   version: z.string().min(1),
   pid: z.number().int().positive(),
   uptimeMs: z.number().nonnegative(),
   onboardingCompleted: z.boolean(),
+  providers: z.array(ProviderHealthDtoSchema).default([]),
 });
 export type HealthResponse = z.infer<typeof HealthResponseSchema>;
 
@@ -1039,17 +1051,6 @@ export const MeetingsSyncResponseSchema = z.object({
   skipped: z.array(z.number().int().positive()),
 });
 export type MeetingsSyncResponse = z.infer<typeof MeetingsSyncResponseSchema>;
-
-export const ProviderHealthDtoSchema = z.object({
-  providerId: ProviderIdSchema,
-  cooldownUntil: z.number().int().nullable(),
-  consecutiveFailures: z.number().int().nonnegative(),
-  lastErrorKind: ProviderErrorKindSchema.nullable(),
-  lastErrorMessage: z.string().nullable(),
-  lastSuccessAt: z.number().int().nullable(),
-  updatedAt: z.number().int(),
-});
-export type ProviderHealthDto = z.infer<typeof ProviderHealthDtoSchema>;
 
 export const ProvidersResponseSchema = z.object({
   definitions: z.object({

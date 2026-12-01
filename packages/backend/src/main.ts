@@ -135,16 +135,19 @@ async function main() {
     }
     pruneBackups(join(dirs.stateDir, "backups"));
     const baseEnv = await loginEnv(dirs.stateDir, shutdown.signal);
-    const providers = createProviderRunner({ db: state, config: () => settings.get().config, baseEnv, signal: shutdown.signal, notify: events.notify });
-    scheduleProviderRunPruning(state, shutdown.signal);
-    const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes, homeDir: dirs.homeDir, log });
-    const watcher = createOpenWhisprWatcher({ db: state, settings, read, providers, ...dirs, signal: shutdown.signal, log, notify: events.notify });
-    const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
     const threadsConfig = () => settings.get().config.threads;
     // CLIs installed after startup or outside the login PATH (T3 Code uses <base dir>/bin).
     const t3BinDir = () => join(expandHome(threadsConfig()?.t3_base_dir ?? "~/.t3", dirs.homeDir), "bin");
     const userBins = () => [join(dirs.homeDir, ".local", "bin"), "/opt/homebrew/bin", "/usr/local/bin", t3BinDir()];
-    const cli = (name: string) => resolveCli(name, [baseEnv.PATH, ...userBins()].filter(Boolean).join(":"));
+    const searchPath = () => [baseEnv.PATH, ...userBins()].filter(Boolean).join(":");
+    const cli = (name: string) => resolveCli(name, searchPath());
+    const providers = createProviderRunner({
+      db: state, config: () => settings.get().config, baseEnv, searchPath, signal: shutdown.signal, notify: events.notify,
+    });
+    scheduleProviderRunPruning(state, shutdown.signal);
+    const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes, homeDir: dirs.homeDir, log });
+    const watcher = createOpenWhisprWatcher({ db: state, settings, read, providers, ...dirs, signal: shutdown.signal, log, notify: events.notify });
+    const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
     const paBin = () => resolvePaBin(baseEnv.PATH);
     const t3Path = () => cli(threadsConfig()?.t3_cli ?? "t3");
     const t3 = createT3Cli({

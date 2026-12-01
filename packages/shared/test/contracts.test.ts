@@ -469,6 +469,7 @@ describe("packages/shared contracts", () => {
         pid: 123,
         uptimeMs: 500,
         onboardingCompleted: false,
+        providers: [],
       }),
     ).not.toThrow();
     expect(() =>

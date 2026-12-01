@@ -256,11 +256,16 @@ export function createApi(deps: ApiDeps) {
 
   type HealthRow = { provider_id: ProviderId; cooldown_until: number | null; consecutive_failures: number;
     last_error_kind: ProviderErrorKind | null; last_error_message: string | null; last_success_at: number | null; updated_at: number };
+  const providerHealth = () => db.query<HealthRow, []>("SELECT * FROM provider_health ORDER BY provider_id").all().map((row) => ({
+    providerId: row.provider_id, cooldownUntil: row.cooldown_until, consecutiveFailures: row.consecutive_failures,
+    lastErrorKind: row.last_error_kind, lastErrorMessage: row.last_error_message, lastSuccessAt: row.last_success_at,
+    updatedAt: row.updated_at,
+  }));
 
   const table: [string, RegExp, Handler][] = [
     ["GET", /^\/api\/health$/, () => json(HealthResponseSchema.parse({
       ok: true, version: VERSION, pid: process.pid, uptimeMs: performance.now() - startedAt,
-      onboardingCompleted: getKv(db, "onboarding_completed") === "1",
+      onboardingCompleted: getKv(db, "onboarding_completed") === "1", providers: providerHealth(),
     }))],
     ["POST", /^\/api\/onboarding\/complete$/, () => {
       setKv(db, "onboarding_completed", "1");
@@ -383,13 +388,9 @@ export function createApi(deps: ApiDeps) {
     }],
     ["GET", /^\/api\/providers$/, () => {
       const { config } = settings.get();
-      const health = db.query<HealthRow, []>("SELECT * FROM provider_health ORDER BY provider_id").all().map((row) => ({
-        providerId: row.provider_id, cooldownUntil: row.cooldown_until, consecutiveFailures: row.consecutive_failures,
-        lastErrorKind: row.last_error_kind, lastErrorMessage: row.last_error_message, lastSuccessAt: row.last_success_at,
-        updatedAt: row.updated_at,
-      }));
       return json(ProvidersResponseSchema.parse({
-        definitions: config.providers.definitions, chain: config.providers.chain, untrusted: getUntrustedProviders(config), health,
+        definitions: config.providers.definitions, chain: config.providers.chain, untrusted: getUntrustedProviders(config),
+        health: providerHealth(),
       }));
     }],
     ["POST", /^\/api\/providers\/([^/]+)\/reset$/, (_request, [id]) => {

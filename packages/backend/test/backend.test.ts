@@ -3,7 +3,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ApiErrorSchema, InboxResponseSchema, validateConfig, DictationCleanupSchema, type AppConfig, type ProviderId, type SseEvent } from "@pa/shared";
+import { ApiErrorSchema, InboxResponseSchema, MIGRATIONS, validateConfig, DictationCleanupSchema, type AppConfig, type ProviderId, type SseEvent } from "@pa/shared";
 import { stringify } from "yaml";
 import { createEventHub } from "../src/api/events";
 import { createApi } from "../src/api/server";
@@ -194,7 +194,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });
@@ -959,6 +959,43 @@ test("provider classifies structured errors, avoids prose matching, and only fal
   h.fake.reply({ stdout: { structured_output: { text: "good" } } });
   await expect(complete()).resolves.toMatchObject({ providerId: "anthropic" });
   expect(h.health("anthropic")).toMatchObject({ cooldown_until: null, consecutive_failures: 0, last_error_kind: null });
+});
+
+test("provider resolves a bare CLI and its interpreter through the search path at spawn time, and names a missing CLI", async () => {
+  const root = temp();
+  const fake = fakeCli(root);
+  const userBin = root;
+  const db = openState(root);
+  cleanups.push(() => db.close());
+  const config: AppConfig = validateConfig({ version: 1, providers: { chain: ["anthropic"] } });
+  const basePath = "/usr/bin:/bin";
+  let time = 1000;
+  const runner = createProviderRunner({ config: () => config, db, now: () => time, baseEnv: { PATH: basePath },
+    searchPath: () => `${basePath}:${userBin}` });
+  const complete = () => runner.complete("classification", "", DictationCleanupSchema, 2000, "meetings");
+  await expect(complete()).rejects.toMatchObject({ kind: "cli_missing", message: "claude not found on PATH" });
+  expect(db.query("SELECT * FROM provider_health WHERE provider_id = 'anthropic'").get())
+    .toMatchObject({ last_error_kind: "cli_missing", last_error_message: "claude not found on PATH" });
+  time += config.providers.cooldown_sec * 1000;
+  symlinkSync(process.execPath, join(userBin, "pa-test-bun"));
+  const script = readFileSync(fake.cli, "utf8").replace(/^#!.*/, "#!/usr/bin/env pa-test-bun");
+  writeFileSync(join(userBin, "claude"), script, { mode: 0o700 });
+  fake.reply({ stdout: { structured_output: { text: "ok" } } });
+  await expect(complete()).resolves.toMatchObject({ providerId: "anthropic", data: { text: "ok" } });
+});
+
+test("state migration keeps provider health rows and accepts cli_missing", () => {
+  const root = temp();
+  const legacy = new Database(join(root, "state.db"));
+  for (const migration of MIGRATIONS.filter((m) => m.version <= 7)) legacy.exec(migration.sql);
+  legacy.exec("PRAGMA user_version = 7");
+  legacy.run("INSERT INTO provider_health (provider_id, consecutive_failures, last_error_kind, updated_at) VALUES ('google', 3, 'quota', 5)");
+  expect(() => legacy.run("UPDATE provider_health SET last_error_kind = 'cli_missing'")).toThrow();
+  legacy.close();
+  const db = openState(root);
+  cleanups.push(() => db.close());
+  expect(db.query("SELECT * FROM provider_health").all()).toEqual([expect.objectContaining({ provider_id: "google", consecutive_failures: 3, last_error_kind: "quota" })]);
+  db.run("UPDATE provider_health SET last_error_kind = 'cli_missing'");
 });
 
 test("provider deadline kills the child without a health update or fallback", async () => {

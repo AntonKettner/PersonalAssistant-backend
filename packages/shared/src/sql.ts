@@ -34,6 +34,7 @@ export const PROVIDER_ERROR_KINDS = [
   "transient",
   "unavailable",
   "invalid_output",
+  "cli_missing",
 ] as const;
 
 export type ProviderErrorKind = (typeof PROVIDER_ERROR_KINDS)[number];
@@ -160,7 +161,7 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         provider_id TEXT PRIMARY KEY CHECK(provider_id IN (${sqlInList(PROVIDER_IDS)})),
         cooldown_until INTEGER,
         consecutive_failures INTEGER NOT NULL DEFAULT 0,
-        last_error_kind TEXT CHECK(last_error_kind IS NULL OR last_error_kind IN (${sqlInList(PROVIDER_ERROR_KINDS)})),
+        last_error_kind TEXT CHECK(last_error_kind IS NULL OR last_error_kind IN ('quota','transient','unavailable','invalid_output')),
         last_error_message TEXT,
         last_success_at INTEGER,
         updated_at INTEGER NOT NULL
@@ -275,6 +276,25 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       ALTER TABLE triage_items ADD COLUMN confidence REAL NOT NULL DEFAULT 0 CHECK(confidence BETWEEN 0 AND 1);
       ALTER TABLE triage_items ADD COLUMN filed_project_id TEXT;
       ALTER TABLE triage_items ADD COLUMN ownership_json TEXT;
+    `,
+  },
+  {
+    // SQLite cannot alter a CHECK constraint, so provider_health is rebuilt to accept new error kinds.
+    version: 8,
+    sql: `
+      CREATE TABLE provider_health_next (
+        provider_id TEXT PRIMARY KEY CHECK(provider_id IN (${sqlInList(PROVIDER_IDS)})),
+        cooldown_until INTEGER,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        last_error_kind TEXT CHECK(last_error_kind IS NULL OR last_error_kind IN (${sqlInList(PROVIDER_ERROR_KINDS)})),
+        last_error_message TEXT,
+        last_success_at INTEGER,
+        updated_at INTEGER NOT NULL
+      );
+      INSERT INTO provider_health_next SELECT provider_id, cooldown_until, consecutive_failures, last_error_kind,
+        last_error_message, last_success_at, updated_at FROM provider_health;
+      DROP TABLE provider_health;
+      ALTER TABLE provider_health_next RENAME TO provider_health;
     `,
   },
 ];
