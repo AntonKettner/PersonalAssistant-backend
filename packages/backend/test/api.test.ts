@@ -313,8 +313,23 @@ describe("pa.sock API", () => {
 
     const detail = MeetingDetailResponseSchema.parse(await (await h.call("/api/meetings/2")).json());
     expect(detail.noteMarkdown).toBe("# Planning notes\n");
+    expect(detail.meeting).toMatchObject({ projectName: "alpha", projectRoot: h.alpha });
+    expect(detail.waiting).toBeNull();
     expect(MeetingDetailResponseSchema.parse(await (await h.call("/api/meetings/4")).json()).noteMarkdown).toBeNull();
     await expectError(await h.call("/api/meetings/99"), 404, "NOT_FOUND");
+  });
+
+  test("a project that left the catalog keeps its own name and root, even when its route ID was reused", async () => {
+    const h = harness();
+    const gone = join(h.root, "privat", "gone_project");
+    mkdirSync(join(gone, ".meetings"), { recursive: true });
+    const note = join(gone, ".meetings", "openwhispr-5.md");
+    writeFileSync(note, "# Discovered\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, title, status, transcript_sha256, last_seen_change_at, routed_project_id,
+      routed_root, note_output_path, attempts, updated_at) VALUES (5, 'Gone', 'done', 'sha', 1, 'alpha', ?, ?, 0, 1)`, [gone, note]);
+    const detail = MeetingDetailResponseSchema.parse(await (await h.call("/api/meetings/5")).json());
+    expect(detail.meeting).toMatchObject({ projectName: "gone_project", projectRoot: gone, noteOutputPath: note });
+    expect(detail.noteMarkdown).toBe("# Discovered\n");
   });
 
   test("meetings and triage routes validate input and map unknown ids to 404", async () => {

@@ -1,6 +1,6 @@
 import { type Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   type ApiError, DoctorResponseSchema, getUntrustedProviders, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
   MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsProjectsResponseSchema, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus, type TriageKind,
@@ -116,15 +116,21 @@ const HistoryQuerySchema = z.object({
 
 type MeetingRow = {
   note_id: number; title: string | null; note_created_at: string | null; status: NoteSyncStatus; routed_project_id: string | null;
-  note_output_path: string | null; attempts: number; last_error: string | null; updated_at: number;
+  routed_root: string | null; note_output_path: string | null; attempts: number; last_error: string | null; updated_at: number;
 };
-const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, note_output_path, attempts, last_error, updated_at`;
+const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, routed_root, note_output_path, attempts, last_error, updated_at`;
 
-const toMeeting = (row: MeetingRow): MeetingHistoryDto => ({
-  noteId: row.note_id, title: row.title, noteCreatedAt: row.note_created_at, status: row.status,
-  routedProjectId: row.routed_project_id, noteOutputPath: row.note_output_path, attempts: row.attempts,
-  lastError: row.last_error, updatedAt: row.updated_at,
-});
+type ProjectNames = (id: string | null, root: string | null) => { name: string | null; root: string | null };
+
+// Rows filed before routed_root existed take their route's root, so the app can still confine the path.
+const toMeeting = (row: MeetingRow, project: ProjectNames): MeetingHistoryDto => {
+  const { name, root } = project(row.routed_project_id, row.routed_root);
+  return {
+    noteId: row.note_id, title: row.title, noteCreatedAt: row.note_created_at, status: row.status,
+    routedProjectId: row.routed_project_id, projectName: name, projectRoot: root, noteOutputPath: row.note_output_path,
+    attempts: row.attempts, lastError: row.last_error, updatedAt: row.updated_at,
+  };
+};
 
 function parseCandidates(text: string): string[] {
   try {
@@ -164,11 +170,23 @@ export function createApi(deps: ApiDeps) {
 
   const meetingById = db.query<MeetingRow, [number]>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE note_id = ?`);
 
+  const projectNames = (): ProjectNames => {
+    const catalog = watcher.projects();
+    return (id, root) => {
+      if (!id) return { name: null, root };
+      const match = catalog.find((project) => project.route.id === id && (!root || project.root === root));
+      const projectRoot = root ?? (match ? expandHome(match.route.root_path, homeDir) : null);
+      return { name: match ? match.route.name ?? match.route.id : root ? basename(root) : id, root: projectRoot };
+    };
+  };
+
+  // Discovered projects can leave the catalog, so the root recorded at filing time wins over the route.
   function noteMarkdown(row: MeetingRow): string | null {
     const route = watcher.projects().find(({ route }) => route.id === row.routed_project_id)?.route;
-    if (!route || !row.note_output_path) return null;
+    const root = row.routed_root ?? (route ? expandHome(route.root_path, homeDir) : null);
+    if (!root || !row.note_output_path) return null;
     try {
-      const path = resolveSafePath(row.note_output_path, expandHome(route.root_path, homeDir), allowedRoots(), homeDir);
+      const path = resolveSafePath(row.note_output_path, root, allowedRoots(), homeDir);
       const text = readText(path);
       if (text === undefined) return null;
       const bytes = Buffer.from(text);
@@ -312,15 +330,17 @@ export function createApi(deps: ApiDeps) {
         WHERE resolved_at IS NULL ORDER BY created_at`).all().map((row) => ({
         id: row.id, source: row.source, title: row.title, rawText: row.raw_text, spokenText: row.spoken_text, createdAt: row.created_at,
       }));
+      const names = projectNames();
       const failedMeetings = db.query<MeetingRow, []>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE status = 'failed'
-        ORDER BY updated_at DESC`).all().map(toMeeting);
+        ORDER BY updated_at DESC`).all().map((row) => toMeeting(row, names));
       return json(InboxResponseSchema.parse({ triage, downloads, talkbacks, failedMeetings }));
     }],
     ["GET", /^\/api\/history$/, (request) => {
       const query = HistoryQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
+      const names = projectNames();
       const meetings = query.type === "dictation" ? [] : db.query<MeetingRow, [string, number, number]>(`SELECT ${MEETING_COLUMNS}
         FROM note_sync_state WHERE status != 'preexisting' AND (?1 = '' OR instr(lower(COALESCE(title, '')), lower(?1)) > 0)
-        ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset).map(toMeeting);
+        ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset).map((row) => toMeeting(row, names));
       return json(HistoryResponseSchema.parse({ dictations: [], meetings }));
     }],
     ["GET", /^\/api\/meetings\/projects$/, () => json(MeetingsProjectsResponseSchema.parse({
@@ -340,7 +360,8 @@ export function createApi(deps: ApiDeps) {
     ["GET", /^\/api\/meetings\/(\d+)$/, (_request, [id]) => {
       const row = meetingById.get(noteIdParam(id));
       if (!row) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
-      return json(MeetingDetailResponseSchema.parse({ meeting: toMeeting(row), noteMarkdown: noteMarkdown(row) }));
+      return json(MeetingDetailResponseSchema.parse({ meeting: toMeeting(row, projectNames()), noteMarkdown: noteMarkdown(row),
+        waiting: watcher.waiting(row.note_id) }));
     }],
     ["POST", /^\/api\/meetings\/sync$/, async (request) => {
       const body = MeetingsSyncSchema.parse(await readJson(request));

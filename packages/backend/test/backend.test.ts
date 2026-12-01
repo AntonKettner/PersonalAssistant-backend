@@ -269,6 +269,31 @@ describe("OpenWhispr", () => {
     expect((await h.watcher.sync({ dryRun: false, noteId: 2, forceResync: true })).processed).toEqual([2]);
   });
 
+  test("waiting explains why an active meeting is not filed yet, and status changes are announced", async () => {
+    const h = harness();
+    await h.poll();
+    h.source.add(1, { folder: 2, transcript: "short" });
+    h.source.add(2, { folder: 2 });
+    await h.poll();
+    expect(h.watcher.waiting(1)).toEqual({ reason: "too_short", wordCount: 1, minWords: 2, readyAt: null });
+    expect(h.watcher.waiting(2)).toEqual({ reason: "quiet_window", wordCount: null, minWords: null, readyAt: h.now() + 10_000 });
+    expect(h.events).toContainEqual({ type: "meeting.updated", noteId: 2, status: "active", sorting: false });
+    h.advance(10_000);
+    h.mic(true);
+    await h.poll();
+    expect(h.watcher.waiting(2)?.reason).toBe("queued");
+    h.mic(false);
+    h.fake.reply({ stdout: { structured_output: synthesis } });
+    await h.poll();
+    expect(h.state(2)?.status).toBe("done");
+    expect(h.watcher.waiting(2)).toBeNull();
+    const updates = h.events.filter((event) => event.type === "meeting.updated" && event.noteId === 2);
+    expect(updates.slice(-2)).toEqual([
+      { type: "meeting.updated", noteId: 2, status: "active", sorting: true },
+      { type: "meeting.updated", noteId: 2, status: "done", sorting: false },
+    ]);
+  });
+
   test("Tier 3 stages low confidence and restages a changed transcript, then dismiss stays preexisting", async () => {
     const h = harness();
     await h.poll();
