@@ -1,7 +1,7 @@
 ---
 id: AST-4
 title: Assistant voice input works with Soniox, closes on Option, one designed input box
-status: in-progress (merged app 421f4fd0c, awaiting an installed build)
+status: in-progress (merged app c0c6eeb2b, awaiting an installed build)
 priority: P0
 repo: openwhispr-pa (+ text-and-speech-input)
 ---
