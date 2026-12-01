@@ -45,11 +45,11 @@ Renderer never opens `pa.sock`; Electron Main proxies typed IPC requests and `Me
 | `POST /api/dictation/test-text` | `DictationTestTextSchema` | `{ rawText, processedText, deliveredOutput }` | — |
 | `GET /api/inbox` | — | `InboxResponseSchema` *(includes `triage` and `failedMeetings`)* | — |
 | `GET /api/history` | `?q=&type=all\|dictation\|meeting&limit=50&offset=0` | `HistoryResponseSchema` | — |
-| `GET /api/meetings/:noteId` | — | `MeetingDetailResponseSchema` (`noteMarkdown` capped `256 KB`, `null` if missing/unconfined, `404` unknown id) | — |
+| `GET /api/meetings/:noteId` | — | `MeetingDetailResponseSchema` (`noteMarkdown` capped `256 KB`, read under the filed `projectRoot`, `null` if missing/unconfined; `waiting` says why an `active` meeting isn't filed yet; `404` unknown id) | — |
 | `GET /api/meetings/projects` | — | `MeetingsProjectsResponseSchema` | — |
 | `POST /api/meetings/dry-run` | `MeetingsDryRunSchema` | `MeetingsDryRunResponseSchema` | — |
-| `POST /api/meetings/sync` | `MeetingsSyncSchema` | `MeetingsSyncResponseSchema` | `inbox.updated` |
-| `POST /api/meetings/:noteId/retry` | — | `{ status }` | `inbox.updated` |
+| `POST /api/meetings/sync` | `MeetingsSyncSchema` | `MeetingsSyncResponseSchema` | `inbox.updated`, `meeting.updated` |
+| `POST /api/meetings/:noteId/retry` | — | `{ status }` | `inbox.updated`, `meeting.updated` |
 | `POST /api/triage/:id/apply` | `TriageApplySchema` | `{ status, route? }` | `inbox.updated`, `routes.updated` |
 | `POST /api/downloads/scan` | — | `{ scanned, suggested }` | `inbox.updated` |
 | `POST /api/downloads/:id/resolve` | `DownloadResolveSchema` | `{ status, resolvedPath? }` | `inbox.updated` |

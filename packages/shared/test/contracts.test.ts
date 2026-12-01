@@ -456,6 +456,9 @@ describe("packages/shared contracts", () => {
       SseEventSchema.parse({ type: "hud.alert", message: "Clipboard fallback", level: "warning" }),
     ).not.toThrow();
     expect(() =>
+      SseEventSchema.parse({ type: "meeting.updated", noteId: 54, status: "done", sorting: false }),
+    ).not.toThrow();
+    expect(() =>
       VoiceLaunchConsumeResponseSchema.parse({
         argv: ["claude", "--model", "claude-opus-5-5", "--", "hello"],
         cwd: "/tmp/proj",
@@ -493,12 +496,15 @@ describe("packages/shared contracts", () => {
           noteCreatedAt: "2026-11-27T10:00:00Z",
           status: "done",
           routedProjectId: "personal",
+          projectName: "Personal",
+          projectRoot: "/tmp",
           noteOutputPath: "/tmp/note.md",
           attempts: 1,
           lastError: null,
           updatedAt: 100,
         },
         noteMarkdown: "## Summary",
+        waiting: null,
       }),
     ).not.toThrow();
     expect(() =>

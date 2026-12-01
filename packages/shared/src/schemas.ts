@@ -999,6 +999,8 @@ export const MeetingHistoryDtoSchema = z.object({
   noteCreatedAt: z.string().nullable(),
   status: NoteSyncStatusSchema,
   routedProjectId: z.string().nullable(),
+  projectName: z.string().nullable(),
+  projectRoot: z.string().nullable(),
   noteOutputPath: z.string().nullable(),
   attempts: z.number().int().nonnegative(),
   lastError: z.string().nullable(),
@@ -1014,9 +1016,19 @@ export const InboxResponseSchema = z.object({
 });
 export type InboxResponse = z.infer<typeof InboxResponseSchema>;
 
+export const MEETING_WAITING_REASONS = ["sorting", "recording", "too_short", "quiet_window", "retry_scheduled", "paused", "queued"] as const;
+export const MeetingWaitingSchema = z.object({
+  reason: z.enum(MEETING_WAITING_REASONS),
+  wordCount: z.number().int().nonnegative().nullable(),
+  minWords: z.number().int().nonnegative().nullable(),
+  readyAt: z.number().int().nullable(),
+});
+export type MeetingWaiting = z.infer<typeof MeetingWaitingSchema>;
+
 export const MeetingDetailResponseSchema = z.object({
   meeting: MeetingHistoryDtoSchema,
   noteMarkdown: z.string().nullable(),
+  waiting: MeetingWaitingSchema.nullable(),
 });
 export type MeetingDetailResponse = z.infer<typeof MeetingDetailResponseSchema>;
 
@@ -1099,6 +1111,12 @@ export const SseEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("inbox.updated"),
     pendingCount: z.number().int().nonnegative(),
+  }),
+  z.object({
+    type: z.literal("meeting.updated"),
+    noteId: z.number().int().positive(),
+    status: NoteSyncStatusSchema,
+    sorting: z.boolean(),
   }),
   z.object({
     type: z.literal("provider.health"),

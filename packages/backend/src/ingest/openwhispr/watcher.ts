@@ -1,7 +1,7 @@
 import { type Database } from "bun:sqlite";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { buildChildEnv, MeetingClassificationSchema, type MeetingClassification, type MeetingsDryRunRequest, type MeetingsDryRunResponse, type MeetingsSyncRequest, type MeetingsSyncResponse, type NoteSyncStatus, ProjectRouteSchema, SynthesisOutputSchema, type TriageKind, toSingleLine } from "@pa/shared";
+import { buildChildEnv, MeetingClassificationSchema, type MeetingClassification, type MeetingWaiting, type MeetingsDryRunRequest, type MeetingsDryRunResponse, type MeetingsSyncRequest, type MeetingsSyncResponse, type NoteSyncStatus, ProjectRouteSchema, SynthesisOutputSchema, type TriageKind, toSingleLine } from "@pa/shared";
 import { expandHome } from "@pa/shared/paths";
 import { z } from "zod";
 import { createProjectCatalog, projectSummaries, type CatalogProject } from "../../core/catalog";
@@ -119,6 +119,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   const micInUse = options.micInUse ?? (() => activeMicBundleIds(signal));
   const heartbeat = options.heartbeat ?? (() => readHeartbeat(settings().config.openwhispr.db_path, homeDir));
   const claimed = new Set<number>();
+  const working = new Set<number>();
   const queue = new SynthesisQueue();
   const projects = createProjectCatalog(settings, homeDir, now);
   const queryState = db.query<SyncState, [number]>(`SELECT note_id, status, transcript_sha256, last_seen_change_at,
@@ -131,6 +132,11 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   const insert = db.query(`INSERT INTO note_sync_state
     (note_id, space_id, account_id, title, note_created_at, status, transcript_sha256, last_seen_change_at, updated_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+
+  function changed(noteId: number): void {
+    const status = queryState.get(noteId)?.status;
+    if (status) notify?.({ type: "meeting.updated", noteId, status, sorting: working.has(noteId) });
+  }
 
   function removeStaged(path: string): void {
     if (!path) return;
@@ -202,6 +208,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       }
     }
     if (state) db.run("UPDATE note_sync_state SET title = ? WHERE note_id = ? AND title IS NOT ?", [note.title, note.id, note.title]);
+    if (!state || republished) changed(note.id);
     return queryState.get(note.id);
   }
 
@@ -261,6 +268,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       const ownBundle = fresh ? beat.bundleId : null;
       if (mic === null || mic.some((id) => id !== ownBundle && settings().config.openwhispr.bundle_ids.includes(id)) || signal?.aborted) return idleStatus;
 
+      working.add(noteId);
+      changed(noteId);
       const { config } = settings();
       const catalog = projects();
       const stillCurrent = () => {
@@ -377,7 +386,11 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         recordError(noteId, state, error, note.session?.publishedRev ?? null);
         return queryState.get(noteId)?.status;
       }
-    }).finally(() => claimed.delete(noteId));
+    }).finally(() => {
+      claimed.delete(noteId);
+      const wasWorking = working.delete(noteId);
+      if (wasWorking) changed(noteId);
+    });
   }
 
   function poll(): void {
@@ -496,11 +509,37 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         WHERE note_id = ?`, [time, current.note_id]);
     })();
     notifyInbox(db, notify);
+    changed(current.note_id);
     removeStaged(current.staged_path);
     return keep ? queryState.get(current.note_id)?.status : "preexisting";
   }
 
-  return { poll, retry, sync, dryRun, readNote, projects, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain() };
+  // Why an active meeting isn't filed yet, in the order eligible() and schedule() check it.
+  function waiting(noteId: number): MeetingWaiting | null {
+    const state = queryState.get(noteId);
+    if (state?.status !== "active") return null;
+    const none = { wordCount: null, minWords: null, readyAt: null };
+    if (working.has(noteId)) return { reason: "sorting", ...none };
+    const { config } = settings();
+    if (!config.openwhispr.enabled) return { reason: "paused", ...none };
+    const note = readNote(noteId);
+    if (!note) return null;
+    const beat = heartbeat();
+    const recordingOther = heartbeatFresh(beat, now()) && beat.meeting !== null;
+    if ((note.session !== null && !note.session.finalized) || (recordingOther && String(beat.meeting?.noteId) === String(noteId))) {
+      return { reason: "recording", ...none };
+    }
+    if (recordingOther) return { reason: "queued", ...none };
+    const wordCount = renderTranscript(note, config.self_label, null).wordCount;
+    if (wordCount < config.openwhispr.min_words) return { ...none, reason: "too_short", wordCount, minWords: config.openwhispr.min_words };
+    const retryAt = Math.max(state.next_retry_at ?? 0, providers.untrustedReadyAt());
+    if (retryAt > now()) return { ...none, reason: "retry_scheduled", readyAt: retryAt };
+    const quietAt = state.last_seen_change_at + config.openwhispr.quiet_window_sec * 1000;
+    if (quietAt > now()) return { ...none, reason: "quiet_window", readyAt: quietAt };
+    return { reason: "queued", ...none };
+  }
+
+  return { poll, retry, sync, dryRun, readNote, projects, waiting, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain() };
 }
 
 export type OpenWhisprWatcher = ReturnType<typeof createOpenWhisprWatcher>;
