@@ -10,7 +10,9 @@ describe("todos", () => {
       "# Todos",
       "- [ ] Deploy to Testing by 2026-12-02 <!-- pa:n52 -->",
       "- [x] Rotate keys <!-- pa:n52 -->",
-      "* [ ] Written by hand",
+      "- [ ] Written by hand",
+      "  - [ ] indented, which the pipeline never writes",
+      "- [ ] Corrupt marker <!-- pa:n99999999999999999999 -->",
       "- [ ] From a meeting PA no longer knows <!-- pa:n9 -->",
       "```",
       "- [ ] not a task",
@@ -23,14 +25,15 @@ describe("todos", () => {
       { id: "3:Rotate keys", line: 3, text: "Rotate keys", done: true,
         source: { noteId: 52, title: "Weekly NMC", createdAt: "2026-12-01T10:01:21Z" } },
       { id: "4:Written by hand", line: 4, text: "Written by hand", done: false, source: null },
-      { id: "5:From a meeting PA no longer knows", line: 5, text: "From a meeting PA no longer knows", done: false,
+      { id: "6:Corrupt marker <!-- pa:n99999999999999999999 -->", line: 6, text: "Corrupt marker <!-- pa:n99999999999999999999 -->",
+        done: false, source: null },
+      { id: "7:From a meeting PA no longer knows", line: 7, text: "From a meeting PA no longer knows", done: false,
         source: { noteId: 9, title: null, createdAt: null } },
     ]);
   });
 
-  test("an unclosed fence hides every task after it", () => {
-    const items = parseTodos("- [ ] Real\n```\n- [ ] Example\n", meeting);
-    expect(items.map(({ text }) => text)).toEqual(["Real"]);
+  test("an unclosed fence makes the file unreadable, as it does for the pipeline", () => {
+    expect(() => parseTodos("- [ ] Real\n```\n- [ ] Example\n", meeting)).toThrow();
   });
 
   test("reports missing and unreadable files instead of throwing", () => {

@@ -1,8 +1,10 @@
 import { join } from "node:path";
 import { type TodoItem, type TodosProject } from "@pa/shared";
+import { fencedLines } from "../ingest/openwhispr/executor";
 
-const TASK = /^\s*[-*] \[([ xX])\] (.+?)\s*$/;
-const MARKER = /\s*<!-- pa:n(\d+) -->\s*$/;
+// The same task lines and fences the meeting pipeline writes and can later tick off.
+const TASK = /^- \[([ xX])\] (.+?)\s*$/;
+const MARKER = /\s+<!-- pa:n(\d{1,15}) -->\s*$/;
 const MAX_BYTES = 1024 * 1024;
 
 export type TodoMeeting = { title: string | null; createdAt: string | null };
@@ -11,24 +13,10 @@ export type TodoMeeting = { title: string | null; createdAt: string | null };
 export const sqliteUtcToIso = (value: string | null) =>
   value && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(value) ? `${value.replace(" ", "T")}Z` : value;
 
-// Fenced code is never a task; an unclosed fence runs to the end of the file, as in CommonMark.
-function fencedLines(lines: readonly string[]): Set<number> {
-  const fenced = new Set<number>();
-  let fence: string | null = null;
-  lines.forEach((line, index) => {
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence === null && !marker) return;
-    fenced.add(index);
-    if (fence === null) fence = marker ?? null;
-    else if (marker && marker[0] === fence[0] && marker.length >= fence.length && !line.trim().slice(marker.length)) fence = null;
-  });
-  return fenced;
-}
-
-/** Task lines of a todos file; a trailing pa:n<id> marker names the meeting the item came from. */
+/** Task lines of a todos file; a trailing pa:n<id> marker names the meeting. Throws on an unclosed fence. */
 export function parseTodos(source: string, meeting: (noteId: number) => TodoMeeting | null): TodoItem[] {
   const lines = source.split(/\r?\n/);
-  const fenced = fencedLines(lines);
+  const fenced = fencedLines(lines, "Todos file");
   return lines.flatMap((line, index) => {
     const match = fenced.has(index) ? null : TASK.exec(line);
     if (!match?.[2]) return [];
