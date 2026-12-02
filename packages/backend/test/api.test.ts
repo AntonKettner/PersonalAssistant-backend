@@ -166,6 +166,31 @@ describe("pa.sock API", () => {
       }],
     });
 
+    expect((await h.send("POST", `${path}/edit/begin`, { root: join(h.root, "unknown"), session: "session-1" })).status).toBe(404);
+    expect((await h.send("POST", `${path}/edit/begin`, { root: h.alpha, session: "session-1" })).status).toBe(200);
+    expect(await (await requestFold(h.alpha)).json()).toEqual({ error: "editing" });
+    expect((await h.send("POST", `${path}/edit/touch`, { root: h.alpha, session: "session-1" })).status).toBe(200);
+    expect((await h.send("POST", `${path}/edit/touch`, { root: h.alpha, session: "session-9" })).status).toBe(409);
+    const revision = (await (await h.call(path)).json()).projects[0].list.revision;
+    expect(revision).toMatch(/^[0-9a-f]{16}$/);
+    const stale = await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "add", sectionLine: null, status: "open", text: "x" } });
+    expect(await stale.json()).toEqual({ error: "stale" });
+    const added = await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision, edit: { type: "add", sectionLine: null, status: "partly", text: "by hand" } });
+    expect(added.status).toBe(200);
+    expect(readFileSync(join(dir, WISHES_FILE), "utf8")).toContain("- 🟡 by hand\n");
+    expect((await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "set", line: 1, textMd: "nope", status: "done" } })).status).toBe(409);
+    expect((await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "add", sectionLine: null, status: "bad", text: "x" } })).status).toBe(400);
+    expect(await (await h.call(path)).json()).toMatchObject({ projects: [{ editing: true, manual: false }] });
+    expect((await h.send("POST", `${path}/edit/end`, { root: h.alpha, session: "session-1" })).status).toBe(200);
+    const extra = join(h.root, "extra");
+    mkdirSync(extra);
+    expect((await h.send("POST", `${path}/projects`, { name: "Extra", root: extra })).status).toBe(201);
+    expect((await h.send("POST", `${path}/projects`, { name: "Extra", root: extra })).status).toBe(409);
+    expect((await h.send("POST", `${path}/projects`, { name: "", root: join(h.root, "nope") })).status).toBe(400);
+    expect(await (await h.call(path)).json()).toMatchObject({ projects: [{ root: h.alpha }, { root: realpathSync(extra), name: "Extra", manual: true, editing: false }] });
+    expect((await h.send("POST", `${path}/projects/remove`, { root: realpathSync(extra) })).status).toBe(200);
+    expect((await h.send("POST", `${path}/projects/remove`, { root: h.alpha })).status).toBe(404);
+
     await h.settings.patchConfig((raw) => ({ ...raw, automations: { chat_wishes: { enabled: false } } }));
     const disabled = await requestFold(h.alpha);
     expect(disabled.status).toBe(409);

@@ -242,6 +242,20 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
+  const editStatus = z.enum(["open", "partly", "done", "reopened"]);
+  const wishText = z.string().min(1).max(2000);
+  const EditSession = z.string().regex(/^[\w-]{8,64}$/);
+  const ChatWishEditSchema = z.object({
+    root: z.string(),
+    session: EditSession,
+    revision: z.string().max(64).nullable(),
+    edit: z.discriminatedUnion("type", [
+      z.object({ type: z.literal("set"), line: z.number().int().positive(), textMd: z.string(), status: editStatus.optional(), text: wishText.optional() }),
+      z.object({ type: z.literal("delete"), line: z.number().int().positive(), textMd: z.string() }),
+      z.object({ type: z.literal("add"), sectionLine: z.number().int().nonnegative().nullable(), status: editStatus, text: wishText }),
+    ]),
+  });
+
   function chatWishesDeps() {
     if (!deps.chatWishes) throw new HttpError(404, "NOT_FOUND", "Not found");
     return deps.chatWishes;
@@ -446,6 +460,33 @@ export function createApi(deps: ApiDeps) {
       const result = automation.requestFold(root);
       if (result === "accepted") return json({ accepted: true }, 202);
       return json({ error: result }, result === "unknown_root" ? 404 : 409);
+    }],
+    ["POST", /^\/api\/chat-wishes\/edit\/(begin|touch|end)$/, async (request, [action = ""]) => {
+      const automation = chatWishesDeps();
+      const { root, session } = z.object({ root: z.string(), session: EditSession }).parse(await readJson(request));
+      if (action === "end") {
+        automation.endEdit(root, session);
+        return json({ ok: true });
+      }
+      const result = action === "touch" ? automation.touchEdit(root, session) : automation.beginEdit(root, session);
+      return result === "ok" ? json({ ok: true }) : json({ error: result }, result === "unknown_root" ? 404 : 409);
+    }],
+    ["POST", /^\/api\/chat-wishes\/wishes$/, async (request) => {
+      const automation = chatWishesDeps();
+      const { root, session, revision, edit } = ChatWishEditSchema.parse(await readJson(request));
+      const result = automation.editWish(root, session, revision, edit);
+      if (result === "ok") return json({ ok: true });
+      return json({ error: result }, result === "unknown_root" ? 404 : result === "unsupported" ? 422 : 409);
+    }],
+    ["POST", /^\/api\/chat-wishes\/projects$/, async (request) => {
+      const automation = chatWishesDeps();
+      const { name, root } = z.object({ name: z.string().max(80), root: z.string().min(1).max(4096) }).parse(await readJson(request));
+      const result = automation.addProject(name, root);
+      return result === "ok" ? json({ ok: true }, 201) : json({ error: result }, result === "exists" ? 409 : 400);
+    }],
+    ["POST", /^\/api\/chat-wishes\/projects\/remove$/, async (request) => {
+      const { root } = z.object({ root: z.string() }).parse(await readJson(request));
+      return chatWishesDeps().removeProject(root) ? json({ ok: true }) : json({ error: "unknown_root" }, 404);
     }],
     ["GET", /^\/api\/automations\/settings$/, () => json(AutomationSettingsSchema.parse(automationSettings()))],
     ["PUT", /^\/api\/automations\/settings$/, async (request) => {
