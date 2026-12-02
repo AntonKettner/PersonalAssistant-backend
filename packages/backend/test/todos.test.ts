@@ -1,0 +1,52 @@
+import { describe, expect, test } from "bun:test";
+import { listTodos, parseTodos, sqliteUtcToIso } from "../src/todos/todos";
+
+const meetings = new Map([[52, { title: "Weekly NMC", createdAt: "2026-12-01T10:01:21Z" }]]);
+const meeting = (id: number) => meetings.get(id) ?? null;
+
+describe("todos", () => {
+  test("parses task lines with their meeting and skips fenced code", () => {
+    const items = parseTodos([
+      "# Todos",
+      "- [ ] Deploy to Testing by 2026-12-02 <!-- pa:n52 -->",
+      "- [x] Rotate keys <!-- pa:n52 -->",
+      "* [ ] Written by hand",
+      "- [ ] From a meeting PA no longer knows <!-- pa:n9 -->",
+      "```",
+      "- [ ] not a task",
+      "```",
+      "- [ ]  ",
+    ].join("\n"), meeting);
+    expect(items).toEqual([
+      { id: "2:Deploy to Testing by 2026-12-02", line: 2, text: "Deploy to Testing by 2026-12-02", done: false,
+        source: { noteId: 52, title: "Weekly NMC", createdAt: "2026-12-01T10:01:21Z" } },
+      { id: "3:Rotate keys", line: 3, text: "Rotate keys", done: true,
+        source: { noteId: 52, title: "Weekly NMC", createdAt: "2026-12-01T10:01:21Z" } },
+      { id: "4:Written by hand", line: 4, text: "Written by hand", done: false, source: null },
+      { id: "5:From a meeting PA no longer knows", line: 5, text: "From a meeting PA no longer knows", done: false,
+        source: { noteId: 9, title: null, createdAt: null } },
+    ]);
+  });
+
+  test("reports missing and unreadable files instead of throwing", () => {
+    const projects = [
+      { projectId: "a", name: "A", root: "/r/a", todosPath: ".todos/README.md" },
+      { projectId: "b", name: "B", root: "/r/b", todosPath: ".todos/README.md" },
+      { projectId: "c", name: "C", root: "/r/c", todosPath: "../escape.md" },
+    ];
+    const result = listTodos(projects, {
+      resolve: (path, root) => {
+        if (!path.startsWith(`${root}/`)) throw new Error("outside");
+        return path;
+      },
+      read: (path) => (path.startsWith("/r/a/") ? "- [ ] One <!-- pa:n52 -->\n" : undefined),
+      meeting,
+    });
+    expect(result.map(({ state, items }) => [state, items.length])).toEqual([["ready", 1], ["missing", 0], ["unreadable", 0]]);
+  });
+
+  test("turns SQLite UTC times into instants", () => {
+    expect(sqliteUtcToIso("2026-12-01 10:01:21")).toBe("2026-12-01T10:01:21Z");
+    expect(sqliteUtcToIso(null)).toBeNull();
+  });
+});

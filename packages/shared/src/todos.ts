@@ -1,0 +1,34 @@
+import { z } from "zod";
+
+export const TodoSourceSchema = z.object({
+  noteId: z.number().int(),
+  title: z.string().nullable(),
+  createdAt: z.string().nullable(),
+});
+
+export const TodoItemSchema = z.object({
+  id: z.string(),
+  line: z.number().int(),
+  text: z.string(),
+  done: z.boolean(),
+  source: TodoSourceSchema.nullable(),
+});
+
+export const TodosProjectSchema = z.object({
+  projectId: z.string(),
+  name: z.string(),
+  root: z.string(),
+  path: z.string(),
+  state: z.enum(["ready", "missing", "unreadable"]),
+  items: z.array(TodoItemSchema),
+});
+
+export const TodosResponseSchema = z.object({
+  version: z.literal(1),
+  observedAt: z.string(),
+  projects: z.array(TodosProjectSchema),
+});
+
+export type TodoItem = z.infer<typeof TodoItemSchema>;
+export type TodosProject = z.infer<typeof TodosProjectSchema>;
+export type TodosResponse = z.infer<typeof TodosResponseSchema>;

@@ -10,10 +10,11 @@ import {
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
   AutomationSettingsPatchSchema, AutomationSettingsSchema, UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
-import { UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
+import { TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
+import { listTodos, sqliteUtcToIso } from "../todos/todos";
 import { projectSummaries } from "../core/catalog";
 import { ProviderError } from "../core/providers";
 import { inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
@@ -458,6 +459,28 @@ export function createApi(deps: ApiDeps) {
     ["DELETE", /^\/api\/thread-categories\/([^/]+)$/, async (_request, [id = ""]) => {
       await threadCall(() => threadsService().deleteCategory(decodeURIComponent(id)));
       return json({ ok: true });
+    }],
+    ["GET", /^\/api\/todos$/, () => {
+      const seen = new Set<string>();
+      const projects = watcher.projects().flatMap(({ route, root }) => {
+        const projectRoot = root ?? expandHome(route.root_path, homeDir);
+        if (seen.has(projectRoot)) return [];
+        seen.add(projectRoot);
+        return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path }];
+      });
+      const roots = allowedRoots();
+      return json(TodosResponseSchema.parse({
+        version: 1,
+        observedAt: new Date().toISOString(),
+        projects: listTodos(projects, {
+          resolve: (path, root) => resolveSafePath(path, root, roots, homeDir),
+          read: (path, maxBytes) => readText(path, maxBytes),
+          meeting: (noteId) => {
+            const row = meetingById.get(noteId);
+            return row ? { title: row.title, createdAt: sqliteUtcToIso(row.note_created_at) } : null;
+          },
+        }),
+      }));
     }],
     ["GET", /^\/api\/chat-wishes$/, () => {
       return json(chatWishesDeps().snapshot());
