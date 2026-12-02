@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
+import { type WishEdit } from "../src/automations/wishesEdit";
 import { type Complete, ProviderError } from "../src/core/providers";
 import * as safety from "../src/core/safety";
 import { getKv, openState, setKv } from "../src/core/state";
@@ -30,8 +31,10 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean;
     return { data: schema.parse({ markdown: options.reply?.(prompt) ?? "# Chat wishes\n\n- ⬜ folded\n" }), providerId: "anthropic", model: "m" };
   };
   let discoveries = 0;
+  let discoveryFails = false;
   const discover: WishesDiscovery = () => {
     discoveries++;
+    if (discoveryFails) return { ok: false, reason: "t3_discovery" };
     return { ok: true, projects: [{ projectId: "p1", name: "Project One", root }] };
   };
   const logs: string[] = [];
@@ -58,6 +61,7 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean;
     mergeKey: `automations.chat_wishes.merge.${root}`, foldKey: `automations.chat_wishes.fold.${root}`,
     recoveryKey: `automations.chat_wishes.recovery.${root}`,
     setEnabled: (value: boolean) => { options.enabled = value; }, tick: (ms: number) => { clock += ms; },
+    failDiscovery: (value: boolean) => { discoveryFails = value; },
   };
 }
 
@@ -446,5 +450,210 @@ describe("chat wishes automation", () => {
     expect(t.wishes.requestFold(t.root)).toBe("accepted");
     await t.wishes.fold();
     expect(t.db.query("SELECT key FROM kv_state").all()).toEqual([]);
+  });
+});
+
+describe("chat wishes editing", () => {
+  const list = "# Chat wishes\n\n## Meetings\n\n- ⬜ record meetings\n  - detail\n- 🟡 name speakers\n\n## Later\n\n- ✅ ship it\n";
+  const write = (root: string, text: string) => {
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    writeFileSync(join(root, WISHES_DIR, WISHES_FILE), text);
+  };
+  const read = (root: string) => readFileSync(join(root, WISHES_DIR, WISHES_FILE), "utf8");
+  const editor = (t: ReturnType<typeof setup>, session = "session-1") => (root: string, edit: WishEdit) => {
+    const revision = t.wishes.snapshot().projects.find((project) => project.root === root)?.list.revision ?? null;
+    t.wishes.beginEdit(root, session);
+    return t.wishes.editWish(root, session, revision, edit);
+  };
+
+  test("an edit pauses merging until every editor is done, and incoming messages keep queueing", async () => {
+    const t = setup({ reply: () => "# Chat wishes\n\n## Meetings\n\n- ⬜ record meetings\n- 🟡 name speakers\n- ⬜ new wish\n" });
+    const edit = editor(t);
+    write(t.root, list);
+    await t.wishes.capture();
+    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
+    expect(t.wishes.beginEdit(t.root, "session-2")).toBe("ok");
+    expect(t.project()?.editing).toBe(true);
+    expect(edit(t.root, { type: "set", line: 5, textMd: "record meetings", status: "done" })).toBe("ok");
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "new wish" }]);
+    await t.wishes.capture();
+    expect(readFileSync(t.cachePath, "utf8")).toContain("new wish");
+    for (let step = 0; step < 10; step++) {
+      t.age(4 * 60_000);
+      expect(t.wishes.touchEdit(t.root, "session-1")).toBe("ok");
+      expect(t.wishes.touchEdit(t.root, "session-2")).toBe("ok");
+    }
+    await t.wishes.fold();
+    expect(t.prompts.length).toBe(0);
+    expect(t.wishes.requestFold(t.root)).toBe("editing");
+    expect(read(t.root)).toContain("- ✅ record meetings\n  - detail\n");
+
+    t.wishes.endEdit(t.root, "session-1");
+    t.wishes.endEdit(t.root, "unknown");
+    await t.wishes.fold();
+    expect(t.prompts.length).toBe(0);
+    t.wishes.endEdit(t.root, "session-2");
+    await t.wishes.fold();
+    expect(t.prompts.length).toBe(1);
+    expect(t.prompts[0]).toContain("- ✅ record meetings");
+    expect(t.project()?.editing).toBe(false);
+  });
+
+  test("a session lives while it is used and ends after five idle minutes; edits need a live one", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, list);
+    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
+    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("exists");
+    t.tick(4 * 60_000);
+    expect(t.wishes.touchEdit(t.root, "session-1")).toBe("ok");
+    t.tick(4 * 60_000);
+    expect(t.project()?.editing).toBe(true);
+    t.tick(2 * 60_000);
+    expect(t.project()?.editing).toBe(false);
+    expect(t.wishes.touchEdit(t.root, "session-1")).toBe("not_editing");
+    expect(t.wishes.editWish(t.root, "session-1", t.project()?.list.revision ?? null, { type: "delete", line: 5, textMd: "record meetings" })).toBe("not_editing");
+    expect(edit(t.root, { type: "delete", line: 5, textMd: "record meetings" }), "a new session edits again").toBe("ok");
+    t.wishes.endEdit(t.root, "session-1");
+    expect(t.wishes.editWish(t.root, "session-1", t.project()?.list.revision ?? null, { type: "delete", line: 5, textMd: "name speakers" })).toBe("not_editing");
+    expect(t.wishes.touchEdit("/nowhere", "session-1")).toBe("not_editing");
+  });
+
+  test("a new wish with no section skips Waiting on the user, and history keeps one copy per session", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "## Work\n\n- ⬜ a\n\n## Waiting on the user\n\n- ⬜ decide\n");
+    expect(edit(t.root, { type: "add", sectionLine: null, status: "partly", text: "b" })).toBe("ok");
+    expect(read(t.root)).toBe("## Work\n\n- ⬜ a\n- 🟡 b\n\n## Waiting on the user\n\n- ⬜ decide\n");
+    t.tick(1000);
+    expect(edit(t.root, { type: "add", sectionLine: null, status: "open", text: "c" })).toBe("ok");
+    expect(readdirSync(join(t.root, WISHES_DIR, "history")).length).toBe(1);
+    write(t.root, "# Chat wishes\n\n# Waiting on the user\n\n- ⬜ decide\n");
+    expect(edit(t.root, { type: "add", sectionLine: null, status: "open", text: "d" })).toBe("ok");
+    expect(read(t.root)).toBe("# Chat wishes\n\n## Wishes\n\n- ⬜ d\n\n# Waiting on the user\n\n- ⬜ decide\n");
+    expect(t.project()?.list.sections[0]?.wishes[0]).toMatchObject({ textMd: "d", waitingOnUser: false });
+  });
+
+  test("ending the last live session merges at once, even with an expired one left", async () => {
+    const t = setup({ reply: () => "# Chat wishes\n\n- ⬜ merged\n" });
+    write(t.root, list);
+    appendFileSync(t.cachePath, "\n<!-- chat-wishes entry -->\n## 2026-11-30T09:00:00Z · User message · T (x)\n\nhi\n");
+    t.age(40 * 60_000);
+    expect(t.wishes.beginEdit(t.root, "old-session")).toBe("ok");
+    t.tick(2 * 60_000);
+    expect(t.wishes.beginEdit(t.root, "new-session")).toBe("ok");
+    t.tick(4 * 60_000);
+    expect(t.wishes.touchEdit(t.root, "new-session")).toBe("ok");
+    t.wishes.endEdit(t.root, "new-session");
+    await Bun.sleep(20);
+    expect(t.prompts.length).toBe(1);
+  });
+
+  test("a pause left open by a vanished editor expires", () => {
+    const t = setup();
+    write(t.root, list);
+    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
+    t.tick(6 * 60_000);
+    expect(t.project()?.editing).toBe(false);
+  });
+
+  test("edits change status and text, add, delete, and refuse a list that changed", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, list);
+    const old = t.project()?.list.revision ?? null;
+    expect(edit(t.root, { type: "set", line: 7, textMd: "name speakers", text: "name every speaker" })).toBe("ok");
+    expect(read(t.root)).toContain("- 🟡 name every speaker\n");
+    expect(t.wishes.editWish(t.root, "session-1", old, { type: "delete", line: 5, textMd: "record meetings" })).toBe("stale");
+    expect(edit(t.root, { type: "set", line: 7, textMd: "name speakers", status: "done" })).toBe("stale");
+    expect(edit(t.root, { type: "add", sectionLine: 3, status: "open", text: "  export\nnotes " })).toBe("ok");
+    expect(read(t.root)).toContain("- 🟡 name every speaker\n- ⬜ export notes\n\n## Later");
+    expect(edit(t.root, { type: "delete", line: 5, textMd: "record meetings" })).toBe("ok");
+    expect(read(t.root)).toContain("## Meetings\n\n- 🟡 name every speaker\n");
+    expect(readdirSync(join(t.root, WISHES_DIR, "history")).length).toBeGreaterThan(0);
+  });
+
+  test("deleting a wish takes exactly its Markdown list item", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "## A\n\n- ⬜ first\ncontinued\n - ✅ second\n- ⬜ third\n");
+    expect(t.project()?.list.sections[0]?.wishes.map((wish) => wish.line)).toEqual([3, 5, 6]);
+    expect(edit(t.root, { type: "delete", line: 3, textMd: "first\ncontinued" })).toBe("ok");
+    expect(read(t.root)).toBe("## A\n\n - ✅ second\n- ⬜ third\n");
+  });
+
+  test("reopened markers and bold-wrapped bullets", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "## A\n\n- ✅ came back 🔁\n- **✅ fancy**\n- ✅ First. 🔁 Second\n");
+    expect(edit(t.root, { type: "set", line: 3, textMd: "came back 🔁", status: "partly" })).toBe("ok");
+    expect(read(t.root)).toContain("- 🟡 came back\n");
+    expect(edit(t.root, { type: "set", line: 4, textMd: "**fancy**", status: "open" })).toBe("unsupported");
+    expect(edit(t.root, { type: "set", line: 5, textMd: "First. 🔁 Second", status: "done" })).toBe("ok");
+    expect(t.project()?.list.sections[0]?.wishes[2]).toMatchObject({ status: "done", textMd: "First. Second" });
+  });
+
+  test("added projects show without a list, take edits, never capture threads and can be removed", async () => {
+    const t = setup();
+    const edit = editor(t);
+    const extra = join(t.root, "..", "extra");
+    mkdirSync(extra);
+    expect(t.wishes.addProject("", join(t.root, "..", "missing"))).toBe("invalid_root");
+    expect(t.wishes.addProject("x", "relative/path")).toBe("invalid_root");
+    expect(t.wishes.addProject("Dup", t.root)).toBe("exists");
+    expect(t.wishes.addProject("  Extra  one ", `${extra}/`)).toBe("ok");
+    expect(t.wishes.addProject("again", extra)).toBe("exists");
+    const added = t.wishes.snapshot().projects.find((project) => project.root === extra);
+    expect(added).toMatchObject({ name: "Extra one", manual: true, list: { state: "missing", revision: null } });
+    expect(edit(extra, { type: "add", sectionLine: null, status: "open", text: "first" })).toBe("ok");
+    expect(read(extra)).toBe("# Chat wishes\n\nEvery wish from this project's chats, compressed. ✅ done · 🟡 partly · ⬜ open · 🔁 reopened.\n\n## Wishes\n\n- ⬜ first\n");
+    await t.wishes.capture();
+    expect(existsSync(join(extra, WISHES_DIR, CACHE_FILE))).toBe(false);
+    expect(t.wishes.removeProject(t.root)).toBe(false);
+    expect(t.wishes.removeProject(extra)).toBe(true);
+    expect(t.wishes.snapshot().projects.some((project) => project.root === extra)).toBe(false);
+  });
+
+  test("added projects survive a T3 discovery failure and the root folder gets a label", () => {
+    const t = setup();
+    const extra = join(t.root, "..", "extra");
+    mkdirSync(extra);
+    expect(t.wishes.addProject("", "/")).toBe("ok");
+    expect(t.wishes.addProject("Extra", extra)).toBe("ok");
+    t.failDiscovery(true);
+    const snapshot = t.wishes.snapshot();
+    expect(snapshot.discoveryError).toBe("t3_discovery");
+    expect(snapshot.projects.map(({ name, root }) => [name, root])).toEqual([["/", "/"], ["Extra", extra]]);
+    expect(t.wishes.beginEdit(extra, "session-1")).toBe("ok");
+  });
+
+  test("an added folder is stored by its real path and refused once a symlink replaces it", () => {
+    const t = setup();
+    const base = join(t.root, "..");
+    const real = join(base, "real");
+    mkdirSync(real);
+    symlinkSync(real, join(base, "alias"));
+    expect(t.wishes.addProject("Real", join(base, "alias"))).toBe("ok");
+    expect(t.wishes.addProject("Again", real)).toBe("exists");
+    expect(t.wishes.snapshot().projects.at(-1)?.root).toBe(real);
+    const moved = join(base, "moved");
+    mkdirSync(moved);
+    rmSync(real, { recursive: true });
+    symlinkSync(moved, real);
+    expect(t.wishes.beginEdit(real, "session-1")).toBe("unknown_root");
+    expect(t.wishes.editWish(real, "session-1", null, { type: "add", sectionLine: null, status: "open", text: "x" })).toBe("unknown_root");
+    expect(existsSync(join(moved, WISHES_DIR))).toBe(false);
+  });
+
+  test("snapshot reports a running sync", async () => {
+    const t = setup({ reply: () => "# Chat wishes\n\n- ⬜ a\n" });
+    write(t.root, list);
+    appendFileSync(join(t.root, WISHES_DIR, CACHE_FILE), "\n<!-- chat-wishes entry -->\n## 2026-11-30T09:00:00Z · User message · T (x)\n\nhi\n");
+    expect(t.wishes.snapshot().syncing).toBe(false);
+    const run = t.wishes.tick();
+    expect(t.wishes.snapshot().syncing).toBe(true);
+    await run;
+    expect(t.wishes.snapshot().syncing).toBe(false);
+    expect(t.wishes.beginEdit("/nowhere", "session-1")).toBe("unknown_root");
   });
 });
