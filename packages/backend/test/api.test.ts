@@ -94,6 +94,20 @@ async function expectError(response: Response, status: number, code: ApiError["e
 }
 
 describe("pa.sock API", () => {
+  test("todos lists each project's todos file with the meeting it came from", async () => {
+    const h = harness();
+    mkdirSync(join(h.alpha, ".todos"));
+    writeFileSync(join(h.alpha, ".todos", "README.md"), "- [ ] Ship it <!-- pa:n7 -->\n- [x] Done already\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, title, note_created_at, status, transcript_sha256, last_seen_change_at, updated_at)
+      VALUES (7, 'Weekly', '2026-12-01 10:00:00', 'done', 'sha', 1, 1)`);
+    const response = await h.call("/api/todos");
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ version: 1, projects: [{ projectId: "alpha", root: realpathSync(h.alpha), state: "ready", items: [
+      { text: "Ship it", done: false, source: { noteId: 7, title: "Weekly", createdAt: "2026-12-01T10:00:00Z" } },
+      { text: "Done already", done: true, source: null },
+    ] }] });
+  });
+
   test("chat wishes shows cache-only projects and shares the fold guard with the timer", async () => {
     const model = Promise.withResolvers<void>();
     const started = Promise.withResolvers<void>();
