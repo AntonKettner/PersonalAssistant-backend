@@ -1,11 +1,12 @@
 import { type Database } from "bun:sqlite";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { isAbsolute, join } from "node:path";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { basename, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { z } from "zod";
 import { type ProviderRunner, ProviderError } from "../core/providers";
 import { atomicWrite, readText, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
+import { applyWishEdit, type WishEdit, WishEditError } from "./wishesEdit";
 import { emptyWishes, parseWishes, type WishesModel } from "./wishesMarkdown";
 
 export const WISHES_DIR = ".chat-wishes";
@@ -25,6 +26,10 @@ const FOLD_DEADLINE_MS = 5 * 60_000;
 // A rewrite this much shorter than the current list is treated as lost content.
 const MIN_KEPT_RATIO = 0.6;
 const ENABLED_AT_KEY = "automations.chat_wishes.enabled_at";
+const PROJECTS_KEY = "automations.chat_wishes.projects";
+// An editor's pause lasts this long after its last sign of use (an edit or input), so a left-open editor stops pausing.
+const EDIT_LEASE_MS = 5 * 60_000;
+const MANUAL_PREFIX = "manual:";
 const seenKey = (threadId: string) => `automations.chat_wishes.thread.${threadId}`;
 const foldKey = (root: string) => `automations.chat_wishes.fold.${root}`;
 const mergeKey = (root: string) => `automations.chat_wishes.merge.${root}`;
@@ -51,8 +56,11 @@ const StoredMergeSchema = z.object({
 });
 type StoredMerge = z.infer<typeof StoredMergeSchema>;
 type MergeStatus = Omit<StoredMerge, "lastFailure"> & { running: boolean; nextEligibleAt: string | null };
-type WishList = WishesModel & { state: "ready" | "missing" | "unreadable"; updatedAt: string | null };
+// `revision` names the file content the list was read from; an edit made against another revision is refused.
+type WishList = WishesModel & { state: "ready" | "missing" | "unreadable"; updatedAt: string | null; revision: string | null };
 type ChatWishesProject = WishesProject & {
+  manual: boolean;
+  editing: boolean;
   eligible: boolean;
   list: WishList;
   cache: { pending: number; oldestAt: string | null };
@@ -61,8 +69,10 @@ type ChatWishesProject = WishesProject & {
   healthReason: string | null;
 };
 export type ChatWishesResponse = {
-  version: 1; enabled: boolean; intervalMin: number; observedAt: string; discoveryError: string | null; projects: ChatWishesProject[];
+  version: 1; enabled: boolean; intervalMin: number; observedAt: string; discoveryError: string | null; syncing: boolean;
+  projects: ChatWishesProject[];
 };
+const ManualProjectsSchema = z.array(z.object({ name: z.string().min(1), root: z.string().min(1) }));
 
 export type WishesT3 = {
   listThreads(projectId: string): Promise<T3ThreadRow[]>;
@@ -205,6 +215,31 @@ export function createChatWishes(options: {
     return at;
   }
 
+  function manualProjects(): WishesProject[] {
+    try {
+      const parsed = ManualProjectsSchema.safeParse(JSON.parse(getKv(db, PROJECTS_KEY) ?? "[]"));
+      return parsed.success ? parsed.data.map(({ name, root }) => ({ projectId: `${MANUAL_PREFIX}${hash(root)}`, name, root })) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  // T3 projects first; directories added by hand join them, and stay listed when T3 can't be read.
+  function discover(): { projects: WishesProject[]; error: "t3_discovery" | null } {
+    const found = options.discover();
+    const t3 = found.ok ? found.projects : [];
+    const roots = new Set(t3.map(({ root }) => root));
+    return { projects: [...t3, ...manualProjects().filter(({ root }) => !roots.has(root))], error: found.ok ? null : found.reason };
+  }
+
+  const canonical = (root: string) => {
+    try {
+      return realpathSync(root);
+    } catch {
+      return null;
+    }
+  };
+
   const allowed = (root: string, config: WishesConfig) =>
     isAbsolute(root) && !root.split("/").includes(".t3") && !config.exclude_roots.includes(root);
 
@@ -244,14 +279,11 @@ export function createChatWishes(options: {
   async function capture(): Promise<number> {
     if (!options.config().enabled) return 0;
     const since = enabledAt();
-    const discovery = options.discover();
-    if (!discovery.ok) {
-      log("chat_wishes.discovery");
-      return 0;
-    }
+    const discovery = discover();
+    if (discovery.error) log("chat_wishes.discovery");
     let count = 0;
     for (const { projectId, root } of discovery.projects) {
-      if (!allowed(root, options.config()) || !existsSync(root)) continue;
+      if (projectId.startsWith(MANUAL_PREFIX) || !allowed(root, options.config()) || !existsSync(root)) continue;
       let rows: T3ThreadRow[];
       try {
         rows = await t3.listThreads(projectId);
@@ -307,9 +339,15 @@ export function createChatWishes(options: {
   });
 
   const folds = new Map<string, Promise<void>>();
+  // Each open editor holds its own lease, so one editor finishing never resumes merges under another.
+  // Session contract: begin creates a lease, touch and edits renew a live one, end releases it; nothing revives an expired lease.
+  type Lease = { until: number; snapshotted: boolean };
+  const edits = new Map<string, Map<string, Lease>>();
+  const live = (lease: Lease | undefined): lease is Lease => lease !== undefined && lease.until > now();
+  const editing = (root: string) => [...(edits.get(root)?.values() ?? [])].some(live);
   async function foldProject(root: string, manual: boolean): Promise<void> {
     const config = options.config();
-    if (!config.enabled || !allowed(root, config)) return;
+    if (!config.enabled || !known(root) || editing(root)) return;
     const at = now();
     let attempt: StoredMerge | undefined;
     const finish = (previous: StoredMerge, result: NonNullable<StoredMerge["result"]>, reason: StoredMerge["reason"]) => {
@@ -353,7 +391,9 @@ export function createChatWishes(options: {
         return finish(status, "failed", "provider");
       }
       const current = options.config();
-      if (!current.enabled || !allowed(root, current)) return finish(status, "skipped", "disabled");
+      if (!current.enabled || !known(root)) return finish(status, "skipped", "disabled");
+      // Editing started while the model ran: the batch stays in the cache for the next merge.
+      if (editing(root)) return;
       ownDir(dir);
       if (!readText(cachePath)?.startsWith(batch)) return finish(status, "conflict", "conflict");
       const markdown = data.markdown.endsWith("\n") ? data.markdown : `${data.markdown}\n`;
@@ -388,50 +428,55 @@ export function createChatWishes(options: {
 
   async function fold(): Promise<void> {
     if (!options.config().enabled) return;
-    const discovery = options.discover();
-    if (!discovery.ok) return;
-    const roots = new Set(discovery.projects.map(({ root }) => root));
+    const roots = new Set(discover().projects.map(({ root }) => root));
     for (const root of roots) {
       if (allowed(root, options.config())) await runFold(root, false);
     }
   }
 
-  function requestFold(root: string): "accepted" | "disabled" | "unknown_root" | "cooldown" {
+  // A folder added by hand must still be the real directory it was added as, so a symlink put in its place is refused.
+  function known(root: string): boolean {
+    const project = discover().projects.find((item) => item.root === root);
+    if (!project || !allowed(root, options.config())) return false;
+    return !project.projectId.startsWith(MANUAL_PREFIX) || canonical(root) === root;
+  }
+
+  function requestFold(root: string): "accepted" | "disabled" | "unknown_root" | "cooldown" | "editing" {
     const config = options.config();
     if (!config.enabled) return "disabled";
-    const discovery = options.discover();
-    if (!discovery.ok || !allowed(root, config) || !discovery.projects.some((project) => project.root === root)) return "unknown_root";
+    if (!known(root)) return "unknown_root";
+    if (editing(root)) return "editing";
     if (providers.untrustedReadyAt() > now()) return "cooldown";
     void runFold(root, true);
     return "accepted";
   }
 
-  const parsedLists = new Map<string, { stamp: string; model: WishesModel }>();
+  const parsedLists = new Map<string, { stamp: string; model: WishesModel; revision: string }>();
   function readList(path: string): WishList {
     let updatedAt: string | null = null;
     try {
       const stat = lstatSync(path, { throwIfNoEntry: false });
       if (!stat?.isFile()) {
         parsedLists.delete(path);
-        return { state: stat ? "unreadable" : "missing", updatedAt: stat ? isoAt(stat.mtimeMs) : null, ...emptyWishes() };
+        return { state: stat ? "unreadable" : "missing", updatedAt: stat ? isoAt(stat.mtimeMs) : null, revision: null, ...emptyWishes() };
       }
       updatedAt = isoAt(stat.mtimeMs);
       const stamp = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.ino}:${stat.size}`;
       let parsed = parsedLists.get(path);
       if (parsed?.stamp !== stamp) {
         const markdown = readText(path);
-        if (markdown === undefined) return { state: "missing", updatedAt: null, ...emptyWishes() };
-        parsed = { stamp, model: parseWishes(markdown) };
+        if (markdown === undefined) return { state: "missing", updatedAt: null, revision: null, ...emptyWishes() };
+        parsed = { stamp, model: parseWishes(markdown), revision: hash(markdown) };
         parsedLists.set(path, parsed);
       }
-      return { state: "ready", updatedAt, ...parsed.model };
+      return { state: "ready", updatedAt, revision: parsed.revision, ...parsed.model };
     } catch {
       parsedLists.delete(path);
-      return { state: "unreadable", updatedAt, ...emptyWishes() };
+      return { state: "unreadable", updatedAt, revision: null, ...emptyWishes() };
     }
   }
 
-  function inspectProject(project: WishesProject, config: WishesConfig, observed: number): ChatWishesProject | undefined {
+  function inspectProject(project: WishesProject, config: WishesConfig, observed: number, added: boolean): ChatWishesProject | undefined {
     const { root } = project;
     if (!isAbsolute(root)) return;
     let dir: string;
@@ -457,7 +502,7 @@ export function createChatWishes(options: {
     } catch {
       cacheUnreadable = true;
     }
-    if (list.state === "missing" && !hasCache) return;
+    if (list.state === "missing" && !hasCache && !added) return;
     const eligible = config.enabled && allowed(root, config);
     const stored = storedMerge(root);
     const { lastFailure, ...status } = stored;
@@ -475,7 +520,7 @@ export function createChatWishes(options: {
     }
     const health = running ? "merging" : healthReason ? "problem" : eligible && cache.pending ? "queued" : "ok";
     return {
-      ...project, eligible, list, cache: { pending: cache.pending, oldestAt },
+      ...project, manual: added, editing: editing(root), eligible, list, cache: { pending: cache.pending, oldestAt },
       merge: { ...status, running, nextEligibleAt }, health, healthReason,
     };
   }
@@ -483,14 +528,15 @@ export function createChatWishes(options: {
   function snapshot(): ChatWishesResponse {
     const config = options.config();
     const observed = now();
-    const discovery = options.discover();
-    const projects = discovery.ok ? discovery.projects.flatMap((project) => {
-      const view = inspectProject(project, config, observed);
+    const discovery = discover();
+    const projects = discovery.projects.flatMap((project) => {
+      const view = inspectProject(project, config, observed, project.projectId.startsWith(MANUAL_PREFIX));
       return view ? [view] : [];
-    }) : [];
+    });
     return {
       version: 1, enabled: config.enabled, intervalMin: config.fold_interval_min,
-      observedAt: new Date(observed).toISOString(), discoveryError: discovery.ok ? null : discovery.reason, projects,
+      observedAt: new Date(observed).toISOString(), discoveryError: discovery.error,
+      syncing: running !== null || folds.size > 0, projects,
     };
   }
 
@@ -508,7 +554,89 @@ export function createChatWishes(options: {
     signal.addEventListener("abort", () => clearInterval(timer), { once: true });
   }
 
-  return { capture, fold, tick, start, requestFold, snapshot };
+  // Pausing holds back merges into the list only; new chat messages keep queueing in the cache.
+  function beginEdit(root: string, session: string): "ok" | "unknown_root" | "merging" | "exists" {
+    if (!known(root)) return "unknown_root";
+    const leases = edits.get(root) ?? new Map<string, Lease>();
+    for (const [id, lease] of leases) if (!live(lease)) leases.delete(id);
+    if (leases.has(session)) return "exists";
+    if (folds.has(root)) return "merging";
+    leases.set(session, { until: now() + EDIT_LEASE_MS, snapshotted: false });
+    edits.set(root, leases);
+    return "ok";
+  }
+
+  function liveLease(root: string, session: string): Lease | null {
+    const lease = edits.get(root)?.get(session);
+    if (!live(lease)) return null;
+    lease.until = now() + EDIT_LEASE_MS;
+    return lease;
+  }
+
+  function touchEdit(root: string, session: string): "ok" | "not_editing" {
+    return known(root) && liveLease(root, session) ? "ok" : "not_editing";
+  }
+
+  function endEdit(root: string, session: string): void {
+    const leases = edits.get(root);
+    if (!leases?.delete(session)) return;
+    if ([...leases.values()].some(live)) return;
+    edits.delete(root);
+    if (options.config().enabled && known(root)) void runFold(root, false);
+  }
+
+  // Edits need a live lease of their own, so an edit that arrives after its editor ended can't pause merges again.
+  function editWish(root: string, session: string, revision: string | null, edit: WishEdit): "ok" | "unknown_root" | "not_editing" | "stale" | "unsupported" {
+    if (!known(root)) return "unknown_root";
+    const lease = liveLease(root, session);
+    if (!lease) return "not_editing";
+    const dir = wishesDir(root);
+    const path = join(dir, WISHES_FILE);
+    const existing = readText(ownFile(path)) ?? null;
+    if ((existing === null ? null : hash(existing)) !== revision) return "stale";
+    let next: string;
+    try {
+      next = applyWishEdit(existing ?? TEMPLATE, edit);
+    } catch (error) {
+      if (error instanceof WishEditError) return error.code;
+      throw error;
+    }
+    mkdirSync(dir, { recursive: true });
+    excludeFromGit(root);
+    try {
+      atomicWrite(path, next.endsWith("\n") ? next : `${next}\n`, { expected: existing });
+    } catch (error) {
+      if (error instanceof WriteConflictError) return "stale";
+      throw error;
+    }
+    try {
+      if (existing !== null && !lease.snapshotted) keepHistory(dir, existing);
+      lease.snapshotted = true;
+    } catch {
+      log("chat_wishes.history");
+    }
+    return "ok";
+  }
+
+  function addProject(name: string, rawRoot: string): "ok" | "invalid_root" | "exists" {
+    if (!isAbsolute(rawRoot)) return "invalid_root";
+    const root = canonical(normalize(rawRoot));
+    if (!root || !allowed(root, options.config()) || !lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return "invalid_root";
+    if (discover().projects.some((project) => project.root === root || canonical(project.root) === root)) return "exists";
+    const label = name.replace(/\s+/g, " ").trim() || basename(root) || root;
+    setKv(db, PROJECTS_KEY, JSON.stringify([...manualProjects().map(({ name, root }) => ({ name, root })), { name: label, root }]));
+    return "ok";
+  }
+
+  function removeProject(root: string): boolean {
+    const projects = manualProjects();
+    if (!projects.some((project) => project.root === root)) return false;
+    setKv(db, PROJECTS_KEY, JSON.stringify(projects.filter((project) => project.root !== root).map(({ name, root }) => ({ name, root }))));
+    edits.delete(root);
+    return true;
+  }
+
+  return { capture, fold, tick, start, requestFold, snapshot, beginEdit, touchEdit, endEdit, editWish, addProject, removeProject };
 }
 
 export type ChatWishes = ReturnType<typeof createChatWishes>;
