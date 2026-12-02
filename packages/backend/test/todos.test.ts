@@ -28,21 +28,28 @@ describe("todos", () => {
     ]);
   });
 
+  test("an unclosed fence hides every task after it", () => {
+    const items = parseTodos("- [ ] Real\n```\n- [ ] Example\n", meeting);
+    expect(items.map(({ text }) => text)).toEqual(["Real"]);
+  });
+
   test("reports missing and unreadable files instead of throwing", () => {
     const projects = [
       { projectId: "a", name: "A", root: "/r/a", todosPath: ".todos/README.md" },
       { projectId: "b", name: "B", root: "/r/b", todosPath: ".todos/README.md" },
       { projectId: "c", name: "C", root: "/r/c", todosPath: "../escape.md" },
+      { projectId: "d", name: "D", root: "/r/d", todosPath: ".todos/README.md" },
     ];
     const result = listTodos(projects, {
       resolve: (path, root) => {
         if (!path.startsWith(`${root}/`)) throw new Error("outside");
         return path;
       },
-      read: (path) => (path.startsWith("/r/a/") ? "- [ ] One <!-- pa:n52 -->\n" : undefined),
+      read: (path, maxBytes) => path.startsWith("/r/a/") ? "- [ ] One <!-- pa:n52 -->\n"
+        : path.startsWith("/r/d/") ? "x".repeat(maxBytes) : undefined,
       meeting,
     });
-    expect(result.map(({ state, items }) => [state, items.length])).toEqual([["ready", 1], ["missing", 0], ["unreadable", 0]]);
+    expect(result.map(({ state, items }) => [state, items.length])).toEqual([["ready", 1], ["missing", 0], ["unreadable", 0], ["unreadable", 0]]);
   });
 
   test("turns SQLite UTC times into instants", () => {

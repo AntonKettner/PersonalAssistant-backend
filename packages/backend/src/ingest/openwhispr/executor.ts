@@ -29,7 +29,7 @@ function lineEnding(line: string): string {
 
 const normalizeTodo = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
 
-export function fencedLines(lines: readonly string[], name: string): Set<number> {
+function fencedLines(lines: readonly string[], name: string): Set<number> {
   const fenced = new Set<number>();
   let fence: string | null = null;
   lines.forEach((line, index) => {
