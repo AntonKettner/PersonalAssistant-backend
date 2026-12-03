@@ -510,8 +510,7 @@ export function createApi(deps: ApiDeps) {
       const automation = chatWishesDeps();
       const { root, session } = z.object({ root: z.string(), session: EditSession }).parse(await readJson(request));
       if (action === "end") {
-        automation.endEdit(root, session);
-        return json({ ok: true });
+        return json(automation.endEdit(root, session) === "held_back" ? { ok: true, heldBack: true } : { ok: true });
       }
       const result = action === "touch" ? automation.touchEdit(root, session) : automation.beginEdit(root, session);
       return result === "ok" ? json({ ok: true }) : json({ error: result }, result === "unknown_root" ? 404 : 409);

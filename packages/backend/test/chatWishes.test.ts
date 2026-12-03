@@ -38,8 +38,9 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean;
     return { ok: true, projects: [{ projectId: "p1", name: "Project One", root }] };
   };
   const logs: string[] = [];
+  let model: Complete = complete;
   const wishes = createChatWishes({
-    db, providers: { complete, untrustedReadyAt: options.untrustedReadyAt ?? (() => 0) }, now: () => clock, log: (code) => logs.push(code),
+    db, providers: { complete: (...args) => model(...args), untrustedReadyAt: options.untrustedReadyAt ?? (() => 0) }, now: () => clock, log: (code) => logs.push(code),
     t3: { listThreads: async () => rows, showThread: async (id) => shows.get(id) ?? { thread: {}, messages: [] } },
     discover,
     config: () => ({ enabled: options.enabled ?? true, fold_interval_min: 30, exclude_roots: [] }),
@@ -57,7 +58,7 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean;
     if (existsSync(cachePath)) utimesSync(cachePath, new Date(clock - ms), new Date(clock - ms));
   };
   return {
-    root, wishes, thread, prompts, cachePath, age, logs, db, discoveries: () => discoveries, project: () => wishes.snapshot().projects[0],
+    root, wishes, thread, prompts, cachePath, age, logs, db, complete, setComplete: (next: Complete) => { model = next; }, discoveries: () => discoveries, project: () => wishes.snapshot().projects[0],
     mergeKey: `automations.chat_wishes.merge.${root}`, foldKey: `automations.chat_wishes.fold.${root}`,
     recoveryKey: `automations.chat_wishes.recovery.${root}`,
     setEnabled: (value: boolean) => { options.enabled = value; }, tick: (ms: number) => { clock += ms; },
@@ -547,6 +548,44 @@ describe("chat wishes editing", () => {
     t.wishes.endEdit(t.root, "new-session");
     await Bun.sleep(20);
     expect(t.prompts.length).toBe(1);
+  });
+
+  test("an edit started while a merge runs wins; the merge is held back, offered at the end, and reruns on the edited list", async () => {
+    let release = () => {};
+    let held: Promise<void> | null = Promise.resolve();
+    const t = setup({ reply: () => `${read(t.root)}- ⬜ from the model\n` });
+    const edit = editor(t);
+    write(t.root, list);
+    appendFileSync(t.cachePath, "\n<!-- chat-wishes entry -->\n## 2026-11-30T09:00:00Z · User message · T (x)\n\nhi\n");
+    t.age(40 * 60_000);
+    const complete = t.complete;
+    // The first model call waits until the edit has ended and the rerun was requested.
+    held = new Promise((resolve) => { release = resolve; });
+    t.setComplete(async (...args) => {
+      const gate = held;
+      held = null;
+      await gate;
+      return complete(...args);
+    });
+    const first = t.wishes.fold();
+    await Bun.sleep(5);
+    expect(edit(t.root, { type: "set", line: 5, textMd: "record meetings", status: "done" })).toBe("ok");
+    expect(t.wishes.endEdit(t.root, "session-1")).toBe("held_back");
+    expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    release();
+    await first;
+    await Bun.sleep(20);
+    expect(t.prompts.length).toBe(2);
+    expect(t.prompts[1]).toContain("- ✅ record meetings");
+    expect(read(t.root)).toContain("- ✅ record meetings");
+    expect(read(t.root)).toContain("from the model");
+  });
+
+  test("an edit that didn't overlap a merge ends plainly", () => {
+    const t = setup();
+    write(t.root, list);
+    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
+    expect(t.wishes.endEdit(t.root, "session-1")).toBe("ok");
   });
 
   test("a pause left open by a vanished editor expires", () => {
