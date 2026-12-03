@@ -3,7 +3,7 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
-import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
+import { CACHE_FILE, createChatWishes, firstEntries, foldPrompt, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
 import { type WishEdit } from "../src/automations/wishesEdit";
 import { type Complete, ProviderError } from "../src/core/providers";
 import * as safety from "../src/core/safety";
@@ -695,4 +695,11 @@ describe("chat wishes editing", () => {
     expect(t.wishes.snapshot().syncing).toBe(false);
     expect(t.wishes.beginEdit("/nowhere", "session-1")).toBe("unknown_root");
   });
+});
+
+test("the merge prompt keeps the review sub-bullets the Wishes view reads", () => {
+  const prompt = foldPrompt("", "");
+  for (const format of ["`Change: app UI`", "`Change: backend`", "`Change: both`", "`Council: Opus / Sol / Gemini r1 6/5/5 · r2 9.5/9.5/9.5`", "`Council: none`"]) {
+    expect(prompt).toContain(format);
+  }
 });
