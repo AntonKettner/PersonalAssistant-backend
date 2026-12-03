@@ -8,7 +8,10 @@ type Link = Extract<Inline, { type: "link" }>;
 export type WishStatus = "open" | "partly" | "done" | "reopened" | "none";
 type Counts = Record<WishStatus, number>;
 type Source = { threadId: string; title: string | null; link: string | null };
-type Wish = { id: string; status: WishStatus; waitingOnUser: boolean; textMd: string; detailMd: string | null; source: Source | null; line: number };
+type Change = "app" | "backend" | "both";
+type Council = { members: string[]; rounds: { round: number; scores: (number | null)[] }[]; note: string | null };
+export type Review = { change: Change | null; council: Council | "none" | null };
+type Wish = { id: string; status: WishStatus; waitingOnUser: boolean; textMd: string; detailMd: string | null; review: Review | null; source: Source | null; line: number };
 type Section = { id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };
 export type WishesModel = { sections: Section[]; counts: Counts };
 
@@ -72,6 +75,75 @@ function wishStatus(nodes: Inline[]): WishStatus {
   return leading === "✅" ? "done" : leading === "🟡" ? "partly" : leading === "⬜" ? "open" : leading === "🔁" ? "reopened" : "none";
 }
 
+const CHANGES = new Map<string, Change>([
+  ["app ui", "app"], ["app", "app"], ["backend", "backend"], ["both", "both"], ["app ui + backend", "both"], ["app + backend", "both"], ["ui + backend", "both"],
+]);
+const SCORE = /^(?:10(?:\.0)?|\d(?:\.\d)?|[–—-])$/;
+const ROUND = /^r([1-9]\d*)\s+(.+)$/i;
+const MEMBER = /^\p{L}[\p{L}\p{N} .-]*$/u;
+
+// Reads exactly `Opus / Sol / Gemini r1 6/5/5 · r2 9.5/9.5/– (note)` or `none`; any other shape stays a detail.
+export function parseCouncil(value: string): Council | "none" | null {
+  if (/^(?:none|not reviewed)$/i.test(value)) return "none";
+  const note = /\s+\(([^()]+)\)$/.exec(value);
+  const body = note ? value.slice(0, note.index) : value;
+  const split = /\s+(?=r\d+\s)/i.exec(body);
+  if (!split) return null;
+  const members = body.slice(0, split.index).split("/").map((member) => member.trim());
+  if (!members.every((member) => MEMBER.test(member))) return null;
+  const rounds = [];
+  for (const [index, text] of body.slice(split.index).trim().split(/\s*·\s*/).entries()) {
+    const [, round, list = ""] = ROUND.exec(text) ?? [];
+    const scores = list.split("/").map((score) => score.trim());
+    if (Number(round) !== index + 1 || scores.length !== members.length || !scores.every((score) => SCORE.test(score))) return null;
+    rounds.push({ round: index + 1, scores: scores.map((score) => (/\d/.test(score) ? Number(score) : null)) });
+  }
+  return { members, rounds, note: note?.[1]?.trim() ?? null };
+}
+
+// Strips up to `indent` columns of leading whitespace, counting tabs to multiples of 4.
+function dedent(line: string, indent: number): { text: string; column: number } {
+  let column = 0;
+  let index = 0;
+  while (column < indent && (line[index] === " " || line[index] === "\t")) {
+    column = line[index] === "\t" ? column + 4 - (column % 4) : column + 1;
+    index++;
+  }
+  return { text: " ".repeat(Math.max(0, column - indent)) + line.slice(index), column };
+}
+
+// Links (bare ones too), images and code would be lost if the line became a label, so such lines stay details.
+const textOnly = (nodes: Inline[]): boolean =>
+  nodes.every((node) => (node.type === "text" && !/https?:\/\/|www\./i.test(node.value)) || ((node.type === "emphasis" || node.type === "strong") && textOnly(node.children)));
+
+type Item = Extract<Block, { type: "list" }>["children"][number];
+
+// `Change:` and `Council:` sub-bullets of a wish; only the lines that parse are taken out of its details.
+function reviewOf(details: Item["children"]): { review: Review | null; lines: Set<number> } {
+  const review: Review = { change: null, council: null };
+  const lines = new Set<number>();
+  for (const block of details) {
+    if (block.type !== "list") continue;
+    for (const item of block.children) {
+      const [first] = item.children;
+      const match = first?.type === "paragraph" && textOnly(first.children) ? /^(change|council)\s*:\s*(.+?)\.?$/i.exec(plain(first.children).trim()) : null;
+      if (!match?.[2] || !item.position || item.children.length > 1) continue;
+      const [, key = "", value] = match;
+      if (key.toLowerCase() === "change") {
+        const change = CHANGES.get(value.toLowerCase());
+        if (!change || review.change) continue;
+        review.change = change;
+      } else {
+        const parsed = parseCouncil(value);
+        if (!parsed || review.council) continue;
+        review.council = parsed;
+      }
+      for (let line = item.position.start.line; line <= item.position.end.line; line++) lines.add(line);
+    }
+  }
+  return { review: lines.size ? review : null, lines };
+}
+
 const WAITING = /^waiting on (?:the user|you)\b/i;
 
 export function parseWishes(markdown: string): WishesModel {
@@ -83,13 +155,21 @@ export function parseWishes(markdown: string): WishesModel {
   let source: Source | null = null;
   let section: Section | undefined;
   let documentHeading = false;
+  const rawLines = markdown.split(/\r\n|\r|\n/);
 
   function slice(start: number, end: number, indent: number): string {
     const lines = markdown.slice(start, end).split("\n");
     return lines.map((line, index) => index && line.startsWith(" ".repeat(indent)) ? line.slice(indent) : line).join("\n").trim();
   }
 
-  function add(paragraph: Paragraph, detailMd: string | null): void {
+  // Details without the skipped lines, dedented by the first line that remains.
+  function detailText(from: number, end: number, skip: Set<number>): string {
+    const lines = rawLines.slice(from - 1, end).filter((_, index) => !skip.has(from + index));
+    const indent = dedent(lines.find((line) => line.trim()) ?? "", Infinity).column;
+    return lines.map((line) => dedent(line, indent).text).join("\n").trim();
+  }
+
+  function add(paragraph: Paragraph, detailMd: string | null, review: Review | null = null): void {
     const position = paragraph.position;
     if (!position) return;
     const textMd = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1)
@@ -102,7 +182,7 @@ export function parseWishes(markdown: string): WishesModel {
     }
     const status = wishStatus(paragraph.children);
     const line = position.start.line;
-    section.wishes.push({ id: `wish-${line}`, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, source: firstSource(paragraph.children) ?? source, line });
+    section.wishes.push({ id: `wish-${line}`, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: firstSource(paragraph.children) ?? source, line });
     if (status !== "none") {
       section.counts[status]++;
       model.counts[status]++;
@@ -130,8 +210,17 @@ export function parseWishes(markdown: string): WishesModel {
         const [first, ...details] = item.children;
         if (first?.type !== "paragraph") continue;
         const start = details[0]?.position?.start;
-        const end = details.at(-1)?.position?.end.offset;
-        add(first, start?.offset !== undefined && end !== undefined ? slice(start.offset, end, start.column - 1) : null);
+        const end = details.at(-1)?.position?.end.line;
+        const { review, lines } = reviewOf(details);
+        const blank = (line: number) => /^\s*$/.test(rawLines[line - 1] ?? "x");
+        // A removed run between two blank lines takes one of them along, so a loose list keeps single gaps.
+        for (const runEnd of [...lines].filter((line) => !lines.has(line + 1))) {
+          let runStart = runEnd;
+          while (lines.has(runStart - 1)) runStart--;
+          if (blank(runStart - 1) && blank(runEnd + 1)) lines.add(runEnd + 1);
+        }
+        const detail = start && end !== undefined ? detailText(start.line, end, lines) : "";
+        add(first, detail || null, review);
       }
     }
   }

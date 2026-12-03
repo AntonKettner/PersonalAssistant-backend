@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { parseWishes } from "../src/automations/wishesMarkdown";
+import { parseCouncil, parseWishes } from "../src/automations/wishesMarkdown";
 
 const load = async (name: string) => Bun.file(new URL(`./fixtures/chat-wishes/${name}.md`, import.meta.url)).text();
 
@@ -97,4 +97,139 @@ test("only a standalone From line sets a source; prose starting with From stays 
     { status: "none", textMd: "From the old flow, keep [the setup docs](https://app.t3.codes/threads/env/a) in the panel." },
     { status: "open", textMd: "Next wish", source: { threadId: "b", title: "Thread B" } },
   ]);
+});
+
+test("Change and Council sub-bullets become a wish's review and leave its other details", () => {
+  const parsed = parseWishes([
+    "## Changes", "",
+    "- ✅ Reviewed wish",
+    "  - Merged in `abc1234`.",
+    "  - Change: app UI",
+    "  - Council: Opus / Sol / Gemini r1 6/5/5 · r2 7/6.5/– · r3 9.5/9.5/9.5 (Gemini quota)",
+    "  - Keep the shortcut.",
+    "- ✅ Unreviewed backend wish",
+    "  - **Change:** both.",
+    "  - Council: none",
+    "- ✅ Unknown values stay details",
+    "  - Change: mobile",
+    "  - Council: thorough",
+    "- ⬜ No review",
+    "- ✅ Odd council lines stay details",
+    "  - Council: Opus / Sol r1 passed",
+    "  - Change: constructor",
+    "  - Change: [backend](https://example.test/commit/abc)",
+    "  - Council: r1 6/5 (quota) · r2 9/9",
+    "",
+    "  - Change: app + backend",
+    "",
+    "  - Council: Opus / Sol r1 9/9 (r3 – rerun later)",
+  ].join("\n"));
+  expect(parsed.sections[0]?.wishes).toMatchObject([
+    {
+      detailMd: "- Merged in `abc1234`.\n- Keep the shortcut.",
+      review: {
+        change: "app",
+        council: {
+          members: ["Opus", "Sol", "Gemini"],
+          rounds: [{ round: 1, scores: [6, 5, 5] }, { round: 2, scores: [7, 6.5, null] }, { round: 3, scores: [9.5, 9.5, 9.5] }],
+          note: "Gemini quota",
+        },
+      },
+    },
+    { detailMd: null, review: { change: "both", council: "none" } },
+    { detailMd: "- Change: mobile\n- Council: thorough", review: null },
+    { detailMd: null, review: null },
+    {
+      detailMd: "- Council: Opus / Sol r1 passed\n- Change: constructor\n- Change: [backend](https://example.test/commit/abc)\n- Council: r1 6/5 (quota) · r2 9/9",
+      review: { change: "both", council: { members: ["Opus", "Sol"], rounds: [{ round: 1, scores: [9, 9] }], note: "r3 – rerun later" } },
+    },
+  ]);
+});
+
+test("only the exact Council grammar parses; every other shape stays a detail", () => {
+  const council = (members: string[], rounds: (number | null)[][], note: string | null = null) =>
+    ({ members, rounds: rounds.map((scores, index) => ({ round: index + 1, scores })), note });
+  const cases: [string, ReturnType<typeof parseCouncil>][] = [
+    ["none", "none"],
+    ["Not reviewed", "none"],
+    ["Opus / Sol / Gemini r1 6/5/5 · r2 9.5/9.5/–", council(["Opus", "Sol", "Gemini"], [[6, 5, 5], [9.5, 9.5, null]])],
+    ["Opus / Gemini 4 Neon r1 10/9 (quota)", council(["Opus", "Gemini 4 Neon"], [[10, 9]], "quota")],
+    ["Opus r1 7 · r2 8 · r3 9.5", council(["Opus"], [[7], [8], [9.5]])],
+    ["none of them liked it, r1 5/5", null],
+    ["not reviewed yet, pending r1", null],
+    ["r1 9/9", null],
+    ["Opus / Sol r1 9/9 · r1 5/5", null],
+    ["Opus / Sol r2 9/9 · r1 5/5", null],
+    ["Opus / Sol r1 99/9", null],
+    ["Opus / Sol r1 8/10.5", null],
+    ["Opus r1 9.25", null],
+    ["Opus r01 9", null],
+    [`Opus r1 ${"9/".repeat(5000)}9 x`, null],
+    ["Opus / Sol r1 8", null],
+    ["Opus / Sol r1 passed", null],
+    ["Opus / Sol r1 6/5 (quota) · r2 9/9", null],
+    ["Opus / Sol r1 9/9 (r3 – rerun later)", council(["Opus", "Sol"], [[9, 9]], "r3 – rerun later")],
+  ];
+  for (const [value, expected] of cases) expect([value, parseCouncil(value)]).toEqual([value, expected]);
+});
+
+test("removing review lines keeps loose-list gaps and fenced code in the details unchanged", () => {
+  const [wish] = parseWishes([
+    "## Changes", "",
+    "- ✅ Wish",
+    "  - First", "",
+    "  - Change: backend", "",
+    "  - Second",
+    "",
+    "    ```",
+    "    a", "", "", "", "    b",
+    "    ```",
+  ].join("\n")).sections[0]?.wishes ?? [];
+  expect(wish?.review).toEqual({ change: "backend", council: null });
+  expect(wish?.detailMd).toBe("- First\n\n- Second\n\n  ```\n  a\n\n\n\n  b\n  ```");
+});
+
+test("review lines at any position leave a wish's details exactly as they read without them", () => {
+  const shapes: { items: string[]; loose: boolean; bullet?: string }[] = [
+    { items: ["First", "Second", "Third"], loose: false },
+    { items: ["First", "Second", "Third"], loose: true },
+    { items: ["First", "Second"], loose: false, bullet: "1." },
+    { items: ["Code:\n\n     ```\n     a\n\n\n     b\n     ```", "After"], loose: true },
+    { items: ["Parent\n    - Child\n    - Child two", "Next"], loose: false },
+    { items: ["Para one\n\n     Para two", "Next"], loose: true },
+  ];
+  const details = (items: string[], loose: boolean, bullet = "-") =>
+    items.map((item) => `  ${bullet} ${item.replaceAll("     ", " ".repeat(bullet.length + 3))}`).join(loose ? "\n\n" : "\n");
+  const read = (body: string) => parseWishes(`## Changes\n\n- ✅ Wish\n${body}\n`).sections[0]?.wishes[0];
+  for (const { items, loose, bullet } of shapes) {
+    const expected = read(details(items, loose, bullet))?.detailMd;
+    for (let at = 0; at <= items.length; at++) {
+      const withReview = [...items.slice(0, at), "Change: backend", "Council: Opus r1 9", ...items.slice(at)];
+      const wish = read(details(withReview, loose, bullet));
+      expect([items, at, wish?.review?.change, wish?.detailMd]).toEqual([items, at, "backend", expected]);
+    }
+  }
+});
+
+test("a removed first review line with its own indent leaves nested details nested", () => {
+  const [wish] = parseWishes("## Changes\n\n- ✅ Wish\n   - Change: backend\n\n  - Parent\n    - Child\n").sections[0]?.wishes ?? [];
+  expect(wish?.review?.change).toBe("backend");
+  expect(wish?.detailMd).toBe("- Parent\n  - Child");
+});
+
+test("details keep their structure with tab indents and any line ending", () => {
+  const read = (markdown: string) => parseWishes(markdown).sections[0]?.wishes[0];
+  expect(read("- ✅ Wish\n\t- First\n  - Second")?.detailMd).toBe(read("- ✅ Wish\n\t- Change: backend\n\t- First\n  - Second")?.detailMd);
+  expect(read("- ✅ Wish\n\t- First\n  - Second")?.detailMd).toBe("- First\n- Second");
+  for (const eol of ["\n", "\r\n", "\r"]) {
+    const wish = read(["- ✅ Wish", "  - Change: backend", "  - Keep the shortcut", "    - Nested"].join(eol));
+    expect([eol, wish?.review?.change, wish?.detailMd]).toEqual([eol, "backend", "- Keep the shortcut\n  - Nested"]);
+  }
+});
+
+test("tab-indented children keep their nesting, and review lines with bare links stay details", () => {
+  const read = (markdown: string) => parseWishes(markdown).sections[0]?.wishes[0];
+  expect(read("- ✅ Wish\n  - Parent\n\t - Child")?.detailMd).toBe("- Parent\n   - Child");
+  const linked = read("- ✅ Wish\n  - Council: Sol r1 9 (see https://example.test/report)");
+  expect([linked?.review, linked?.detailMd]).toEqual([null, "- Council: Sol r1 9 (see https://example.test/report)"]);
 });
