@@ -344,6 +344,11 @@ export function createChatWishes(options: {
   type Lease = { until: number; snapshotted: boolean };
   const edits = new Map<string, Map<string, Lease>>();
   const live = (lease: Lease | undefined): lease is Lease => lease !== undefined && lease.until > now();
+  // Editing wins over a merge: one that overlaps an edit is held back (its batch stays queued) and offered again at the end.
+  const heldBack = new Set<string>();
+  // Roots whose running merge an edit overlapped; a requested merge then runs after it instead of joining it.
+  const overlapped = new Set<string>();
+  const editStarts = new Map<string, number>();
   const editing = (root: string) => [...(edits.get(root)?.values() ?? [])].some(live);
   async function foldProject(root: string, manual: boolean): Promise<void> {
     const config = options.config();
@@ -378,6 +383,8 @@ export function createChatWishes(options: {
       if (!manual && at < nextFoldAt(status.lastAttemptAt, times, providers.untrustedReadyAt(), config)) return;
 
       attempt = status;
+      heldBack.delete(root);
+      const startedEdits = editStarts.get(root) ?? 0;
       const batch = firstEntries(cache);
       const existing = readText(wishesPath) ?? null;
       let data: z.infer<typeof FoldSchema>;
@@ -392,8 +399,11 @@ export function createChatWishes(options: {
       }
       const current = options.config();
       if (!current.enabled || !known(root)) return finish(status, "skipped", "disabled");
-      // Editing started while the model ran: the batch stays in the cache for the next merge.
-      if (editing(root)) return;
+      // Editing started while the model ran: the batch stays in the cache, and the edit's end offers the merge again.
+      if (editing(root) || (editStarts.get(root) ?? 0) !== startedEdits) {
+        if (editing(root)) heldBack.add(root);
+        return;
+      }
       ownDir(dir);
       if (!readText(cachePath)?.startsWith(batch)) return finish(status, "conflict", "conflict");
       const markdown = data.markdown.endsWith("\n") ? data.markdown : `${data.markdown}\n`;
@@ -421,7 +431,10 @@ export function createChatWishes(options: {
     const inFlight = folds.get(root);
     if (inFlight) return inFlight;
     const work = Promise.resolve().then(() => foldProject(root, manual))
-      .catch(() => log("chat_wishes.fold.io")).finally(() => folds.delete(root));
+      .catch(() => log("chat_wishes.fold.io")).finally(() => {
+        folds.delete(root);
+        overlapped.delete(root);
+      });
     folds.set(root, work);
     return work;
   }
@@ -447,7 +460,9 @@ export function createChatWishes(options: {
     if (!known(root)) return "unknown_root";
     if (editing(root)) return "editing";
     if (providers.untrustedReadyAt() > now()) return "cooldown";
-    void runFold(root, true);
+    // A merge still running from before an edit discards its result; the requested one starts after it.
+    const inFlight = overlapped.has(root) ? folds.get(root) : undefined;
+    void (inFlight ?? Promise.resolve()).then(() => runFold(root, true));
     return "accepted";
   }
 
@@ -555,12 +570,16 @@ export function createChatWishes(options: {
   }
 
   // Pausing holds back merges into the list only; new chat messages keep queueing in the cache.
-  function beginEdit(root: string, session: string): "ok" | "unknown_root" | "merging" | "exists" {
+  function beginEdit(root: string, session: string): "ok" | "unknown_root" | "exists" {
     if (!known(root)) return "unknown_root";
     const leases = edits.get(root) ?? new Map<string, Lease>();
     for (const [id, lease] of leases) if (!live(lease)) leases.delete(id);
     if (leases.has(session)) return "exists";
-    if (folds.has(root)) return "merging";
+    if (folds.has(root)) {
+      heldBack.add(root);
+      overlapped.add(root);
+    }
+    editStarts.set(root, (editStarts.get(root) ?? 0) + 1);
     leases.set(session, { until: now() + EDIT_LEASE_MS, snapshotted: false });
     edits.set(root, leases);
     return "ok";
@@ -577,12 +596,15 @@ export function createChatWishes(options: {
     return known(root) && liveLease(root, session) ? "ok" : "not_editing";
   }
 
-  function endEdit(root: string, session: string): void {
+  /** "held_back": a merge overlapped this editing and waits for the user to run it again. */
+  function endEdit(root: string, session: string): "ok" | "held_back" {
     const leases = edits.get(root);
-    if (!leases?.delete(session)) return;
-    if ([...leases.values()].some(live)) return;
+    if (!leases?.delete(session)) return "ok";
+    if ([...leases.values()].some(live)) return "ok";
     edits.delete(root);
+    if (heldBack.delete(root)) return "held_back";
     if (options.config().enabled && known(root)) void runFold(root, false);
+    return "ok";
   }
 
   // Edits need a live lease of their own, so an edit that arrives after its editor ended can't pause merges again.
