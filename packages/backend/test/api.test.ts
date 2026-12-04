@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -106,6 +106,49 @@ describe("pa.sock API", () => {
       { text: "Ship it", done: false, source: { noteId: 7, title: "Weekly", createdAt: "2026-12-01T10:00:00Z" } },
       { text: "Done already", done: true, source: null },
     ] }] });
+  });
+
+  test("todos edits need a live session and the revision they were made against", async () => {
+    const h = harness();
+    mkdirSync(join(h.alpha, ".todos"));
+    const file = join(h.alpha, ".todos", "README.md");
+    writeFileSync(file, "- [ ] Ship it <!-- pa:n7 -->\n");
+    const list = async () => (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    const { root, revision } = (await list()).projects[0]!;
+    const session = "todo-session-1";
+    const edit = { type: "set", line: 1, current: "Ship it", done: true };
+    const send = (body: object) => h.send("POST", "/api/todos/items", { root, session, revision, edit, ...body });
+    expect(await (await send({})).json()).toEqual({ error: "not_editing" });
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(409);
+    expect((await send({ root: "/elsewhere" })).status).toBe(404);
+    expect((await send({ edit: { type: "add", text: "x <!-- pa:n1 -->" } })).status).toBe(422);
+    expect((await send({ edit: { type: "set", line: 1, current: "Ship it" } })).status).toBe(400);
+    expect(await (await send({})).json()).toEqual({ ok: true });
+    expect(readFileSync(file, "utf8")).toBe("- [x] Ship it <!-- pa:n7 -->\n");
+    const stale = await send({ edit: { type: "add", text: "Next" } });
+    expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
+    expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Next" } })).json()).toEqual({ ok: true });
+    expect(readFileSync(file, "utf8")).toBe("- [x] Ship it <!-- pa:n7 -->\n- [ ] Next\n");
+    expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/end", { session })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(409);
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    const outside = join(temp(), "todos.md");
+    writeFileSync(outside, "- [ ] Elsewhere\n");
+    rmSync(file);
+    symlinkSync(outside, file);
+    const refused = await send({ revision: "0".repeat(16), edit: { type: "set", line: 1, current: "Elsewhere", done: true } });
+    expect([refused.status, await refused.json()]).toEqual([422, { error: "unsupported" }]);
+    expect(readFileSync(outside, "utf8")).toBe("- [ ] Elsewhere\n");
+    const inside = join(h.alpha, "README.md");
+    writeFileSync(inside, "- [ ] Project readme\n");
+    rmSync(file);
+    symlinkSync("../README.md", file);
+    expect((await list()).projects[0]).toMatchObject({ state: "ready", editable: false });
+    const redirected = await send({ revision: "0".repeat(16), edit: { type: "set", line: 1, current: "Project readme", done: true } });
+    expect([redirected.status, await redirected.json()]).toEqual([422, { error: "unsupported" }]);
+    expect(readFileSync(inside, "utf8")).toBe("- [ ] Project readme\n");
   });
 
   test("chat wishes shows cache-only projects and shares the fold guard with the timer", async () => {

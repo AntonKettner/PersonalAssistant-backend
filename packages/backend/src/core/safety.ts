@@ -11,7 +11,7 @@ export function isMissing(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT";
 }
 
-function readRegularFile(path: string, maxBytes?: number): Buffer | undefined {
+export function readRegularFile(path: string, maxBytes?: number): Buffer | undefined {
   try {
     const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
     try {

@@ -1,0 +1,308 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { listTodos, parseTodos, readTodos, todosRevision } from "../src/todos/todos";
+import { applyTodoEdit, createTodoSessions, listsAsEdited, TodoEditError, writeTodoEdit } from "../src/todos/todosEdit";
+
+const file = [
+  "# Todos",
+  "",
+  "- [ ] Deploy to Testing <!-- pa:n52 -->",
+  "- [x] Rotate keys <!-- pa:n52 -->",
+  "- [ ] Written by hand",
+  "```",
+  "- [ ] not a task",
+  "```",
+  "",
+  "Notes below.",
+  "",
+].join("\n");
+
+const code = (run: () => unknown) => {
+  try {
+    run();
+  } catch (error) {
+    if (error instanceof TodoEditError) return error.code;
+    throw error;
+  }
+  return "ok";
+};
+
+const dirs: string[] = [];
+const tempDir = (prefix: string) => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+};
+afterAll(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
+describe("todo edits", () => {
+  test("ticking and rewriting keep the meeting marker and every other line", () => {
+    const ticked = applyTodoEdit(file, { type: "set", line: 3, current: "Deploy to Testing", done: true });
+    expect(ticked.split("\n")[2]).toBe("- [x] Deploy to Testing <!-- pa:n52 -->");
+    const reopened = applyTodoEdit(ticked, { type: "set", line: 4, current: "Rotate keys", done: false, text: "Rotate  the\nkeys " });
+    expect(reopened.split("\n")[3]).toBe("- [ ] Rotate the keys <!-- pa:n52 -->");
+    expect(reopened.split("\n").filter((_, index) => index !== 2 && index !== 3)).toEqual(file.split("\n").filter((_, index) => index !== 2 && index !== 3));
+  });
+
+  test("fenced lines are never to-dos and never edited, whatever the fence looks like", () => {
+    const fences = [
+      ["```", "```"], ["~~~", "~~~"], ["````", "````"], ["   ```", "```"], ["```ts", "```"], ["```", "`````"],
+      ["\uFEFF```", "```"], ["~~~~", "~~~~ "],
+    ];
+    for (const [open, close] of fences) {
+      const file = `${open}\n- [ ] Fenced\n\`\`\`x\n${close}\n- [ ] Real\n`;
+      expect([open, parseTodos(file, () => null).map(({ text }) => text)]).toEqual([open, ["Real"]]);
+      expect(code(() => applyTodoEdit(file, { type: "set", line: 2, current: "Fenced", done: true }))).toBe("stale");
+    }
+    const breaks = "- [ ] Call\u2028Friday\n- [ ] Ask\u2029later\n";
+    expect(parseTodos(breaks, () => null).map(({ text }) => text)).toEqual(["Call\u2028Friday", "Ask\u2029later"]);
+    expect(applyTodoEdit(breaks, { type: "set", line: 1, current: "Call\u2028Friday", done: true })).toBe(breaks.replace("[ ]", "[x]"));
+  });
+
+  test("a tick changes only the box; text may hold arrows but never a comment", () => {
+    expect(applyTodoEdit("- [ ] Line break  \n", { type: "set", line: 1, current: "Line break", done: true })).toBe("- [x] Line break  \n");
+    expect(applyTodoEdit("", { type: "add", text: "Migrate A --> B" })).toBe("- [ ] Migrate A --> B\n");
+  });
+
+  test("deletes only the task line", () => {
+    expect(applyTodoEdit(file, { type: "delete", line: 5, current: "Written by hand" })).toBe(file.replace("- [ ] Written by hand\n", ""));
+  });
+
+  test("adds after the last task outside fences, or starts a list", () => {
+    expect(applyTodoEdit(file, { type: "add", text: "Call back" }).split("\n").slice(4, 7)).toEqual(["- [ ] Written by hand", "- [ ] Call back", "```"]);
+    expect(applyTodoEdit("# Todos\n", { type: "add", text: "First" })).toBe("# Todos\n\n- [ ] First\n");
+    expect(applyTodoEdit("", { type: "add", text: "First" })).toBe("- [ ] First\n");
+  });
+
+  test("keeps CRLF line endings", () => {
+    const crlf = "- [ ] One <!-- pa:n1 -->\r\n- [ ] Two\r\n";
+    expect(applyTodoEdit(crlf, { type: "set", line: 1, current: "One", done: true })).toBe("- [x] One <!-- pa:n1 -->\r\n- [ ] Two\r\n");
+    expect(applyTodoEdit(crlf, { type: "add", text: "Three" })).toBe(`${crlf.trimEnd()}\r\n- [ ] Three\r\n`);
+    expect(applyTodoEdit("```\r\ncode\r\n```  \r\n", { type: "add", text: "First" })).toBe("```\r\ncode\r\n```  \r\n\r\n- [ ] First\r\n");
+  });
+
+  test("refuses a moved or changed task, fenced lines, markers in text and unclosed fences", () => {
+    expect(code(() => applyTodoEdit(file, { type: "set", line: 4, current: "Deploy to Testing", done: true }))).toBe("stale");
+    expect(code(() => applyTodoEdit(file, { type: "delete", line: 7, current: "not a task" }))).toBe("stale");
+    expect(code(() => applyTodoEdit(file, { type: "delete", line: 99, current: "x" }))).toBe("stale");
+    expect(code(() => applyTodoEdit(file, { type: "add", text: "Fake <!-- pa:n9 -->" }))).toBe("unsupported");
+    expect(code(() => applyTodoEdit(file, { type: "set", line: 5, current: "Written by hand", text: "a <!-- b" }))).toBe("unsupported");
+    expect(code(() => applyTodoEdit(file, { type: "set", line: 5, current: "Written by hand", text: "   " }))).toBe("unsupported");
+    expect(code(() => applyTodoEdit("- [ ] A\n```\n", { type: "add", text: "B" }))).toBe("unsupported");
+    const bomFence = "\uFEFF````\n- [ ] Sample only\n```\n````\n- [ ] Real\n";
+    expect(parseTodos(bomFence, () => null).map(({ text }) => text)).toEqual(["Real"]);
+    expect(code(() => applyTodoEdit(bomFence, { type: "delete", line: 2, current: "Sample only" }))).toBe("stale");
+  });
+
+  test("writes only against the revision it was made for and never past the size the list reads", () => {
+    const path = join(tempDir("pa-todos-"), "README.md");
+    const ok = () => {};
+    writeFileSync(path, "- [ ] One\n");
+    expect(writeTodoEdit(path, path, "other", { type: "add", text: "Two" }, ok)).toBe("stale");
+    expect(writeTodoEdit(path, "/elsewhere.md", todosRevision(path, "- [ ] One\n"), { type: "add", text: "Two" }, ok)).toBe("stale");
+    expect(writeTodoEdit(path, path, todosRevision(path, "- [ ] One\n"), { type: "add", text: "Two" }, ok)).toBe("ok");
+    expect(readFileSync(path, "utf8")).toBe("- [ ] One\n- [ ] Two\n");
+    const full = `- [ ] ${"x".repeat(1024 * 1024 - 10)}\n`;
+    writeFileSync(path, full);
+    expect(writeTodoEdit(path, path, todosRevision(path, full), { type: "add", text: "One more" }, ok)).toBe("unsupported");
+    expect(readFileSync(path, "utf8")).toBe(full);
+    const latin = Buffer.concat([Buffer.from("- [ ] A\n"), Buffer.from([0xe9]), Buffer.from("\n")]);
+    writeFileSync(path, latin);
+    expect(writeTodoEdit(path, path, todosRevision(path, latin.toString()), { type: "set", line: 1, current: "A", done: true }, ok)).toBe("unsupported");
+    expect(readFileSync(path).equals(latin)).toBe(true);
+  });
+
+  test("the list calls a file editable exactly when an edit on it can be written", () => {
+    const dir = tempDir("pa-todos-agree-");
+    const files: [string, Buffer][] = [
+      ["plain", Buffer.from("- [ ] A\n")],
+      ["crlf", Buffer.from("- [ ] A\r\n")],
+      ["bom", Buffer.from("\uFEFF# T\n- [ ] A\n")],
+      ["invalid byte", Buffer.concat([Buffer.from("- [ ] A\n"), Buffer.from([0xe9]), Buffer.from("\n")])],
+      ["replacement char", Buffer.from("- [ ] A\nx \uFFFD\n")],
+      ["lone CR", Buffer.from("- [ ] A\r \r")],
+    ];
+    for (const [name, bytes] of files) {
+      const path = join(dir, `${name}.md`);
+      writeFileSync(path, bytes);
+      const [listed] = listTodos([{ projectId: name, name, root: dir, todosPath: `${name}.md` }], {
+        target: () => ({ path, redirected: false }),
+        read: readTodos,
+        meeting: () => null,
+      });
+      const result = writeTodoEdit(path, path, listed!.revision!, { type: "set", line: 1, current: "A", done: true }, () => {});
+      expect([name, listed!.editable]).toEqual([name, result !== "unsupported"]);
+      if (!listed!.editable) expect(readFileSync(path).equals(bytes)).toBe(true);
+    }
+    for (const text of ["bad \uFFFD", "half \ud83d"]) {
+      const path = join(dir, "typed.md");
+      writeFileSync(path, "- [ ] A\n");
+      expect(writeTodoEdit(path, path, todosRevision(path, "- [ ] A\n"), { type: "add", text }, () => {})).toBe("unsupported");
+      expect(readTodos(path)!.editable).toBe(true);
+    }
+  });
+
+  test("every edit on every file shape touches only its own line", () => {
+    const shapes = [
+      ["# Todos", "", "- [ ] Deploy  <!-- pa:n52 -->", "- [x] Rotate keys  ", "```", "- [ ] fenced", "```  ", "", "Notes."],
+      ["- [ ] Only <!-- pa:n1 -->"],
+      ["Intro", "- [ ] One", "  - [ ] nested", "- [X] Two <!-- pa:n2 -->"],
+      ["# Notes", "", "", ""],
+      ["Just prose  "],
+    ];
+    const list = (text: string) => parseTodos(text, () => null).map(({ text: item, done }) => [item, done]);
+    let cases = 0;
+    for (const newline of ["\n", "\r\n"]) {
+      for (const final of [true, false]) {
+        for (const shape of shapes) {
+          const source = shape.join(newline) + (final ? newline : "");
+          const before = source.split(/(?<=\n)/);
+          const items = parseTodos(source, () => null);
+          const edits: { edit: Parameters<typeof applyTodoEdit>[1]; expect: (string | boolean)[][] }[] = [
+            { edit: { type: "add", text: "Added" }, expect: [...list(source), ["Added", false]] },
+            ...items.flatMap(({ line, text, done }, at) => [
+              { edit: { type: "set" as const, line, current: text, done: !done },
+                expect: list(source).map((row, i) => (i === at ? [text, !done] : row)) },
+              { edit: { type: "set" as const, line, current: text, text: "Renamed" },
+                expect: list(source).map((row, i) => (i === at ? ["Renamed", done] : row)) },
+              { edit: { type: "delete" as const, line, current: text }, expect: list(source).filter((_, i) => i !== at) },
+            ]),
+          ];
+          for (const { edit, expect: rows } of edits) {
+            cases++;
+            const result = applyTodoEdit(source, edit);
+            const after = result ? result.split(/(?<=\n)/) : [];
+            expect(list(result)).toEqual(rows);
+            // A file with no line break yet shows no style, so a new one is LF.
+            const style = source.includes("\r\n") ? "\r\n" : "\n";
+            const ends = (line: string) => line.endsWith(style) && !(style === "\n" && line.endsWith("\r\n"));
+            expect(after.every((line, i) => ends(line) || (!final && i === after.length - 1))).toBe(true);
+            if (edit.type === "add" && !items.length) {
+              expect(result.startsWith(source)).toBe(true);
+              expect([0, 1, 2].map((n) => style.repeat(n) + "- [ ] Added" + style)).toContain(result.slice(source.length));
+            } else if (edit.type === "add") {
+              const at = after.findIndex((line) => line.startsWith("- [ ] Added"));
+              expect(after.filter((_, i) => i !== at).map((line, i) => (i === at - 1 ? line.replace(/\r?\n$/, "") : line)))
+                .toEqual(before.map((line, i) => (i === at - 1 ? line.replace(/\r?\n$/, "") : line)));
+            } else {
+              const index = edit.line - 1;
+              const kept = edit.type === "delete" ? after : after.filter((_, i) => i !== index);
+              expect(kept).toEqual(before.filter((_, i) => i !== index));
+              if (edit.type === "set" && edit.text === undefined) {
+                expect(after[index]!.slice(5)).toBe(before[index]!.slice(5));
+              }
+              if (edit.type === "set") expect(/<!-- pa:n\d+ -->/.exec(after[index]!)?.[0]).toBe(/<!-- pa:n\d+ -->/.exec(before[index]!)?.[0]);
+            }
+          }
+        }
+      }
+    }
+    expect(cases).toBeGreaterThan(60);
+  });
+
+  test("seeded byte-level writes refuse with the file untouched or change exactly one line", () => {
+    const dir = tempDir("pa-todos-bytes-");
+    let seed = 20261203;
+    const rand = (n: number) => {
+      seed = (Math.imul(seed, 1103515245) + 12345) >>> 0;
+      return (seed >>> 16) % n;
+    };
+    const atoms = ["- [ ] Task", "- [x] Done <!-- pa:n3 -->", "- [ ] Spaced  ", "```", "prose", "", "ünïcödé ✓", "- [ ] 日本 <!-- pa:n12 -->", "- [X] Big X", "x \uFFFD",
+      "\uFEFF```", "- [ ]  <!-- pa:n7 -->", "- [ ]   "];
+    const ends = ["\n", "\r\n", "\r", ""];
+    const texts = ["Neu ✓", "Renamed", "bad \uFFFD", "half \ud83d"];
+    const seen = { atoms: new Set<number>(), ends: new Set<number>(), bom: new Set<boolean>() };
+    const written = { add: 0, tick: 0, text: 0, delete: 0 };
+    const segments = (bytes: Buffer) => bytes.toString("latin1").split(/(?<=\n)/).filter(Boolean);
+    for (let run = 0; run < 600; run++) {
+      const lines = Array.from({ length: 1 + rand(7) }, () => {
+        const [atom, end] = [rand(atoms.length), rand(ends.length)];
+        seen.atoms.add(atom);
+        seen.ends.add(end);
+        return atoms[atom]! + ends[end]!;
+      });
+      const bom = rand(8) === 0;
+      seen.bom.add(bom);
+      const parts = [Buffer.from((bom ? "\uFEFF" : "") + lines.join(""))];
+      if (rand(10) === 0) parts.push(Buffer.from([0xe9]), Buffer.from("\n"));
+      const before = Buffer.concat(parts);
+      let items: ReturnType<typeof parseTodos> = [];
+      try {
+        items = parseTodos(before.toString(), () => null);
+      } catch {}
+      const text = texts[rand(texts.length)]!;
+      const edits: [keyof typeof written, Parameters<typeof writeTodoEdit>[3]][] = [
+        ["add", { type: "add", text }],
+        ...items.flatMap(({ line, text: current, done }): typeof edits => [
+          ["tick", { type: "set", line, current, done: !done }],
+          ["text", { type: "set", line, current, text }],
+          ["delete", { type: "delete", line, current }],
+        ]),
+      ];
+      for (const [kind, edit] of edits) {
+        const path = join(dir, `${run}-${kind}.md`);
+        writeFileSync(path, before);
+        const result = writeTodoEdit(path, path, todosRevision(path, before.toString()), edit, () => {});
+        const after = readFileSync(path);
+        if (result !== "ok") {
+          expect(after.equals(before)).toBe(true);
+          continue;
+        }
+        written[kind]++;
+        expect(after.toString()).not.toContain("\uFFFD");
+        const [b, a] = [segments(before), segments(after)];
+        let head = 0;
+        while (head < b.length && head < a.length && b[head] === a[head]) head++;
+        let tail = 0;
+        while (tail < b.length - head && tail < a.length - head && b[b.length - 1 - tail] === a[a.length - 1 - tail]) tail++;
+        const [gone, added] = [b.slice(head, b.length - tail), a.slice(head, a.length - tail)];
+        expect(gone.length).toBeLessThanOrEqual(1);
+        // Besides the one changed line, only a terminator for the old last line or blank lines before a first task appear.
+        const changed = added.filter((line) => !/^\r?\n$/.test(line) && !(edit.type === "add" && [`${gone[0]}\n`, `${gone[0]}\r\n`].includes(line)));
+        expect(changed.length).toBe(edit.type === "delete" ? 0 : 1);
+        expect(changed.every((line) => /^- \[[ xX]\] /.test(line))).toBe(true);
+      }
+    }
+    expect([seen.atoms.size, seen.ends.size, seen.bom.size]).toEqual([atoms.length, ends.length, 2]);
+    for (const count of Object.values(written)) expect(count).toBeGreaterThan(50);
+  });
+
+  test("an edit that would change what another line means is refused, file untouched", () => {
+    const dir = tempDir("pa-todos-meaning-");
+    const cases: [string, Parameters<typeof writeTodoEdit>[3]][] = [
+      ["- [ ] Remove\n\uFEFF```\n- [ ] Keep\n", { type: "delete", line: 1, current: "Remove" }],
+      ["- [ ] Remove\n\uFEFF```\n- [ ] Keep\n```\n- [ ] After\n", { type: "delete", line: 1, current: "Remove" }],
+      ["- [ ]  <!-- pa:n7 -->\n- [ ] Real\n", { type: "delete", line: 1, current: "" }],
+      ["- [ ]   \n- [ ] Real\n", { type: "set", line: 1, current: "", done: true }],
+      ["- [ ] <!-- pa:n7 -->\n- [ ] Real\n", { type: "set", line: 1, current: "<!-- pa:n7 -->", text: "Rewritten" }],
+    ];
+    for (const [text, edit] of cases) {
+      const path = join(dir, "README.md");
+      writeFileSync(path, text);
+      expect(writeTodoEdit(path, path, todosRevision(path, text), edit, () => {})).not.toBe("ok");
+      expect(readFileSync(path, "utf8")).toBe(text);
+    }
+    expect(parseTodos("- [ ] <!-- pa:n7 -->\n- [ ] Real\n", () => null).map(({ text }) => text)).toEqual(["Real"]);
+    const blank = "- [ ]   \n\nNotes.\n";
+    expect(applyTodoEdit(blank, { type: "add", text: "Added" })).toBe(`${blank}\n- [ ] Added\n`);
+    expect(listsAsEdited(blank, `${blank}\n- [ ] Added\n`, { type: "add", text: " Added " })).toBe(true);
+  });
+
+  test("a session lives until it ends or idles out, and nothing revives it", () => {
+    let now = 0;
+    const sessions = createTodoSessions(() => now);
+    expect(sessions.begin("s1")).toBe("ok");
+    expect(sessions.begin("s1")).toBe("exists");
+    now = 4 * 60_000;
+    expect(sessions.renew("s1")).toBe(true);
+    now = 8 * 60_000;
+    expect(sessions.renew("s1")).toBe(true);
+    now = 14 * 60_000;
+    expect(sessions.renew("s1")).toBe(false);
+    expect(sessions.begin("s1")).toBe("ok");
+    sessions.end("s1");
+    expect(sessions.renew("s1")).toBe(false);
+  });
+});
