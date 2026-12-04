@@ -32,7 +32,9 @@ const normalizeTodo = (text: string) => text.trim().replace(/\s+/g, " ").toLower
 export function fencedLines(lines: readonly string[], name: string): Set<number> {
   const fenced = new Set<number>();
   let fence: string | null = null;
-  lines.forEach((line, index) => {
+  lines.forEach((raw, index) => {
+    // A file's leading BOM is not text, so a fence on its first line still opens.
+    const line = index === 0 ? raw.replace(/^\uFEFF/, "") : raw;
     const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
     if (fence === null && marker) {
       fence = marker;

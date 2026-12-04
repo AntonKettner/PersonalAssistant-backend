@@ -43,16 +43,20 @@ describe("todos", () => {
       { projectId: "c", name: "C", root: "/r/c", todosPath: "../escape.md" },
       { projectId: "d", name: "D", root: "/r/d", todosPath: ".todos/README.md" },
     ];
-    const result = listTodos(projects, {
-      resolve: (path, root) => {
-        if (!path.startsWith(`${root}/`)) throw new Error("outside");
-        return path;
+    const result = listTodos([...projects, { projectId: "e", name: "E", root: "/r/e", todosPath: ".todos/README.md" }], {
+      target: ({ root, todosPath }) => {
+        const path = `${root}/${todosPath}`;
+        if (todosPath.startsWith("..")) throw new Error("outside");
+        return { path, redirected: root === "/r/e" };
       },
-      read: (path, maxBytes) => path.startsWith("/r/a/") ? "- [ ] One <!-- pa:n52 -->\n"
-        : path.startsWith("/r/d/") ? "x".repeat(maxBytes) : undefined,
+      read: (path) => {
+        if (path.startsWith("/r/d/")) throw new Error("Todos file is too large");
+        return path.startsWith("/r/a/") || path.startsWith("/r/e/") ? { text: "- [ ] One <!-- pa:n52 -->\n", editable: true } : undefined;
+      },
       meeting,
     });
-    expect(result.map(({ state, items }) => [state, items.length])).toEqual([["ready", 1], ["missing", 0], ["unreadable", 0], ["unreadable", 0]]);
+    expect(result.map(({ state, items, editable }) => [state, items.length, editable])).toEqual(
+      [["ready", 1, true], ["missing", 0, false], ["unreadable", 0, false], ["unreadable", 0, false], ["ready", 1, false]]);
   });
 
   test("turns SQLite UTC times into instants", () => {

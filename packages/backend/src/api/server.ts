@@ -14,7 +14,8 @@ import { TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSch
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { listTodos, sqliteUtcToIso } from "../todos/todos";
+import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
+import { createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
 import { ProviderError } from "../core/providers";
 import { inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
@@ -275,6 +276,35 @@ export function createApi(deps: ApiDeps) {
     ]),
   });
 
+  const todoText = z.string().min(1).max(2000);
+  const TodoEditSchema = z.object({
+    root: z.string(),
+    session: EditSession,
+    revision: z.string().max(64),
+    edit: z.discriminatedUnion("type", [
+      z.object({ type: z.literal("set"), line: z.number().int().positive(), current: z.string().min(1), done: z.boolean().optional(), text: todoText.optional() })
+        .refine((edit) => edit.done !== undefined || edit.text !== undefined),
+      z.object({ type: z.literal("delete"), line: z.number().int().positive(), current: z.string().min(1) }),
+      z.object({ type: z.literal("add"), text: todoText }),
+    ]),
+  });
+  // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
+  const todoSessions = createTodoSessions();
+  // As for the meeting pipeline, a todos path a symlink redirects elsewhere is read but never written.
+  function todoTarget(project: { root: string; todosPath: string }, roots: string[]) {
+    const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
+    return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), project.todosPath) };
+  }
+  function todoProjects() {
+    const seen = new Set<string>();
+    return watcher.projects().flatMap(({ route, root }) => {
+      const projectRoot = root ?? expandHome(route.root_path, homeDir);
+      if (seen.has(projectRoot)) return [];
+      seen.add(projectRoot);
+      return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path }];
+    });
+  }
+
   function chatWishesDeps() {
     if (!deps.chatWishes) throw new HttpError(404, "NOT_FOUND", "Not found");
     return deps.chatWishes;
@@ -475,26 +505,50 @@ export function createApi(deps: ApiDeps) {
       return json({ ok: true });
     }],
     ["GET", /^\/api\/todos$/, () => {
-      const seen = new Set<string>();
-      const projects = watcher.projects().flatMap(({ route, root }) => {
-        const projectRoot = root ?? expandHome(route.root_path, homeDir);
-        if (seen.has(projectRoot)) return [];
-        seen.add(projectRoot);
-        return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path }];
-      });
       const roots = allowedRoots();
       return json(TodosResponseSchema.parse({
         version: 1,
         observedAt: new Date().toISOString(),
-        projects: listTodos(projects, {
-          resolve: (path, root) => resolveSafePath(path, root, roots, homeDir),
-          read: (path, maxBytes) => readText(path, maxBytes),
+        projects: listTodos(todoProjects(), {
+          target: (project) => todoTarget(project, roots),
+          read: readTodos,
           meeting: (noteId) => {
             const row = meetingById.get(noteId);
             return row ? { title: row.title, createdAt: sqliteUtcToIso(row.note_created_at) } : null;
           },
         }),
       }));
+    }],
+    ["POST", /^\/api\/todos\/edit\/(begin|touch|end)$/, async (request, [action = ""]) => {
+      const { session } = z.object({ session: EditSession }).parse(await readJson(request));
+      if (action === "end") {
+        todoSessions.end(session);
+        return json({ ok: true });
+      }
+      const result = action === "touch" ? (todoSessions.renew(session) ? "ok" : "not_editing") : todoSessions.begin(session);
+      return result === "ok" ? json({ ok: true }) : json({ error: result }, 409);
+    }],
+    ["POST", /^\/api\/todos\/items$/, async (request) => {
+      const { root, session, revision, edit } = TodoEditSchema.parse(await readJson(request));
+      const project = todoProjects().find((item) => item.root === root);
+      if (!project) return json({ error: "unknown_root" }, 404);
+      if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
+      // Confinement refuses with plain errors too; any of them, or a redirect, means the file can't be edited here.
+      const writable = () => {
+        try {
+          const target = todoTarget(project, allowedRoots());
+          return target.redirected ? null : target.path;
+        } catch {
+          return null;
+        }
+      };
+      const path = writable();
+      if (path === null) return json({ error: "unsupported" }, 422);
+      const result = writeTodoEdit(path, join(project.root, project.todosPath), revision, edit, () => {
+        if (writable() !== path) throw new PathSafetyError("Todos path changed while writing");
+      });
+      if (result === "ok") return json({ ok: true });
+      return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],
     ["GET", /^\/api\/chat-wishes$/, () => {
       return json(chatWishesDeps().snapshot());
