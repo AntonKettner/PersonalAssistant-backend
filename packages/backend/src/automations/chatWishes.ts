@@ -358,6 +358,8 @@ export function createChatWishes(options: {
   const heldBack = new Set<string>();
   // One ticket per root for a requested merge: the next run consumes it at entry, a recorded outcome or a cooldown clears it, even if saving the status fails.
   const requested = new Set<string>();
+  // Roots whose running merge an edit overlapped: its result is discarded, so a later request runs after it instead of joining it.
+  const stale = new Set<string>();
   const editStarts = new Map<string, number>();
   const editing = (root: string) => [...(edits.get(root)?.values() ?? [])].some(live);
   async function foldProject(root: string): Promise<void> {
@@ -446,6 +448,7 @@ export function createChatWishes(options: {
     const work = Promise.resolve().then(() => foldProject(root))
       .catch(() => log("chat_wishes.fold.io")).finally(() => {
         folds.delete(root);
+        stale.delete(root);
         if (requested.has(root)) void runFold(root);
       });
     folds.set(root, work);
@@ -473,6 +476,11 @@ export function createChatWishes(options: {
     if (!known(root)) return "unknown_root";
     if (editing(root)) return "editing";
     if (providers.untrustedReadyAt() > now()) return "cooldown";
+    const running = stale.has(root) ? folds.get(root) : undefined;
+    if (running) {
+      void running.then(() => { requested.add(root); void runFold(root); });
+      return "accepted";
+    }
     requested.add(root);
     void runFold(root);
     return "accepted";
@@ -588,7 +596,7 @@ export function createChatWishes(options: {
     const leases = edits.get(root) ?? new Map<string, Lease>();
     for (const [id, lease] of leases) if (!live(lease)) leases.delete(id);
     if (leases.has(session)) return "exists";
-    if (folds.has(root)) heldBack.add(root);
+    if (folds.has(root)) { heldBack.add(root); stale.add(root); }
     editStarts.set(root, (editStarts.get(root) ?? 0) + 1);
     leases.set(session, { until: now() + EDIT_LEASE_MS, snapshotted: false });
     edits.set(root, leases);

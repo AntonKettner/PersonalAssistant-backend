@@ -509,6 +509,30 @@ describe("chat wishes automation", () => {
     expect(t.project()?.merge).toMatchObject(merge);
   });
 
+  test("a merge requested after an edit overlapped the running call runs fresh instead of joining it", async () => {
+    let calls = 0;
+    const t = setup({ reply: () => {
+      calls += 1;
+      if (calls > 1) return "# Chat wishes\n\n- ⬜ folded\n";
+      t.wishes.beginEdit(t.root, "session-1");
+      expect(t.wishes.endEdit(t.root, "session-1")).toBe("held_back");
+      expect(t.wishes.requestFold(t.root)).toBe("accepted");
+      throw new ProviderError("timeout");
+    } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    setKv(t.db, t.mergeKey, JSON.stringify({
+      lastAttemptAt: "2026-11-30T10:00:00.000Z", lastSuccessAt: null, result: "failed", reason: "timeout", consecutiveFailures: 4, lastFailure: "failed:timeout",
+    }));
+    t.age(3 * 60_000);
+    t.tick(5 * 60 * 60_000);
+    await t.wishes.fold();
+    await t.wishes.fold();
+    expect(calls).toBe(2);
+    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
+  });
+
   test("scheduled retry gaps are capped at six hours", async () => {
     const calls: number[] = [];
     let clock = Date.parse("2026-11-30T10:00:00Z");
