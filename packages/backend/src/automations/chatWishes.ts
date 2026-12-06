@@ -356,7 +356,7 @@ export function createChatWishes(options: {
   const live = (lease: Lease | undefined): lease is Lease => lease !== undefined && lease.until > now();
   // Editing wins over a merge: one that overlaps an edit is held back (its batch stays queued) and offered again at the end.
   const heldBack = new Set<string>();
-  // One ticket per root for a requested merge: the next run consumes it at entry, a recorded outcome clears it.
+  // One ticket per root for a requested merge: the next run consumes it at entry, a recorded outcome or a cooldown clears it, even if saving the status fails.
   const requested = new Set<string>();
   const editStarts = new Map<string, number>();
   const editing = (root: string) => [...(edits.get(root)?.values() ?? [])].some(live);
@@ -368,6 +368,7 @@ export function createChatWishes(options: {
     const at = now();
     let attempt: StoredMerge | undefined;
     const finish = (previous: StoredMerge, result: NonNullable<StoredMerge["result"]>, reason: StoredMerge["reason"]) => {
+      requested.delete(root);
       const failed = result === "conflict" || result === "rejected" || result === "failed";
       saveMerge(root, {
         ...previous, result, reason, lastAttemptAt: isoAt(at),
@@ -376,7 +377,6 @@ export function createChatWishes(options: {
         lastFailure: result === "folded" ? null : failed ? `${result}:${reason}` : previous.lastFailure,
       });
       if (failed) log(`chat_wishes.fold.${reason}`);
-      requested.delete(root);
     };
     try {
       const dir = wishesDir(root);
