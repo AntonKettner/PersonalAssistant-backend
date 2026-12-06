@@ -14,7 +14,7 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
-function setup(options: { reply?: (prompt: string) => string; enabled?: boolean; untrustedReadyAt?: () => number } = {}) {
+function setup(options: { reply?: (prompt: string) => string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-wishes-")));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const root = join(dir, "project");
@@ -43,7 +43,7 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean;
     db, providers: { complete: (...args) => model(...args), untrustedReadyAt: options.untrustedReadyAt ?? (() => 0) }, now: () => clock, log: (code) => logs.push(code),
     t3: { listThreads: async () => rows, showThread: async (id) => shows.get(id) ?? { thread: {}, messages: [] } },
     discover,
-    config: () => ({ enabled: options.enabled ?? true, fold_interval_min: 30, exclude_roots: [] }),
+    config: () => ({ enabled: options.enabled ?? true, fold_interval_min: options.intervalMin ?? 30, exclude_roots: [] }),
   });
   const thread = (id: string, updatedAt: string, status: string, messages: T3ThreadShow["messages"], createdAt = updatedAt, title = `Thread ${id}`) => {
     const row = { threadId: id, projectId: "p1", title, status, createdAt, updatedAt, link: `t3-thread://v2/p1/${id}` };
@@ -451,6 +451,64 @@ describe("chat wishes automation", () => {
     expect(calls).toHaveLength(9);
     expect((Date.parse(calls[8] ?? "") - Date.parse(calls[7] ?? "")) / 60_000).toBe(30);
   });
+
+  test("a stored row with five failures and no attempt time stays paused without a scheduled call", async () => {
+    const t = setup();
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    setKv(t.db, t.mergeKey, JSON.stringify({
+      lastAttemptAt: null, lastSuccessAt: null, result: null, reason: null, consecutiveFailures: 5, lastFailure: null,
+    }));
+    t.age(3 * 60_000);
+    await t.wishes.fold();
+    t.tick(24 * 60 * 60_000);
+    await t.wishes.fold();
+    expect(t.prompts).toHaveLength(0);
+    expect(t.project()).toMatchObject({ merge: { consecutiveFailures: 5, nextEligibleAt: null }, health: "problem", healthReason: "paused" });
+  });
+
+  test("an 8 hour interval retries every 8 hours, never sooner, and pauses after five failures", async () => {
+    const calls: number[] = [];
+    let clock = Date.parse("2026-11-30T10:00:00Z");
+    const t = setup({ intervalMin: 8 * 60, reply: () => { calls.push(clock); throw new ProviderError("timeout"); } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    t.age(0);
+    for (let minute = 0; minute < 4 * 24 * 60; minute += 30) {
+      t.tick(30 * 60_000);
+      clock += 30 * 60_000;
+      await t.wishes.fold();
+    }
+    expect(calls.slice(1).map((at, i) => (at - (calls[i] ?? at)) / 60_000)).toEqual([480, 480, 480, 480]);
+    expect(t.project()).toMatchObject({
+      merge: { consecutiveFailures: 5, nextEligibleAt: null }, health: "problem", healthReason: "failed:timeout:paused",
+    });
+  });
+
+  test.each([["rejected", "rejected:too_short:paused"], ["conflict", "conflict:conflict:paused"]] as const)(
+    "%s outcomes count toward the pause like failures",
+    async (kind, healthReason) => {
+      let calls = 0;
+      const t = setup({ reply: () => {
+        calls++;
+        if (kind === "conflict") writeFileSync(t.cachePath, `\n<!-- chat-wishes entry -->\n## 2026-11-30T10:02:00Z · User message · Fixture\n\nreplacement ${calls}\n`);
+        return "# Chat wishes\n";
+      } });
+      mkdirSync(join(t.root, WISHES_DIR), { recursive: true });
+      writeFileSync(join(t.root, WISHES_DIR, WISHES_FILE), `# Chat wishes\n\n${"- ⬜ item\n".repeat(50)}`);
+      await t.wishes.capture();
+      t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+      await t.wishes.capture();
+      for (let minute = 0; minute < 24 * 60; minute += 5) {
+        t.tick(5 * 60_000);
+        await t.wishes.fold();
+      }
+      expect(calls).toBe(5);
+      expect(t.project()).toMatchObject({ merge: { result: kind, consecutiveFailures: 5, nextEligibleAt: null }, healthReason });
+    },
+  );
 
   test("new cache entries age from capture time when the thread was updated earlier", async () => {
     const t = setup();

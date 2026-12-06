@@ -135,11 +135,11 @@ const intervalMs = (config: WishesConfig) => config.fold_interval_min * 60_000;
 const isoAt = (time: number) => Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : null;
 
 function retryDelay(interval: number, failures: number): number {
-  if (failures >= PAUSE_AFTER_FAILURES) return Infinity;
   return failures <= 1 ? interval : Math.min(interval * 2 ** (failures - 1), Math.max(interval, BACKOFF_MAX_MS));
 }
 
 function nextFoldAt(status: Pick<StoredMerge, "lastAttemptAt" | "consecutiveFailures">, cache: CacheTimes, providerReadyAt: number, config: WishesConfig): number {
+  if (status.consecutiveFailures >= PAUSE_AFTER_FAILURES) return Infinity;
   const interval = intervalMs(config);
   const retryAt = status.lastAttemptAt === null ? -Infinity : Date.parse(status.lastAttemptAt) + retryDelay(interval, status.consecutiveFailures);
   const quietAt = Math.min(cache.mtime + QUIET_MS, cache.oldest + interval);
@@ -540,7 +540,7 @@ export function createChatWishes(options: {
     if (!running) {
       if (list.state === "unreadable") healthReason = "unreadable";
       else if (cacheUnreadable) healthReason = "failed:io";
-      else if (status.consecutiveFailures >= PAUSE_AFTER_FAILURES && lastFailure) healthReason = `${lastFailure}:paused`;
+      else if (status.consecutiveFailures >= PAUSE_AFTER_FAILURES) healthReason = lastFailure ? `${lastFailure}:paused` : "paused";
       else if (status.consecutiveFailures >= 2) healthReason = lastFailure;
       if (!healthReason && eligible && cache.pending && observed - (oldestAt ? cache.oldest : mtime) >= 2 * interval) healthReason = "overdue";
     }
