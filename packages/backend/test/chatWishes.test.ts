@@ -397,7 +397,7 @@ describe("chat wishes automation", () => {
     writeFileSync(t.cachePath, readFileSync(t.cachePath, "utf8").replace("T10:00:00.000Z", "T11:33:00.000Z"));
     t.age(0);
     await t.wishes.fold();
-    expect(t.project()?.merge).toMatchObject({ result: "failed", reason: "timeout", consecutiveFailures: 2, nextEligibleAt: "2026-11-30T11:35:00.000Z" });
+    expect(t.project()?.merge).toMatchObject({ result: "failed", reason: "timeout", consecutiveFailures: 2, nextEligibleAt: "2026-11-30T12:03:00.000Z" });
 
     writeFileSync(join(t.root, WISHES_DIR, WISHES_FILE), "# Chat wishes\n");
     writeFileSync(t.cachePath, "");
@@ -405,6 +405,51 @@ describe("chat wishes automation", () => {
     expect(t.project()).toMatchObject({
       merge: { result: "skipped", reason: "empty", consecutiveFailures: 0, lastAttemptAt: "2026-11-30T11:03:00.000Z" }, health: "ok",
     });
+  });
+
+  test("a stuck cache backs off with doubling gaps, pauses after five failures, and resumes after a manual success", async () => {
+    let failing = true;
+    let elapsed = 0;
+    const calls: string[] = [];
+    const t = setup({ reply: () => {
+      calls.push(new Date(Date.parse("2026-11-30T10:00:00Z") + elapsed).toISOString());
+      if (failing) throw new ProviderError("timeout");
+      return "# Chat wishes\n\n- ⬜ folded\n";
+    } });
+    const step = async (minutes: number) => {
+      t.tick(minutes * 60_000);
+      elapsed += minutes * 60_000;
+      await t.wishes.fold();
+    };
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    t.age(0);
+    for (let minute = 0; minute < 24 * 60; minute += 5) await step(5);
+    const gaps = calls.slice(1).map((at, i) => (Date.parse(at) - Date.parse(calls[i] ?? at)) / 60_000);
+    expect(calls[0]).toBe("2026-11-30T10:05:00.000Z");
+    expect(gaps).toEqual([30, 60, 120, 240]);
+    expect(t.project()).toMatchObject({
+      merge: { result: "failed", reason: "timeout", consecutiveFailures: 5, nextEligibleAt: null }, health: "problem", healthReason: "failed:timeout:paused",
+    });
+
+    expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    await Bun.sleep(20);
+    expect(calls).toHaveLength(6);
+    expect(t.project()?.merge).toMatchObject({ consecutiveFailures: 6, nextEligibleAt: null });
+
+    failing = false;
+    expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    await Bun.sleep(20);
+    expect(calls).toHaveLength(7);
+    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
+
+    t.thread("new", "2026-11-30T10:02:00Z", "running", [{ role: "user", text: "pending" }, { role: "user", text: "more" }]);
+    await t.wishes.capture();
+    failing = true;
+    for (let minute = 0; minute < 60; minute += 5) await step(5);
+    expect(calls).toHaveLength(9);
+    expect((Date.parse(calls[8] ?? "") - Date.parse(calls[7] ?? "")) / 60_000).toBe(30);
   });
 
   test("new cache entries age from capture time when the thread was updated earlier", async () => {

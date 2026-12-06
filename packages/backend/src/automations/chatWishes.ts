@@ -23,6 +23,10 @@ const BATCH_MAX_CHARS = 60_000;
 // Starts every cache entry; message text can hold Markdown headings, so batches cut only here.
 const ENTRY_MARK = "\n<!-- chat-wishes entry -->\n";
 const FOLD_DEADLINE_MS = 5 * 60_000;
+// Each consecutive failure after the first doubles the scheduled retry delay, up to this cap.
+const BACKOFF_MAX_MS = 6 * 60 * 60_000;
+// Scheduled merges stop after this many consecutive failures; a manual merge still runs.
+const PAUSE_AFTER_FAILURES = 5;
 // A rewrite this much shorter than the current list is treated as lost content.
 const MIN_KEPT_RATIO = 0.6;
 const ENABLED_AT_KEY = "automations.chat_wishes.enabled_at";
@@ -130,11 +134,16 @@ type CacheTimes = { mtime: number; oldest: number };
 const intervalMs = (config: WishesConfig) => config.fold_interval_min * 60_000;
 const isoAt = (time: number) => Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : null;
 
-function nextFoldAt(lastAttemptAt: string | null, cache: CacheTimes, providerReadyAt: number, config: WishesConfig): number {
+function retryDelay(interval: number, failures: number): number {
+  if (failures >= PAUSE_AFTER_FAILURES) return Infinity;
+  return failures <= 1 ? interval : Math.min(interval * 2 ** (failures - 1), Math.max(interval, BACKOFF_MAX_MS));
+}
+
+function nextFoldAt(status: Pick<StoredMerge, "lastAttemptAt" | "consecutiveFailures">, cache: CacheTimes, providerReadyAt: number, config: WishesConfig): number {
   const interval = intervalMs(config);
-  const lastAttempt = lastAttemptAt === null ? -Infinity : Date.parse(lastAttemptAt);
+  const retryAt = status.lastAttemptAt === null ? -Infinity : Date.parse(status.lastAttemptAt) + retryDelay(interval, status.consecutiveFailures);
   const quietAt = Math.min(cache.mtime + QUIET_MS, cache.oldest + interval);
-  return Math.max(lastAttempt + interval, quietAt, providerReadyAt);
+  return Math.max(retryAt, quietAt, providerReadyAt);
 }
 
 function cacheEntries(cache: string): { pending: number; oldest: number } {
@@ -381,7 +390,7 @@ export function createChatWishes(options: {
         return;
       }
       const times = { mtime: cacheStat.mtimeMs, oldest: cacheEntries(cache).oldest };
-      if (!manual && at < nextFoldAt(status.lastAttemptAt, times, providers.untrustedReadyAt(), config)) return;
+      if (!manual && at < nextFoldAt(status, times, providers.untrustedReadyAt(), config)) return;
 
       attempt = status;
       heldBack.delete(root);
@@ -526,11 +535,12 @@ export function createChatWishes(options: {
     const running = folds.has(root);
     const oldestAt = isoAt(cache.oldest);
     const nextEligibleAt = eligible && cache.pending && !running
-      ? isoAt(nextFoldAt(status.lastAttemptAt, { mtime, oldest: cache.oldest }, providers.untrustedReadyAt(), config)) : null;
+      ? isoAt(nextFoldAt(status, { mtime, oldest: cache.oldest }, providers.untrustedReadyAt(), config)) : null;
     let healthReason = null;
     if (!running) {
       if (list.state === "unreadable") healthReason = "unreadable";
       else if (cacheUnreadable) healthReason = "failed:io";
+      else if (status.consecutiveFailures >= PAUSE_AFTER_FAILURES && lastFailure) healthReason = `${lastFailure}:paused`;
       else if (status.consecutiveFailures >= 2) healthReason = lastFailure;
       if (!healthReason && eligible && cache.pending && observed - (oldestAt ? cache.oldest : mtime) >= 2 * interval) healthReason = "overdue";
     }
