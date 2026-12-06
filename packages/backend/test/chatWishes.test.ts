@@ -468,53 +468,45 @@ describe("chat wishes automation", () => {
     expect(t.project()).toMatchObject({ merge: { consecutiveFailures: 5, nextEligibleAt: null }, health: "problem", healthReason: "paused" });
   });
 
-  test("a requested merge during a paused scheduled run still calls the provider once", async () => {
-    const t = setup();
+  test.each([
+    ...(["before", "same tick"] as const).flatMap((position) => [
+      { position, outcome: "paused", calls: 1, merge: { result: "folded", consecutiveFailures: 0 } },
+      { position, outcome: "folds", calls: 1, merge: { result: "folded", consecutiveFailures: 0 } },
+      { position, outcome: "fails", calls: 1, merge: { result: "failed", consecutiveFailures: 1 } },
+      { position, outcome: "edited", calls: 1, merge: { result: null, consecutiveFailures: 0 } },
+    ]),
+    { position: "during", outcome: "folds", calls: 1, merge: { result: "folded", consecutiveFailures: 0 } },
+    { position: "during", outcome: "fails", calls: 1, merge: { result: "failed", consecutiveFailures: 1 } },
+    { position: "during", outcome: "edited", calls: 2, merge: { result: "folded", consecutiveFailures: 0 } },
+  ])("a merge requested $position a scheduled run that $outcome calls the provider $calls time(s)", async ({ position, outcome, calls, merge }) => {
+    let first = true;
+    const t = setup({ reply: () => {
+      if (first) {
+        first = false;
+        if (position === "during") expect(t.wishes.requestFold(t.root)).toBe("accepted");
+        if (outcome === "edited") {
+          t.wishes.beginEdit(t.root, "session-1");
+          expect(t.wishes.endEdit(t.root, "session-1")).toBe("held_back");
+        }
+      }
+      if (outcome === "fails") throw new ProviderError("timeout");
+      return "# Chat wishes\n\n- ⬜ folded\n";
+    } });
     await t.wishes.capture();
     t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
     await t.wishes.capture();
-    setKv(t.db, t.mergeKey, JSON.stringify({
+    if (outcome === "paused") setKv(t.db, t.mergeKey, JSON.stringify({
       lastAttemptAt: "2026-11-30T10:00:00.000Z", lastSuccessAt: null, result: "failed", reason: "timeout", consecutiveFailures: 5, lastFailure: "failed:timeout",
     }));
     t.age(3 * 60_000);
+    if (outcome !== "paused") t.tick(60 * 60_000);
+    if (position === "before") expect(t.wishes.requestFold(t.root)).toBe("accepted");
     const scheduled = t.wishes.fold();
-    expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    if (position === "same tick") expect(t.wishes.requestFold(t.root)).toBe("accepted");
     await scheduled;
-    await t.wishes.fold();
-    expect(t.prompts).toHaveLength(1);
-    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
-  });
-
-  test("a requested merge whose slot a scheduled tick claims first still runs", async () => {
-    const t = setup();
-    await t.wishes.capture();
-    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
-    await t.wishes.capture();
-    setKv(t.db, t.mergeKey, JSON.stringify({
-      lastAttemptAt: "2026-11-30T10:00:00.000Z", lastSuccessAt: null, result: "failed", reason: "timeout", consecutiveFailures: 5, lastFailure: "failed:timeout",
-    }));
-    t.age(3 * 60_000);
-    expect(t.wishes.requestFold(t.root)).toBe("accepted");
-    const scheduled = t.wishes.fold();
-    await scheduled;
-    await t.wishes.fold();
-    expect(t.prompts).toHaveLength(1);
-    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
-  });
-
-  test("a requested merge joins a scheduled run that already called the provider", async () => {
-    let request = () => {};
-    const t = setup({ reply: () => { request(); throw new ProviderError("timeout"); } });
-    await t.wishes.capture();
-    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
-    await t.wishes.capture();
-    t.age(3 * 60_000);
-    t.tick(60 * 60_000);
-    request = () => void t.wishes.requestFold(t.root);
-    await t.wishes.fold();
-    await t.wishes.fold();
-    expect(t.prompts).toHaveLength(1);
-    expect(t.project()?.merge).toMatchObject({ result: "failed", consecutiveFailures: 1 });
+    await Bun.sleep(20);
+    expect(t.prompts).toHaveLength(calls);
+    expect(t.project()?.merge).toMatchObject(merge);
   });
 
   test("scheduled retry gaps are capped at six hours", async () => {

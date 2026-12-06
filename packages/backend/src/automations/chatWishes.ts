@@ -356,13 +356,13 @@ export function createChatWishes(options: {
   const live = (lease: Lease | undefined): lease is Lease => lease !== undefined && lease.until > now();
   // Editing wins over a merge: one that overlaps an edit is held back (its batch stays queued) and offered again at the end.
   const heldBack = new Set<string>();
-  // Roots whose running merge an edit overlapped; a requested merge then runs after it instead of joining it.
-  const overlapped = new Set<string>();
-  // Roots whose running scheduled merge may still skip the provider call; a requested merge runs after it instead of joining.
-  const scheduledRuns = new Set<string>();
+  // One ticket per root for a requested merge: the next run consumes it at entry, a recorded outcome clears it.
+  const requested = new Set<string>();
   const editStarts = new Map<string, number>();
   const editing = (root: string) => [...(edits.get(root)?.values() ?? [])].some(live);
-  async function foldProject(root: string, manual: boolean): Promise<void> {
+  async function foldProject(root: string): Promise<void> {
+    // Everything from here to the provider call stays synchronous, so no request can slip between ticket and call.
+    const manual = requested.delete(root);
     const config = options.config();
     if (!config.enabled || !known(root) || editing(root)) return;
     const at = now();
@@ -376,6 +376,7 @@ export function createChatWishes(options: {
         lastFailure: result === "folded" ? null : failed ? `${result}:${reason}` : previous.lastFailure,
       });
       if (failed) log(`chat_wishes.fold.${reason}`);
+      requested.delete(root);
     };
     try {
       const dir = wishesDir(root);
@@ -400,12 +401,11 @@ export function createChatWishes(options: {
       const batch = firstEntries(cache);
       const existing = readText(wishesPath) ?? null;
       let data: z.infer<typeof FoldSchema>;
-      scheduledRuns.delete(root);
       try {
         ({ data } = await providers.complete("synthesis", foldPrompt(existing ?? TEMPLATE, batch), FoldSchema, FOLD_DEADLINE_MS, "automation:chatWishes"));
       } catch (error) {
         if (error instanceof ProviderError) {
-          if (error.kind === "cooldown") return;
+          if (error.kind === "cooldown") return void requested.delete(root);
           if (error.kind === "timeout") return finish(status, "failed", "timeout");
         }
         return finish(status, "failed", "provider");
@@ -440,15 +440,13 @@ export function createChatWishes(options: {
     }
   }
 
-  function runFold(root: string, manual: boolean): Promise<void> {
+  function runFold(root: string): Promise<void> {
     const inFlight = folds.get(root);
-    if (inFlight) return manual && scheduledRuns.has(root) ? inFlight.then(() => runFold(root, true)) : inFlight;
-    if (!manual) scheduledRuns.add(root);
-    const work = Promise.resolve().then(() => foldProject(root, manual))
+    if (inFlight) return inFlight;
+    const work = Promise.resolve().then(() => foldProject(root))
       .catch(() => log("chat_wishes.fold.io")).finally(() => {
         folds.delete(root);
-        overlapped.delete(root);
-        scheduledRuns.delete(root);
+        if (requested.has(root)) void runFold(root);
       });
     folds.set(root, work);
     return work;
@@ -458,7 +456,7 @@ export function createChatWishes(options: {
     if (!options.config().enabled) return;
     const roots = new Set(discover().projects.map(({ root }) => root));
     for (const root of roots) {
-      if (allowed(root, options.config())) await runFold(root, false);
+      if (allowed(root, options.config())) await runFold(root);
     }
   }
 
@@ -475,9 +473,8 @@ export function createChatWishes(options: {
     if (!known(root)) return "unknown_root";
     if (editing(root)) return "editing";
     if (providers.untrustedReadyAt() > now()) return "cooldown";
-    // A merge still running from before an edit discards its result; the requested one starts after it.
-    const inFlight = overlapped.has(root) ? folds.get(root) : undefined;
-    void (inFlight ?? Promise.resolve()).then(() => runFold(root, true));
+    requested.add(root);
+    void runFold(root);
     return "accepted";
   }
 
@@ -591,10 +588,7 @@ export function createChatWishes(options: {
     const leases = edits.get(root) ?? new Map<string, Lease>();
     for (const [id, lease] of leases) if (!live(lease)) leases.delete(id);
     if (leases.has(session)) return "exists";
-    if (folds.has(root)) {
-      heldBack.add(root);
-      overlapped.add(root);
-    }
+    if (folds.has(root)) heldBack.add(root);
     editStarts.set(root, (editStarts.get(root) ?? 0) + 1);
     leases.set(session, { until: now() + EDIT_LEASE_MS, snapshotted: false });
     edits.set(root, leases);
@@ -619,7 +613,7 @@ export function createChatWishes(options: {
     if ([...leases.values()].some(live)) return "ok";
     edits.delete(root);
     if (heldBack.delete(root)) return "held_back";
-    if (options.config().enabled && known(root)) void runFold(root, false);
+    if (options.config().enabled && known(root)) void runFold(root);
     return "ok";
   }
 
