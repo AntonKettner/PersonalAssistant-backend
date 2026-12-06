@@ -441,7 +441,7 @@ export function createChatWishes(options: {
 
   function runFold(root: string, manual: boolean): Promise<void> {
     const inFlight = folds.get(root);
-    if (inFlight) return inFlight;
+    if (inFlight) return manual && scheduledRuns.has(root) ? inFlight.then(() => runFold(root, true)) : inFlight;
     if (!manual) scheduledRuns.add(root);
     const work = Promise.resolve().then(() => foldProject(root, manual))
       .catch(() => log("chat_wishes.fold.io")).finally(() => {
@@ -475,7 +475,7 @@ export function createChatWishes(options: {
     if (editing(root)) return "editing";
     if (providers.untrustedReadyAt() > now()) return "cooldown";
     // A merge still running from before an edit discards its result; the requested one starts after it.
-    const inFlight = overlapped.has(root) || scheduledRuns.has(root) ? folds.get(root) : undefined;
+    const inFlight = overlapped.has(root) ? folds.get(root) : undefined;
     void (inFlight ?? Promise.resolve()).then(() => runFold(root, true));
     return "accepted";
   }

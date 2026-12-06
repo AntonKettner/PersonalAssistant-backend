@@ -485,6 +485,23 @@ describe("chat wishes automation", () => {
     expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
   });
 
+  test("a requested merge whose slot a scheduled tick claims first still runs", async () => {
+    const t = setup();
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    setKv(t.db, t.mergeKey, JSON.stringify({
+      lastAttemptAt: "2026-11-30T10:00:00.000Z", lastSuccessAt: null, result: "failed", reason: "timeout", consecutiveFailures: 5, lastFailure: "failed:timeout",
+    }));
+    t.age(3 * 60_000);
+    expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    const scheduled = t.wishes.fold();
+    await scheduled;
+    await t.wishes.fold();
+    expect(t.prompts).toHaveLength(1);
+    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
+  });
+
   test("scheduled retry gaps are capped at six hours", async () => {
     const calls: number[] = [];
     let clock = Date.parse("2026-11-30T10:00:00Z");
