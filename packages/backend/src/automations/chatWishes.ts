@@ -358,7 +358,7 @@ export function createChatWishes(options: {
   const heldBack = new Set<string>();
   // Roots whose running merge an edit overlapped; a requested merge then runs after it instead of joining it.
   const overlapped = new Set<string>();
-  // Roots whose running merge is a scheduled one; a requested merge runs after it, since scheduling may skip it.
+  // Roots whose running scheduled merge may still skip the provider call; a requested merge runs after it instead of joining.
   const scheduledRuns = new Set<string>();
   const editStarts = new Map<string, number>();
   const editing = (root: string) => [...(edits.get(root)?.values() ?? [])].some(live);
@@ -400,6 +400,7 @@ export function createChatWishes(options: {
       const batch = firstEntries(cache);
       const existing = readText(wishesPath) ?? null;
       let data: z.infer<typeof FoldSchema>;
+      scheduledRuns.delete(root);
       try {
         ({ data } = await providers.complete("synthesis", foldPrompt(existing ?? TEMPLATE, batch), FoldSchema, FOLD_DEADLINE_MS, "automation:chatWishes"));
       } catch (error) {
