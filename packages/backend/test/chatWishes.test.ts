@@ -14,7 +14,7 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
-function setup(options: { reply?: (prompt: string) => string; enabled?: boolean; untrustedReadyAt?: () => number } = {}) {
+function setup(options: { reply?: (prompt: string) => string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-wishes-")));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const root = join(dir, "project");
@@ -43,7 +43,7 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean;
     db, providers: { complete: (...args) => model(...args), untrustedReadyAt: options.untrustedReadyAt ?? (() => 0) }, now: () => clock, log: (code) => logs.push(code),
     t3: { listThreads: async () => rows, showThread: async (id) => shows.get(id) ?? { thread: {}, messages: [] } },
     discover,
-    config: () => ({ enabled: options.enabled ?? true, fold_interval_min: 30, exclude_roots: [] }),
+    config: () => ({ enabled: options.enabled ?? true, fold_interval_min: options.intervalMin ?? 30, exclude_roots: [] }),
   });
   const thread = (id: string, updatedAt: string, status: string, messages: T3ThreadShow["messages"], createdAt = updatedAt, title = `Thread ${id}`) => {
     const row = { threadId: id, projectId: "p1", title, status, createdAt, updatedAt, link: `t3-thread://v2/p1/${id}` };
@@ -397,7 +397,7 @@ describe("chat wishes automation", () => {
     writeFileSync(t.cachePath, readFileSync(t.cachePath, "utf8").replace("T10:00:00.000Z", "T11:33:00.000Z"));
     t.age(0);
     await t.wishes.fold();
-    expect(t.project()?.merge).toMatchObject({ result: "failed", reason: "timeout", consecutiveFailures: 2, nextEligibleAt: "2026-11-30T11:35:00.000Z" });
+    expect(t.project()?.merge).toMatchObject({ result: "failed", reason: "timeout", consecutiveFailures: 2, nextEligibleAt: "2026-11-30T12:03:00.000Z" });
 
     writeFileSync(join(t.root, WISHES_DIR, WISHES_FILE), "# Chat wishes\n");
     writeFileSync(t.cachePath, "");
@@ -406,6 +406,191 @@ describe("chat wishes automation", () => {
       merge: { result: "skipped", reason: "empty", consecutiveFailures: 0, lastAttemptAt: "2026-11-30T11:03:00.000Z" }, health: "ok",
     });
   });
+
+  test("a stuck cache backs off with doubling gaps, pauses after five failures, and resumes after a manual success", async () => {
+    let failing = true;
+    let elapsed = 0;
+    const calls: string[] = [];
+    const t = setup({ reply: () => {
+      calls.push(new Date(Date.parse("2026-11-30T10:00:00Z") + elapsed).toISOString());
+      if (failing) throw new ProviderError("timeout");
+      return "# Chat wishes\n\n- ⬜ folded\n";
+    } });
+    const step = async (minutes: number) => {
+      t.tick(minutes * 60_000);
+      elapsed += minutes * 60_000;
+      await t.wishes.fold();
+    };
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    t.age(0);
+    for (let minute = 0; minute < 24 * 60; minute += 5) await step(5);
+    const gaps = calls.slice(1).map((at, i) => (Date.parse(at) - Date.parse(calls[i] ?? at)) / 60_000);
+    expect(calls[0]).toBe("2026-11-30T10:05:00.000Z");
+    expect(gaps).toEqual([30, 60, 120, 240]);
+    expect(t.project()).toMatchObject({
+      merge: { result: "failed", reason: "timeout", consecutiveFailures: 5, nextEligibleAt: null }, health: "problem", healthReason: "failed:timeout:paused",
+    });
+
+    expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    await Bun.sleep(20);
+    expect(calls).toHaveLength(6);
+    expect(t.project()?.merge).toMatchObject({ consecutiveFailures: 6, nextEligibleAt: null });
+
+    failing = false;
+    expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    await Bun.sleep(20);
+    expect(calls).toHaveLength(7);
+    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
+
+    t.thread("new", "2026-11-30T10:02:00Z", "running", [{ role: "user", text: "pending" }, { role: "user", text: "more" }]);
+    await t.wishes.capture();
+    failing = true;
+    for (let minute = 0; minute < 60; minute += 5) await step(5);
+    expect(calls).toHaveLength(9);
+    expect((Date.parse(calls[8] ?? "") - Date.parse(calls[7] ?? "")) / 60_000).toBe(30);
+  });
+
+  test("a stored row with five failures and no attempt time stays paused without a scheduled call", async () => {
+    const t = setup();
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    setKv(t.db, t.mergeKey, JSON.stringify({
+      lastAttemptAt: null, lastSuccessAt: null, result: null, reason: null, consecutiveFailures: 5, lastFailure: null,
+    }));
+    t.age(3 * 60_000);
+    await t.wishes.fold();
+    t.tick(24 * 60 * 60_000);
+    await t.wishes.fold();
+    expect(t.prompts).toHaveLength(0);
+    expect(t.project()).toMatchObject({ merge: { consecutiveFailures: 5, nextEligibleAt: null }, health: "problem", healthReason: "paused" });
+  });
+
+  test.each([
+    ...(["before", "same tick"] as const).flatMap((position) => [
+      { position, outcome: "paused", calls: 1, merge: { result: "folded", consecutiveFailures: 0 } },
+      { position, outcome: "folds", calls: 1, merge: { result: "folded", consecutiveFailures: 0 } },
+      { position, outcome: "fails", calls: 1, merge: { result: "failed", consecutiveFailures: 1 } },
+      { position, outcome: "edited", calls: 1, merge: { result: null, consecutiveFailures: 0 } },
+    ]),
+    { position: "during", outcome: "folds", calls: 1, merge: { result: "folded", consecutiveFailures: 0 } },
+    { position: "during", outcome: "fails", calls: 1, merge: { result: "failed", consecutiveFailures: 1 } },
+    { position: "during", outcome: "edited", calls: 2, merge: { result: "folded", consecutiveFailures: 0 } },
+  ])("a merge requested $position a scheduled run that $outcome calls the provider $calls time(s)", async ({ position, outcome, calls, merge }) => {
+    let first = true;
+    const t = setup({ reply: () => {
+      if (first) {
+        first = false;
+        if (position === "during") expect(t.wishes.requestFold(t.root)).toBe("accepted");
+        if (outcome === "edited") {
+          t.wishes.beginEdit(t.root, "session-1");
+          expect(t.wishes.endEdit(t.root, "session-1")).toBe("held_back");
+        }
+      }
+      if (outcome === "fails") throw new ProviderError("timeout");
+      return "# Chat wishes\n\n- ⬜ folded\n";
+    } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    if (outcome === "paused") setKv(t.db, t.mergeKey, JSON.stringify({
+      lastAttemptAt: "2026-11-30T10:00:00.000Z", lastSuccessAt: null, result: "failed", reason: "timeout", consecutiveFailures: 5, lastFailure: "failed:timeout",
+    }));
+    t.age(3 * 60_000);
+    if (outcome !== "paused") t.tick(60 * 60_000);
+    if (position === "before") expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    const scheduled = t.wishes.fold();
+    if (position === "same tick") expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    await scheduled;
+    await Bun.sleep(20);
+    expect(t.prompts).toHaveLength(calls);
+    expect(t.project()?.merge).toMatchObject(merge);
+  });
+
+  test("a merge requested after an edit overlapped the running call runs fresh instead of joining it", async () => {
+    let calls = 0;
+    const t = setup({ reply: () => {
+      calls += 1;
+      if (calls > 1) return "# Chat wishes\n\n- ⬜ folded\n";
+      t.wishes.beginEdit(t.root, "session-1");
+      expect(t.wishes.endEdit(t.root, "session-1")).toBe("held_back");
+      expect(t.wishes.requestFold(t.root)).toBe("accepted");
+      throw new ProviderError("timeout");
+    } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    setKv(t.db, t.mergeKey, JSON.stringify({
+      lastAttemptAt: "2026-11-30T10:00:00.000Z", lastSuccessAt: null, result: "failed", reason: "timeout", consecutiveFailures: 4, lastFailure: "failed:timeout",
+    }));
+    t.age(3 * 60_000);
+    t.tick(5 * 60 * 60_000);
+    await t.wishes.fold();
+    await t.wishes.fold();
+    expect(calls).toBe(2);
+    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
+  });
+
+  test("scheduled retry gaps are capped at six hours", async () => {
+    const calls: number[] = [];
+    let clock = Date.parse("2026-11-30T10:00:00Z");
+    const t = setup({ intervalMin: 60, reply: () => { calls.push(clock); throw new ProviderError("timeout"); } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    t.age(0);
+    for (let minute = 0; minute < 2 * 24 * 60; minute += 30) {
+      t.tick(30 * 60_000);
+      clock += 30 * 60_000;
+      await t.wishes.fold();
+    }
+    expect(calls.slice(1).map((at, i) => (at - (calls[i] ?? at)) / 60_000)).toEqual([60, 120, 240, 360]);
+    expect(t.project()?.merge).toMatchObject({ consecutiveFailures: 5, nextEligibleAt: null });
+  });
+
+  test("an 8 hour interval retries every 8 hours, never sooner, and pauses after five failures", async () => {
+    const calls: number[] = [];
+    let clock = Date.parse("2026-11-30T10:00:00Z");
+    const t = setup({ intervalMin: 8 * 60, reply: () => { calls.push(clock); throw new ProviderError("timeout"); } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    t.age(0);
+    for (let minute = 0; minute < 4 * 24 * 60; minute += 30) {
+      t.tick(30 * 60_000);
+      clock += 30 * 60_000;
+      await t.wishes.fold();
+    }
+    expect(calls.slice(1).map((at, i) => (at - (calls[i] ?? at)) / 60_000)).toEqual([480, 480, 480, 480]);
+    expect(t.project()).toMatchObject({
+      merge: { consecutiveFailures: 5, nextEligibleAt: null }, health: "problem", healthReason: "failed:timeout:paused",
+    });
+  });
+
+  test.each([["rejected", "rejected:too_short:paused"], ["conflict", "conflict:conflict:paused"]] as const)(
+    "%s outcomes count toward the pause like failures",
+    async (kind, healthReason) => {
+      let calls = 0;
+      const t = setup({ reply: () => {
+        calls++;
+        if (kind === "conflict") writeFileSync(t.cachePath, `\n<!-- chat-wishes entry -->\n## 2026-11-30T10:02:00Z · User message · Fixture\n\nreplacement ${calls}\n`);
+        return "# Chat wishes\n";
+      } });
+      mkdirSync(join(t.root, WISHES_DIR), { recursive: true });
+      writeFileSync(join(t.root, WISHES_DIR, WISHES_FILE), `# Chat wishes\n\n${"- ⬜ item\n".repeat(50)}`);
+      await t.wishes.capture();
+      t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+      await t.wishes.capture();
+      for (let minute = 0; minute < 24 * 60; minute += 5) {
+        t.tick(5 * 60_000);
+        await t.wishes.fold();
+      }
+      expect(calls).toBe(5);
+      expect(t.project()).toMatchObject({ merge: { result: kind, consecutiveFailures: 5, nextEligibleAt: null }, healthReason });
+    },
+  );
 
   test("new cache entries age from capture time when the thread was updated earlier", async () => {
     const t = setup();

@@ -23,6 +23,10 @@ const BATCH_MAX_CHARS = 60_000;
 // Starts every cache entry; message text can hold Markdown headings, so batches cut only here.
 const ENTRY_MARK = "\n<!-- chat-wishes entry -->\n";
 const FOLD_DEADLINE_MS = 5 * 60_000;
+// Each consecutive failure after the first doubles the scheduled retry delay, up to this cap.
+const BACKOFF_MAX_MS = 6 * 60 * 60_000;
+// Scheduled merges stop after this many consecutive failures; a manual merge still runs.
+const PAUSE_AFTER_FAILURES = 5;
 // A rewrite this much shorter than the current list is treated as lost content.
 const MIN_KEPT_RATIO = 0.6;
 const ENABLED_AT_KEY = "automations.chat_wishes.enabled_at";
@@ -130,11 +134,16 @@ type CacheTimes = { mtime: number; oldest: number };
 const intervalMs = (config: WishesConfig) => config.fold_interval_min * 60_000;
 const isoAt = (time: number) => Math.abs(time) <= 8.64e15 ? new Date(time).toISOString() : null;
 
-function nextFoldAt(lastAttemptAt: string | null, cache: CacheTimes, providerReadyAt: number, config: WishesConfig): number {
+function retryDelay(interval: number, failures: number): number {
+  return failures <= 1 ? interval : Math.min(interval * 2 ** (failures - 1), Math.max(interval, BACKOFF_MAX_MS));
+}
+
+function nextFoldAt(status: Pick<StoredMerge, "lastAttemptAt" | "consecutiveFailures">, cache: CacheTimes, providerReadyAt: number, config: WishesConfig): number {
+  if (status.consecutiveFailures >= PAUSE_AFTER_FAILURES) return Infinity;
   const interval = intervalMs(config);
-  const lastAttempt = lastAttemptAt === null ? -Infinity : Date.parse(lastAttemptAt);
+  const retryAt = status.lastAttemptAt === null ? -Infinity : Date.parse(status.lastAttemptAt) + retryDelay(interval, status.consecutiveFailures);
   const quietAt = Math.min(cache.mtime + QUIET_MS, cache.oldest + interval);
-  return Math.max(lastAttempt + interval, quietAt, providerReadyAt);
+  return Math.max(retryAt, quietAt, providerReadyAt);
 }
 
 function cacheEntries(cache: string): { pending: number; oldest: number } {
@@ -347,16 +356,21 @@ export function createChatWishes(options: {
   const live = (lease: Lease | undefined): lease is Lease => lease !== undefined && lease.until > now();
   // Editing wins over a merge: one that overlaps an edit is held back (its batch stays queued) and offered again at the end.
   const heldBack = new Set<string>();
-  // Roots whose running merge an edit overlapped; a requested merge then runs after it instead of joining it.
-  const overlapped = new Set<string>();
+  // One ticket per root for a requested merge: the next run consumes it at entry, a recorded outcome or a cooldown clears it, even if saving the status fails.
+  const requested = new Set<string>();
+  // Roots whose running merge an edit overlapped: its result is discarded, so a later request runs after it instead of joining it.
+  const stale = new Set<string>();
   const editStarts = new Map<string, number>();
   const editing = (root: string) => [...(edits.get(root)?.values() ?? [])].some(live);
-  async function foldProject(root: string, manual: boolean): Promise<void> {
+  async function foldProject(root: string): Promise<void> {
+    // Everything from here to the provider call stays synchronous, so no request can slip between ticket and call.
+    const manual = requested.delete(root);
     const config = options.config();
     if (!config.enabled || !known(root) || editing(root)) return;
     const at = now();
     let attempt: StoredMerge | undefined;
     const finish = (previous: StoredMerge, result: NonNullable<StoredMerge["result"]>, reason: StoredMerge["reason"]) => {
+      requested.delete(root);
       const failed = result === "conflict" || result === "rejected" || result === "failed";
       saveMerge(root, {
         ...previous, result, reason, lastAttemptAt: isoAt(at),
@@ -381,7 +395,7 @@ export function createChatWishes(options: {
         return;
       }
       const times = { mtime: cacheStat.mtimeMs, oldest: cacheEntries(cache).oldest };
-      if (!manual && at < nextFoldAt(status.lastAttemptAt, times, providers.untrustedReadyAt(), config)) return;
+      if (!manual && at < nextFoldAt(status, times, providers.untrustedReadyAt(), config)) return;
 
       attempt = status;
       heldBack.delete(root);
@@ -393,7 +407,7 @@ export function createChatWishes(options: {
         ({ data } = await providers.complete("synthesis", foldPrompt(existing ?? TEMPLATE, batch), FoldSchema, FOLD_DEADLINE_MS, "automation:chatWishes"));
       } catch (error) {
         if (error instanceof ProviderError) {
-          if (error.kind === "cooldown") return;
+          if (error.kind === "cooldown") return void requested.delete(root);
           if (error.kind === "timeout") return finish(status, "failed", "timeout");
         }
         return finish(status, "failed", "provider");
@@ -428,13 +442,14 @@ export function createChatWishes(options: {
     }
   }
 
-  function runFold(root: string, manual: boolean): Promise<void> {
+  function runFold(root: string): Promise<void> {
     const inFlight = folds.get(root);
     if (inFlight) return inFlight;
-    const work = Promise.resolve().then(() => foldProject(root, manual))
+    const work = Promise.resolve().then(() => foldProject(root))
       .catch(() => log("chat_wishes.fold.io")).finally(() => {
         folds.delete(root);
-        overlapped.delete(root);
+        stale.delete(root);
+        if (requested.has(root)) void runFold(root);
       });
     folds.set(root, work);
     return work;
@@ -444,7 +459,7 @@ export function createChatWishes(options: {
     if (!options.config().enabled) return;
     const roots = new Set(discover().projects.map(({ root }) => root));
     for (const root of roots) {
-      if (allowed(root, options.config())) await runFold(root, false);
+      if (allowed(root, options.config())) await runFold(root);
     }
   }
 
@@ -461,9 +476,13 @@ export function createChatWishes(options: {
     if (!known(root)) return "unknown_root";
     if (editing(root)) return "editing";
     if (providers.untrustedReadyAt() > now()) return "cooldown";
-    // A merge still running from before an edit discards its result; the requested one starts after it.
-    const inFlight = overlapped.has(root) ? folds.get(root) : undefined;
-    void (inFlight ?? Promise.resolve()).then(() => runFold(root, true));
+    const running = stale.has(root) ? folds.get(root) : undefined;
+    if (running) {
+      void running.then(() => { requested.add(root); void runFold(root); });
+      return "accepted";
+    }
+    requested.add(root);
+    void runFold(root);
     return "accepted";
   }
 
@@ -526,11 +545,12 @@ export function createChatWishes(options: {
     const running = folds.has(root);
     const oldestAt = isoAt(cache.oldest);
     const nextEligibleAt = eligible && cache.pending && !running
-      ? isoAt(nextFoldAt(status.lastAttemptAt, { mtime, oldest: cache.oldest }, providers.untrustedReadyAt(), config)) : null;
+      ? isoAt(nextFoldAt(status, { mtime, oldest: cache.oldest }, providers.untrustedReadyAt(), config)) : null;
     let healthReason = null;
     if (!running) {
       if (list.state === "unreadable") healthReason = "unreadable";
       else if (cacheUnreadable) healthReason = "failed:io";
+      else if (status.consecutiveFailures >= PAUSE_AFTER_FAILURES) healthReason = lastFailure ? `${lastFailure}:paused` : "paused";
       else if (status.consecutiveFailures >= 2) healthReason = lastFailure;
       if (!healthReason && eligible && cache.pending && observed - (oldestAt ? cache.oldest : mtime) >= 2 * interval) healthReason = "overdue";
     }
@@ -576,10 +596,7 @@ export function createChatWishes(options: {
     const leases = edits.get(root) ?? new Map<string, Lease>();
     for (const [id, lease] of leases) if (!live(lease)) leases.delete(id);
     if (leases.has(session)) return "exists";
-    if (folds.has(root)) {
-      heldBack.add(root);
-      overlapped.add(root);
-    }
+    if (folds.has(root)) { heldBack.add(root); stale.add(root); }
     editStarts.set(root, (editStarts.get(root) ?? 0) + 1);
     leases.set(session, { until: now() + EDIT_LEASE_MS, snapshotted: false });
     edits.set(root, leases);
@@ -604,7 +621,7 @@ export function createChatWishes(options: {
     if ([...leases.values()].some(live)) return "ok";
     edits.delete(root);
     if (heldBack.delete(root)) return "held_back";
-    if (options.config().enabled && known(root)) void runFold(root, false);
+    if (options.config().enabled && known(root)) void runFold(root);
     return "ok";
   }
 
