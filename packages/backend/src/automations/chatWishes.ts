@@ -358,6 +358,8 @@ export function createChatWishes(options: {
   const heldBack = new Set<string>();
   // Roots whose running merge an edit overlapped; a requested merge then runs after it instead of joining it.
   const overlapped = new Set<string>();
+  // Roots whose running merge is a scheduled one; a requested merge runs after it, since scheduling may skip it.
+  const scheduledRuns = new Set<string>();
   const editStarts = new Map<string, number>();
   const editing = (root: string) => [...(edits.get(root)?.values() ?? [])].some(live);
   async function foldProject(root: string, manual: boolean): Promise<void> {
@@ -440,10 +442,12 @@ export function createChatWishes(options: {
   function runFold(root: string, manual: boolean): Promise<void> {
     const inFlight = folds.get(root);
     if (inFlight) return inFlight;
+    if (!manual) scheduledRuns.add(root);
     const work = Promise.resolve().then(() => foldProject(root, manual))
       .catch(() => log("chat_wishes.fold.io")).finally(() => {
         folds.delete(root);
         overlapped.delete(root);
+        scheduledRuns.delete(root);
       });
     folds.set(root, work);
     return work;
@@ -471,7 +475,7 @@ export function createChatWishes(options: {
     if (editing(root)) return "editing";
     if (providers.untrustedReadyAt() > now()) return "cooldown";
     // A merge still running from before an edit discards its result; the requested one starts after it.
-    const inFlight = overlapped.has(root) ? folds.get(root) : undefined;
+    const inFlight = overlapped.has(root) || scheduledRuns.has(root) ? folds.get(root) : undefined;
     void (inFlight ?? Promise.resolve()).then(() => runFold(root, true));
     return "accepted";
   }

@@ -468,6 +468,40 @@ describe("chat wishes automation", () => {
     expect(t.project()).toMatchObject({ merge: { consecutiveFailures: 5, nextEligibleAt: null }, health: "problem", healthReason: "paused" });
   });
 
+  test("a requested merge during a paused scheduled run still calls the provider once", async () => {
+    const t = setup();
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    setKv(t.db, t.mergeKey, JSON.stringify({
+      lastAttemptAt: "2026-11-30T10:00:00.000Z", lastSuccessAt: null, result: "failed", reason: "timeout", consecutiveFailures: 5, lastFailure: "failed:timeout",
+    }));
+    t.age(3 * 60_000);
+    const scheduled = t.wishes.fold();
+    expect(t.wishes.requestFold(t.root)).toBe("accepted");
+    await scheduled;
+    await t.wishes.fold();
+    expect(t.prompts).toHaveLength(1);
+    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
+  });
+
+  test("scheduled retry gaps are capped at six hours", async () => {
+    const calls: number[] = [];
+    let clock = Date.parse("2026-11-30T10:00:00Z");
+    const t = setup({ intervalMin: 60, reply: () => { calls.push(clock); throw new ProviderError("timeout"); } });
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    t.age(0);
+    for (let minute = 0; minute < 2 * 24 * 60; minute += 30) {
+      t.tick(30 * 60_000);
+      clock += 30 * 60_000;
+      await t.wishes.fold();
+    }
+    expect(calls.slice(1).map((at, i) => (at - (calls[i] ?? at)) / 60_000)).toEqual([60, 120, 240, 360]);
+    expect(t.project()?.merge).toMatchObject({ consecutiveFailures: 5, nextEligibleAt: null });
+  });
+
   test("an 8 hour interval retries every 8 hours, never sooner, and pauses after five failures", async () => {
     const calls: number[] = [];
     let clock = Date.parse("2026-11-30T10:00:00Z");
