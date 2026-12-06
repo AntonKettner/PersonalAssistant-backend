@@ -2,7 +2,8 @@ import { lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ProjectRouteSchema, type ProjectRoute } from "@pa/shared";
 import { canonicalizePath, expandHome, getConfiguredRoots, hasGitPathSegment, isLexicallyWithinRoot } from "@pa/shared/paths";
-import { defaultStateDb, readT3Projects } from "../threads/binding";
+import { defaultStateDb, type ProjectRow, readT3Projects, rootKey } from "../threads/binding";
+import { type ProjectRegistry, type RegistryEntry } from "./registry";
 import { slugify } from "./router";
 import { type Settings } from "./settings";
 
@@ -12,9 +13,7 @@ export type CatalogProject = {
   source: "config" | "discovered";
 };
 
-const CACHE_MS = 60_000;
-
-function canonical(path: string, homeDir?: string): string | null {
+export function canonical(path: string, homeDir?: string): string | null {
   try {
     return canonicalizePath(path, homeDir);
   } catch {
@@ -22,15 +21,14 @@ function canonical(path: string, homeDir?: string): string | null {
   }
 }
 
-function routeCatalog(settings: Settings, homeDir?: string): CatalogProject[] {
-  const explicit = settings.routes.routes.map((route): CatalogProject => ({
-    route, source: "config", root: canonical(route.root_path, homeDir),
-  }));
-  const { config } = settings;
-  if (!config.router.discovery.t3) return explicit;
-  const projects = readT3Projects(defaultStateDb(settings, homeDir));
-  if (!projects.ok) return explicit;
+export { rootKey };
+const isDirectory = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
 
+// Live T3 projects plus the canonical roots that pass the project filters (inside configured roots, no backups, worktrees or copies).
+export function discoverT3Projects(settings: Settings, homeDir?: string): { ok: true; rows: ProjectRow[]; roots: string[] } | { ok: false } {
+  const { config } = settings;
+  const projects = readT3Projects(defaultStateDb(settings, homeDir));
+  if (!projects.ok) return { ok: false };
   const roots = getConfiguredRoots(config).map((path) => {
     const lexical = resolve(expandHome(path, homeDir));
     return { lexical, real: canonical(lexical) ?? lexical };
@@ -53,17 +51,16 @@ function routeCatalog(settings: Settings, homeDir?: string): CatalogProject[] {
     }
     candidates.add(root);
   }
+  return { ok: true, rows: projects.rows, roots: [...candidates].sort() };
+}
 
-  const ids = new Set(explicit.map(({ route }) => route.id));
-  const explicitRoots = new Set(explicit.map(({ root }) => root));
-  const paths = [...candidates].sort();
-  const discovered = paths.filter((root) => !explicitRoots.has(root));
-
-  const baseIds = new Set(discovered.map((root) => slugify(basename(root), "project")));
-  const names = [...explicit.map(({ route }) => route.name ?? route.id), ...discovered.map((root) => basename(root))]
-    .map((name) => name.toLowerCase());
-  for (const root of discovered) {
-    const shared = names.filter((name) => name === basename(root).toLowerCase()).length > 1;
+// Today's slug rules: the folder name, a hash suffix on collisions, and the parent folder in the name when names repeat.
+export function assignIds(taken: Iterable<string>, names: Iterable<string>, roots: readonly string[]) {
+  const ids = new Set(taken);
+  const baseIds = new Set(roots.map((root) => slugify(basename(root), "project")));
+  const all = [...names, ...roots.map((root) => basename(root))].map((name) => name.toLowerCase());
+  return roots.flatMap((root) => {
+    const shared = all.filter((name) => name === basename(root).toLowerCase()).length > 1;
     const name = shared ? `${basename(dirname(root))}/${basename(root)}` : basename(root);
     const base = slugify(basename(root), "project");
     let id = base;
@@ -72,12 +69,10 @@ function routeCatalog(settings: Settings, homeDir?: string): CatalogProject[] {
       id = hashed;
       for (let n = 2; ids.has(id) || baseIds.has(id); n++) id = `${hashed}-${n}`;
     }
-    const parsed = ProjectRouteSchema.safeParse({ id, name, root_path: root });
-    if (!parsed.success) continue;
-    explicit.push({ route: parsed.data, root, source: "discovered" });
+    if (!ProjectRouteSchema.safeParse({ id, name, root_path: root }).success) return [];
     ids.add(id);
-  }
-  return explicit;
+    return [{ id, name, root }];
+  });
 }
 
 function plainDirectoryBelow(path: string, parent: string, realParent: string, root: string): boolean {
@@ -91,22 +86,43 @@ function plainDirectoryBelow(path: string, parent: string, realParent: string, r
   });
 }
 
-export function createProjectCatalog(settings: () => Settings, homeDir?: string, now = Date.now) {
-  let cached: { settings: Settings; until: number; projects: readonly CatalogProject[] } | undefined;
-  return (fresh = false): readonly CatalogProject[] => {
-    const current = settings();
-    const time = now();
-    if (!fresh && cached?.settings === current && cached.until > time) return cached.projects;
-    const projects = routeCatalog(current, homeDir);
-    cached = { settings: current, until: time + CACHE_MS, projects };
-    return projects;
-  };
+// The route a registry entry routes with: its routes.yaml hints at the registry root, else the defaults.
+export function routeFor(entry: Pick<RegistryEntry, "id" | "name" | "root">, settings: Settings, homeDir?: string): ProjectRoute | null {
+  const route = settings.routes.routes.find(({ id }) => id === entry.id);
+  if (!route) return ProjectRouteSchema.safeParse({ id: entry.id, name: entry.name, root_path: entry.root }).data ?? null;
+  const yamlRoot = canonical(route.root_path, homeDir);
+  return yamlRoot && rootKey(yamlRoot) === rootKey(entry.root) ? route : { ...route, root_path: entry.root };
 }
 
-export function projectSummaries(projects: readonly CatalogProject[], ids: readonly string[]) {
-  const names = new Map(projects.map(({ route }) => [route.id, route.name ?? route.id]));
+// Routes first in routes.yaml order, then the other registry projects whose folder exists inside a configured root; T3 ones obey discovery.
+export function catalogOf(entries: readonly RegistryEntry[], settings: Settings, homeDir?: string): CatalogProject[] {
+  const allowed = getConfiguredRoots(settings.config).map((path) => canonical(path, homeDir) ?? expandHome(path, homeDir));
+  const { discovery } = settings.config.router;
+  const excludes = discovery.exclude.map((path) => canonical(path, homeDir) ?? expandHome(path, homeDir));
+  const hidden = (entry: RegistryEntry) => entry.origin === "t3" && (!discovery.t3 || excludes.some((path) => isLexicallyWithinRoot(entry.root, path)));
+  const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const configured = settings.routes.routes.flatMap((yaml): CatalogProject[] => {
+    const entry = byId.get(yaml.id);
+    const route = entry?.origin === "route" && routeFor(entry, settings, homeDir);
+    return entry && route ? [{ route, root: entry.root, source: "config" }] : [];
+  });
+  const ids = new Set(configured.map(({ route }) => route.id));
+  const discovered = entries.filter((entry) => !ids.has(entry.id) && !hidden(entry) && isDirectory(entry.root) &&
+    allowed.some((root) => root !== entry.root && isLexicallyWithinRoot(entry.root, root)))
+    .flatMap((entry): CatalogProject[] => {
+      const route = routeFor(entry, settings, homeDir);
+      return route ? [{ route, root: entry.root, source: "discovered" }] : [];
+    });
+  return [...configured, ...discovered];
+}
+
+export function createProjectCatalog(registry: ProjectRegistry) {
+  return (fresh = false): readonly CatalogProject[] => registry.catalog(fresh);
+}
+
+export function projectSummaries(resolve: (id: string) => CatalogProject | undefined, ids: readonly string[]) {
   return [...new Set(ids)].flatMap((id) => {
-    const name = names.get(id);
-    return name === undefined ? [] : [{ id, name }];
+    const route = resolve(id)?.route;
+    return route ? [{ id, name: route.name ?? route.id }] : [];
   });
 }

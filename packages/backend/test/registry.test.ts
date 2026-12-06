@@ -1,0 +1,333 @@
+import { Database } from "bun:sqlite";
+import { afterEach, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { loadValidated } from "@pa/shared/paths";
+import { projectSummaries } from "../src/core/catalog";
+import { type Change, createProjectRegistry, decide, type Member, planRoutes, RegistryConflictError, type RegistryState } from "../src/core/registry";
+import { bindRoots } from "../src/threads/binding";
+import { getKv, openState, setKv } from "../src/core/state";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()?.();
+});
+
+// A tree shaped like a real one: a parent project with sub-repos, a folder linking two repos, backups, worktrees and copies.
+function realTree() {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "pa-registry-")));
+  cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+  const dir = (path: string) => {
+    mkdirSync(join(home, path), { recursive: true });
+    return join(home, path);
+  };
+  const parent = dir("Privat/Machine");
+  dir("Privat/Machine/local/.todos");
+  dir("Privat/Machine/.chat-wishes");
+  const touch = (path: string) => writeFileSync(join(home, path), "- [ ] x\n");
+  for (const path of ["Machine/local/.todos/backlog.md", "Machine/local/.todos/notes.txt", "Machine/.chat-wishes/wishes.md", "Machine/.chat-wishes/cache.md"]) {
+    touch(`Privat/${path}`);
+  }
+  const subs = ["machine_frontend", "machine_api", "machine_core"].map((name) => {
+    dir(`Privat/Machine/${name}/.git`);
+    dir(`Privat/Machine/${name}/.chat-wishes`);
+    return join(parent, name);
+  });
+  dir("Privat/Machine/machine_api/.todos");
+  const linker = dir("Privat/Linker");
+  dir("Privat/Linker/.todos");
+  dir("Privat/Linker/.chat-wishes");
+  touch("Privat/Linker/.todos/README.md");
+  const app = dir("Privat/app-repo");
+  dir("Privat/app-repo/.git");
+  dir("Privat/app-repo/.chat-wishes");
+  dir("Privat/app-repo/node_modules/pkg/.todos");
+  dir("Privat/app-repo/src/deep/.todos");
+  dir("Privat/app-repo/a/b/c/.todos");
+  for (const path of ["node_modules/pkg/.todos", "src/deep/.todos", "a/b/c/.todos"]) touch(`Privat/app-repo/${path}/list.md`);
+  const backend = dir("Privat/backend-repo");
+  dir("Privat/backend-repo/.git");
+  symlinkSync("../app-repo", join(linker, "app"));
+  symlinkSync("../backend-repo", join(linker, "backend"));
+  const backup = dir("Privat/app-repo-backup");
+  const worktree = dir("Privat/app-repo-wt");
+  const copy = dir("Privat/app-repo-copy");
+  writeFileSync(join(copy, ".git"), "gitdir: ../app-repo/.git/worktrees/copy");
+  const personal = dir("Privat/Personal");
+  const nested = dir("Projects/client_work/client_work");
+  dir("Projects/client_work/client_work/.git");
+  const scaffolded = dir("Privat/scaffolded");
+  const notes = dir("Privat/Notes");
+  const outside = dir("Elsewhere");
+  const t3Path = join(home, "t3.db");
+  const t3 = new Database(t3Path);
+  cleanups.push(() => t3.close());
+  t3.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, title TEXT, archived_at TEXT, deleted_at TEXT)");
+  for (const path of [parent, ...subs, linker, app, backend, backup, worktree, copy, personal, nested, join(home, ".t3", "scratch")]) {
+    t3.run("INSERT INTO projection_projects VALUES (?, ?, NULL, NULL, NULL)", [`t3:${path}`, path]);
+  }
+  const settings = loadValidated({ version: 1, roots: { privat: join(home, "Privat"), projects: join(home, "Projects") }, threads: { t3_state_db: t3Path } },
+    { version: 1, routes: [{ id: "personal", name: "Personal", root_path: "~/Privat/Personal" }] }, home);
+  const db = openState(dir("state"));
+  cleanups.push(() => db.close());
+  return { home, db, t3, t3Path, settings, parent, subs, linker, app, backend, personal, nested, scaffolded, notes, outside };
+}
+
+function file(db: Database, noteId: number, id: string | null, root: string | null) {
+  db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, routed_project_id, routed_root, updated_at)
+    VALUES (?, ?, ?, 1, ?, ?, ?)`, [noteId, id ? "done" : "preexisting", `sha-${noteId}`, id, root, noteId]);
+}
+
+test("the registry keeps today's ids for a real tree, nests sub-repos, links repos and maps files without touching disk", () => {
+  const t = realTree();
+  file(t.db, 1, "machine-frontend", t.subs[0] ?? null);
+  file(t.db, 2, "machine-old", t.parent);
+  file(t.db, 3, "client-work", t.nested);
+  file(t.db, 4, "personal", t.personal);
+  file(t.db, 5, null, null);
+  file(t.db, 6, "scaffolded", t.scaffolded);
+  t.db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at)
+    VALUES ('choose', 5, '', 'S', 'slug', '["machine-api","app-repo"]', 'R', 'pending', 1)`);
+  t.db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason, status, created_at,
+    kind, filed_project_id, ownership_json) VALUES ('review', 6, '', 'S', 'slug', '[]', 'R', 'pending', 2, 'review_new_project', 'scaffolded', ?)`,
+  [JSON.stringify({ root: t.scaffolded, route: { id: "scaffolded" } })]);
+  setKv(t.db, "openwhispr_synthesis:2", JSON.stringify({ sha: "sha-2", routeId: "machine-old", output: {} }));
+  setKv(t.db, "automations.chat_wishes.projects", JSON.stringify([{ name: "Loose notes", root: t.notes }, { name: "Away", root: t.outside },
+    { name: "Personal", root: t.personal }]));
+
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  const entries = registry.list();
+  const byRoot = new Map(entries.map((entry) => [entry.root, entry]));
+  expect(Object.fromEntries(entries.map(({ root, id }) => [root.slice(t.home.length + 1), id]))).toEqual({
+    "Privat/Linker": "linker",
+    "Privat/Notes": "notes",
+    "Privat/Machine": "machine-old",
+    "Privat/Machine/machine_api": "machine-api",
+    "Privat/Machine/machine_core": "machine-core",
+    "Privat/Machine/machine_frontend": "machine-frontend",
+    "Privat/Personal": "personal",
+    "Privat/app-repo": "app-repo",
+    "Privat/backend-repo": "backend-repo",
+    "Privat/scaffolded": "scaffolded",
+    "Projects/client_work/client_work": "client-work",
+  });
+  expect(byRoot.get(t.notes)).toMatchObject({ origin: "manual", wishes: true, name: "Loose notes", t3ProjectId: null });
+  expect(byRoot.get(t.personal)).toMatchObject({ origin: "route", wishes: true, t3ProjectId: `t3:${t.personal}` });
+
+  expect(t.subs.map((root) => byRoot.get(root)?.parent)).toEqual(["machine-old", "machine-old", "machine-old"]);
+  expect([t.app, t.backend, t.linker, t.parent].map((root) => byRoot.get(root)?.parent)).toEqual(["linker", "linker", null, null]);
+
+  const map = (root: string) => byRoot.get(root)?.fileMap.map(({ kind, path }) => `${kind}:${path}`);
+  expect(map(t.parent)).toEqual([
+    "todo_target:.todos/README.md", "timeline:.meetings/timeline.md", "meetings:.meetings", "raw_transcripts:.meetings/raw",
+    "wishes:.chat-wishes/wishes.md", "inbox:.chat-wishes/cache.md", "todos:local/.todos/backlog.md",
+  ]);
+  expect(map(t.app)).toContain("todos:src/deep/.todos/list.md");
+  expect(map(t.app)?.some((entry) => entry.includes("node_modules") || entry.includes("a/b/c"))).toBe(false);
+  expect(map(t.linker)).toContain("todos:.todos/README.md");
+
+  const rows = t.db.query<{ note_id: number; routed_project_id: string; routed_root: string }, []>(
+    "SELECT note_id, routed_project_id, routed_root FROM note_sync_state WHERE routed_project_id IS NOT NULL").all();
+  for (const row of rows) {
+    expect(registry.resolve(row.routed_project_id, row.routed_root)).toMatchObject({ route: { id: row.routed_project_id }, root: row.routed_root });
+  }
+  const triage = t.db.query<{ candidates_json: string; filed_project_id: string | null }, []>("SELECT candidates_json, filed_project_id FROM triage_items").all();
+  for (const { candidates_json, filed_project_id } of triage) {
+    const ids = [...JSON.parse(candidates_json), ...(filed_project_id ? [filed_project_id] : [])];
+    expect(projectSummaries((id) => registry.resolve(id), ids).map(({ id }) => id)).toEqual(ids);
+  }
+  const replay = JSON.parse(getKv(t.db, "openwhispr_synthesis:2") ?? "{}");
+  expect(registry.resolve(replay.routeId, t.parent)?.root).toBe(t.parent);
+});
+
+test("ids stay frozen as T3 changes; a removed T3 project stays registered and only then becomes removable", () => {
+  const t = realTree();
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  const before = new Map(registry.list().map(({ id, root }) => [root, id]));
+  const twin = join(t.home, "Projects", "other", "machine_api");
+  mkdirSync(twin, { recursive: true });
+  t.t3.run("INSERT INTO projection_projects VALUES ('twin', ?, NULL, NULL, NULL)", [twin]);
+  t.t3.run("DELETE FROM projection_projects WHERE workspace_root = ?", [t.linker]);
+  const after = registry.list(true);
+  for (const [root, id] of before) expect(after.find((entry) => entry.root === root)?.id).toBe(id);
+  const added = after.find(({ root }) => root === twin);
+  expect(added?.id).toMatch(/^machine-api-[0-9a-f]{6}$/);
+  expect(added?.name).toBe("other/machine_api");
+  const linker = after.find(({ root }) => root === t.linker);
+  expect(linker).toMatchObject({ id: "linker", t3ProjectId: null });
+  expect(registry.removeRoot(t.personal)).toBe(false);
+  expect(registry.removeRoot(t.app)).toBe(false);
+  expect(registry.removeRoot(t.linker)).toBe(true);
+  expect(registry.list(true).find(({ root }) => root === t.app)?.parent).toBeNull();
+  expect(registry.setParent("app-repo", "backend-repo")).toBe(true);
+  expect(registry.list(true).find(({ root }) => root === t.app)?.parent).toBe("backend-repo");
+});
+
+test("registering a folder never rescans a map, and a project map regenerates only on request", () => {
+  const t = realTree();
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  registry.list();
+  mkdirSync(join(t.personal, ".todos"));
+  writeFileSync(join(t.personal, ".todos", "week.md"), "- [ ] x\n");
+  expect(registry.register({ name: "Loose", root: t.notes, origin: "manual" })).toBe("notes");
+  expect(registry.register({ name: "Again", root: t.notes, origin: "manual" })).toBe("notes");
+  expect(registry.register({ name: "Other", root: t.notes, origin: "route", id: "other" })).toBeNull();
+  const personal = () => registry.list(true).find(({ id }) => id === "personal")?.fileMap.map(({ path }) => path);
+  expect(personal()).not.toContain(".todos/week.md");
+  registry.regenerateMap("personal");
+  expect(personal()).toContain(".todos/week.md");
+});
+
+const member = (id: string, root: string, more: Partial<Member> = {}): Member =>
+  ({ id, root, name: id, origin: "t3", bound: false, wishes: false, parentOverride: null, ...more });
+const base: RegistryState = {
+  allowed: ["/r"],
+  members: [
+    member("a", "/r/a", { origin: "route" }), member("b", "/r/b", { bound: true }), member("c", "/r/c"),
+    member("m", "/r/m", { origin: "manual", wishes: true }), member("w", "/r/w", { origin: "route", wishes: true }),
+    member("rb", "/r/rb", { origin: "route", bound: true }), member("p", "/r/p"), member("q", "/r/p/q"),
+    member("x", "/r/x"), member("y", "/r/y", { parentOverride: "x" }),
+  ],
+  aliases: [{ id: "old", root: "/r/b", project: "b" }],
+};
+
+test.each<[string, Change, string]>([
+  ["A: a root outside the configured roots is refused", { kind: "register", root: "/elsewhere/x", origin: "manual" }, "refused:outside"],
+  ["A: roots compare case-insensitively", { kind: "register", root: "/R/A", origin: "t3" }, "a:"],
+  ["A: a new folder gets today's slug", { kind: "register", root: "/r/new", origin: "t3" }, "new:insert"],
+  ["C: a new route on another project's root is refused", { kind: "route", id: "n", root: "/r/a", known: false }, "refused:owned"],
+  ["C: a changed route root is a move", { kind: "route", id: "a", root: "/r/a2", known: true }, "a:move"],
+  ["C: a new route can't take a route project's id", { kind: "route", id: "a", root: "/r/a2", known: false }, "refused:id_taken"],
+  ["C: a known route can't take a T3 project's frozen id", { kind: "route", id: "c", root: "/r/c2", known: true }, "refused:id_taken"],
+  ["C: a former id stays reserved", { kind: "route", id: "old", root: "/r/z", known: false }, "refused:id_taken"],
+  ["C: a scaffold can't take a used id", { kind: "register", root: "/r/z", origin: "route", id: "m" }, "refused:id_taken"],
+  ["D: a route on a T3 project's own root makes it a route", { kind: "route", id: "c", root: "/r/c", known: false }, "c:origin=route"],
+  ["D: a route project without T3 is addable in Wishes", { kind: "register", root: "/r/a", origin: "manual", wishes: true }, "a:wishes=true"],
+  ["D: a project already in Wishes is not added twice", { kind: "register", root: "/r/m", origin: "manual", wishes: true }, "refused:exists"],
+  ["D: a removed route keeps its Wishes membership", { kind: "unroute", id: "w" }, "w:origin=manual"],
+  ["D: a removed route keeps its T3 membership", { kind: "unroute", id: "rb" }, "rb:origin=t3"],
+  ["D: a removed route with nothing else leaves", { kind: "unroute", id: "a" }, "a:delete"],
+  ["D: removing from Wishes keeps the route", { kind: "unwish", id: "w" }, "w:wishes=false"],
+  ["D: removing a hand-added folder deletes it", { kind: "unwish", id: "m" }, "m:delete"],
+  ["D: a T3 project T3 no longer lists is removable", { kind: "unwish", id: "c" }, "c:delete"],
+  ["D: a live T3 project is not removable", { kind: "unwish", id: "b" }, "refused:unknown"],
+  ["G: a parent nested inside its child is refused", { kind: "parent", id: "p", parent: "q" }, "refused:cycle"],
+  ["G: an override cycle is refused", { kind: "parent", id: "x", parent: "y" }, "refused:cycle"],
+  ["G: an acyclic override is accepted", { kind: "parent", id: "a", parent: "b" }, "a:parent=b"],
+])("%s", (_name, change, expected) => {
+  const decision = decide(base, change);
+  const ops = decision.ok ? decision.ops.map((op) => {
+    if (op.op === "origin") return `origin=${op.origin}`;
+    if (op.op === "wishes") return `wishes=${op.on}`;
+    if (op.op === "parent") return `parent=${op.parent}`;
+    return op.op;
+  }).join(",") : "";
+  expect(decision.ok ? `${decision.id}:${ops}` : `refused:${decision.code}`).toBe(expected);
+});
+
+test.each<[string, { id: string; root: string }[], { id: string; root: string }[], string | null]>([
+  ["two new routes on one root conflict", [], [{ id: "n1", root: "/r/n" }, { id: "n2", root: "/R/n" }], "/R/n already belongs to project \"n1\""],
+  ["a new route on an owned root conflicts", [], [{ id: "n", root: "/r/c" }], "/r/c already belongs to project \"c\""],
+  ["an unchanged hand-edited route never locks the save", [{ id: "n", root: "/r/c" }], [{ id: "n", root: "/r/c" }, { id: "k", root: "/r/k" }], null],
+  ["a removed route frees its root for a new one", [{ id: "a", root: "/r/a" }], [{ id: "n", root: "/r/a" }], null],
+  ["a removed route kept by T3 still owns its root", [{ id: "rb", root: "/r/rb" }], [{ id: "n", root: "/r/rb" }], "/r/rb already belongs to project \"rb\""],
+  ["a move onto a root moved away from in the same save is decided in order", [{ id: "a", root: "/r/a" }],
+    [{ id: "a", root: "/r/a2" }, { id: "n", root: "/r/a" }], null],
+])("routes: %s", (_name, previous, next, conflict) => {
+  expect(planRoutes(base, previous, next).conflict).toBe(conflict);
+});
+
+test("B: former ids resolve at their root, also when another root holds the id, and a Settings move keeps old lookups", () => {
+  const t = realTree();
+  file(t.db, 1, "personal", t.app);
+  file(t.db, 2, "app-old", t.app);
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  expect(registry.list().find(({ root }) => root === t.app)?.id).toBe("app-old");
+  expect(registry.resolve("personal", t.app)).toMatchObject({ root: t.app, route: { id: "personal" } });
+  expect(registry.resolve("app-old", t.app)).toMatchObject({ root: t.app, route: { id: "app-old" } });
+  expect(registry.resolve("personal", t.personal)).toMatchObject({ root: t.personal, route: { id: "personal", name: "Personal" } });
+  expect(registry.resolve("personal")?.root).toBe(t.personal);
+
+  const moved = join(t.home, "Privat", "Personal2");
+  mkdirSync(moved);
+  const routes = t.settings.routes.routes;
+  const next = routes.map((route) => ({ ...route, root_path: moved }));
+  registry.applyRoutes(routes, next);
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: next } };
+  expect(registry.resolve("personal", t.personal)).toMatchObject({ root: moved, route: { id: "personal" } });
+  expect(registry.list(true).find(({ id }) => id === "personal")?.fileMap.length).toBeGreaterThan(0);
+});
+
+test("C, D, H: settings saves decide against the registry, keep both memberships, and map new routes", () => {
+  const t = realTree();
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  registry.list();
+  const solo = join(t.home, "Privat", "solo");
+  mkdirSync(join(solo, ".todos"), { recursive: true });
+  writeFileSync(join(solo, ".todos", "now.md"), "- [ ] x\n");
+  const previous = t.settings.routes.routes;
+  const [personal] = previous;
+  if (!personal) throw new Error("Expected the personal route");
+  const withSolo = [...previous, { ...personal, id: "solo", name: "Solo", root_path: solo }];
+  expect(registry.checkRoutes(previous, [...withSolo, { ...personal, id: "twin", root_path: solo }])).toContain("already belongs");
+  expect(registry.checkRoutes(previous, withSolo.map((route) => route.id === "solo" ? { ...route, root_path: t.app } : route))).toContain("app-repo");
+  expect(registry.checkRoutes(previous, withSolo.map((route) => route.id === "solo" ? { ...route, id: "linker" } : route))).toContain("linker");
+  expect(() => registry.applyRoutes(previous, withSolo.map((route) => route.id === "solo" ? { ...route, root_path: t.app } : route)))
+    .toThrow(RegistryConflictError);
+  registry.applyRoutes(previous, withSolo);
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: withSolo } };
+  const entry = () => registry.list(true).find(({ id }) => id === "solo");
+  expect(entry()).toMatchObject({ origin: "route", wishes: false });
+  expect(entry()?.fileMap).toContainEqual({ kind: "todos", path: ".todos/now.md" });
+  expect(registry.addToWishes("Solo", solo)).toBe("ok");
+  expect(registry.addToWishes("Solo", solo)).toBe("exists");
+  expect(registry.addToWishes("Away", t.outside)).toBe("invalid_root");
+  expect(registry.removeRoot(solo)).toBe(true);
+  expect(entry()).toMatchObject({ origin: "route", wishes: false });
+  expect(registry.addToWishes("Solo", solo)).toBe("ok");
+  registry.applyRoutes(withSolo, previous);
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: previous } };
+  expect(entry()).toMatchObject({ origin: "manual", wishes: true });
+});
+
+test("E: the one-time import never runs again, even after the table is emptied", () => {
+  const t = realTree();
+  file(t.db, 1, "app-old", t.app);
+  setKv(t.db, "automations.chat_wishes.projects", JSON.stringify([{ name: "Loose notes", root: t.notes }]));
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  expect(registry.list().some(({ root }) => root === t.notes)).toBe(true);
+  t.db.run("DELETE FROM project_registry");
+  t.db.run("DELETE FROM project_alias");
+  const again = registry.list(true);
+  expect(again.some(({ root }) => root === t.notes)).toBe(false);
+  expect(again.find(({ root }) => root === t.app)?.id).toBe("app-repo");
+  expect(registry.resolve("app-old", t.app)).toBeUndefined();
+});
+
+test("G, H: symlink-derived nesting never cycles, and a root swapped for a symlink is not scanned", () => {
+  const t = realTree();
+  symlinkSync("../Linker", join(t.app, "up"));
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  const parent = (root: string) => registry.list().find((entry) => entry.root === root)?.parent;
+  expect([parent(t.app), parent(t.linker)].filter((id) => id !== null)).toHaveLength(1);
+  expect(registry.setParent("machine-old", "machine-api")).toBe(false);
+
+  const real = `${t.app}-real`;
+  renameSync(t.app, real);
+  symlinkSync(real, t.app);
+  registry.regenerateMap("app-repo");
+  expect(registry.list(true).find(({ root }) => root === t.app)?.fileMap.map(({ kind }) => kind)).toEqual(["todo_target", "timeline", "meetings", "raw_transcripts"]);
+});
+
+test("I, J: two T3 projects on one folder bind nowhere in both views, and an unchanged registry is served from cache", () => {
+  const t = realTree();
+  t.t3.run("INSERT INTO projection_projects VALUES ('second', ?, NULL, NULL, NULL)", [t.app.toUpperCase()]);
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  const first = registry.list();
+  expect(first.find(({ root }) => root === t.app)?.t3ProjectId).toBeNull();
+  expect(bindRoots([t.app], t.t3Path, t.home).get(t.app)?.status).toBe("unverified");
+  expect(registry.list()).toBe(first);
+  t.t3.run("DELETE FROM projection_projects WHERE project_id = 'second'");
+  expect(registry.list().find(({ root }) => root === t.app)?.t3ProjectId).toBe(`t3:${t.app}`);
+});

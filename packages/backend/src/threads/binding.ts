@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
+import { type ProjectRoute } from "@pa/shared";
 import { canonicalizePath, expandHome } from "@pa/shared/paths";
 import { type Settings } from "../core/settings";
 
@@ -25,19 +26,20 @@ function canonical(path: string, homeDir?: string): string {
   }
 }
 
-// Canonical PA roots that get a T3 project binding: every route root plus roots.privat, deduplicated.
-export function threadRoots(settings: Settings, homeDir?: string): { root: string; routeId: string | null; name: string }[] {
+// Canonical PA roots that get a T3 project binding: every registry project (routes.yaml without one) plus roots.privat, deduplicated.
+export function threadRoots(settings: Settings, homeDir?: string, projects: readonly { route: ProjectRoute; root: string | null }[] =
+  settings.routes.routes.map((route) => ({ route, root: null }))): { root: string; routeId: string | null; name: string }[] {
   const roots = new Map<string, { root: string; routeId: string | null; name: string }>();
   const privat = canonical(settings.config.roots.privat, homeDir);
   roots.set(privat, { root: privat, routeId: null, name: "Privat" });
-  for (const route of settings.routes.routes) {
-    const root = canonical(route.root_path, homeDir);
+  for (const { route, root: known } of projects) {
+    const root = known ?? canonical(route.root_path, homeDir);
     if (!roots.has(root)) roots.set(root, { root, routeId: route.id, name: route.name ?? route.id });
   }
   return [...roots.values()];
 }
 
-type ProjectRow = { project_id: string; workspace_root: string; title: string | null };
+export type ProjectRow = { project_id: string; workspace_root: string; title: string | null };
 
 // Reads live T3 projects read-only; any schema drift or read error disables every binding.
 export function readT3Projects(dbPath: string): { ok: true; rows: ProjectRow[] } | { ok: false; reason: string } {
@@ -58,17 +60,31 @@ export function readT3Projects(dbPath: string): { ok: true; rows: ProjectRow[] }
   }
 }
 
-// Binds each root to the project whose workspace root equals it exactly; enclosing projects never count.
+export const rootKey = (root: string) => root.normalize("NFC").toLowerCase();
+
+// The one rule for which T3 projects use a folder: canonical workspace roots compared case-insensitively.
+export function t3ProjectsByRoot(rows: readonly ProjectRow[], homeDir?: string): Map<string, string[]> {
+  const byRoot = new Map<string, string[]>();
+  for (const row of rows) {
+    const key = rootKey(canonical(row.workspace_root, homeDir));
+    const ids = byRoot.get(key) ?? [];
+    if (!ids.includes(row.project_id)) ids.push(row.project_id);
+    byRoot.set(key, ids);
+  }
+  return byRoot;
+}
+
+// Binds each root to the project whose workspace root equals it; enclosing projects never count, several mean none.
 export function bindRoots(roots: readonly string[], dbPath: string, homeDir?: string): Map<string, Binding> {
   const projects = readT3Projects(dbPath);
+  const byRoot = projects.ok ? t3ProjectsByRoot(projects.rows, homeDir) : new Map<string, string[]>();
   const bindings = new Map<string, Binding>();
   for (const root of roots) {
     if (!projects.ok) {
       bindings.set(root, { root, status: "unverified", reason: projects.reason });
       continue;
     }
-    const matches = projects.rows.filter((row) => row.workspace_root === root || canonical(row.workspace_root, homeDir) === root);
-    const ids = [...new Set(matches.map((row) => row.project_id))];
+    const ids = byRoot.get(rootKey(root)) ?? [];
     if (ids.length === 1 && ids[0]) bindings.set(root, { root, status: "verified", projectId: ids[0] });
     else if (ids.length > 1) bindings.set(root, { root, status: "unverified", reason: "Several T3 projects use this folder" });
     else bindings.set(root, { root, status: "missing" });

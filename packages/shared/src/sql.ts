@@ -297,4 +297,30 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       ALTER TABLE provider_health_next RENAME TO provider_health;
     `,
   },
+  {
+    // One project registry: frozen root -> id, Wishes membership, T3 binding, nesting override, file map, and former (id, root) pairs.
+    version: 9,
+    sql: `
+      CREATE TABLE IF NOT EXISTS project_registry (
+        id TEXT PRIMARY KEY,
+        root TEXT NOT NULL,
+        root_key TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        origin TEXT NOT NULL CHECK(origin IN ('route', 't3', 'manual')),
+        wishes INTEGER NOT NULL DEFAULT 0,
+        t3_project_id TEXT,
+        parent_override TEXT,
+        file_map_json TEXT,
+        map_generated_at INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS project_alias (
+        id TEXT NOT NULL,
+        root TEXT NOT NULL,
+        root_key TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        PRIMARY KEY (id, root_key)
+      );
+    `,
+  },
 ];

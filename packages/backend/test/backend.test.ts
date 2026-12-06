@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ApiErrorSchema, InboxResponseSchema, MIGRATIONS, validateConfig, DictationCleanupSchema, type AppConfig, type ProviderId, type SseEvent } from "@pa/shared";
@@ -194,7 +194,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });
@@ -431,6 +431,7 @@ describe("OpenWhispr", () => {
     await h.poll();
     expect(h.state(1)?.status).toBe("preexisting");
     expect(h.state(3)?.status).toBe("preexisting");
+    h.watcher.projects();
     const snapshot = () => ({
       rows: ["note_sync_state", "triage_items", "kv_state", "provider_health", "provider_runs"].map((table) =>
         h.db.query(`SELECT * FROM ${table}`).all()),
@@ -458,7 +459,7 @@ describe("OpenWhispr", () => {
     expect(snapshot()).toEqual(before);
   });
 
-  test("discovered destinations are rechecked before writing and can be selected through triage", async () => {
+  test("discovered destinations get excludes, stay registered when T3 archives them, and can be selected through triage", async () => {
     const h = harness();
     const t3Path = join(h.root, "t3.db");
     using t3 = new Database(t3Path);
@@ -481,19 +482,12 @@ describe("OpenWhispr", () => {
     await h.watcher.sync({ dryRun: false, noteId: 2, forceResync: false });
     const pending = h.triage(2);
     if (!pending) throw new Error("Expected fixture triage");
-    h.fake.reply({ stdout: { structured_output: synthesis }, updateDb: t3Path,
-      updateSql: "UPDATE projection_projects SET archived_at = 'now'" });
-    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: pending.id,
-      input: { action: "attach", project_id: "fresh" } })).rejects.toThrow("no longer available");
-    expect(existsSync(join(fresh, ".meetings", "openwhispr-2.md"))).toBe(false);
-    expect(h.triage(2)?.id).toBe(pending.id);
-    expect(h.watcher.projects().map(({ route }) => route.id)).toEqual(["alpha", "beta"]);
-    t3.run("UPDATE projection_projects SET archived_at = NULL");
-    const restored = h.triage(2);
-    if (!restored) throw new Error("Expected restaged triage");
+    t3.run("UPDATE projection_projects SET archived_at = 'now'");
+    expect(h.watcher.projects(true).map(({ route }) => route.id)).toEqual(["alpha", "beta", "fresh"]);
     h.fake.reply({ stdout: { structured_output: synthesis } });
-    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: restored.id,
+    await expect(applyTriage({ watcher: h.watcher, settings: h.settings, id: pending.id,
       input: { action: "attach", project_id: "fresh" } })).resolves.toMatchObject({ status: "done" });
+    expect(existsSync(join(fresh, ".meetings", "openwhispr-2.md"))).toBe(true);
   }, 15000);
 
   test("a discovered project with tracked todos sends the meeting to the Inbox", async () => {
@@ -1172,6 +1166,23 @@ describe("Slice 1 review regressions", () => {
     expect(h.fake.calls()).toHaveLength(1);
     expect(readFileSync(join(h.project, ".todos", "README.md"), "utf8")).toContain("Replayed task");
     expect(getKv(h.db, "openwhispr_synthesis:1")).toBeNull();
+  });
+
+  test("an old meeting filed under an id other than today's slug resyncs into the same project and replays its saved synthesis", async () => {
+    const h = harness();
+    const project = discoverProject(h);
+    runGit(project, "init", "-q");
+    await h.poll();
+    h.source.add(1);
+    await h.poll();
+    const sha = h.state(1)?.transcript_sha256 ?? "";
+    h.db.run("UPDATE note_sync_state SET status = 'done', routed_project_id = 'fresh-old', routed_root = ? WHERE note_id = 1", [realpathSync(project)]);
+    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "fresh-old", output: { ...synthesis, todo_adds: ["Replayed task"] } }));
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: true })).processed).toEqual([1]);
+    expect(h.fake.calls()).toHaveLength(0);
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "fresh-old" });
+    expect(readFileSync(join(project, ".todos", "README.md"), "utf8")).toContain("Replayed task");
+    expect(h.watcher.projects().find(({ root }) => root === realpathSync(project))?.route.id).toBe("fresh-old");
   });
 
   test("attach keeps the triage item and staged copy when the OpenWhispr note is gone", async () => {

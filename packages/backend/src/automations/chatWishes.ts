@@ -30,7 +30,6 @@ const PAUSE_AFTER_FAILURES = 5;
 // A rewrite this much shorter than the current list is treated as lost content.
 const MIN_KEPT_RATIO = 0.6;
 const ENABLED_AT_KEY = "automations.chat_wishes.enabled_at";
-const PROJECTS_KEY = "automations.chat_wishes.projects";
 // An editor's pause lasts this long after its last sign of use (an edit or input), so a left-open editor stops pausing.
 const EDIT_LEASE_MS = 5 * 60_000;
 const MANUAL_PREFIX = "manual:";
@@ -47,6 +46,13 @@ const SeenSchema = z.object({ updatedAt: z.string(), hashes: z.array(z.string())
 type Seen = z.infer<typeof SeenSchema>;
 
 export type WishesProject = { projectId: string; name: string; root: string };
+// Folders added by hand live in the project registry, which also decides whether a folder may be a project at all.
+export type ManualProjects = {
+  list(): { name: string; root: string }[];
+  add(name: string, root: string): "ok" | "invalid_root" | "exists";
+  remove(root: string): boolean;
+  admits(root: string): boolean;
+};
 export type WishesDiscovery = () => { ok: true; projects: WishesProject[] } | { ok: false; reason: "t3_discovery" };
 type WishesConfig = { enabled: boolean; fold_interval_min: number; exclude_roots: string[] };
 
@@ -76,7 +82,6 @@ export type ChatWishesResponse = {
   version: 1; enabled: boolean; intervalMin: number; observedAt: string; discoveryError: string | null; syncing: boolean;
   projects: ChatWishesProject[];
 };
-const ManualProjectsSchema = z.array(z.object({ name: z.string().min(1), root: z.string().min(1) }));
 
 export type WishesT3 = {
   listThreads(projectId: string): Promise<T3ThreadRow[]>;
@@ -201,6 +206,7 @@ export function createChatWishes(options: {
   db: Database;
   t3: WishesT3;
   discover: WishesDiscovery;
+  manual: ManualProjects;
   providers: Pick<ProviderRunner, "complete" | "untrustedReadyAt">;
   config: () => WishesConfig;
   now?: () => number;
@@ -226,12 +232,7 @@ export function createChatWishes(options: {
   }
 
   function manualProjects(): WishesProject[] {
-    try {
-      const parsed = ManualProjectsSchema.safeParse(JSON.parse(getKv(db, PROJECTS_KEY) ?? "[]"));
-      return parsed.success ? parsed.data.map(({ name, root }) => ({ projectId: `${MANUAL_PREFIX}${hash(root)}`, name, root })) : [];
-    } catch {
-      return [];
-    }
+    return options.manual.list().map(({ name, root }) => ({ projectId: `${MANUAL_PREFIX}${hash(root)}`, name, root }));
   }
 
   // T3 projects first; directories added by hand join them, and stay listed when T3 can't be read.
@@ -252,6 +253,9 @@ export function createChatWishes(options: {
 
   const allowed = (root: string, config: WishesConfig) =>
     isAbsolute(root) && !root.split("/").includes(".t3") && !config.exclude_roots.includes(root);
+
+  // Checked right before every write: still the real folder it was registered as, still inside the configured roots.
+  const writable = (root: string) => canonical(root) === root && options.manual.admits(root);
 
   async function captureThread(root: string, row: T3ThreadRow, since: string): Promise<string> {
     const seen = readSeen(row.threadId);
@@ -276,6 +280,7 @@ export function createChatWishes(options: {
     if (final && last && final !== seen?.final && (seen || row.updatedAt > since)) added += entry("final", row, last.text, at);
     const hashes = [...new Set([...(seen?.hashes ?? []), ...users.map((m) => hash(m.text))])].slice(-SEEN_MAX);
     if (added && options.config().enabled) {
+      if (!writable(root)) return "";
       const dir = wishesDir(root);
       mkdirSync(dir, { recursive: true });
       excludeFromGit(root);
@@ -463,11 +468,9 @@ export function createChatWishes(options: {
     }
   }
 
-  // A folder added by hand must still be the real directory it was added as, so a symlink put in its place is refused.
+  // A listed project whose folder is still the real directory it was registered as, so a symlink put in its place is refused.
   function known(root: string): boolean {
-    const project = discover().projects.find((item) => item.root === root);
-    if (!project || !allowed(root, options.config())) return false;
-    return !project.projectId.startsWith(MANUAL_PREFIX) || canonical(root) === root;
+    return allowed(root, options.config()) && discover().projects.some((item) => item.root === root) && writable(root);
   }
 
   function requestFold(root: string): "accepted" | "disabled" | "unknown_root" | "cooldown" | "editing" {
@@ -664,14 +667,11 @@ export function createChatWishes(options: {
     if (!root || !allowed(root, options.config()) || !lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return "invalid_root";
     if (discover().projects.some((project) => project.root === root || canonical(project.root) === root)) return "exists";
     const label = name.replace(/\s+/g, " ").trim() || basename(root) || root;
-    setKv(db, PROJECTS_KEY, JSON.stringify([...manualProjects().map(({ name, root }) => ({ name, root })), { name: label, root }]));
-    return "ok";
+    return options.manual.add(label, root);
   }
 
   function removeProject(root: string): boolean {
-    const projects = manualProjects();
-    if (!projects.some((project) => project.root === root)) return false;
-    setKv(db, PROJECTS_KEY, JSON.stringify(projects.filter((project) => project.root !== root).map(({ name, root }) => ({ name, root }))));
+    if (!manualProjects().some((project) => project.root === root) || !options.manual.remove(root)) return false;
     edits.delete(root);
     return true;
   }

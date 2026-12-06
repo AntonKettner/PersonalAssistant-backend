@@ -18,6 +18,7 @@ import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
 import { ProviderError } from "../core/providers";
+import { RegistryConflictError } from "../core/registry";
 import { inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
@@ -149,9 +150,9 @@ export function createApi(deps: ApiDeps) {
 
   async function routesResponse() {
     const roots = allowedRoots();
-    const { routes } = settings.get();
+    const routes = watcher.registry.routes();
     const etag = settings.etag();
-    const pathStatus = await Promise.all(routes.routes.map(async (route) => {
+    const pathStatus = await Promise.all(routes.map(async (route) => {
       const root = expandHome(route.root_path, homeDir);
       let confined = false;
       let rawGitSafe = false;
@@ -164,19 +165,18 @@ export function createApi(deps: ApiDeps) {
       } catch (error) {
         message = error instanceof Error ? error.message : "Path check failed";
       }
-      return { routeId: route.id, exists: isDirectory(root), confined, rawGitSafe, message };
+      return { routeId: route.id, exists: isDirectory(root), confined, rawGitSafe, message: watcher.registry.routeIssue(route) ?? message };
     }));
     if (deps.signal?.aborted) throw new HttpError(500, "INTERNAL_ERROR", "Shutting down");
-    return RoutesResponseSchema.parse({ routes: routes.routes, etag, pathStatus });
+    return RoutesResponseSchema.parse({ routes, etag, pathStatus });
   }
 
   const meetingById = db.query<MeetingRow, [number]>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE note_id = ?`);
 
   const projectNames = (): ProjectNames => {
-    const catalog = watcher.projects();
     return (id, root) => {
       if (!id) return { name: null, root };
-      const match = catalog.find((project) => project.route.id === id && (!root || project.root === root));
+      const match = watcher.registry.resolve(id, root);
       const projectRoot = root ?? (match ? expandHome(match.route.root_path, homeDir) : null);
       return { name: match ? match.route.name ?? match.route.id : root ? basename(root) : id, root: projectRoot };
     };
@@ -184,7 +184,7 @@ export function createApi(deps: ApiDeps) {
 
   // Discovered projects can leave the catalog, so the root recorded at filing time wins over the route.
   function noteMarkdown(row: MeetingRow): string | null {
-    const route = watcher.projects().find(({ route }) => route.id === row.routed_project_id)?.route;
+    const route = row.routed_project_id ? watcher.registry.resolve(row.routed_project_id, row.routed_root)?.route : undefined;
     const root = row.routed_root ?? (route ? expandHome(route.root_path, homeDir) : null);
     if (!root || !row.note_output_path) return null;
     try {
@@ -344,10 +344,16 @@ export function createApi(deps: ApiDeps) {
     ["PUT", /^\/api\/routes$/, async (request) => {
       const body = await readJson(request);
       const ifMatch = request.headers.get("if-match")?.replace(/^(?:W\/)?"|"$/g, "");
-      await updateSettings(() => settings.updateRoutes((validate) => {
+      let previous = settings.get().routes.routes;
+      const next = await updateSettings(() => settings.updateRoutes((validate) => {
         if (ifMatch !== settings.etag()) throw new HttpError(409, "CONFLICT", "Routes changed; reload and retry");
-        return validate(body);
+        previous = settings.get().routes.routes;
+        const candidate = validate(body);
+        const conflict = watcher.registry.checkRoutes(previous, candidate.routes.routes);
+        if (conflict) throw new HttpError(409, "CONFLICT", conflict);
+        return candidate;
       }, true));
+      watcher.registry.applyRoutes(previous, next.routes.routes);
       return json(await routesResponse());
     }],
     ["GET", /^\/api\/secrets\/status$/, () => json(SecretsStatusSchema.parse(secrets.status()))],
@@ -363,7 +369,7 @@ export function createApi(deps: ApiDeps) {
           id: row.id, noteId: row.note_id, summary: row.summary, suggestedNewFolderSlug: row.suggested_new_folder_slug,
           candidateProjectIds, reason: row.reason, status: row.status, createdAt: row.created_at,
           kind: row.kind, title: row.title, confidence: row.confidence,
-          candidates: projectSummaries(projects, candidateProjectIds), filedProjectId: row.filed_project_id,
+          candidates: projectSummaries((id) => watcher.registry.resolve(id), candidateProjectIds), filedProjectId: row.filed_project_id,
         };
       });
       const downloads = db.query<{ id: string; file_path: string; file_size: number; where_from: string | null;
@@ -679,6 +685,7 @@ export function createApi(deps: ApiDeps) {
     } catch (error) {
       if (error instanceof HttpError) response = errorResponse(error.status, error.code, error.message);
       else if (error instanceof z.ZodError) response = errorResponse(400, "VALIDATION_ERROR", "Invalid request", error.issues);
+      else if (error instanceof RegistryConflictError) response = errorResponse(409, "CONFLICT", error.message);
       else response = errorResponse(500, "INTERNAL_ERROR", "Internal error");
     }
     deps.log?.({ path: pathname, status: response.status, ms: Math.round(performance.now() - started) });

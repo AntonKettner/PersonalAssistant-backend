@@ -24,8 +24,18 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()?.();
 });
 
+
+function manualStore() {
+  const added: { name: string; root: string }[] = [];
+  return {
+    list: () => added,
+    add: (name: string, root: string) => added.some((item) => item.root === root) ? "exists" as const : (added.push({ name, root }), "ok" as const),
+    remove: (root: string) => added.splice(added.findIndex((item) => item.root === root), 1).length > 0,
+    admits: () => true,
+  };
+}
 function temp() {
-  const dir = mkdtempSync(join(tmpdir(), "pa-api-"));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-api-")));
   cleanups.push(() => rmSync(dir, { force: true, recursive: true }));
   return dir;
 }
@@ -70,7 +80,7 @@ function harness(wishes?: { complete: Complete; discoveryFails: () => boolean })
     ],
   };
   const chatWishes = wishes && createChatWishes({
-    db, discover, providers: { ...providers, complete: wishes.complete }, t3: { listThreads: async () => [], showThread: async () => ({ thread: {}, messages: [] }) },
+    db, discover, manual: manualStore(), providers: { ...providers, complete: wishes.complete }, t3: { listThreads: async () => [], showThread: async () => ({ thread: {}, messages: [] }) },
     config: () => settings.get().config.automations.chat_wishes,
   });
   const server = serveApi(socket, createApi({
@@ -322,6 +332,27 @@ describe("pa.sock API", () => {
     expect(body.etag).not.toBe(initial.etag);
     expect(h.seen).toEqual([{ type: "routes.updated", etag: body.etag }]);
     await expectError(await h.send("PUT", "/api/routes", next, { "if-match": initial.etag }), 409, "CONFLICT");
+  });
+
+  test("a root changed through PUT /api/routes moves its project, and a folder another project owns is refused", async () => {
+    const h = harness();
+    const registry = () => h.db.query<{ id: string; root: string }, []>("SELECT id, root FROM project_registry ORDER BY id").all();
+    const initial = RoutesResponseSchema.parse(await (await h.call("/api/routes")).json());
+    const moved = join(h.root, "alpha-moved");
+    mkdirSync(moved);
+    const saved = await h.send("PUT", "/api/routes", { version: 1, routes: [{ ...initial.routes[0], root_path: moved }] }, { "if-match": initial.etag });
+    expect(saved.status).toBe(200);
+    const body = RoutesResponseSchema.parse(await saved.json());
+    expect(body.routes).toMatchObject([{ id: "alpha", root_path: moved }]);
+    expect(registry()).toEqual([{ id: "alpha", root: realpathSync(moved) }]);
+    await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [...body.routes, { id: "other", root_path: moved }] },
+      { "if-match": body.etag }), 409, "CONFLICT");
+    expect(registry()).toEqual([{ id: "alpha", root: realpathSync(moved) }]);
+    const shared = join(h.root, "shared");
+    mkdirSync(shared);
+    await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [...body.routes, { id: "one", root_path: shared }, { id: "two", root_path: shared }] },
+      { "if-match": body.etag }), 409, "CONFLICT");
+    expect(readFileSync(h.routesPath, "utf8")).not.toContain("shared");
   });
 
   test("invalid settings PUTs return 400 without writing or emitting", async () => {
@@ -582,7 +613,7 @@ describe("pa-backend startup", () => {
       t3.close();
     }
     expect(await getWishes()).toMatchObject({
-      discoveryError: null, projects: [{ projectId: "fixture", name: "Fixture project", root: project, list: { state: "ready", counts: { open: 1 } } }],
+      discoveryError: null, projects: [{ projectId: "fixture", name: "Fixture project", root: realpathSync(project), list: { state: "ready", counts: { open: 1 } } }],
     });
   }, 15000);
 

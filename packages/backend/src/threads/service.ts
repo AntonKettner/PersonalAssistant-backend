@@ -3,6 +3,7 @@ import {
   type T3ThreadRow, type ThreadCategory, type ThreadDetailResponse, type ThreadSendResponse, type ThreadProject, type ThreadsResponse, type ThreadStatus,
   type ThreadSummary, type VoiceTarget, VoiceTargetSchema,
 } from "@pa/shared";
+import { type CatalogProject } from "../core/catalog";
 import { getKv, setKv } from "../core/state";
 import { type Settings } from "../core/settings";
 import { type Binding, bindRoots, defaultStateDb, threadRoots } from "./binding";
@@ -40,6 +41,7 @@ export function createThreadService(options: {
   t3: T3Cli;
   homeDir?: string;
   available: () => boolean;
+  projects?: () => readonly CatalogProject[];
   now?: () => number;
   ttlMs?: number;
 }) {
@@ -53,7 +55,7 @@ export function createThreadService(options: {
   let probing: Promise<void> | null = null;
   let cursor = 0;
 
-  const roots = () => threadRoots(options.settings(), homeDir);
+  const roots = () => threadRoots(options.settings(), homeDir, options.projects?.());
   const rebind = () => {
     bindings = bindRoots(roots().map(({ root }) => root), defaultStateDb(options.settings(), homeDir), homeDir);
     return bindings;

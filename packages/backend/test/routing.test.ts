@@ -6,10 +6,12 @@ import { join } from "node:path";
 import { ProjectRouteSchema } from "@pa/shared";
 import { loadValidated } from "@pa/shared/paths";
 import { createProjectCatalog } from "../src/core/catalog";
+import { createProjectRegistry } from "../src/core/registry";
+import { openState } from "../src/core/state";
 import { buildProjectCard, defaultClassification, meetingRoutingDecision, routeDocument } from "../src/core/router";
 import { meetingSummaryLine } from "../src/ingest/openwhispr/render";
 
-test("meeting catalog filters T3 roots, retains explicit IDs, and refreshes on expiry or settings changes", () => {
+test("meeting catalog filters T3 roots, retains explicit IDs, and keeps registered projects once T3 drops them", () => {
   using fixture = temp();
   const projects = fixture.dir("projects");
   const outside = fixture.dir("outside");
@@ -36,19 +38,25 @@ test("meeting catalog filters T3 roots, retains explicit IDs, and refreshes on e
   const routes = { version: 1, routes: [{ id: "configured", root_path: explicit }] };
   let settings = loadValidated({ ...config, router: { discovery: { exclude: [join(projects, "excluded")] } } }, routes);
   let now = 0;
-  const catalog = createProjectCatalog(() => settings, fixture.root, () => now);
+  const state = openState(fixture.dir("state"));
+  const catalog = createProjectCatalog(createProjectRegistry({ db: state, settings: () => settings, homeDir: fixture.root, now: () => now }));
   const ids = () => catalog().map(({ route }) => route.id);
   const digest = Bun.CryptoHasher.hash("sha256", beta, "hex").slice(0, 6);
-  expect(ids()).toEqual(["configured", "same", `same-${digest}`, "parent", "leaf"]);
+  const all = ["configured", "same", `same-${digest}`, "parent", "leaf"];
+  expect(ids()).toEqual(all);
   expect(catalog().map(({ source }) => source)).toEqual(["config", "discovered", "discovered", "discovered", "discovered"]);
   db.run("DELETE FROM projection_projects WHERE workspace_root = ?", [leaf]);
-  expect(ids()).toContain("leaf");
   now += 60_000;
-  expect(ids()).toEqual(["configured", "same", `same-${digest}`, "parent"]);
+  expect(ids()).toEqual(all);
   settings = loadValidated({ ...config, router: { discovery: { t3: false } } }, routes);
   expect(ids()).toEqual(["configured"]);
-  settings = loadValidated({ ...config, threads: { t3_state_db: join(fixture.root, "missing.db") } }, routes);
-  expect(ids()).toEqual(["configured"]);
+  settings = loadValidated({ ...config, router: { discovery: { exclude: [join(projects, "a"), join(projects, "excluded")] } } }, routes);
+  expect(ids()).toEqual(["configured", `same-${digest}`, "parent", "leaf"]);
+  settings = loadValidated({ ...config, router: { discovery: { exclude: [join(projects, "excluded")] } } }, routes);
+  rmSync(leaf, { recursive: true });
+  expect(createProjectCatalog(createProjectRegistry({ db: state, settings: () => settings, homeDir: fixture.root }))().map(({ route }) => route.id))
+    .toEqual(["configured", "same", `same-${digest}`, "parent"]);
+  state.close();
 });
 
 test("project cards cap context, skip escaping README links, and use the last three PA note summaries", () => {

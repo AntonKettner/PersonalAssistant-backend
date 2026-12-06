@@ -4,7 +4,8 @@ import { buildChildEnv, DISPATCH_RESERVED_WORDS, type ProjectRoute, TriageApplyS
 import { canonicalizePath, expandHome, getConfiguredRoots, isLexicallyWithinRoot } from "@pa/shared/paths";
 import { preflightMeeting } from "../ingest/openwhispr/executor";
 import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
-import { type CatalogProject } from "./catalog";
+import { type CatalogProject, rootKey } from "./catalog";
+import { type ProjectRegistry } from "./registry";
 import { slugify } from "./router";
 import { atomicWrite, readText, resolveSafePath } from "./safety";
 import { type SettingsStore } from "./settings";
@@ -53,14 +54,14 @@ function removeScaffold(root: string, name: string): boolean {
 
 export async function scaffoldProject(options: {
   settings: SettingsStore;
-  projects: () => readonly CatalogProject[];
+  registry: ProjectRegistry;
   noteId: number;
   name: string;
   parent: "privat" | "projects";
   unique?: boolean;
   homeDir?: string;
 }) {
-  const { settings, projects, noteId, homeDir } = options;
+  const { settings, registry, noteId, homeDir } = options;
   let name = options.name.normalize("NFC");
   const baseId = slugify(name, "project");
   let routeId = baseId;
@@ -68,17 +69,17 @@ export async function scaffoldProject(options: {
   const saved = await settings.updateRoutes((validate) => {
     const current = settings.get();
     const parent = expandHome(current.config.roots[options.parent], homeDir);
-    const routes = [...current.routes.routes, ...projects().map(({ route }) => route)];
-    const ids = new Set(routes.map(({ id }) => id));
-    const roots = new Set(routes.map(({ root_path }) => {
+    const projects = registry.list(true);
+    const ids = new Set([...current.routes.routes, ...projects].map(({ id }) => id));
+    const roots = new Set([...current.routes.routes.map(({ root_path }) => root_path), ...projects.map(({ root }) => root)].map((path) => {
       try {
-        return canonicalizePath(root_path, homeDir).toLowerCase();
+        return rootKey(canonicalizePath(path, homeDir));
       } catch {
         return null;
       }
     }));
     const canonicalParent = canonicalizePath(parent, homeDir);
-    const reserved = (id: string) => roots.has(join(canonicalParent, id).toLowerCase());
+    const reserved = (id: string) => roots.has(rootKey(join(canonicalParent, id)));
     if (options.unique) {
       const aliases = new Set([
         ...ids, ...DISPATCH_RESERVED_WORDS, ...current.config.voice.computer_use_prefixes,
@@ -117,11 +118,13 @@ export async function scaffoldProject(options: {
   });
   const route = saved.routes.routes.find(({ id }) => id === routeId);
   if (!route || !scaffolded) throw new TriageError("Project validation failed");
+  registry.register({ id: routeId, root: scaffolded, name, origin: "route" });
   return { route, root: scaffolded, source: "config" } satisfies CatalogProject;
 }
 
-export async function removeAutoProject(settings: SettingsStore, project: { route: ProjectRoute; root: string }, homeDir?: string,
-  parentRoot: "privat" | "projects" = "privat") {
+export async function removeAutoProject(settings: SettingsStore, registry: ProjectRegistry, project: { route: ProjectRoute; root: string },
+  homeDir?: string, parentRoot: "privat" | "projects" = "privat") {
+  let removed = false;
   await settings.updateRoutes((validate) => {
     const current = settings.get();
     const { route, root } = project;
@@ -139,11 +142,13 @@ export async function removeAutoProject(settings: SettingsStore, project: { rout
     if (otherRoots.some((path) => same(path, root) || same(path, route.root_path))) return current;
     const next = validate({ ...current.routes, routes: current.routes.routes.filter(({ id }) => id !== route.id) });
     try {
-      return removeScaffold(root, route.name ?? route.id) ? next : current;
+      removed = removeScaffold(root, route.name ?? route.id);
+      return removed ? next : current;
     } catch {
       return current;
     }
   });
+  if (removed) registry.remove(project.route.id);
 }
 
 function initGit(root: string): boolean {
@@ -176,19 +181,19 @@ export async function applyTriage(options: {
     }
     if (!watcher.readNote(item.note_id)) throw new TriageError("The OpenWhispr note no longer exists");
     if (request.action === "attach" || request.action === "merge") {
-      const project = watcher.projects(true).find(({ route }) => route.id === request.project_id);
+      const project = watcher.registry.resolve(request.project_id, null, true);
       if (!project) throw new TriageError("Unknown project");
       preflightMeeting(item.note_id, project.route, settings.get().config, homeDir);
       return { status: await watcher.resolveTriage(item, { action: request.action, project }), route: project.route };
     }
 
-    const project = await scaffoldProject({ settings, projects: () => watcher.projects(true), noteId: item.note_id,
+    const project = await scaffoldProject({ settings, registry: watcher.registry, noteId: item.note_id,
       name: request.name, parent: request.parent, homeDir });
     let status;
     try {
       status = await watcher.resolveTriage(item, { action: "new_project", project });
     } catch (error) {
-      await removeAutoProject(settings, project, homeDir, request.parent).catch(() => undefined);
+      await removeAutoProject(settings, watcher.registry, project, homeDir, request.parent).catch(() => undefined);
       throw error;
     }
     if (request.git_init && !initGit(project.root)) {

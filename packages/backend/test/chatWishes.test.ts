@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
@@ -14,6 +14,16 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
+
+function manualStore() {
+  const added: { name: string; root: string }[] = [];
+  return {
+    list: () => added,
+    add: (name: string, root: string) => added.some((item) => item.root === root) ? "exists" as const : (added.push({ name, root }), "ok" as const),
+    remove: (root: string) => added.splice(added.findIndex((item) => item.root === root), 1).length > 0,
+    admits: () => true,
+  };
+}
 function setup(options: { reply?: (prompt: string) => string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-wishes-")));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -43,6 +53,7 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean;
     db, providers: { complete: (...args) => model(...args), untrustedReadyAt: options.untrustedReadyAt ?? (() => 0) }, now: () => clock, log: (code) => logs.push(code),
     t3: { listThreads: async () => rows, showThread: async (id) => shows.get(id) ?? { thread: {}, messages: [] } },
     discover,
+    manual: manualStore(),
     config: () => ({ enabled: options.enabled ?? true, fold_interval_min: options.intervalMin ?? 30, exclude_roots: [] }),
   });
   const thread = (id: string, updatedAt: string, status: string, messages: T3ThreadShow["messages"], createdAt = updatedAt, title = `Thread ${id}`) => {
@@ -111,6 +122,21 @@ describe("chat wishes automation", () => {
     t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "x" }]);
     await t.wishes.capture();
     expect(readdirSync(elsewhere)).toEqual([]);
+  });
+
+  test("a project root swapped for a symlink is never written through, and its new messages wait until the folder is real again", async () => {
+    const t = setup();
+    await t.wishes.capture();
+    const real = `${t.root}-real`;
+    renameSync(t.root, real);
+    symlinkSync(real, t.root);
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "swapped" }]);
+    await t.wishes.capture();
+    expect(existsSync(join(real, WISHES_DIR))).toBe(false);
+    rmSync(t.root);
+    renameSync(real, t.root);
+    await t.wishes.capture();
+    expect(readFileSync(t.cachePath, "utf8")).toContain("swapped");
   });
 
   test("an edit made while the model runs wins, and turning off during a fold publishes nothing", async () => {
