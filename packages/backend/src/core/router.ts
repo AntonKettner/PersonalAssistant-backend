@@ -164,7 +164,7 @@ export async function routeDocument(document: RoutingDocument, routes: readonly 
       `Title: ${JSON.stringify(toSingleLine(document.title, 400))}`,
       untrustedBlock(slices),
     ].join("\n\n"), meetingClassificationSchema(cards.map(({ id }) => id)),
-    config.providers.definitions.anthropic.timeout_sec * 1000, "meetings")).data;
+    Infinity, "meetings")).data;
   }
   const { project_id: selected, candidate_project_ids: alternatives } = classification;
   classification = {

@@ -128,6 +128,7 @@ export const StoredEventSchema = z.object({
   items: z.array(LogItemSchema),
   removeIds: z.array(z.string()).optional(),
   clearTimeline: z.boolean().optional(),
+  expectedTimelineHash: z.string().nullable().optional(),
   migrated: z.boolean().optional(),
 });
 

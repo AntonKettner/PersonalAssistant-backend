@@ -4,7 +4,7 @@ import { z } from "zod";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
-import { getLastStatusTsExcludingSource, listOwnedItemsForSource } from "./activityIndex";
+import { getLastStatusTsExcludingSource, isItemSolelyOwnedBySource, listOwnedItemsForSource } from "./activityIndex";
 import { normalizeQuote, type LogItem, type WishStatusValue, WishStatusValueSchema } from "./activityLog";
 import { type DigestLookup } from "./digest";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
@@ -93,11 +93,22 @@ export function classifyMeetingOwnedItems(params: {
         const fromMeeting = indexed !== undefined || task.marker?.noteId === noteId;
         if (!fromMeeting) continue;
         const uniqueInFile = idCounts.get(id) === 1;
+        // Preserve any task with non-blank child lines (subtasks/notes) as an edited survivor so digest & writer agree.
+        let hasChildLines = false;
+        for (let lineNum = task.line + 1; lineNum <= task.endLine; lineNum++) {
+          if ((parsed.lines[lineNum - 1] ?? "").trim().length > 0) {
+            hasChildLines = true;
+            break;
+          }
+        }
+        const solelyOwned = isItemSolelyOwnedBySource(db, projectId, id, "meeting", String(noteId));
         const matchesIndexed =
+          solelyOwned &&
           indexed !== undefined &&
           indexed.kind === "todo" &&
           indexed.fileRel === entry.path &&
           uniqueInFile &&
+          !hasChildLines &&
           task.text === indexed.text &&
           (indexed.status === null || (task.done ? "done" : "open") === indexed.status);
         if (matchesIndexed && decision.writable) uneditedItemIds.add(id);
@@ -115,7 +126,7 @@ export function classifyMeetingOwnedItems(params: {
       const rawLines = splitLinesPreservingEndings(md);
       const model = parseWishes(md);
       const idCounts = new Map<string, number>();
-      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string }[] = [];
+      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null }[] = [];
       for (const section of model.sections) {
         for (const wish of section.wishes) {
           const rawLine = (rawLines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
@@ -127,6 +138,7 @@ export function classifyMeetingOwnedItems(params: {
               noteId: trailing.marker.noteId,
               textMd: wish.textMd,
               status: wish.status,
+              detailMd: wish.detailMd,
             });
           }
         }
@@ -139,11 +151,16 @@ export function classifyMeetingOwnedItems(params: {
         const textMatches =
           indexed !== undefined &&
           (wish.textMd === indexed.text || stripWishSourceLink(wish.textMd) === indexed.text);
+        const solelyOwned = isItemSolelyOwnedBySource(db, projectId, wish.id, "meeting", String(noteId));
+        // Never classify a wish with detail sub-bullets as unedited (prevents deleting user/thread details).
+        const hasDetails = Boolean(wish.detailMd && wish.detailMd.trim().length > 0);
         const matchesIndexed =
+          solelyOwned &&
           indexed !== undefined &&
           indexed.kind === "wish" &&
           indexed.fileRel === effectiveMap.wishes.path &&
           uniqueInFile &&
+          !hasDetails &&
           textMatches &&
           (indexed.status === null || wish.status === indexed.status);
         if (matchesIndexed && wishesDecision.writable) uneditedItemIds.add(wish.id);

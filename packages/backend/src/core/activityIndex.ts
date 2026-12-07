@@ -1,5 +1,6 @@
 import { type Database } from "bun:sqlite";
 import {
+  AppliedEventSchema,
   normalizeQuote,
   readProjectLog,
   sourceIdOf,
@@ -7,6 +8,8 @@ import {
   type ActivityEvent,
   type StoredEvent,
 } from "./activityLog";
+
+export const TIMELINE_CLEAR_SENTINEL = "__timeline_clear__";
 
 export type IndexedItem = {
   projectId: string;
@@ -166,10 +169,11 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
           [event.source.occurredAt, nowMs, projectId, event.itemId],
         );
       } else {
+        // Completing an adopted human-authored item must NEVER assign ownership to the completing meeting/thread.
         db.run(
           `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
-           VALUES (?, ?, 'todo', ?, ?, 'done', ?, ?, ?, ?, 0, ?)`,
-          [projectId, event.itemId, event.file, event.text ?? "", sourceKind, sourceId, event.eventId, event.source.occurredAt, nowMs],
+           VALUES (?, ?, 'todo', ?, ?, 'done', 'file', 'adopted', ?, ?, 0, ?)`,
+          [projectId, event.itemId, event.file, event.text ?? "", event.eventId, event.source.occurredAt, nowMs],
         );
       }
     } else if (event.kind === "todo.set") {
@@ -187,14 +191,32 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
         db.run(
           `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
            VALUES (?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-          [projectId, event.itemId, event.file, event.text, event.status ?? "open", sourceKind, sourceId, event.eventId, event.source.occurredAt, nowMs],
+          [projectId, event.itemId, event.file, event.text, event.status ?? "open", sourceKind, sourceId, event.eventId, event.status ? event.source.occurredAt : null, nowMs],
         );
       }
     } else if (event.kind === "todo.delete" || event.kind === "wish.delete") {
+      const existing = getIndexedItem(db, projectId, event.itemId);
       db.run(
         `UPDATE item_index SET deleted = 1, updated_at = ? WHERE project_id = ? AND item_id = ?`,
         [nowMs, projectId, event.itemId],
       );
+      // Human app deletions tombstone both ID and original normalized source quote so replay/re-extract never resurrects them (§2).
+      if (sourceKind === "app" && existing?.sourceKind && existing.sourceId && existing.sourceKind !== "app" && existing.sourceKind !== "file") {
+        const storedQuote = findStoredQuoteForItem(db, projectId, existing.itemId, existing.sourceKind, existing.sourceId);
+        db.run(
+          `INSERT OR REPLACE INTO item_tombstones (project_id, item_id, source_kind, source_id, item_kind, normalized_quote, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+          [
+            projectId,
+            existing.itemId,
+            existing.sourceKind,
+            existing.sourceId,
+            existing.kind,
+            storedQuote ? normalizeQuote(storedQuote) : null,
+            event.ts,
+          ],
+        );
+      }
     } else if (event.kind === "wish.status" || event.kind === "wish.set") {
       const existing = getIndexedItem(db, projectId, event.itemId);
       if (existing) {
@@ -206,6 +228,9 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
           [event.text ?? null, event.status ?? null, nextSourceKind, nextSourceId, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
         );
       } else {
+        // Updating an adopted human-authored wish must NEVER assign ownership to the updating meeting/thread.
+        const initialSourceKind = event.kind === "wish.status" && sourceKind !== "app" ? "file" : sourceKind;
+        const initialSourceId = event.kind === "wish.status" && sourceKind !== "app" ? "adopted" : sourceId;
         db.run(
           `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
            VALUES (?, ?, 'wish', ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
@@ -215,8 +240,8 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
             event.file,
             event.text ?? "",
             event.status ?? "open",
-            sourceKind,
-            sourceId,
+            initialSourceKind,
+            initialSourceId,
             event.eventId,
             event.status ? event.source.occurredAt : null,
             nowMs,
@@ -374,7 +399,95 @@ export function isItemTombstoned(
   return false;
 }
 
-// Returns the latest non-migrated stored event for a given source (used for forced resync replay without a new LLM call).
+// Looks up the original verbatim quote from the stored event that created an item (used for human-delete tombstones).
+export function findStoredQuoteForItem(
+  db: Database,
+  projectId: string,
+  itemId: string,
+  sourceKind: string,
+  sourceId: string,
+): string | null {
+  const rows = db
+    .query<{ payload_json: string }, [string, string, string]>(
+      `SELECT payload_json FROM activity_events
+       WHERE project_id = ? AND type = 'stored' AND source_kind = ? AND source_id = ?
+       ORDER BY ts DESC, rowid DESC`,
+    )
+    .all(projectId, sourceKind, sourceId);
+  for (const row of rows) {
+    try {
+      const parsed = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
+      if (!parsed.success) continue;
+      for (const item of parsed.data.items) {
+        if (item.id === itemId && "quote" in item && item.quote) return item.quote;
+      }
+    } catch {
+      // Skip malformed stored payloads.
+    }
+  }
+  return null;
+}
+
+// True iff itemId was created by (sourceKind, sourceId) (or migrated as owned) and NEVER modified by any other source.
+export function isItemSolelyOwnedBySource(
+  db: Database,
+  projectId: string,
+  itemId: string,
+  sourceKind: string,
+  sourceId: string,
+): boolean {
+  const indexed = getIndexedItem(db, projectId, itemId);
+  if (!indexed || indexed.deleted || indexed.sourceKind !== sourceKind || indexed.sourceId !== sourceId) return false;
+  // Verify a creation event (todo.add/wish.add in a stored event or migrated ownership) from this source.
+  const storedRows = db
+    .query<{ payload_json: string; migrated: number }, [string, string, string]>(
+      `SELECT payload_json, migrated FROM activity_events
+       WHERE project_id = ? AND type = 'stored' AND source_kind = ? AND source_id = ?`,
+    )
+    .all(projectId, sourceKind, sourceId);
+  let createdBySource = false;
+  for (const row of storedRows) {
+    try {
+      const parsed = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
+      if (!parsed.success) continue;
+      if (parsed.data.items.some((item) => item.id === itemId && (item.kind === "todo.add" || item.kind === "wish.add"))) {
+        createdBySource = true;
+        break;
+      }
+    } catch {
+      // Skip malformed stored payloads.
+    }
+  }
+  if (!createdBySource) return false;
+  // Refuse sole ownership if any DIFFERENT source applied a status, text, or detail mutation to this item.
+  const otherMutation = db
+    .query<{ event_id: string }, [string, string, string, string]>(
+      `SELECT event_id FROM activity_events
+       WHERE project_id = ? AND item_id = ? AND type = 'applied'
+         AND item_kind IN ('todo.done', 'todo.set', 'wish.status', 'wish.set', 'wish.detail')
+         AND NOT (source_kind = ? AND source_id = ?)
+       LIMIT 1`,
+    )
+    .get(projectId, itemId, sourceKind, sourceId);
+  return otherMutation === null;
+}
+
+export function getStoredEventById(db: Database, projectId: string, eventId: string): StoredEvent | null {
+  const row = db
+    .query<{ payload_json: string }, [string, string]>(
+      "SELECT payload_json FROM activity_events WHERE project_id = ? AND event_id = ? AND type = 'stored' LIMIT 1",
+    )
+    .get(projectId, eventId);
+  if (!row) return null;
+  try {
+    const parsed = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+// Returns the latest stored event for a given source (preferring non-migrated, falling back to migrated for legacy resyncs).
 export function getLatestStoredEventForSource(
   db: Database,
   projectId: string,
@@ -384,8 +497,8 @@ export function getLatestStoredEventForSource(
   const row = db
     .query<{ payload_json: string }, [string, string, string]>(
       `SELECT payload_json FROM activity_events
-       WHERE project_id = ? AND type = 'stored' AND migrated = 0 AND source_kind = ? AND source_id = ?
-       ORDER BY ts DESC, rowid DESC LIMIT 1`,
+       WHERE project_id = ? AND type = 'stored' AND source_kind = ? AND source_id = ?
+       ORDER BY migrated ASC, ts DESC, rowid DESC LIMIT 1`,
     )
     .get(projectId, sourceKind, sourceId);
   if (!row) return null;
@@ -397,7 +510,7 @@ export function getLatestStoredEventForSource(
   }
 }
 
-// Returns the latest status-change timestamp (ms) for an item, ignoring earlier events from the excluded source (§2 re-extract rule).
+// Returns the latest actual status-change timestamp (ms) for an item, ignoring earlier events from the excluded source (§2).
 export function getLastStatusTsExcludingSource(
   db: Database,
   projectId: string,
@@ -416,10 +529,13 @@ export function getLastStatusTsExcludingSource(
   let latest = NaN;
   for (const row of rows) {
     try {
-      const parsed = JSON.parse(row.payload_json) as { source?: { occurredAt?: string }; status?: string };
-      const occurredAt = parsed.source?.occurredAt;
-      if (!occurredAt) continue;
-      const ms = Date.parse(occurredAt);
+      const parsed = AppliedEventSchema.safeParse(JSON.parse(row.payload_json));
+      if (!parsed.success) continue;
+      // Text-only todo.set / wish.set edits without a status field are NOT status changes.
+      if ((parsed.data.kind === "todo.set" || parsed.data.kind === "wish.set") && parsed.data.status === undefined) {
+        continue;
+      }
+      const ms = Date.parse(parsed.data.source.occurredAt);
       if (Number.isFinite(ms) && (!Number.isFinite(latest) || ms > latest)) latest = ms;
     } catch {
       // Skip malformed payloads.
@@ -437,6 +553,7 @@ export type PendingStoredEvent = {
   event: StoredEvent;
   pendingItemIds: Set<string>;
   pendingRemoveIds: Set<string>;
+  pendingClearTimeline?: boolean;
 };
 
 // Lists unsettled `app` stored events so the sweeper can reconcile provably committed writes from disk without reissuing mutations.
@@ -495,8 +612,9 @@ export function listPendingStoredEvents(db: Database, projectId: string): Pendin
     const settledItems = new Set(settledRows.flatMap((r) => (r.item_id ? [r.item_id] : [])));
     const pendingItemIds = new Set(parsed.items.map((i) => i.id).filter((id) => !settledItems.has(id)));
     const pendingRemoveIds = new Set((parsed.removeIds ?? []).filter((id) => !settledItems.has(id)));
-    if (pendingItemIds.size > 0 || pendingRemoveIds.size > 0) {
-      out.push({ event: parsed, pendingItemIds, pendingRemoveIds });
+    const pendingClearTimeline = Boolean(parsed.clearTimeline && !settledItems.has(TIMELINE_CLEAR_SENTINEL));
+    if (pendingItemIds.size > 0 || pendingRemoveIds.size > 0 || pendingClearTimeline) {
+      out.push({ event: parsed, pendingItemIds, pendingRemoveIds, pendingClearTimeline });
     }
   }
   return out;

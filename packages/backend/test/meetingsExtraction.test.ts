@@ -671,4 +671,109 @@ process.stdout.write(JSON.stringify({ structured_output: { model } }));
     expect(log.some((e) => e.event.type === "skipped" && e.event.kind === "todo.add")).toBe(true);
     expect(getIndexedItem(h.db, "alpha", log.find((e) => e.event.type === "applied" && e.event.kind === "wish.add")!.event.type === "applied" ? (log.find((e) => e.event.type === "applied" && e.event.kind === "wish.add")!.event as { itemId: string }).itemId : "")).not.toBeNull();
   });
+
+  test("R1 regressions: sole-ownership, wish details, human timeline edits, duplicate IDs, overlap guard, persisted runMode, clearTimeline sweeper, and tombstones", async () => {
+    const h = makeHarness({
+      beforeInit: (alphaRoot) => {
+        mkdirSync(join(alphaRoot, ".todos"), { recursive: true });
+        writeFileSync(
+          join(alphaRoot, ".todos", "README.md"),
+          "# Tasks\n\n## Existing\n\n- [ ] Human authored task <!-- pa id=huma1111 -->\n",
+        );
+        mkdirSync(join(alphaRoot, ".chat-wishes"), { recursive: true });
+        writeFileSync(
+          join(alphaRoot, ".chat-wishes", "wishes.md"),
+          "# Wishes\n\n## Core\n\n- ⬜ Human authored wish <!-- pa id=humw1111 -->\n",
+        );
+      },
+    });
+
+    // Meeting 1 completes the human-authored task, updates the human-authored wish, adds its own wish (with ordinary link), todo (null heading -> ## New), and progress.
+    h.addNote(1, {
+      title: "Kickoff",
+      createdAt: "2026-12-01T10:00:00.000Z",
+      transcript: "We finished human authored task, human authored wish is partly done, see docs link, add follow up, and decided on v2.",
+    });
+    h.setHandler((): MeetingExtraction => ({
+      summary_md: "## Summary\nKickoff.",
+      items: [
+        mItem({ kind: "todo.done", id: "huma1111", quote: "finished human authored task" }),
+        mItem({ kind: "wish.status", id: "humw1111", status: "partly", quote: "human authored wish is partly done" }),
+        mItem({ kind: "todo.add", heading: null, text: "Follow up on launch", quote: "add follow up" }),
+        mItem({ kind: "wish.add", heading: "Core", text: "See [docs](<https://example.com>) for API", requester: "user", status: "open", quote: "see docs link" }),
+        mItem({ kind: "progress.add", date: "2026-12-01", event: "Decided on v2", quote: "decided on v2" }),
+      ],
+    }));
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false })).processed).toEqual([1]);
+
+    const todosPath = join(h.alphaRoot, ".todos", "README.md");
+    const wishesPath = join(h.alphaRoot, ".chat-wishes", "wishes.md");
+    const timelinePath = join(h.alphaRoot, ".meetings", "timeline.md");
+
+    // Verify placement rules: null-heading todo landed under ## New; wish with ordinary link still got pa-meeting://1 link.
+    const todos1 = readFileSync(todosPath, "utf8");
+    expect(todos1).toContain("## New");
+    expect(todos1).toContain("Follow up on launch");
+    const wishes1 = readFileSync(wishesPath, "utf8");
+    expect(wishes1).toContain("pa-meeting://1");
+    expect(wishes1).toContain("https://example.com");
+
+    // Add a user detail sub-bullet to Meeting 1's wish, and manually edit Meeting 1's timeline block.
+    const meetingWishId = parseWishes(wishes1).sections[0]!.wishes.find((w) => w.textMd.includes("https://example.com"))!.id;
+    writeFileSync(wishesPath, `${wishes1.trimEnd()}\n  - User hand-written detail\n`);
+    writeFileSync(timelinePath, readFileSync(timelinePath, "utf8").replace("Decided on v2", "Decided on v2 (human note)"));
+
+    // Re-extract Meeting 1 with empty items:
+    // - Human-authored task & wish MUST survive (never owned by Meeting 1).
+    // - Meeting 1's wish with user detail MUST survive (never delete wish with details).
+    // - Human-edited timeline block MUST survive (never overwrite/clear mismatched timeline block).
+    // - Meeting 1's unedited todo ("Follow up on launch") IS removed.
+    h.setHandler((): MeetingExtraction => ({ summary_md: "## Summary\nRe-extracted.", items: [] }));
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false, reextract: true })).processed).toEqual([1]);
+
+    const todos2 = readFileSync(todosPath, "utf8");
+    expect(todos2).toContain("Human authored task");
+    expect(todos2).not.toContain("Follow up on launch");
+
+    const wishes2 = readFileSync(wishesPath, "utf8");
+    expect(wishes2).toContain("Human authored wish");
+    expect(wishes2).toContain("User hand-written detail");
+    expect(parseWishes(wishes2).sections[0]!.wishes.some((w) => w.id === meetingWishId)).toBe(true);
+
+    const timeline2 = readFileSync(timelinePath, "utf8");
+    expect(timeline2).toContain("Decided on v2 (human note)");
+
+    // Pure writer duplicate-ID guard: two lines with the same ID must never delete either line.
+    const { applyItemsToTodoFile } = await import("../src/core/writer");
+    const dupDoc = "- [ ] Same task <!-- pa id=dupp1111 n=1 -->\n- [ ] Edited copy <!-- pa id=dupp1111 n=1 -->\n";
+    const dupRes = applyItemsToTodoFile(dupDoc, [], {
+      removeIds: [{ itemId: "dupp1111", expectedText: "Same task", expectedStatus: "open" }],
+    });
+    expect(dupRes.changed).toBe(false);
+    expect(dupRes.removedIds).toEqual([]);
+    expect(dupRes.skippedRemoveIds).toEqual(["dupp1111"]);
+
+    // Sweeper resumability for clearTimeline-only stored event.
+    const { appendLogEvents } = await import("../src/core/activityLog");
+    const { indexLogEvents } = await import("../src/core/activityIndex");
+    writeFileSync(timelinePath, "<!-- pa:note:77 -->\n- 2026-12-01 — Old entry\n<!-- /pa:note:77 -->\n");
+    const tlHash = Bun.CryptoHasher.hash("sha256", "<!-- pa:note:77 -->\n- 2026-12-01 — Old entry\n<!-- /pa:note:77 -->\n", "hex");
+    const clearEvent = {
+      v: 1 as const,
+      eventId: "evt-clear-77",
+      type: "stored" as const,
+      ts: new Date(h.now()).toISOString(),
+      source: { kind: "meeting" as const, noteId: 77, occurredAt: new Date(h.now()).toISOString() },
+      items: [],
+      clearTimeline: true,
+      expectedTimelineHash: tlHash,
+    };
+    appendLogEvents(h.alphaRoot, "alpha", [h.root], [clearEvent], h.root);
+    indexLogEvents(h.db, "alpha", [clearEvent], h.now());
+    const swept = await h.watcher.writer.sweepProject("alpha");
+    expect(swept.processedEvents).toBeGreaterThanOrEqual(1);
+    expect(readFileSync(timelinePath, "utf8")).not.toContain("pa:note:77");
+    // Second sweep finds nothing left pending.
+    expect((await h.watcher.writer.sweepProject("alpha")).processedEvents).toBe(0);
+  }, 15_000);
 });

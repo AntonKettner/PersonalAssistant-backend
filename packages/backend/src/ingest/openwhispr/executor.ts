@@ -9,7 +9,9 @@ import {
   getIndexedItem,
   getLatestStoredEventForSource,
   getProjectKnownIds,
+  getStoredEventById,
   indexLogEvents,
+  isItemSolelyOwnedBySource,
   listOwnedItemsForSource,
   syncProjectLogToIndex,
   type IndexedItem,
@@ -105,20 +107,23 @@ function hasSurvivingChildren(lines: readonly string[], task: { line: number; en
   return false;
 }
 
-// Rule 1: meeting N owns item X iff X is in N's indexed stored items, X's marker is uniquely in the file, and its text + checkbox status equal logged values.
+// Rule 1: meeting N owns item X iff X is in N's indexed stored items, X's marker ID is uniquely in the file, and its text + checkbox status equal logged values.
 function resolveIndexedOwnedIndexes(
   tasks: readonly { index: number; id: string | null; text: string; open?: boolean; owned: boolean }[],
   ownedItems: readonly OwnedTodoRecord[],
 ): Set<number> {
   const matched = new Set<number>();
   for (const item of ownedItems) {
-    const hits = tasks.filter(
-      (t) =>
-        t.id === item.itemId &&
-        t.text === item.text &&
-        (item.status === undefined || item.status === null || t.open === undefined || (t.open ? "open" : "done") === item.status),
-    );
-    if (hits.length === 1) matched.add(hits[0]!.index);
+    // Require unique ID in the entire file BEFORE checking text and status (never delete on ambiguous IDs).
+    const idHits = tasks.filter((t) => t.id === item.itemId);
+    const only = idHits.length === 1 ? idHits[0] : undefined;
+    if (
+      only &&
+      only.text === item.text &&
+      (item.status === undefined || item.status === null || only.open === undefined || (only.open ? "open" : "done") === item.status)
+    ) {
+      matched.add(only.index);
+    }
   }
   return matched;
 }
@@ -534,6 +539,20 @@ export function resolveMeetingPaths(noteId: number, route: ProjectRoute, config:
     const existing = lstatSync(target, { throwIfNoEntry: false });
     if (existing && !existing.isFile()) throw new PathSafetyError("Meeting output path is not a regular file");
   }
+  // Also ensure no mapped wishes file or secondary to-do file overlaps meeting raw/note outputs.
+  if (effectiveMap) {
+    const extraMapped = [
+      ...(effectiveMap.wishes.valid && effectiveMap.wishes.absPath ? [effectiveMap.wishes.absPath] : []),
+      ...effectiveMap.todos.flatMap((t) => (t.valid && t.absPath ? [t.absPath] : [])),
+    ];
+    for (const mappedPath of extraMapped) {
+      for (const meetingOut of [raw, note]) {
+        if (mappedPath === meetingOut || mappedPath.startsWith(meetingOut + sep) || meetingOut.startsWith(mappedPath + sep)) {
+          throw new PathSafetyError("Meeting output paths overlap mapped list");
+        }
+      }
+    }
+  }
   return {
     paths,
     candidates,
@@ -564,8 +583,18 @@ export function preflightMeeting(
   }
 }
 
-export const MeetingReplayOutputSchema = z.union([MeetingExtractionSchema, SynthesisOutputSchema]);
+export const StoredReplayRefSchema = z.object({
+  storedEventId: z.string().min(1),
+  summaryMd: z.string().min(1),
+});
+export type StoredReplayRef = z.infer<typeof StoredReplayRefSchema>;
+
+export const MeetingReplayOutputSchema = z.union([MeetingExtractionSchema, SynthesisOutputSchema, StoredReplayRefSchema]);
 export type MeetingReplayOutput = z.infer<typeof MeetingReplayOutputSchema>;
+
+function isStoredReplayRef(output: MeetingReplayOutput): output is StoredReplayRef {
+  return "storedEventId" in output;
+}
 
 function isMeetingExtraction(output: MeetingReplayOutput): output is MeetingExtraction {
   return "items" in output;
@@ -703,6 +732,8 @@ export function removeMeetingFiles(options: {
   backupDir?: string;
   ownedTodoItems?: readonly OwnedTodoRecord[];
   ownedWishItems?: readonly OwnedTodoRecord[];
+  hasOpenTodoSession?: () => boolean;
+  hasOpenWishSession?: (projectRoot: string) => boolean;
   db?: Database;
   now?: () => number;
 }): OwnedBackup[] {
@@ -718,6 +749,8 @@ export function removeMeetingFiles(options: {
     backupDir,
     ownedTodoItems,
     ownedWishItems,
+    hasOpenTodoSession,
+    hasOpenWishSession,
     db,
     now = Date.now,
   } = options;
@@ -735,10 +768,11 @@ export function removeMeetingFiles(options: {
     const timelineEntry = validateMapEntry("timeline", route.timeline_path, canonicalRoot, allowedRoots, childProjects, homeDir);
     const timelineDecision = classifyListWrite(timelineEntry, isAllowed);
 
-    // Group owned todo items by their indexed fileRel (Rule 4: cross-file removal uses index fileRel, never todosPath).
+    // Group solely-owned todo items by their indexed fileRel (Rule 4: cross-file removal uses index fileRel, never todosPath).
     const todoFiles = new Map<string, OwnedTodoRecord[]>();
     if (ownedTodoItems && ownedTodoItems.length > 0) {
       for (const item of ownedTodoItems) {
+        if (db && !isItemSolelyOwnedBySource(db, route.id, item.itemId, "meeting", String(noteId))) continue;
         const rel = item.fileRel ?? route.todos_path;
         const list = todoFiles.get(rel) ?? [];
         list.push(item);
@@ -749,6 +783,7 @@ export function removeMeetingFiles(options: {
     if (ownedWishItems && ownedWishItems.length > 0) {
       for (const item of ownedWishItems) {
         if (!item.fileRel) continue;
+        if (db && !isItemSolelyOwnedBySource(db, route.id, item.itemId, "meeting", String(noteId))) continue;
         const list = wishFiles.get(item.fileRel) ?? [];
         list.push(item);
         wishFiles.set(item.fileRel, list);
@@ -796,6 +831,8 @@ export function removeMeetingFiles(options: {
     const sourceRef: SourceRef = { kind: "meeting", noteId, occurredAt: ts };
     for (const { key, relPath, candidate, enabled, requireIgnored, todoItems, wishItems } of targets) {
       if (!enabled) continue;
+      if (key === "todos" && hasOpenTodoSession?.()) continue;
+      if (key === "wishes" && hasOpenWishSession?.(canonicalRoot)) continue;
       let path: string;
       try {
         path = resolveSafePath(candidate, canonicalRoot, allowedRoots, homeDir);
@@ -956,7 +993,8 @@ export async function synthesizeMeeting(options: {
       live: ReturnType<typeof preflight>,
       summaryMd: string,
       auditMarkdown: string,
-    ): { raw: string; note: string; todos: string; timeline: string; ownership: MeetingOwnership } => {
+      timelineOwnedByPa: boolean,
+    ): { raw: string; note: string; todos: string; timeline: string; wishes: string | null; ownership: MeetingOwnership } => {
       const tempName = atomicTempName();
       const touchesPa = isInsidePaDir(route.raw_transcripts_dir) || isInsidePaDir(route.notes_dir);
       const paDir = join(live.routeRoot, PA_DIR);
@@ -1007,10 +1045,15 @@ export async function synthesizeMeeting(options: {
       const liveTimelineText = live.timelineDecision.readable && live.timelineDecision.absPath ? readText(live.timelineDecision.absPath) ?? "" : "";
       const tlLines = splitLinesPreservingEndings(liveTimelineText);
       const tlBlock = live.timelineDecision.writable ? timelineBlock(tlLines, note.id) : undefined;
+      const liveBlockHash = tlBlock ? contentHash(tlLines.slice(tlBlock.from, tlBlock.to + 1).join("")) : null;
+      // Never adopt a human-edited timeline block as PA-owned; keep previous ownership hash unless PA wrote/verified it.
+      const nextTimelineHash = timelineOwnedByPa
+        ? liveBlockHash
+        : (options.ownership?.timeline ?? null);
       const ownership: MeetingOwnership = {
         raw: contentHash(rendered.markdown),
         note: contentHash(noteMarkdown),
-        timeline: tlBlock ? contentHash(tlLines.slice(tlBlock.from, tlBlock.to + 1).join("")) : null,
+        timeline: nextTimelineHash,
         summaryMd: summaryMd.trim(),
         backups: [
           ...new Map(
@@ -1021,13 +1064,33 @@ export async function synthesizeMeeting(options: {
           ).values(),
         ],
       };
-      return { ...live.paths, ownership };
+      return {
+        ...live.paths,
+        wishes: effectiveMap.wishes.valid ? effectiveMap.wishes.absPath : null,
+        ownership,
+      };
     };
 
     const cachedOutput = replay.load();
     const unchangedSource = Boolean(
       options.appliedSha && options.currentSha && options.appliedSha === options.currentSha && options.previousProjectId === route.id,
     );
+
+    // Crash recovery after `stored` was committed: resume the exact stored event without minting new IDs.
+    if (cachedOutput !== undefined && isStoredReplayRef(cachedOutput) && db) {
+      if (!options.stillCurrent()) return null;
+      await options.validateRoute?.();
+      if (!options.stillCurrent()) return null;
+      const live = preflight();
+      syncProjectLogToIndex(db, route.id, live.routeRoot, live.allowedRoots, homeDir, now());
+      const storedEvent = getStoredEventById(db, route.id, cachedOutput.storedEventId);
+      if (storedEvent) {
+        writer.adoptProjectFilesUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots);
+        const results = writer.applyStoredEventUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots, storedEvent);
+        const timelineApplied = results.some((r) => r.kind === "progress.add" && r.status === "applied") || Boolean(storedEvent.clearTimeline);
+        return writeRawAndNote(live, cachedOutput.summaryMd, renderMeetingAuditTable(results, [], storedEvent.items), timelineApplied);
+      }
+    }
 
     // Concept §2: forced resync of an unchanged source replays its stored items with no LLM call and no ID change.
     if (options.forceResync && !options.reextract && unchangedSource && cachedOutput === undefined && db) {
@@ -1037,16 +1100,25 @@ export async function synthesizeMeeting(options: {
       const live = preflight();
       syncProjectLogToIndex(db, route.id, live.routeRoot, live.allowedRoots, homeDir, now());
       const prevStored = getLatestStoredEventForSource(db, route.id, "meeting", String(note.id));
+      const existingNote = readText(live.paths.note) ?? "";
+      const extractedExistingSummary = existingNote
+        .replace(/^<!-- pa:meeting:\d+ one_line_summary: [^\n]* -->\r?\n/, "")
+        .split(/\r?\n\r?\n## Task & Timeline Updates Applied/)[0]
+        ?.trim();
+      const summaryMd = options.ownership?.summaryMd || extractedExistingSummary || (prevStored ? `## ${note.title}` : "");
       if (prevStored) {
         writer.adoptProjectFilesUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots);
-        const results = writer.applyStoredEventUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots, prevStored);
-        const existingNote = readText(live.paths.note) ?? "";
-        const extractedExistingSummary = existingNote
-          .replace(/^<!-- pa:meeting:\d+ one_line_summary: [^\n]* -->\r?\n/, "")
-          .split(/\r?\n\r?\n## Task & Timeline Updates Applied/)[0]
-          ?.trim();
-        const summaryMd = options.ownership?.summaryMd || extractedExistingSummary || `## ${note.title}`;
-        return writeRawAndNote(live, summaryMd, renderMeetingAuditTable(results, [], prevStored.items));
+        const eventToReplay: StoredEvent =
+          prevStored.expectedTimelineHash !== undefined
+            ? prevStored
+            : { ...prevStored, expectedTimelineHash: options.ownership?.timeline ?? null };
+        const results = writer.applyStoredEventUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots, eventToReplay);
+        const timelineApplied = results.some((r) => r.kind === "progress.add" && r.status === "applied");
+        return writeRawAndNote(live, summaryMd || `## ${note.title}`, renderMeetingAuditTable(results, [], prevStored.items), timelineApplied);
+      }
+      if (summaryMd) {
+        // Legacy summary-only unchanged meeting: replay without calling the LLM.
+        return writeRawAndNote(live, summaryMd, renderMeetingAuditTable([], [], []), false);
       }
     }
 
@@ -1054,8 +1126,9 @@ export async function synthesizeMeeting(options: {
       options.reextract || (options.appliedSha && options.currentSha && options.appliedSha !== options.currentSha && options.previousProjectId === route.id),
     );
 
-    let output: MeetingReplayOutput;
-    if (cachedOutput !== undefined) {
+    let output: MeetingExtraction | SynthesisOutput;
+    let promptLookup: DigestLookup | undefined;
+    if (cachedOutput !== undefined && !isStoredReplayRef(cachedOutput)) {
       output = cachedOutput;
     } else {
       if (!options.stillCurrent()) return null;
@@ -1080,6 +1153,7 @@ export async function synthesizeMeeting(options: {
         registry: registryLike,
         reextractSource: reextractFilter,
       });
+      promptLookup = digest.lookup;
       const prompt = buildMeetingExtractionPrompt({
         digestText: digest.text,
         transcriptMarkdown: rendered.markdown,
@@ -1103,15 +1177,16 @@ export async function synthesizeMeeting(options: {
       isReextract && db
         ? classifyMeetingOwnedItems({ db, projectId: route.id, noteId: note.id, effectiveMap, registry: registryLike })
         : { uneditedItemIds: new Set<string>(), editedSurvivorIds: new Set<string>() };
-    const liveDigest = buildProjectDigest({
-      projectId: route.id,
-      projectName: route.name ?? route.id,
-      effectiveMap,
-      registry: registryLike,
-      reextractSource: isReextract
-        ? { kind: "meeting", noteId: note.id, ...liveOwned }
-        : undefined,
-    });
+    // Retain the pre-LLM digest lookup when available so `from` reflects what the model actually saw (never overwriting mid-call edits).
+    const validationLookup =
+      promptLookup ??
+      buildProjectDigest({
+        projectId: route.id,
+        projectName: route.name ?? route.id,
+        effectiveMap,
+        registry: registryLike,
+        reextractSource: isReextract ? { kind: "meeting", noteId: note.id, ...liveOwned } : undefined,
+      }).lookup;
 
     const validated = isMeetingExtraction(output)
       ? validateAndConvertMeetingExtraction({
@@ -1123,12 +1198,12 @@ export async function synthesizeMeeting(options: {
           transcriptBody: rendered.body,
           noteContent: note.content,
           extraction: output,
-          lookup: liveDigest.lookup,
+          lookup: validationLookup,
           knownIds,
         })
       : convertLegacySynthesisToLogItems(
           output,
-          liveDigest.lookup,
+          validationLookup,
           knownIds,
           live.todosDecision.readable && live.todosDecision.absPath ? readText(live.todosDecision.absPath) ?? "" : "",
         );
@@ -1158,10 +1233,23 @@ export async function synthesizeMeeting(options: {
       items: validated.items,
       removeIds: isReextract && liveOwned.uneditedItemIds.size > 0 ? [...liveOwned.uneditedItemIds] : undefined,
       clearTimeline,
+      expectedTimelineHash: options.ownership?.timeline ?? null,
       adopt: false,
+      onStored: (storedEventId) => {
+        // Persist storedEventId immediately after storing so a crash before `done` resumes the same IDs.
+        replay.save({ storedEventId, summaryMd: validated.summaryMd });
+      },
     });
+    const timelineApplied =
+      applied.results.some((r) => r.kind === "progress.add" && r.status === "applied") ||
+      (clearTimeline && !applied.results.some((r) => r.kind === "progress.add" && r.status === "skipped"));
 
-    return writeRawAndNote(live, validated.summaryMd, renderMeetingAuditTable(applied.results, validated.rejected, validated.items));
+    return writeRawAndNote(
+      live,
+      validated.summaryMd,
+      renderMeetingAuditTable(applied.results, validated.rejected, validated.items),
+      timelineApplied,
+    );
   }
 
   // Legacy standalone fallback when unit tests call synthesizeMeeting directly without writer/effectiveMap.
@@ -1235,7 +1323,7 @@ export async function synthesizeMeeting(options: {
   };
   const cachedLegacy = replay.load();
   let output: SynthesisOutput;
-  if (cachedLegacy !== undefined && !isMeetingExtraction(cachedLegacy)) {
+  if (cachedLegacy !== undefined && !isMeetingExtraction(cachedLegacy) && !isStoredReplayRef(cachedLegacy)) {
     output = cachedLegacy;
   } else {
     if (!options.stillCurrent()) return null;
@@ -1545,5 +1633,5 @@ export async function synthesizeMeeting(options: {
       ).values(),
     ],
   };
-  return { ...live.paths, ownership };
+  return { ...live.paths, wishes: null, ownership };
 }

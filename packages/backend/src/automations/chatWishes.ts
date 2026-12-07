@@ -216,10 +216,12 @@ export function createChatWishes(options: {
 
   const dailyCapReached = (at: number): boolean => {
     try {
+      // §6: one global daily cap, meetings first — reserve 20% headroom for meetings when cap >= 5.
+      const threadCap = dailyCap >= 5 ? Math.floor(dailyCap * 0.8) : dailyCap;
       const row = db
         .query<{ n: number }, [number]>("SELECT COUNT(*) AS n FROM provider_runs WHERE occurred_at >= ?")
         .get(at - DAY_MS);
-      return (row?.n ?? 0) >= dailyCap;
+      return (row?.n ?? 0) >= threadCap;
     } catch {
       return false;
     }

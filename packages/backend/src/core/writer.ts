@@ -14,11 +14,13 @@ import {
   getLastStatusTsExcludingSource,
   getProjectKnownIds,
   indexLogEvents,
+  isItemSolelyOwnedBySource,
   isItemTombstoned,
   listOwnedItemsForSource,
   listPendingAppStoredEvents,
   listPendingStoredEvents,
   syncProjectLogToIndex,
+  TIMELINE_CLEAR_SENTINEL,
   type IndexedItem,
 } from "./activityIndex";
 import {
@@ -280,15 +282,16 @@ export function applyItemsToTodoFile(
     const indexToRemId = new Map<number, string>();
     for (const rem of options.removeIds) {
       if (options.deferAll || options.deferredItemIds?.has(rem.itemId)) continue;
-      const matches = parsed.tasks.filter(
-        (t) =>
-          t.marker?.id === rem.itemId &&
-          t.text === rem.expectedText &&
-          (rem.expectedStatus === undefined || rem.expectedStatus === null || (t.done ? "done" : "open") === rem.expectedStatus),
-      );
-      if (matches.length === 1) {
-        removeIndexes.push(matches[0]!.index);
-        indexToRemId.set(matches[0]!.index, rem.itemId);
+      // Require unique ID in the entire file BEFORE checking text and status (never delete on ambiguous IDs).
+      const idMatches = parsed.tasks.filter((t) => t.marker?.id === rem.itemId);
+      const only = idMatches.length === 1 ? idMatches[0] : undefined;
+      if (
+        only &&
+        only.text === rem.expectedText &&
+        (rem.expectedStatus === undefined || rem.expectedStatus === null || (only.done ? "done" : "open") === rem.expectedStatus)
+      ) {
+        removeIndexes.push(only.index);
+        indexToRemId.set(only.index, rem.itemId);
       } else {
         skippedRemoveIds.push(rem.itemId);
       }
@@ -331,7 +334,9 @@ export function applyItemsToTodoFile(
         continue;
       }
       const lineText = `- [ ] ${cleanText} ${formatPaMarker(item.id, noteId)}`;
-      const next = appendTodoLineSafely(content, lineText, item.id, cleanText, item.heading);
+      // Extracted to-dos with heading === null land under `## New` (§3); app-created to-dos keep undefined (append).
+      const targetHeading = item.heading !== undefined ? (item.heading ?? (options?.source?.kind !== "app" ? "New" : null)) : null;
+      const next = appendTodoLineSafely(content, lineText, item.id, cleanText, targetHeading);
       if (next === null || Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsafe_append" });
         continue;
@@ -477,14 +482,14 @@ export function applyItemsToWishFile(
   const findWishById = (md: string, id: string) => {
     const lines = splitLinesPreservingEndings(md);
     const parsed = parseWishes(md);
-    const matches: { line: number; textMd: string; status: string }[] = [];
+    const matches: { line: number; textMd: string; status: string; detailMd: string | null }[] = [];
     for (const section of parsed.sections) {
       for (const wish of section.wishes) {
         if (wish.id !== id) continue;
         const rawLine = (lines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
         const trailing = parseTrailingMarker(rawLine);
         if (trailing.marker?.id === id) {
-          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status });
+          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status, detailMd: wish.detailMd });
         }
       }
     }
@@ -494,7 +499,7 @@ export function applyItemsToWishFile(
   const stripSourceLink = (textMd: string) =>
     textMd.replace(/\s*\(\[[^\]]*\]\(<(?:pa-meeting:\/\/\d+|https?:\/\/[^>]+|t3-thread:\/\/[^>]+)>\)\)\s*$/, "").trim();
 
-  // First process any requested removals (only removing wishes whose marker ID, text, and status still match logged values).
+  // First process any requested removals (only removing wishes whose marker ID, text, status match AND have no detail sub-bullets).
   if (options?.removeIds && options.removeIds.length > 0) {
     for (const rem of options.removeIds) {
       if (options.deferAll || options.deferredItemIds?.has(rem.itemId)) continue;
@@ -504,6 +509,11 @@ export function applyItemsToWishFile(
         continue;
       }
       const target = matches[0]!;
+      // Never delete a wish that carries detail sub-bullets (protects user/thread details from deletion).
+      if (target.detailMd && target.detailMd.trim().length > 0) {
+        skippedRemoveIds.push(rem.itemId);
+        continue;
+      }
       const textMatches = target.textMd === rem.expectedText || stripSourceLink(target.textMd) === rem.expectedText;
       const statusMatches = rem.expectedStatus === undefined || rem.expectedStatus === null || target.status === rem.expectedStatus;
       if (!textMatches || !statusMatches) {
@@ -559,7 +569,8 @@ export function applyItemsToWishFile(
         continue;
       }
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : status === "reopened" ? "🔁" : "⬜";
-      const withSource = sourceLinkSuffix && !cleanText.includes("](<") ? `${cleanText}${sourceLinkSuffix}` : cleanText;
+      const hasSourceLink = /(?:pa-meeting:\/\/\d+|t3-thread:\/\/|app\.t3\.codes\/threads\/)/.test(cleanText);
+      const withSource = sourceLinkSuffix && !hasSourceLink ? `${cleanText}${sourceLinkSuffix}` : cleanText;
       const lineText = `- ${statusEmoji} ${withSource} ${formatPaMarker(item.id, noteId)}`;
       const lines = splitLinesPreservingEndings(content);
       const heading = item.heading ?? "New";
@@ -707,24 +718,51 @@ function timelineBlockRange(lines: readonly string[], blockKey: string) {
   return undefined;
 }
 
-// Pure writer for a timeline file: manages `pa:note:<source>` blocks and idempotent progress.add entries.
+// Pure writer for a timeline file: manages `pa:note:<source>` blocks and idempotent progress.add entries without overwriting human edits.
 export function applyItemsToTimelineFile(
   source: string,
   items: readonly LogItem[],
-  options?: { source?: SourceRef; clearBlock?: boolean },
+  options?: { source?: SourceRef; clearBlock?: boolean; expectedBlockHash?: string | null },
 ): PureWriteResult {
   const results: WriteItemResult[] = [];
   const progressItems = items.filter((item): item is Extract<LogItem, { kind: "progress.add" }> => item.kind === "progress.add");
   const blockKey = options?.source ? sourceIdOf(options.source) : "app";
   const lines = source ? splitLinesPreservingEndings(source) : [];
   const range = timelineBlockRange(lines, blockKey);
+  const existingBlockText = range ? lines.slice(range.from, range.to + 1).join("") : null;
+  const blockEditedByUser =
+    existingBlockText !== null &&
+    options?.expectedBlockHash !== undefined &&
+    (options.expectedBlockHash === null ||
+      Bun.CryptoHasher.hash("sha256", existingBlockText, "hex") !== options.expectedBlockHash);
+
   if (progressItems.length === 0) {
     if (options?.clearBlock && range) {
+      if (blockEditedByUser) {
+        return {
+          content: source,
+          changed: false,
+          results: [
+            { itemId: TIMELINE_CLEAR_SENTINEL, kind: "progress.add", file: "", status: "skipped", reason: "edited_by_user" },
+          ],
+        };
+      }
       const next = [...lines.slice(0, range.from), ...lines.slice(range.to + 1)].join("");
       return {
         content: next,
         changed: next !== source,
-        results: items.map((item) => ({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsupported_kind" })),
+        results: [
+          { itemId: TIMELINE_CLEAR_SENTINEL, kind: "progress.add", file: "", status: "applied" },
+        ],
+      };
+    }
+    if (options?.clearBlock) {
+      return {
+        content: source,
+        changed: false,
+        results: [
+          { itemId: TIMELINE_CLEAR_SENTINEL, kind: "progress.add", file: "", status: "applied" },
+        ],
       };
     }
     return {
@@ -736,6 +774,21 @@ export function applyItemsToTimelineFile(
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   const entryLines = progressItems.map((p) => `- ${p.date} — ${p.event}`);
   const block = [`<!-- pa:note:${blockKey} -->`, ...entryLines, `<!-- /pa:note:${blockKey} -->`].join(newline);
+  if (range && blockEditedByUser) {
+    // Allow idempotent replay when the existing block already matches our exact target block.
+    const existingTrimmed = existingBlockText!.replace(/\r?\n$/, "");
+    if (existingTrimmed !== block) {
+      return {
+        content: source,
+        changed: false,
+        results: items.map((item) =>
+          item.kind === "progress.add"
+            ? { itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "edited_by_user" }
+            : { itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsupported_kind" },
+        ),
+      };
+    }
+  }
   let next: string;
   if (range) {
     next = [...lines.slice(0, range.from), block + lineEnding(lines[range.to] ?? ""), ...lines.slice(range.to + 1)].join("");
@@ -994,6 +1047,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     stored: StoredEvent,
     pendingItemIds?: ReadonlySet<string>,
     pendingRemoveIds?: ReadonlySet<string>,
+    pendingClearTimeline?: boolean,
   ): WriteItemResult[] {
     const canonicalRoot = canonicalizePath(projectRoot, homeDir);
     const itemsToApply = stored.items.filter((item) => !pendingItemIds || pendingItemIds.has(item.id));
@@ -1075,8 +1129,8 @@ export function createProjectWriter(options: ProjectWriterOptions) {
         });
         continue;
       }
-      // Never remove an item whose ownership has transferred (e.g. edited in the app while deferred).
-      if (indexed.sourceKind !== stored.source.kind || indexed.sourceId !== storedSourceId) {
+      // Never remove an item unless solely owned by this source (created by it and never modified by another source/app).
+      if (!isItemSolelyOwnedBySource(db, projectId, remId, stored.source.kind, storedSourceId)) {
         logEvents.push({
           v: 1,
           eventId: randomUUID(),
@@ -1095,8 +1149,9 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       removesByFile.set(indexed.fileRel, list);
     }
 
+    const shouldClearTimeline = Boolean(stored.clearTimeline && (pendingClearTimeline === undefined || pendingClearTimeline));
     const allFiles = new Set<string>([...itemsByFile.keys(), ...removesByFile.keys()]);
-    if (stored.clearTimeline && effectiveMap.timeline.valid) {
+    if (shouldClearTimeline && effectiveMap.timeline.valid) {
       allFiles.add(effectiveMap.timeline.path);
     }
     const openTodoEditor = stored.source.kind !== "app" && Boolean(options.hasOpenTodoSession?.());
@@ -1136,6 +1191,20 @@ export function createProjectWriter(options: ProjectWriterOptions) {
             reason,
           });
         }
+        if (shouldClearTimeline && relPath === effectiveMap.timeline.path) {
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: TIMELINE_CLEAR_SENTINEL,
+            kind: "progress.add",
+            file: relPath,
+            reason,
+          });
+        }
         continue;
       }
 
@@ -1148,9 +1217,9 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       }
 
       const absPath = decision.absPath;
-      if (inspectPathSegments(canonicalRoot, relPath) !== "ok") {
+      const skipAllForFile = (reason: string) => {
         for (const item of fileItems) {
-          results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "skipped", reason: "unsafe_path" });
+          results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "skipped", reason });
           logEvents.push({
             v: 1,
             eventId: randomUUID(),
@@ -1161,9 +1230,40 @@ export function createProjectWriter(options: ProjectWriterOptions) {
             itemId: item.id,
             kind: item.kind,
             file: relPath,
-            reason: "unsafe_path",
+            reason,
           });
         }
+        for (const rem of fileRemoves) {
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: rem.itemId,
+            file: relPath,
+            reason,
+          });
+        }
+        if (shouldClearTimeline && relPath === effectiveMap.timeline.path) {
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: TIMELINE_CLEAR_SENTINEL,
+            kind: "progress.add",
+            file: relPath,
+            reason,
+          });
+        }
+      };
+
+      if (inspectPathSegments(canonicalRoot, relPath) !== "ok") {
+        skipAllForFile("unsafe_path");
         continue;
       }
 
@@ -1172,41 +1272,13 @@ export function createProjectWriter(options: ProjectWriterOptions) {
         try {
           const strict = readTodos(absPath);
           if (strict && !strict.editable) {
-            for (const item of fileItems) {
-              results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "skipped", reason: "uneditable" });
-              logEvents.push({
-                v: 1,
-                eventId: randomUUID(),
-                type: "skipped",
-                ts,
-                storedEventId: stored.eventId,
-                source: stored.source,
-                itemId: item.id,
-                kind: item.kind,
-                file: relPath,
-                reason: "uneditable",
-              });
-            }
+            skipAllForFile("uneditable");
             continue;
           }
           currentText = strict?.text;
         } catch (error) {
           const reason = error instanceof TodosTooLargeError ? "too_large" : "unreadable";
-          for (const item of fileItems) {
-            results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "skipped", reason });
-            logEvents.push({
-              v: 1,
-              eventId: randomUUID(),
-              type: "skipped",
-              ts,
-              storedEventId: stored.eventId,
-              source: stored.source,
-              itemId: item.id,
-              kind: item.kind,
-              file: relPath,
-              reason,
-            });
-          }
+          skipAllForFile(reason);
           continue;
         }
       } else {
@@ -1218,7 +1290,11 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           ? applyItemsToTodoFile(currentText ?? "", fileItems, { source: stored.source, removeIds: fileRemoves })
           : kind === "wish"
             ? applyItemsToWishFile(currentText ?? "", fileItems, { source: stored.source, removeIds: fileRemoves })
-            : applyItemsToTimelineFile(currentText ?? "", fileItems, { source: stored.source, clearBlock: stored.clearTimeline });
+            : applyItemsToTimelineFile(currentText ?? "", fileItems, {
+                source: stored.source,
+                clearBlock: shouldClearTimeline,
+                expectedBlockHash: stored.expectedTimelineHash,
+              });
 
       if (pureResult.changed) {
         const tempName = atomicTempName();
@@ -1245,7 +1321,8 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       }
 
       for (const res of pureResult.results) {
-        results.push(res);
+        const resFile = res.file || relPath;
+        if (res.itemId !== TIMELINE_CLEAR_SENTINEL) results.push({ ...res, file: resFile });
         if (res.status === "applied") {
           logEvents.push({
             v: 1,
@@ -1256,7 +1333,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
             source: stored.source,
             itemId: res.itemId,
             kind: res.kind,
-            file: res.file,
+            file: resFile,
             text: res.text,
             status: res.itemStatus,
           });
@@ -1270,7 +1347,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
             source: stored.source,
             itemId: res.itemId,
             kind: res.kind,
-            file: res.file,
+            file: resFile,
             reason: res.reason ?? "skipped",
           });
         }
@@ -1320,7 +1397,9 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     items: readonly LogItem[];
     removeIds?: readonly string[];
     clearTimeline?: boolean;
+    expectedTimelineHash?: string | null;
     adopt?: boolean;
+    onStored?: (storedEventId: string) => void;
   }): { storedEventId: string; results: WriteItemResult[] } {
     if (params.adopt !== false) {
       adoptProjectFilesUnlocked(params.projectId, params.canonicalRoot, params.effectiveMap, params.allowedRoots);
@@ -1335,9 +1414,11 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       items: [...params.items],
       ...(params.removeIds && params.removeIds.length > 0 ? { removeIds: [...params.removeIds] } : {}),
       ...(params.clearTimeline ? { clearTimeline: true } : {}),
+      ...(params.expectedTimelineHash !== undefined ? { expectedTimelineHash: params.expectedTimelineHash } : {}),
     };
     appendLogEvents(params.canonicalRoot, params.projectId, params.allowedRoots, [storedEvent], homeDir);
     indexLogEvents(db, params.projectId, [storedEvent], now());
+    params.onStored?.(storedEvent.eventId);
     const results = applyStoredEventUnlocked(
       params.projectId,
       params.canonicalRoot,
@@ -1346,6 +1427,69 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       storedEvent,
     );
     return { storedEventId: storedEvent.eventId, results };
+  }
+
+  // Settles any pending stored events for a rerouted source so the sweeper cannot resurrect old-project items.
+  function retirePendingSourceEventsUnlocked(params: {
+    projectId: string;
+    canonicalRoot: string;
+    allowedRoots: readonly string[];
+    sourceKind: "meeting" | "thread";
+    sourceId: string;
+    reason: string;
+  }): void {
+    const pending = listPendingStoredEvents(db, params.projectId).filter(
+      (entry) => entry.event.source.kind === params.sourceKind && sourceIdOf(entry.event.source) === params.sourceId,
+    );
+    if (pending.length === 0) return;
+    const ts = new Date(now()).toISOString();
+    const events: ActivityEvent[] = [];
+    for (const entry of pending) {
+      for (const itemId of entry.pendingItemIds) {
+        events.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: entry.event.eventId,
+          source: entry.event.source,
+          itemId,
+          reason: params.reason,
+        });
+      }
+      for (const remId of entry.pendingRemoveIds) {
+        events.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: entry.event.eventId,
+          source: entry.event.source,
+          itemId: remId,
+          reason: params.reason,
+        });
+      }
+      if (entry.pendingClearTimeline) {
+        events.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: entry.event.eventId,
+          source: entry.event.source,
+          itemId: TIMELINE_CLEAR_SENTINEL,
+          reason: params.reason,
+        });
+      }
+    }
+    if (events.length > 0) {
+      try {
+        appendLogEvents(params.canonicalRoot, params.projectId, params.allowedRoots, events, homeDir);
+      } catch {
+        // Best-effort log append during reroute/merge teardown.
+      }
+      indexLogEvents(db, params.projectId, events, now());
+    }
   }
 
   // Logs pre-store skipped items (e.g. quote check or ordering check rejections) under an already-held project lock.
@@ -1452,16 +1596,17 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           const removeIndexes: number[] = [];
           const indexToItem = new Map<number, IndexedItem>();
           for (const item of items) {
-            // Rule 1: only remove if marker ID is uniquely in the file AND text & checkbox status equal logged values (otherwise edited survivor).
-            const matches = parsed.tasks.filter(
-              (t) =>
-                t.marker?.id === item.itemId &&
-                t.text === item.text &&
-                (item.status === null || (t.done ? "done" : "open") === item.status),
-            );
-            if (matches.length === 1) {
-              removeIndexes.push(matches[0]!.index);
-              indexToItem.set(matches[0]!.index, item);
+            // Rule 1: require unique ID in file BEFORE checking text & status, and verify sole ownership.
+            const idMatches = parsed.tasks.filter((t) => t.marker?.id === item.itemId);
+            const only = idMatches.length === 1 ? idMatches[0] : undefined;
+            if (
+              only &&
+              isItemSolelyOwnedBySource(db, params.projectId, item.itemId, params.sourceKind, params.sourceId) &&
+              only.text === item.text &&
+              (item.status === null || (only.done ? "done" : "open") === item.status)
+            ) {
+              removeIndexes.push(only.index);
+              indexToItem.set(only.index, item);
             } else {
               skippedIds.push(item.itemId);
             }
@@ -1637,6 +1782,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           entry.event,
           entry.pendingItemIds,
           entry.pendingRemoveIds,
+          entry.pendingClearTimeline,
         );
         for (const r of res) {
           if (r.status === "applied") appliedCount++;
@@ -1673,6 +1819,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     storeAndApply,
     storeAndApplyUnlocked,
     logSkippedEventsUnlocked,
+    retirePendingSourceEventsUnlocked,
     removeSourceTodoItems,
     sweepProject,
     sweepAll,

@@ -114,6 +114,14 @@ const AutoProject = z.object({ root: z.string(), route: ProjectRouteSchema, clas
 const FiledProject = AutoProject.extend({ ownership: MeetingOwnershipSchema });
 const autoKey = (noteId: number) => `openwhispr_auto_project:${noteId}`;
 const ownershipKey = (noteId: number) => `openwhispr_ownership:${noteId}`;
+const runModeKey = (noteId: number) => `openwhispr_run_mode:${noteId}`;
+const pendingCleanupKey = (noteId: number) => `openwhispr_pending_cleanup:${noteId}`;
+const RunModeSchema = z.object({ forceResync: z.boolean().optional(), reextract: z.boolean().optional() });
+const PendingCleanupSchema = z.object({
+  noteId: z.number().int(),
+  original: FiledProject,
+  keepPaths: z.array(z.string()),
+});
 
 function parseStored<T>(schema: z.ZodType<T>, json: string | null | undefined) {
   try {
@@ -311,6 +319,48 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     }, projects.map(({ route }) => route), config, complete, homeDir);
   }
 
+  async function runPendingCleanup(noteId: number, original: z.infer<typeof FiledProject>, keepPaths: readonly string[]): Promise<void> {
+    const childProjects = registry.list(true).filter((entry) => entry.id !== original.route.id && below(entry.root, original.root));
+    const ownedTodoItems = listOwnedItemsForSource(db, original.route.id, "meeting", String(noteId), "todo").map((item) => ({
+      itemId: item.itemId,
+      text: item.text,
+      fileRel: item.fileRel,
+      status: item.status,
+    }));
+    const ownedWishItems = listOwnedItemsForSource(db, original.route.id, "meeting", String(noteId), "wish").map((item) => ({
+      itemId: item.itemId,
+      text: item.text,
+      fileRel: item.fileRel,
+      status: item.status,
+    }));
+    const createdBackups = await locks.withProject(original.route.id, () => {
+      writer.retirePendingSourceEventsUnlocked({
+        projectId: original.route.id,
+        canonicalRoot: original.root,
+        allowedRoots: allowedRoots(),
+        sourceKind: "meeting",
+        sourceId: String(noteId),
+        reason: "rerouted",
+      });
+      return removeMeetingFiles({
+        noteId, route: original.route, root: original.root, config: settings().config,
+        ownership: original.ownership, homeDir, keepPaths,
+        childProjects, isFileAllowed: (rel) => registry.isFileWriteAllowed(original.route.id, rel), backupDir,
+        ownedTodoItems, ownedWishItems,
+        hasOpenTodoSession: options.hasOpenTodoSession,
+        hasOpenWishSession: options.hasOpenWishSession,
+        db, now,
+      });
+    });
+    // Only clear the pending cleanup record if no open editor blocked removal of owned items.
+    if (!options.hasOpenTodoSession?.() && !options.hasOpenWishSession?.(original.root)) {
+      db.run("DELETE FROM kv_state WHERE key = ?", [pendingCleanupKey(noteId)]);
+    }
+    const prevBackups = (original.ownership.backups ?? []).filter((b): b is { path: string; sha256: string } => typeof b !== "string");
+    const ownedBackups = [...new Map([...prevBackups, ...createdBackups].map((b) => [b.path, b])).values()];
+    await removeAutoProject(store, registry, original, homeDir, "privat", ownedBackups).catch(() => options.log?.("openwhispr.worker"));
+  }
+
   function schedule(
     noteId: number,
     explicit = false,
@@ -319,6 +369,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   ): Promise<NoteSyncStatus | undefined> {
     if (claimed.has(noteId) || signal?.aborted) return Promise.resolve(undefined);
     claimed.add(noteId);
+    const effectiveRunOpts = runOpts ?? parseStored(RunModeSchema, getKv(db, runModeKey(noteId)));
     return queue.run(async () => {
       const note = readNote(noteId);
       const state = queryState.get(noteId);
@@ -398,8 +449,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
                 discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
                 hasOpenTodoSession: options.hasOpenTodoSession,
                 db, writer, registry,
-                forceResync: runOpts?.forceResync,
-                reextract: runOpts?.reextract,
+                forceResync: effectiveRunOpts?.forceResync,
+                reextract: effectiveRunOpts?.reextract,
                 appliedSha: state.applied_sha256,
                 currentSha: state.transcript_sha256,
                 previousProjectId: state.routed_project_id,
@@ -428,10 +479,15 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         const staged = stagedFor.all(noteId);
         const review = merge ? undefined : auto ?? filed;
         const liveMergeFiled = merge ? parseStored(FiledProject, pendingFor.get(noteId)?.ownership_json) ?? merge.filed : undefined;
+        const keepPaths = [paths.raw, paths.note, paths.todos, paths.timeline, ...(paths.wishes ? [paths.wishes] : [])];
         const changedInbox = db.transaction(() => {
           replay.clear();
           db.run("DELETE FROM kv_state WHERE key = ?", [autoKey(noteId)]);
+          db.run("DELETE FROM kv_state WHERE key = ?", [runModeKey(noteId)]);
           setKv(db, ownershipKey(noteId), JSON.stringify(paths.ownership), now());
+          if (merge && liveMergeFiled) {
+            setKv(db, pendingCleanupKey(noteId), JSON.stringify({ noteId, original: liveMergeFiled, keepPaths }), now());
+          }
           db.run(`UPDATE note_sync_state SET status = 'done', routed_project_id = ?, routed_root = ?, applied_sha256 = ?,
             raw_output_path = ?, note_output_path = ?, attempts = 0, next_retry_at = NULL, last_error = NULL, applied_rev = ?, updated_at = ?
             WHERE note_id = ?`, [route.id, root, state.transcript_sha256, paths.raw, paths.note, note.session?.publishedRev ?? null, now(), noteId]);
@@ -465,31 +521,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         }
         if (changedInbox) notifyInbox(db, notify);
         if (merge && liveMergeFiled) {
-          const original = liveMergeFiled;
-          const childProjects = registry.list(true).filter((entry) => entry.id !== original.route.id && below(entry.root, original.root));
-          const ownedTodoItems = listOwnedItemsForSource(db, original.route.id, "meeting", String(noteId), "todo").map((item) => ({
-            itemId: item.itemId,
-            text: item.text,
-            fileRel: item.fileRel,
-            status: item.status,
-          }));
-          const ownedWishItems = listOwnedItemsForSource(db, original.route.id, "meeting", String(noteId), "wish").map((item) => ({
-            itemId: item.itemId,
-            text: item.text,
-            fileRel: item.fileRel,
-            status: item.status,
-          }));
-          const createdBackups = await locks.withProject(original.route.id, () =>
-            removeMeetingFiles({
-              noteId, route: original.route, root: original.root, config: settings().config,
-              ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline],
-              childProjects, isFileAllowed: (rel) => registry.isFileWriteAllowed(original.route.id, rel), backupDir,
-              ownedTodoItems, ownedWishItems, db, now,
-            }),
-          );
-          const prevBackups = (original.ownership.backups ?? []).filter((b): b is { path: string; sha256: string } => typeof b !== "string");
-          const ownedBackups = [...new Map([...prevBackups, ...createdBackups].map((b) => [b.path, b])).values()];
-          await removeAutoProject(store, registry, original, homeDir, "privat", ownedBackups).catch(() => options.log?.("openwhispr.worker"));
+          await runPendingCleanup(noteId, liveMergeFiled, keepPaths);
         }
         return "done";
       } catch (error) {
@@ -535,6 +567,14 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       return readyIds;
     })();
     for (const noteId of ready) void schedule(noteId).catch(() => options.log?.("openwhispr.worker"));
+    // Resume any crash-interrupted merge/reroute cleanups.
+    const pendingCleanups = db
+      .query<{ key: string; value: string }, []>("SELECT key, value FROM kv_state WHERE key LIKE 'openwhispr_pending_cleanup:%'")
+      .all();
+    for (const row of pendingCleanups) {
+      const parsed = parseStored(PendingCleanupSchema, row.value);
+      if (parsed) void runPendingCleanup(parsed.noteId, parsed.original, parsed.keepPaths).catch(() => options.log?.("openwhispr.worker"));
+    }
   }
 
   function reactivate(noteId: number): void {
@@ -566,6 +606,11 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       if (!accepted || request.dryRun || claimed.has(note.id)) return { id: note.id, status: undefined };
       observe(note, false, now());
       reactivate(note.id);
+      if (request.forceResync || request.reextract) {
+        setKv(db, runModeKey(note.id), JSON.stringify({ forceResync: Boolean(request.forceResync), reextract: Boolean(request.reextract) }), now());
+      } else {
+        db.run("DELETE FROM kv_state WHERE key = ?", [runModeKey(note.id)]);
+      }
       return { id: note.id, status: await schedule(note.id, true, undefined, { forceResync: request.forceResync, reextract: request.reextract }) };
     });
     for (const { id, status } of await Promise.all(work)) {
