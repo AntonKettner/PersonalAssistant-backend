@@ -38,8 +38,7 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
   const byIndex = new Map(tasks.map((item) => [item.index, item]));
   if (edit.type === "add") {
     const line = `- [ ] ${oneLine(edit.text)}`;
-    const lastTask = tasks.at(-1);
-    const last = lastTask ? lastTask.endLine - 1 : -1;
+    const last = tasks.reduce((max, task) => Math.max(max, task.endLine - 1), -1);
     // The first task follows the file as is, one blank line after any text before it.
     if (last < 0) {
       const gap = !source || /(?:^|\n)\r?\n$/.test(source) ? "" : source.endsWith("\n") ? newline : newline + newline;
@@ -65,14 +64,16 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
     return lines.join("");
   }
   const nextText = oneLine(edit.text);
+  const hasBreakContext = Boolean(found.hasHardBreak || found.hasContinuationLine);
   if (found.marker) {
-    const hasBreakContext = Boolean(found.hasHardBreak || found.endLine > found.line);
     const bsMatch = hasBreakContext && /(?:^|[^\\])(?:\\\\)*\\$/.test(nextText) ? /([ \t]*\\)$/.exec(nextText) : null;
+    const spaceBreak = !bsMatch && found.hasHardBreak && / {2,}$/.test(found.trailingSpaces) ? found.trailingSpaces : "";
     const body = bsMatch ? nextText.slice(0, -bsMatch[1]!.length) : nextText;
-    const hardBreak = bsMatch ? bsMatch[1]! : "";
+    const hardBreak = bsMatch ? bsMatch[1]! : spaceBreak;
     lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${body}${found.leadingSpaces}${found.marker.raw}${hardBreak}${found.ending}`;
   } else {
-    lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${nextText}${found.ending}`;
+    const spaceBreak = found.hasHardBreak ? (/ {2,}$/.exec(found.bodyBeforeMarker)?.[0] ?? "") : "";
+    lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${nextText}${spaceBreak}${found.ending}`;
   }
   return lines.join("");
 }

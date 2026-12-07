@@ -22,6 +22,7 @@ export type ParsedTask = {
   ending: string;
   raw: string;
   hasHardBreak?: boolean;
+  hasContinuationLine?: boolean;
   unsafeMarkerEnd?: boolean;
 };
 
@@ -44,6 +45,7 @@ type ListItemMeta = {
   endLine: number;
   htmlComments: HtmlSpan[];
   hasHardBreak: boolean;
+  hasContinuationLine: boolean;
   unsafeMarkerEnd: boolean;
 };
 
@@ -52,18 +54,18 @@ const MULTILINE_UNSAFE_INLINE = new Set(["inlineCode", "html", "link", "image", 
 // Single CommonMark AST pass: finds fenced code lines, rejects unclosed fences, and collects list-item metadata.
 function inspectMarkdown(source: string, name: string): {
   fenced: Set<number>;
-  codeBlockCount: number;
+  codeBlockSignatures: string[];
   listItems: Map<number, ListItemMeta>;
 } {
   const normalized = source.startsWith("\uFEFF") ? source.slice(1) : source;
   const tree = fromMarkdown(normalized) as unknown as MdNode;
   const fenced = new Set<number>();
-  let codeBlockCount = 0;
+  const codeBlockSignatures: string[] = [];
   const listItems = new Map<number, ListItemMeta>();
 
   const walk = (node: MdNode) => {
     if (node.type === "code") {
-      codeBlockCount++;
+      codeBlockSignatures.push(node.value ?? "");
       if (node.position?.start?.offset !== undefined && node.position?.end?.offset !== undefined) {
         const raw = normalized.slice(node.position.start.offset, node.position.end.offset);
         const open = /^(`{3,}|~{3,})/.exec(raw);
@@ -92,9 +94,11 @@ function inspectMarkdown(source: string, name: string): {
       const endLine = node.position.end?.line ?? startLine;
       const htmlComments: HtmlSpan[] = [];
       let hasHardBreak = false;
+      let hasContinuationLine = false;
       let unsafeMarkerEnd = false;
       const firstChild = node.children?.[0];
       if ((firstChild?.type === "paragraph" || firstChild?.type === "heading") && firstChild.children) {
+        hasContinuationLine = (firstChild.position?.end?.line ?? startLine) > startLine;
         const inspectInline = (inline: MdNode) => {
           const sLine = inline.position?.start?.line ?? 0;
           const eLine = inline.position?.end?.line ?? 0;
@@ -122,14 +126,14 @@ function inspectMarkdown(source: string, name: string): {
         };
         for (const child of firstChild.children) inspectInline(child);
       }
-      listItems.set(startLine, { endLine, htmlComments, hasHardBreak, unsafeMarkerEnd });
+      listItems.set(startLine, { endLine, htmlComments, hasHardBreak, hasContinuationLine, unsafeMarkerEnd });
     }
     if (node.children) {
       for (const child of node.children) walk(child);
     }
   };
   walk(tree);
-  return { fenced, codeBlockCount, listItems };
+  return { fenced, codeBlockSignatures, listItems };
 }
 
 export function fencedLines(lines: readonly string[], name: string): Set<number> {
@@ -234,6 +238,7 @@ export function parseTaskLine(rawLine: string, index = 0, meta?: ListItemMeta): 
     ending,
     raw: rawLine,
     ...(meta?.hasHardBreak ? { hasHardBreak: true } : {}),
+    ...(meta?.hasContinuationLine ? { hasContinuationLine: true } : {}),
     ...(meta?.unsafeMarkerEnd ? { unsafeMarkerEnd: true } : {}),
   };
 }
@@ -242,11 +247,11 @@ export function parseTaskLine(rawLine: string, index = 0, meta?: ListItemMeta): 
 export function parseTodoLines(source: string, name = "Todos file"): {
   lines: string[];
   fenced: Set<number>;
-  codeBlockCount: number;
+  codeBlockSignatures: string[];
   tasks: ParsedTask[];
 } {
   const lines = splitLinesPreservingEndings(source);
-  const { fenced, codeBlockCount, listItems } = inspectMarkdown(source, name);
+  const { fenced, codeBlockSignatures, listItems } = inspectMarkdown(source, name);
   const tasks: ParsedTask[] = [];
   for (let index = 0; index < lines.length; index++) {
     if (fenced.has(index)) continue;
@@ -255,5 +260,5 @@ export function parseTodoLines(source: string, name = "Todos file"): {
     const task = parseTaskLine(lines[index] ?? "", index, meta);
     if (task) tasks.push(task);
   }
-  return { lines, fenced, codeBlockCount, tasks };
+  return { lines, fenced, codeBlockSignatures, tasks };
 }

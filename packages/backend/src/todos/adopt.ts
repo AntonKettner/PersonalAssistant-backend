@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { validateRelativeSubpath } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { ensurePersonalAssistantDir, inspectPathSegments, writePreAdoptionSnapshot } from "../core/fileMap";
-import { formatPaMarker, generateItemId } from "../core/markers";
+import { formatPaMarker, generateItemId, matchesTodoOwnershipHash } from "../core/markers";
 import {
   atomicTempName,
   atomicWrite,
@@ -46,15 +46,33 @@ function dedentColumns(line: string, indentCols: number): string {
 // Silently stamps unmarked tasks, upgrades legacy pa:n markers, and re-ids duplicate ids; untouched lines stay byte-identical.
 export function adoptTodosText(
   source: string,
-  options?: { nextId?: (used: ReadonlySet<string>) => string },
+  options?: { nextId?: (used: ReadonlySet<string>) => string; ownedTokens?: readonly string[] },
 ): AdoptTodosTextResult {
   if (!source || !editableText(source)) {
     return { content: source, changed: false, stamped: 0, upgraded: 0, deduplicated: 0 };
   }
   const { lines, tasks } = parseTodoLines(source);
   const allIds = new Set<string>();
+  const byId = new Map<string, typeof tasks>();
   for (const task of tasks) {
-    if (task.marker?.id) allIds.add(task.marker.id);
+    if (task.marker?.id) {
+      allIds.add(task.marker.id);
+      const group = byId.get(task.marker.id) ?? [];
+      group.push(task);
+      byId.set(task.marker.id, group);
+    }
+  }
+  // For duplicate IDs, reserve the existing ID for the unique row verified by ownedTokens so copies above never steal it.
+  const reservedOwnerById = new Map<string, number>();
+  if (options?.ownedTokens && options.ownedTokens.length > 0) {
+    for (const [id, group] of byId) {
+      if (group.length < 2) continue;
+      const matches = group.filter(
+        (task) => task.marker?.noteId !== null && task.marker?.noteId !== undefined &&
+          matchesTodoOwnershipHash(lines[task.index] ?? "", task.marker.noteId, options.ownedTokens!),
+      );
+      if (matches.length === 1) reservedOwnerById.set(id, matches[0]!.index);
+    }
   }
   const seenIds = new Set<string>();
   const alloc = options?.nextId ?? generateItemId;
@@ -108,7 +126,8 @@ export function adoptTodosText(
       upgraded++;
       continue;
     }
-    if (seenIds.has(task.marker.id)) {
+    const reservedFor = reservedOwnerById.get(task.marker.id);
+    if (seenIds.has(task.marker.id) || (reservedFor !== undefined && reservedFor !== task.index)) {
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);
@@ -161,6 +180,7 @@ export function adoptTodoFile(options: {
   hasOpenEditSession?: () => boolean;
   validate?: () => void;
   nextId?: (used: ReadonlySet<string>) => string;
+  ownedTokens?: readonly string[];
 }): AdoptTodoFileResult {
   if (options.hasOpenEditSession?.()) {
     return { status: "skipped", reason: "open_edit_session" };
@@ -190,7 +210,7 @@ export function adoptTodoFile(options: {
   }
   if (file === undefined) return { status: "unchanged", content: undefined };
   if (!file.editable) return { status: "skipped", reason: "uneditable", content: file.text };
-  const result = adoptTodosText(file.text, { nextId: options.nextId });
+  const result = adoptTodosText(file.text, { nextId: options.nextId, ownedTokens: options.ownedTokens });
   if (!result.changed) return { status: "unchanged", content: file.text };
   if (Buffer.byteLength(result.content) > MAX_BYTES || !editableText(result.content)) {
     return { status: "skipped", reason: "too_large", content: file.text };

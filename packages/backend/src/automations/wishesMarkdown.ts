@@ -149,18 +149,19 @@ function reviewOf(details: Item["children"]): { review: Review | null; lines: Se
 const WAITING = /^waiting on (?:the user|you)\b/i;
 
 export function parseWishes(markdown: string): WishesModel {
+  const sourceText = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
   const model = emptyWishes();
-  const blocks = fromMarkdown(markdown).children;
+  const blocks = fromMarkdown(sourceText).children;
   let title = "Chat wishes";
   let headingLine = 0;
   let waitingDepth = 0;
   let source: Source | null = null;
   let section: Section | undefined;
   let documentHeading = false;
-  const rawLines = markdown.split(/\r\n|\r|\n/);
+  const rawLines = sourceText.split(/\r\n|\r|\n/);
 
   function slice(start: number, end: number, indent: number): string {
-    const lines = markdown.slice(start, end).split(/\r?\n/);
+    const lines = sourceText.slice(start, end).split(/\r?\n/);
     return lines.map((line, index) => index && line.startsWith(" ".repeat(indent)) ? line.slice(indent) : line).join("\n").trim();
   }
 

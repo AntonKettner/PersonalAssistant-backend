@@ -978,4 +978,62 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     });
     expect(keptCont.todos).toBe(contLink);
   });
+
+  test("R6 regressions: parent-endLine add, subtask literal backslash & 2-space rename, verified retirement with copy, retained ownership, duplicate-ID owner reservation, BOM wishes", () => {
+    // 1. Adding after a nested last task with a trailing sibling note under the parent inserts AFTER the parent's note.
+    const parentWithNote = "- [ ] Parent\n  - [ ] Child\n  - note for parent\n";
+    expect(applyTodoEdit(parentWithNote, { type: "add", text: "Brand new" }))
+      .toBe("- [ ] Parent\n  - [ ] Child\n  - note for parent\n- [ ] Brand new\n");
+
+    // 2. Single-line parent with subtask keeps literal backslash on rename; 2-space hard-break task preserves 2 spaces on rename.
+    const parentPath = "- [ ] Copy C:\\build\\ <!-- pa id=abcd1234 -->\n  - [ ] Subtask\n";
+    expect(applyTodoEdit(parentPath, { type: "set", line: 1, current: "Copy C:\\build\\", text: "Move D:\\dist\\" }))
+      .toBe("- [ ] Move D:\\dist\\ <!-- pa id=abcd1234 -->\n  - [ ] Subtask\n");
+    const twoSpace = "- [ ] Run tests <!-- pa id=abcd1234 -->  \n  and check logs\n";
+    expect(applyTodoEdit(twoSpace, { type: "set", line: 1, current: "Run tests", text: "Run all tests" }))
+      .toBe("- [ ] Run all tests <!-- pa id=abcd1234 -->  \n  and check logs\n");
+
+    // 3. Verified PA row is retired when dropped even if an unowned copy with the same text exists; retained rows keep ownership without prior tokens.
+    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
+    const paRow = "- [ ] Ship v2 <!-- pa id=pa222222 n=1 -->\n";
+    const copyRow = "- [ ] Ship v2 <!-- pa id=copy1111 n=1 -->\n";
+    const retired = applySynthesis(`${copyRow}${paRow}`, "", 1, {
+      summary_md: "Drop",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    }, { ownershipTodos: [todoOwnershipToken(paRow)] });
+    expect(retired.todos).toBe(copyRow);
+
+    const preC2Retained = applySynthesis("\uFEFF- [ ] Drop me <!-- pa id=drop1111 n=1 -->\n- [ ] Keep me <!-- pa id=keep2222 n=1 -->", "", 1, {
+      summary_md: "Keep",
+      todo_adds: ["Keep me", "New one"],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(preC2Retained.ownedTodos).toHaveLength(2);
+    expect(preC2Retained.ownedTodos.some((t) => t.startsWith("id:keep2222:"))).toBe(true);
+
+    // 4. Retiring a PA task with a surviving human sub-bullet preserves the PA task so the sub-bullet isn't reparented.
+    const withSubNote = "- [ ] Prev task\n- [ ] Obsolete PA <!-- pa id=pa333333 n=1 -->\n  - human sub-bullet\n";
+    const keptSubNote = applySynthesis(withSubNote, "", 1, {
+      summary_md: "Drop",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(keptSubNote.todos).toBe(withSubNote);
+
+    // 5. Duplicate ID with renamed copy pasted ABOVE the verified original keeps the original ID on the original row.
+    const origOwned = "- [ ] Original <!-- pa id=orig1111 n=1 -->\n";
+    const renamedAbove = "- [ ] Renamed copy <!-- pa id=orig1111 n=1 -->\n";
+    const adoptedDup = adoptTodosText(`${renamedAbove}${origOwned}`, { ownedTokens: [todoOwnershipToken(origOwned)] });
+    const dupTasks = parseTodoLines(adoptedDup.content).tasks;
+    expect(dupTasks[0]?.marker?.id).not.toBe("orig1111");
+    expect(dupTasks[1]?.marker?.id).toBe("orig1111");
+
+    // 6. UTF-8 BOM in wishes.md does not expose a partial marker or lose the stable ID.
+    const bomWishes = "\uFEFF## Feature\n\n- ⬜ BOM wish <!-- pa id=wbom1234 -->\n";
+    expect(parseWishes(bomWishes).sections[0]?.wishes[0]).toMatchObject({ id: "wbom1234", textMd: "BOM wish" });
+  });
 });
