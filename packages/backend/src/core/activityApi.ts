@@ -841,6 +841,8 @@ export function createActivityApi(options: ActivityApiOptions) {
           continue;
         }
 
+        const appliedRow = lookupSettlement(appliedByKey, item);
+        const undoneDetailText = item.kind === "wish.detail" ? (appliedRow?.text ?? item.text) : undefined;
         const undoneEvent: ActivityEvent = {
           v: 1,
           eventId: randomUUID(),
@@ -851,21 +853,21 @@ export function createActivityApi(options: ActivityApiOptions) {
           itemId: item.id,
           itemKind: item.kind,
           ...(restoredStatus ? { restoredStatus } : {}),
-          ...(item.kind === "wish.detail" ? { text: normalizeSpace(item.text) } : {}),
+          ...(undoneDetailText !== undefined ? { text: undoneDetailText } : {}),
           file: item.file,
           reason: "user_undo",
           ...(item.quote ? { normalizedQuote: normalizeQuote(item.quote) } : {}),
         };
         appendLogEvents(canonicalRoot, projectId, allowedRoots, [undoneEvent], homeDir);
         indexLogEvents(db, projectId, [undoneEvent], now());
-        undoneByKey.set(settlementKey(item.id, item.kind, item.kind === "wish.detail" ? item.text : null), {
+        undoneByKey.set(settlementKey(item.id, item.kind, undoneDetailText ?? null), {
           rowid: Number.MAX_SAFE_INTEGER,
           event_id: undoneEvent.eventId,
           ts,
           type: "undone",
           item_id: item.id,
           item_kind: item.kind,
-          text: item.kind === "wish.detail" ? normalizeSpace(item.text) : null,
+          text: undoneDetailText ?? null,
           reason: "user_undo",
         });
         undone.push(item.id);
