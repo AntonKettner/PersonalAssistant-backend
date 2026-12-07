@@ -340,7 +340,11 @@ export function applyItemsToTodoFile(
 
     if (item.kind === "todo.done") {
       const parsed = parseTodoLines(content, "Todos file");
-      const matches = parsed.tasks.filter((t) => t.marker?.id === item.id);
+      let matches = parsed.tasks.filter((t) => t.marker?.id === item.id);
+      if (matches.length === 0 && item.text) {
+        // Fallback for deferred completions of tasks that were unmarked while an editor session was open.
+        matches = parsed.tasks.filter((t) => t.text === item.text);
+      }
       if (matches.length !== 1) {
         results.push({
           itemId: item.id,
@@ -427,6 +431,10 @@ export function applyItemsToTodoFile(
         continue;
       }
       const target = matches[0]!;
+      if (item.text !== undefined && target.text !== item.text) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "changed_since_stored" });
+        continue;
+      }
       const lines = [...parsed.lines];
       const removed = safeRemoveTodoLines(lines, [target.index], newline);
       if (!removed.has(target.index)) {
@@ -826,6 +834,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     }
 
     const removesByFile = new Map<string, { itemId: string; expectedText: string; expectedStatus?: string | null }[]>();
+    const storedSourceId = sourceIdOf(stored.source);
     for (const remId of removesToApply) {
       const indexed = getIndexedItem(db, projectId, remId);
       if (!indexed || indexed.deleted) {
@@ -838,6 +847,21 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           source: stored.source,
           itemId: remId,
           reason: "already_removed",
+        });
+        continue;
+      }
+      // Never remove an item whose ownership has transferred (e.g. edited in the app while deferred).
+      if (indexed.sourceKind !== stored.source.kind || indexed.sourceId !== storedSourceId) {
+        logEvents.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: stored.eventId,
+          source: stored.source,
+          itemId: remId,
+          file: indexed.fileRel,
+          reason: "edited_by_user",
         });
         continue;
       }

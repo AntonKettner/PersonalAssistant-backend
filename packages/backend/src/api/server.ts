@@ -607,7 +607,7 @@ export function createApi(deps: ApiDeps) {
         };
         const resolved = checkWritable();
         if (resolved === null) return "unsupported" as const;
-        // Guard against legacy desktop clients omitting `file` on a multi-file project when another mapped file also has `(line, current)`.
+        // Guard against legacy desktop clients omitting `file` on a multi-file project when any sibling file has a matching task text (at any line).
         if (!requestedFile && (edit.type === "set" || edit.type === "delete") && resolved.freshMap.todos.length > 1) {
           for (const sibling of resolved.freshMap.todos) {
             if (sibling.path === resolved.relPath || !sibling.valid || !sibling.absPath) continue;
@@ -615,7 +615,7 @@ export function createApi(deps: ApiDeps) {
               const sibFile = readTodos(sibling.absPath);
               if (!sibFile) continue;
               const sibTasks = parseTodoLines(sibFile.text, "Todos file").tasks;
-              if (sibTasks.some((t) => t.line === edit.line && t.text === edit.current)) {
+              if (sibTasks.some((t) => t.text === edit.current)) {
                 return "stale" as const;
               }
             } catch {

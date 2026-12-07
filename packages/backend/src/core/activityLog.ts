@@ -1,4 +1,4 @@
-import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, writeSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalizePath } from "@pa/shared/paths";
 import { z } from "zod";
@@ -50,6 +50,7 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
     id: z.string().min(1),
     kind: z.literal("todo.done"),
     file: z.string().min(1),
+    text: z.string().optional(),
     from: z.boolean().optional(),
     quote: z.string().nullable().optional(),
   }),
@@ -244,9 +245,16 @@ export function appendLogEvents(
     ensureDirGitIgnored(absPath, probeTemp, paDir);
     mkdirSync(logDir, { recursive: true, mode: 0o700 });
     assertGitIgnored(absPath);
-    const fd = openSync(absPath, constants.O_CREAT | constants.O_APPEND | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+    const fd = openSync(absPath, constants.O_CREAT | constants.O_APPEND | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
     try {
-      const payload = `${lines.join("\n")}\n`;
+      // If a prior crash left a truncated tail without a trailing newline, start the new record on a fresh line.
+      let prefix = "";
+      const size = fstatSync(fd).size;
+      if (size > 0) {
+        const lastByte = Buffer.alloc(1);
+        if (readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] !== 0x0a) prefix = "\n";
+      }
+      const payload = `${prefix}${lines.join("\n")}\n`;
       writeSync(fd, payload, undefined, "utf8");
     } finally {
       closeSync(fd);

@@ -158,7 +158,8 @@ function applyTodos(
       lines[only.index] = lines[only.index]?.replace(/^(\uFEFF?[ \t]*[-*+] )\[ \]/, "$1[x]") ?? "";
       only.open = false;
       result = "applied";
-      if (only.id) completedIds.push({ id: only.id, text: only.text });
+      const stableId = only.id ?? `text:${Bun.CryptoHasher.hash("sha256", only.text, "hex").slice(0, 12)}`;
+      completedIds.push({ id: stableId, text: only.text });
     }
     if (matches.length > 1 && result === "unapplied") {
       for (const task of matches) ambiguous.add(task.index);
@@ -1021,6 +1022,7 @@ export async function synthesizeMeeting(options: {
         id: done.id,
         kind: "todo.done",
         file: live.todosDecision.relPath,
+        text: done.text,
         from: false,
       });
     }

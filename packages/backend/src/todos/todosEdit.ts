@@ -245,16 +245,16 @@ export function writeTodoEdit(
       } catch {
         return "stale";
       }
-      // 2. Fallback: look up `(listed, revision, edit.line)` in recorded snapshots and resolve by stable marker ID.
+      // 2. Fallback: look up `(listed, revision, edit.line)` in recorded snapshots and resolve by stable marker ID (or unique text+done if unmarked at revision).
       if (resolvedLine === null && options?.snapshots) {
         const snap = options.snapshots.lookup(listed, revision, edit.line);
-        if (snap && snap.id && snap.text === edit.current) {
+        if (snap && snap.text === edit.current) {
           try {
             const parsed = parseTodoLines(file.text, "Todos file");
-            const matches = parsed.tasks.filter((t) => t.marker?.id === snap.id);
-            if (matches.length === 1 && matches[0]!.text === snap.text && matches[0]!.done === snap.done) {
-              resolvedLine = matches[0]!.line;
-            }
+            const matches = snap.id
+              ? parsed.tasks.filter((t) => t.marker?.id === snap.id && t.text === snap.text && t.done === snap.done)
+              : parsed.tasks.filter((t) => t.text === snap.text && t.done === snap.done);
+            if (matches.length === 1) resolvedLine = matches[0]!.line;
           } catch {
             return "stale";
           }

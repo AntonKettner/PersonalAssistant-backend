@@ -643,6 +643,144 @@ describe("C3: One writer, activity log, app edits through it", () => {
     expect(tl2.content).toBe(tl1.content);
   });
 
+  test("R3 council regressions: moved secondary ambiguity guard, deferred removal after app edit, app stored not swept, unmarked open-editor edit, deferred unmarked completion, truncated JSONL tail", async () => {
+    const h = makeEnv("pa-c3-r3-");
+    mkdirSync(join(h.alpha, ".todos"), { recursive: true });
+    mkdirSync(join(h.alpha, PA_DIR), { recursive: true });
+    const readmePath = join(h.alpha, ".todos", "README.md");
+    const backendPath = join(h.alpha, ".todos", "backend.md");
+    writeFileSync(
+      join(h.alpha, PA_CONFIG_FILE),
+      stringify({ id: "alpha", map: { todo_target: ".todos/README.md", todos: [".todos/README.md", ".todos/backend.md"] } }),
+    );
+
+    // 1. Moved secondary task with same text still triggers multi-file ambiguity guard when `file` is omitted.
+    writeFileSync(readmePath, "- [ ] Shared task <!-- pa id=prim1111 -->\n");
+    writeFileSync(backendPath, "- [ ] Other\n- [ ] Shared task <!-- pa id=back2222 -->\n");
+    const list1 = (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    const sess = "r3-session-1";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: sess })).status).toBe(200);
+    const amb = await h.send("POST", "/api/todos/items", {
+      root: list1.projects[0]!.root,
+      session: sess,
+      revision: list1.projects[0]!.revision,
+      edit: { type: "delete", line: 1, current: "Shared task" },
+    });
+    expect([amb.status, await amb.json()]).toEqual([409, { error: "stale" }]);
+    expect(readFileSync(readmePath, "utf8")).toContain("Shared task");
+    expect((await h.send("POST", "/api/todos/edit/end", { session: sess })).status).toBe(200);
+
+    // 2. Two sessions read unmarked tasks A & B; saving B stamps A; saving A against original revision still succeeds.
+    writeFileSync(readmePath, "- [ ] Unmarked A\n- [ ] Unmarked B\n");
+    writeFileSync(backendPath, "- [ ] Distinct secondary\n");
+    const list2 = (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    const r2 = list2.projects[0]!.revision;
+    const sA = "r3-sess-a1";
+    const sB = "r3-sess-b1";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: sA })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: sB })).status).toBe(200);
+    expect(
+      (await h.send("POST", "/api/todos/items", {
+        root: list2.projects[0]!.root,
+        session: sB,
+        revision: r2,
+        edit: { type: "set", line: 2, current: "Unmarked B", done: true },
+      })).status,
+    ).toBe(200);
+    expect(
+      (await h.send("POST", "/api/todos/items", {
+        root: list2.projects[0]!.root,
+        session: sA,
+        revision: r2,
+        edit: { type: "set", line: 1, current: "Unmarked A", done: true },
+      })).status,
+    ).toBe(200);
+    expect(readFileSync(readmePath, "utf8")).toMatch(/^- \[x\] Unmarked A <!-- pa id=[0-9a-f]{8} -->\n- \[x\] Unmarked B <!-- pa id=[0-9a-f]{8} -->\n$/);
+    expect((await h.send("POST", "/api/todos/edit/end", { session: sA })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/end", { session: sB })).status).toBe(200);
+
+    // 3. Deferred meeting removal preserves task edited in app before editor closes.
+    const ts = new Date().toISOString();
+    await h.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "meeting", noteId: 200, occurredAt: ts },
+      items: [{ id: "defm1111", kind: "todo.add", file: ".todos/README.md", text: "Will be edited" }],
+    });
+    const list3 = (await (await h.call("/api/todos")).json()) as {
+      projects: { root: string; revision: string; items: { id: string; line: number; text: string }[] }[];
+    };
+    const defItem = list3.projects[0]!.items.find((i) => i.id === "defm1111")!;
+    const sDef = "r3-sess-def1";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: sDef })).status).toBe(200);
+    // Meeting resync stores a deferred removal while editor is open.
+    const defRemEvent: StoredEvent = {
+      v: 1,
+      eventId: "evt-def-rem",
+      type: "stored",
+      ts,
+      source: { kind: "meeting", noteId: 200, occurredAt: ts },
+      items: [],
+      removeIds: ["defm1111"],
+    };
+    appendLogEvents(h.alpha, "alpha", h.allowedRoots(), [defRemEvent], h.root);
+    indexLogEvents(h.db, "alpha", [defRemEvent]);
+    // User renames defm1111 in the app before closing editor.
+    expect(
+      (await h.send("POST", "/api/todos/items", {
+        root: list3.projects[0]!.root,
+        session: sDef,
+        revision: list3.projects[0]!.revision,
+        edit: { type: "set", line: defItem.line, current: defItem.text, text: "Renamed in app" },
+      })).status,
+    ).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/end", { session: sDef })).status).toBe(200);
+    await h.writer.sweepProject("alpha");
+    expect(readFileSync(readmePath, "utf8")).toContain("Renamed in app");
+
+    // 4. Unsettled `app` stored event is never replayed by the sweeper.
+    const appCrashEvent: StoredEvent = {
+      v: 1,
+      eventId: "evt-app-crash",
+      type: "stored",
+      ts,
+      source: { kind: "app", session: "crashed", occurredAt: ts },
+      items: [{ id: "defm1111", kind: "todo.delete", file: ".todos/README.md", text: "Renamed in app" }],
+    };
+    appendLogEvents(h.alpha, "alpha", h.allowedRoots(), [appCrashEvent], h.root);
+    indexLogEvents(h.db, "alpha", [appCrashEvent]);
+    await h.writer.sweepProject("alpha");
+    expect(readFileSync(readmePath, "utf8")).toContain("Renamed in app");
+
+    // 5. Deferred meeting completion of an unmarked task applies cleanly via sweeper when editor closes.
+    writeFileSync(readmePath, "- [ ] Unmarked target\n");
+    const defDoneEvent: StoredEvent = {
+      v: 1,
+      eventId: "evt-def-done",
+      type: "stored",
+      ts,
+      source: { kind: "meeting", noteId: 201, occurredAt: ts },
+      items: [{ id: "text:unmarked1234", kind: "todo.done", file: ".todos/README.md", text: "Unmarked target", from: false }],
+    };
+    appendLogEvents(h.alpha, "alpha", h.allowedRoots(), [defDoneEvent], h.root);
+    indexLogEvents(h.db, "alpha", [defDoneEvent]);
+    await h.writer.sweepProject("alpha");
+    expect(readFileSync(readmePath, "utf8")).toBe("- [x] Unmarked target\n");
+
+    // 6. Truncated JSONL tail without trailing newline does not swallow the next appended event.
+    const logDir = join(h.alpha, PA_DIR, "log");
+    const logFile = join(logDir, `${ts.slice(0, 7)}.jsonl`);
+    writeFileSync(logFile, `${readFileSync(logFile, "utf8")}{"truncated":true`);
+    appendLogEvents(
+      h.alpha,
+      "alpha",
+      h.allowedRoots(),
+      [{ v: 1, eventId: "evt-after-trunc", type: "skipped", ts, source: { kind: "file", occurredAt: ts }, reason: "ok" }],
+      h.root,
+    );
+    expect(readProjectLog(h.alpha, h.allowedRoots(), h.root).some((e) => e.event.eventId === "evt-after-trunc")).toBe(true);
+    h.db.close();
+  }, 15_000);
+
   test("Property test: randomized edits, copies, human renames, and crash replays never delete human lines, keep untouched bytes identical, and replay idempotently", () => {
     let seed = 20261207;
     const rand = (n: number) => {

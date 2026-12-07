@@ -336,11 +336,11 @@ export type PendingStoredEvent = {
   pendingRemoveIds: Set<string>;
 };
 
-// Lists stored events that still have items or removals not yet settled by an applied, skipped, or undone event.
+// Lists stored pipeline events that still have items or removals not yet settled by an applied, skipped, or undone event.
 export function listPendingStoredEvents(db: Database, projectId: string): PendingStoredEvent[] {
   const storedRows = db
     .query<{ event_id: string; payload_json: string }, [string]>(
-      "SELECT event_id, payload_json FROM activity_events WHERE project_id = ? AND type = 'stored' AND migrated = 0 ORDER BY ts ASC, rowid ASC",
+      "SELECT event_id, payload_json FROM activity_events WHERE project_id = ? AND type = 'stored' AND migrated = 0 AND source_kind != 'app' ORDER BY ts ASC, rowid ASC",
     )
     .all(projectId);
   const out: PendingStoredEvent[] = [];
