@@ -201,6 +201,19 @@ function blockShape(markdown: string, ignoreHtml?: string): { shape: string; saw
 export function survivingBlockStructure(source: string, excludedLines?: ReadonlySet<number>): string {
   const normalized = source.startsWith("\uFEFF") ? source.slice(1) : source;
   const tree = fromMarkdown(normalized) as unknown as MdNode;
+  const coalesce = (nodes: unknown[]): unknown[] => {
+    const out: unknown[] = [];
+    for (const item of nodes) {
+      const prev = out.at(-1) as { type?: string; ordered?: boolean; children?: unknown[] } | undefined;
+      const cur = item as { type?: string; ordered?: boolean; children?: unknown[] };
+      if (prev?.type === "list" && cur.type === "list" && !prev.ordered && !cur.ordered && prev.children && cur.children) {
+        prev.children.push(...cur.children);
+      } else {
+        out.push(item);
+      }
+    }
+    return out;
+  };
   const serialize = (node: MdNode): unknown => {
     const startLine = node.position?.start?.line;
     if (node.type === "listItem" && startLine !== undefined && excludedLines?.has(startLine)) {
@@ -208,11 +221,12 @@ export function survivingBlockStructure(source: string, excludedLines?: Readonly
     }
     if (node.type === "list") {
       const items = (node.children ?? []).map(serialize).filter((c) => c !== null);
-      return items.length > 0 ? { type: "list", children: items } : null;
+      const ordered = Boolean((node as { ordered?: boolean }).ordered);
+      return items.length > 0 ? { type: "list", ordered, children: items } : null;
     }
     if (node.type === "listItem") {
       // Keep non-first-paragraph children (nested lists, continuations, code blocks) to detect reparenting.
-      const children = (node.children ?? []).map(serialize).filter((c) => c !== null);
+      const children = coalesce((node.children ?? []).map(serialize).filter((c) => c !== null));
       return { type: "listItem", children };
     }
     if (node.type === "code" || node.type === "html" || node.type === "thematicBreak") {
@@ -222,7 +236,7 @@ export function survivingBlockStructure(source: string, excludedLines?: Readonly
       return { type: "heading", raw: normalized.slice(node.position.start.offset, node.position.end.offset) };
     }
     if (node.children) {
-      const children = node.children.map(serialize).filter((c) => c !== null);
+      const children = coalesce(node.children.map(serialize).filter((c) => c !== null));
       return { type: node.type, ...(children.length > 0 ? { children } : {}) };
     }
     return { type: node.type, ...(node.value !== undefined ? { value: node.value } : {}) };

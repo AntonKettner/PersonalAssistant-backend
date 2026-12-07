@@ -889,7 +889,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const wishCodeSpan = "## W\n\n- ⬜ Keep `example <!-- pa id=abcd1234 -->\n  end`\n";
     expect(parseWishes(wishCodeSpan).sections[0]?.wishes[0]?.textMd).toContain("<!-- pa id=abcd1234 -->");
 
-    // 4. Replacing a 4-space indented meeting parent with an 8-space human child preserves indent & child visibility.
+    // 4. Replacing a 4-space indented meeting parent with a human grandchild preserves Old meeting + grandchild (appending New meeting); childless indented slot still preserves indent.
     const nestedParent = "- [ ] Release prep\n    - [ ] Old meeting <!-- pa id=m1111111 n=1 -->\n        - [ ] Human grandchild\n";
     const replacedNested = applySynthesis(nestedParent, "", 1, {
       summary_md: "Replace",
@@ -897,7 +897,15 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       todo_completes: [],
       timeline_entries: [],
     });
-    expect(parseTodoLines(replacedNested.todos).tasks.map((t) => t.text)).toEqual(["Release prep", "New meeting", "Human grandchild"]);
+    expect(parseTodoLines(replacedNested.todos).tasks.map((t) => t.text)).toEqual(["Release prep", "Old meeting", "Human grandchild", "New meeting"]);
+    const childlessIndented = "- [ ] Release prep\n    - [ ] Old meeting <!-- pa id=m1111111 n=1 -->\n";
+    const replacedChildless = applySynthesis(childlessIndented, "", 1, {
+      summary_md: "Replace",
+      todo_adds: ["New meeting"],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(parseTodoLines(replacedChildless.todos).tasks.map((t) => `${t.indent}${t.text}`)).toEqual(["Release prep", "    New meeting"]);
 
     // 5. Removing both a PA parent and its 4-space PA child removes both cleanly without stranding the parent.
     const bothPa = "- [ ] Parent PA <!-- pa id=p1111111 n=1 -->\n    - [ ] Child PA <!-- pa id=c2222222 n=1 -->\n- [ ] Keep\n";
@@ -1167,5 +1175,55 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const unmarkedWithCode = "- ✅ Run `step` 🔁\n";
     const doneUnmarked = applyWishEdit(unmarkedWithCode, { type: "set", line: 1, textMd: "Run `step` 🔁", status: "done" });
     expect(doneUnmarked).toBe("- ✅ Run `step`\n");
+  });
+
+  test("R9 regressions: pre-C2 duplicate copy, order-independent ownership, slot replacement with notes/continuations, multiline wish 🔁, mixed-bullet delete", () => {
+    // 1. Pre-C2 meeting without persisted ownership tokens never claims either identical copy after adoption.
+    const preC2Copy = "## My checklist\n\n- [ ] Follow up <!-- pa id=aaaa1111 n=1 -->\n\n## Original\n\n- [ ] Follow up <!-- pa id=bbbb2222 n=1 -->\n";
+    const resync1 = applySynthesis(preC2Copy, "", 1, {
+      summary_md: "Same",
+      todo_adds: ["Follow up"],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(resync1.todos).toBe(preC2Copy);
+    expect(resync1.ownedTodos).toEqual([]);
+
+    // 2. Order-independent ownership resolution excludes rows implicated in an ambiguous token regardless of token order.
+    const spacedRows = "- [ ] Task  <!-- pa id=aaaa1111 n=1 -->\n- [ ] Task <!-- pa id=bbbb2222 n=1 -->\n";
+    const narrowTok = todoOwnershipHash("- [ ] Task  <!-- pa:n1 -->\n");
+    const broadTok = todoOwnershipHash("- [ ] Task <!-- pa:n1 -->\n");
+    const orderA = applySynthesis(spacedRows, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [narrowTok, broadTok] });
+    const orderB = applySynthesis(spacedRows, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [broadTok, narrowTok] });
+    expect(orderA.todos).toBe(spacedRows);
+    expect(orderB.todos).toBe(spacedRows);
+
+    // 3. Vacated slot with human sub-bullet or continuation is preserved (not hijacked) when new tasks are added.
+    const withHumanCont = "- [ ] Old <!-- pa id=old11111 n=1 -->\n  human words**\n";
+    const replacedCont = applySynthesis(withHumanCont, "", 1, {
+      summary_md: "Replace",
+      todo_adds: ["New **topic"],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(replacedCont.todos).toContain("- [ ] Old <!-- pa id=old11111 n=1 -->\n  human words**\n");
+    expect(replacedCont.todos).toContain("- [ ] New **topic <!-- pa id=");
+
+    // 4. Multiline soft-wrapped reopened wish clears 🔁 on done toggle, and text edits preserve 🔁 inside inline code.
+    const multilineWish = "- ✅ Fix sorting. 🔁 still broken\n  second line\n";
+    const wishMeta = parseWishes(multilineWish).sections[0]!.wishes[0]!;
+    const doneMultiline = applyWishEdit(multilineWish, { type: "set", line: 1, textMd: wishMeta.textMd, status: "done" });
+    expect(parseWishes(doneMultiline).sections[0]?.wishes[0]?.status).toBe("done");
+    const inlineCodeWish = "- ✅ Run `step. 🔁 now` <!-- pa id=wcode111 -->\n";
+    const editedCodeWish = applyWishEdit(inlineCodeWish, { type: "set", line: 1, textMd: "Run `step. 🔁 now`", text: "Execute `step. 🔁 now`" });
+    expect(editedCodeWish).toBe("- ✅ Execute `step. 🔁 now` <!-- pa id=wcode111 -->\n");
+
+    // 5. Deleting a different-bullet item between same-bullet unordered lists succeeds in writeTodoEdit.
+    const mixRoot = tempDir("pa-c2-r9-mix-");
+    const mixPath = join(mixRoot, "mix.md");
+    const mixDoc = "- [ ] Keep A\n* [ ] Delete me\n- [ ] Keep B\n";
+    writeFileSync(mixPath, mixDoc);
+    expect(writeTodoEdit(mixPath, mixPath, todosRevision(mixPath, mixDoc), { type: "delete", line: 2, current: "Delete me" }, () => {})).toBe("ok");
+    expect(readFileSync(mixPath, "utf8")).toBe("- [ ] Keep A\n- [ ] Keep B\n");
   });
 });

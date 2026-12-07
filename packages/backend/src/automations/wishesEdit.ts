@@ -57,11 +57,10 @@ function itemMeta(markdown: string, line: number): {
             inTextContainer &&
             node.type === "text" &&
             node.position?.start?.line === line &&
-            node.position?.end?.line === line &&
-            node.position.start.column !== undefined &&
-            node.position.end.column !== undefined
+            node.position.start.column !== undefined
           ) {
-            textSpans.push({ startCol: node.position.start.column, endCol: node.position.end.column });
+            const endCol = node.position.end?.line === line ? node.position.end.column : Number.POSITIVE_INFINITY;
+            if (endCol !== undefined) textSpans.push({ startCol: node.position.start.column, endCol });
           } else if (node.children && (node.type === "emphasis" || node.type === "strong")) {
             collect(node.children, inTextContainer);
           } else if (node.children) {
@@ -163,9 +162,14 @@ function applyOne(markdown: string, edit: WishEdit): string {
   if (edit.text !== undefined && parsed.text !== edit.textMd.trim()) throw new WishEditError("unsupported");
   const status = edit.status ?? wish.status;
   const restStartCol = rawLineBody.length - rest.length + 1;
-  const body = edit.text === undefined
-    ? (edit.status ? stripReopenedInTextSpans(parsed.bodyBeforeMarker, restStartCol, textSpans) : parsed.bodyBeforeMarker)
-    : oneLine(edit.text).replace(REOPENED_MARKS, "");
+  let body: string;
+  if (edit.text === undefined) {
+    body = edit.status ? stripReopenedInTextSpans(parsed.bodyBeforeMarker, restStartCol, textSpans) : parsed.bodyBeforeMarker;
+  } else {
+    const nextOneLine = oneLine(edit.text);
+    const nextSpans = itemMeta(`- ${nextOneLine}\n`, 1)?.textSpans ?? [];
+    body = stripReopenedInTextSpans(nextOneLine, 3, nextSpans);
+  }
   const ending = endingOf(original);
   lines[edit.line - 1] = status === "none" ? `${lineBom}${prefix}${body}${marker}${ending}` : `${lineBom}${prefix}${MARKERS[status]} ${body}${marker}${ending}`;
   return lines.join("");
