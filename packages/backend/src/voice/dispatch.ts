@@ -2,6 +2,7 @@ import { createHmac, randomUUID } from "node:crypto";
 import { statSync } from "node:fs";
 import { buildChildEnv, type ProjectRoute, type Secrets, type VoiceDispatchResponse, type VoiceLaunchConsumeResponse } from "@pa/shared";
 import { getConfiguredRoots } from "@pa/shared/paths";
+import { type CatalogProject } from "../core/catalog";
 import { resolveSafePath } from "../core/safety";
 import { type Settings } from "../core/settings";
 import { type Notify } from "../core/state";
@@ -37,7 +38,7 @@ function threadRoute(query: string, routes: readonly ProjectRoute[]): ProjectRou
 }
 
 // Deterministic prefix router per spec 05 §1; never consults a model.
-export function planDispatch(text: string, settings: Settings): DispatchPlan {
+export function planDispatch(text: string, settings: Settings, routes: readonly ProjectRoute[] = settings.routes.routes): DispatchPlan {
   const body = text.trim().replace(/^(?:hey|ok)\b[\s,.!:]*/i, "");
   const prefixes = settings.config.voice.computer_use_prefixes.map((prefix) => prefix.trim().toLowerCase())
     .sort((a, b) => b.length - a.length);
@@ -48,11 +49,11 @@ export function planDispatch(text: string, settings: Settings): DispatchPlan {
   }
   const thread = /^thread\s+([^,:]+?)\s*[,:]\s*([\s\S]*)$/i.exec(body);
   if (thread?.[1] !== undefined) {
-    return { kind: "thread", query: thread[1], message: (thread[2] ?? "").trim(), route: threadRoute(thread[1], settings.routes.routes) };
+    return { kind: "thread", query: thread[1], message: (thread[2] ?? "").trim(), route: threadRoute(thread[1], routes) };
   }
   const resume = /^(?:weiter|continue|noch was)\s*[,:]\s*([\s\S]*)$/i.exec(body);
   if (resume) return { kind: "continue", message: (resume[1] ?? "").trim() };
-  const aliases = settings.routes.routes.flatMap((route) => aliasesOf(route).map((alias) => ({ alias, route })))
+  const aliases = routes.flatMap((route) => aliasesOf(route).map((alias) => ({ alias, route })))
     .sort((a, b) => b.alias.length - a.alias.length);
   for (const { alias, route } of aliases) {
     const rest = /^\s*[,:]\s*([\s\S]*)$/.exec(body.slice(alias.length));
@@ -115,6 +116,7 @@ export function createVoiceDispatcher(options: {
   deadlineMs?: number;
   threadDeadlineMs?: number;
   threads?: { service: ThreadService; t3: T3Cli; available: () => boolean };
+  projects?: () => readonly CatalogProject[];
 }) {
   const { notify, homeDir, socketPath, now = Date.now, deadlineMs = DISPATCH_DEADLINE_MS, threadDeadlineMs = THREAD_DISPATCH_DEADLINE_MS } = options;
   const osascript = options.osascript ?? ((args: string[], signal: AbortSignal) => runOsascript(args, undefined, signal));
@@ -203,7 +205,7 @@ export function createVoiceDispatcher(options: {
   async function viaThreads(plan: Exclude<DispatchPlan, { kind: "computer_use" }>, threads: NonNullable<typeof options.threads>, signal: AbortSignal) {
     const { service, t3 } = threads;
     const settings = options.settings();
-    const roots = threadRoots(settings, homeDir);
+    const roots = threadRoots(settings, homeDir, options.projects?.());
     const routeOf = (root: string) => roots.find((item) => item.root === root)?.routeId ?? null;
     const fallback = () => legacy(plan.kind === "continue" ? { kind: "fallback", message: plan.message } : plan, signal, "T3 Code not running — ");
     const failed = (error: unknown, root: string, thread?: { id: string; title: string; created: boolean }) => {
@@ -273,7 +275,7 @@ export function createVoiceDispatcher(options: {
 
   async function dispatch(text: string): Promise<VoiceDispatchResponse> {
     const settings = options.settings();
-    const plan = planDispatch(text, settings);
+    const plan = planDispatch(text, settings, options.projects?.().map(({ route }) => route));
     if (plan.kind === "computer_use") return launch(plan.prompt, settings.config.roots.privat, undefined, "Opening Terminal for computer use", AbortSignal.timeout(deadlineMs));
     const threads = options.threads;
     if (!threads?.available()) return legacy(plan.kind === "continue" ? { kind: "fallback", message: plan.message } : plan, AbortSignal.timeout(deadlineMs));

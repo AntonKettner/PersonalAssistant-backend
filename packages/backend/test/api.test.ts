@@ -24,8 +24,17 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()?.();
 });
 
+function manualStore() {
+  const added: { name: string; root: string }[] = [];
+  return {
+    list: () => added,
+    add: (name: string, root: string) => added.some((item) => item.root === root) ? "exists" as const : (added.push({ name, root }), "ok" as const),
+    remove: (root: string) => added.splice(added.findIndex((item) => item.root === root), 1).length > 0,
+    admits: () => true,
+  };
+}
 function temp() {
-  const dir = mkdtempSync(join(tmpdir(), "pa-api-"));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-api-")));
   cleanups.push(() => rmSync(dir, { force: true, recursive: true }));
   return dir;
 }
@@ -70,7 +79,7 @@ function harness(wishes?: { complete: Complete; discoveryFails: () => boolean })
     ],
   };
   const chatWishes = wishes && createChatWishes({
-    db, discover, providers: { ...providers, complete: wishes.complete }, t3: { listThreads: async () => [], showThread: async () => ({ thread: {}, messages: [] }) },
+    db, discover, manual: manualStore(), providers: { ...providers, complete: wishes.complete }, t3: { listThreads: async () => [], showThread: async () => ({ thread: {}, messages: [] }) },
     config: () => settings.get().config.automations.chat_wishes,
   });
   const server = serveApi(socket, createApi({
@@ -85,7 +94,7 @@ function harness(wishes?: { complete: Complete; discoveryFails: () => boolean })
   const call = (path: string, init: RequestInit = {}) => fetch(`http://localhost${path}`, { ...init, unix: socket });
   const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
     call(path, { method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
-  return { root, alpha, stateDir, configPath, routesPath, socket, db, settings, seen, scripts, logs, call, send, chatWishes };
+  return { root, alpha, stateDir, configPath, routesPath, socket, db, settings, watcher, seen, scripts, logs, call, send, chatWishes };
 }
 
 async function expectError(response: Response, status: number, code: ApiError["error"]["code"]) {
@@ -322,6 +331,101 @@ describe("pa.sock API", () => {
     expect(body.etag).not.toBe(initial.etag);
     expect(h.seen).toEqual([{ type: "routes.updated", etag: body.etag }]);
     await expectError(await h.send("PUT", "/api/routes", next, { "if-match": initial.etag }), 409, "CONFLICT");
+  });
+
+  test("a root changed through PUT /api/routes moves its project, and a folder another project owns is refused", async () => {
+    const h = harness();
+    const registry = () => h.db.query<{ id: string; root: string }, []>("SELECT id, root FROM project_registry ORDER BY id").all();
+    const initial = RoutesResponseSchema.parse(await (await h.call("/api/routes")).json());
+    const moved = join(h.root, "alpha-moved");
+    mkdirSync(moved);
+    const saved = await h.send("PUT", "/api/routes", { version: 1, routes: [{ ...initial.routes[0], root_path: moved }] }, { "if-match": initial.etag });
+    expect(saved.status).toBe(200);
+    const body = RoutesResponseSchema.parse(await saved.json());
+    expect(body.routes).toMatchObject([{ id: "alpha", root_path: moved }]);
+    expect(registry()).toEqual([{ id: "alpha", root: realpathSync(moved) }]);
+    await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [...body.routes, { id: "other", root_path: moved }] },
+      { "if-match": body.etag }), 409, "CONFLICT");
+    expect(registry()).toEqual([{ id: "alpha", root: realpathSync(moved) }]);
+    const shared = join(h.root, "shared");
+    mkdirSync(shared);
+    await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [...body.routes, { id: "one", root_path: shared }, { id: "two", root_path: shared }] },
+      { "if-match": body.etag }), 409, "CONFLICT");
+    expect(readFileSync(h.routesPath, "utf8")).not.toContain("shared");
+
+    // Dangling symlink is refused with 409 without writing routes.yaml.
+    const dangling = join(h.root, "dangling");
+    symlinkSync(join(h.root, "does-not-exist"), dangling);
+    await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [...body.routes, { id: "bad", root_path: dangling }] },
+      { "if-match": body.etag }), 409, "CONFLICT");
+    expect(readFileSync(h.routesPath, "utf8")).not.toContain("dangling");
+
+    // Non-cyclic chain move works regardless of order, while cyclic swap returns 409.
+    const betaDir = join(h.root, "beta-dir");
+    const gammaDir = join(h.root, "gamma-dir");
+    mkdirSync(betaDir);
+    mkdirSync(gammaDir);
+    const added = RoutesResponseSchema.parse(await (await h.send("PUT", "/api/routes",
+      { version: 1, routes: [...body.routes, { id: "beta", root_path: betaDir }] }, { "if-match": body.etag })).json());
+    const chained = await h.send("PUT", "/api/routes", {
+      version: 1,
+      routes: [
+        { ...added.routes[0], root_path: betaDir },
+        { ...added.routes[1], root_path: gammaDir },
+      ],
+    }, { "if-match": added.etag });
+    expect(chained.status).toBe(200);
+    const chainedBody = RoutesResponseSchema.parse(await chained.json());
+    expect(registry()).toEqual([
+      { id: "alpha", root: realpathSync(betaDir) },
+      { id: "beta", root: realpathSync(gammaDir) },
+    ]);
+    await expectError(await h.send("PUT", "/api/routes", {
+      version: 1,
+      routes: [
+        { ...chainedBody.routes[0], root_path: gammaDir },
+        { ...chainedBody.routes[1], root_path: betaDir },
+      ],
+    }, { "if-match": chainedBody.etag }), 409, "CONFLICT");
+  });
+
+  test("PUT /api/routes keeps routes.yaml and SQLite in sync on map failure, and maps RegistryConflictError from beforePublish to 409", async () => {
+    const h = harness();
+    const initial = RoutesResponseSchema.parse(await (await h.call("/api/routes")).json());
+    const moved = join(h.root, "alpha-map-fail");
+    mkdirSync(join(moved, ".todos"), { recursive: true });
+    writeFileSync(join(moved, ".todos", "list.md"), "- [ ] task\n");
+
+    // 4. Simulate a map-generation write failure during PUT /api/routes; SQLite and routes.yaml stay in sync and self-heal on refresh.
+    h.db.exec(`CREATE TRIGGER fail_map_update BEFORE UPDATE OF file_map_json ON project_registry
+      WHEN NEW.file_map_json IS NOT NULL BEGIN SELECT RAISE(ABORT, 'map failed'); END;`);
+    const saved = await h.send("PUT", "/api/routes", {
+      version: 1,
+      routes: [{ ...initial.routes[0], root_path: moved }],
+    }, { "if-match": initial.etag });
+    expect(saved.status).toBe(200);
+    const body = RoutesResponseSchema.parse(await saved.json());
+    expect(body.routes).toMatchObject([{ id: "alpha", root_path: moved }]);
+    expect(readFileSync(h.routesPath, "utf8")).toContain("alpha-map-fail");
+    expect(h.db.query<{ root: string; file_map_json: string | null }, []>("SELECT root, file_map_json FROM project_registry WHERE id = 'alpha'").get())
+      .toEqual({ root: realpathSync(moved), file_map_json: null });
+
+    h.db.exec("DROP TRIGGER fail_map_update;");
+    const healed = h.watcher.registry.list(true).find(({ id }) => id === "alpha");
+    expect(healed?.fileMap).toContainEqual({ kind: "todos", path: ".todos/list.md" });
+
+    // 8. RegistryConflictError thrown in beforePublish (applyRoutes) reaches the 409 CONFLICT handler.
+    const originalCheck = h.watcher.registry.checkRoutes;
+    h.watcher.registry.checkRoutes = () => null;
+    try {
+      await expectError(await h.send("PUT", "/api/routes", {
+        version: 1,
+        routes: [...body.routes, { id: "dup", root_path: moved }],
+      }, { "if-match": body.etag }), 409, "CONFLICT");
+    } finally {
+      h.watcher.registry.checkRoutes = originalCheck;
+    }
+    expect(readFileSync(h.routesPath, "utf8")).not.toContain("dup");
   });
 
   test("invalid settings PUTs return 400 without writing or emitting", async () => {
@@ -582,7 +686,7 @@ describe("pa-backend startup", () => {
       t3.close();
     }
     expect(await getWishes()).toMatchObject({
-      discoveryError: null, projects: [{ projectId: "fixture", name: "Fixture project", root: project, list: { state: "ready", counts: { open: 1 } } }],
+      discoveryError: null, projects: [{ projectId: "fixture", name: "Fixture project", root: realpathSync(project), list: { state: "ready", counts: { open: 1 } } }],
     });
   }, 15000);
 

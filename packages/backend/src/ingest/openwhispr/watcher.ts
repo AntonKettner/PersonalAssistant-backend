@@ -5,6 +5,7 @@ import { buildChildEnv, MeetingClassificationSchema, type MeetingClassification,
 import { expandHome } from "@pa/shared/paths";
 import { z } from "zod";
 import { createProjectCatalog, projectSummaries, type CatalogProject } from "../../core/catalog";
+import { createProjectRegistry, type ProjectRegistry } from "../../core/registry";
 import { type Complete, ProviderError, type ProviderRunner } from "../../core/providers";
 import { defaultClassification, routeDocument, slugify } from "../../core/router";
 import { atomicWrite, PathSafetyError, resolveSafePath } from "../../core/safety";
@@ -45,6 +46,7 @@ type WatcherOptions = {
   providers: ProviderRunner;
   stateDir: string;
   homeDir?: string;
+  registry?: ProjectRegistry;
   micInUse?: () => Promise<readonly string[] | null>;
   heartbeat?: () => RecordingHeartbeat | null;
   notify?: Notify;
@@ -121,7 +123,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   const claimed = new Set<number>();
   const working = new Set<number>();
   const queue = new SynthesisQueue();
-  const projects = createProjectCatalog(settings, homeDir, now);
+  const registry = options.registry ?? createProjectRegistry({ db, settings, homeDir, now });
+  const projects = createProjectCatalog(registry);
   const queryState = db.query<SyncState, [number]>(`SELECT note_id, status, transcript_sha256, last_seen_change_at,
     routed_project_id, routed_root, attempts, next_retry_at, applied_rev, attempted_rev FROM note_sync_state WHERE note_id = ?`);
   const pendingFor = db.query<PendingTriage, [number]>(`SELECT ${PENDING_COLUMNS} FROM triage_items
@@ -143,12 +146,13 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     rmSync(resolveSafePath(path, inboxDir, [options.stateDir]), { force: true });
   }
 
-  function replayFor(noteId: number, sha: string, routeId: string) {
+  function replayFor(noteId: number, sha: string, routeId: string, selectedId?: string) {
     const key = `openwhispr_synthesis:${noteId}`;
     return {
       load() {
         const entry = parseStored(ReplayEntry, getKv(db, key));
-        return entry?.sha === sha && entry.routeId === routeId ? entry.output : undefined;
+        if (entry?.sha !== sha) return undefined;
+        return entry.routeId === routeId || (selectedId !== undefined && entry.routeId === selectedId) ? entry.output : undefined;
       },
       save: (output: z.infer<typeof SynthesisOutputSchema>) => setKv(db, key, JSON.stringify({ sha, routeId, output }), now()),
       clear: () => db.run("DELETE FROM kv_state WHERE key = ?", [key]),
@@ -284,7 +288,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       const merge = filing?.action === "merge" ? filing : undefined;
       const selectedId = state.routed_project_id ?? auto?.route.id;
       const selectedRoot = state.routed_root ?? auto?.root;
-      let project = filing?.project ?? catalog.find(({ route, root }) => route.id === selectedId && (!selectedRoot || root === selectedRoot));
+      let project = filing?.project ?? (selectedId ? registry.resolve(selectedId, selectedRoot) : undefined);
       let classification = filed?.classification ?? auto?.classification ??
         defaultClassification(note.title, filing?.project.route.id ?? state.routed_project_id, "Previously selected project");
       try {
@@ -298,7 +302,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           if (routed.decision === "new_project") {
             try {
               const name = slugify(classification.suggested_new_folder_slug, "project");
-              const created = await scaffoldProject({ settings: store, projects: () => projects(true), noteId,
+              const created = await scaffoldProject({ settings: store, registry, noteId,
                 name, parent: "privat", unique: true, homeDir });
               auto = { root: created.root, route: created.route, classification };
               setKv(db, autoKey(noteId), JSON.stringify(auto), now());
@@ -316,13 +320,13 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         const { route, root, source } = project;
         const validateRoute = async () => {
           await store.reload();
-          const live = projects(true).find((entry) => entry.route.id === route.id);
+          const live = registry.resolve(route.id, root, true);
           if (!live || live.source !== source || live.root !== root || JSON.stringify(live.route) !== JSON.stringify(route)) {
             throw new PathSafetyError("The selected project changed or is no longer available");
           }
         };
-        if (!filing) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
-        const replay = replayFor(noteId, state.transcript_sha256, route.id);
+        if (!filing && !state.routed_project_id) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
+        const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
         const paths = await synthesizeMeeting({
           note, route, classification, config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
           discovered: source === "discovered", validateRoute, ownership: merge ? undefined : filed?.ownership,
@@ -369,7 +373,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           const original = merge.filed;
           removeMeetingFiles({ noteId, route: original.route, root: original.root, config: settings().config,
             ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline] });
-          await removeAutoProject(store, original, homeDir).catch(() => options.log?.("openwhispr.worker"));
+          await removeAutoProject(store, registry, original, homeDir).catch(() => options.log?.("openwhispr.worker"));
         }
         return "done";
       } catch (error) {
@@ -428,7 +432,9 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   }
 
   async function sync(request: MeetingsSyncRequest): Promise<MeetingsSyncResponse> {
-    const notes = settings().config.openwhispr.enabled ? read(request.noteId)?.notes ?? [] : [];
+    const notes = settings().config.openwhispr.enabled
+      ? read(request.noteId, request.dryRun ? { routes: registry.previewCatalog().map(({ route }) => route) } : undefined)?.notes ?? []
+      : [];
     const response: MeetingsSyncResponse = { scanned: notes.length, processed: [], triage: [], skipped: [] };
     const work = notes.map(async (note) => {
       const existing = queryState.get(note.id);
@@ -451,14 +457,14 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     const snapshot = read(null, { meetingsOnly: true, limit });
     if (!snapshot) throw new DryRunError("Could not read the configured Meetings folder");
     const { config } = settings();
-    const catalog = projects();
+    const catalog = registry.previewCatalog();
     const results: MeetingsDryRunResponse["results"] = [];
     for (const note of snapshot.notes) {
       const { classification, decision, route } = await classify(note, catalog, config, providers.previewComplete);
       results.push({
         noteId: note.id, title: note.title, decision,
         projectId: decision === "new_project" ? slugify(classification.suggested_new_folder_slug, "project") : route?.id ?? null,
-        confidence: classification.confidence, candidates: projectSummaries(catalog, classification.candidate_project_ids),
+        confidence: classification.confidence, candidates: projectSummaries((id) => catalog.find(({ route }) => route.id === id), classification.candidate_project_ids),
       });
     }
     return { results };
@@ -539,7 +545,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     return { reason: "queued", ...none };
   }
 
-  return { poll, retry, sync, dryRun, readNote, projects, waiting, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain() };
+  return { poll, retry, sync, dryRun, readNote, projects, registry, waiting, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain() };
 }
 
 export type OpenWhisprWatcher = ReturnType<typeof createOpenWhisprWatcher>;

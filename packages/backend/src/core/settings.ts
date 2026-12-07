@@ -1,4 +1,4 @@
-import { chmodSync, mkdirSync, watch } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, watch } from "node:fs";
 import { join } from "node:path";
 import { loadValidated, resolveRuntimeDirs, type RuntimeDirs } from "@pa/shared/paths";
 import { parse, stringify } from "yaml";
@@ -114,12 +114,61 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
         return current;
       }
     }),
-    updateRoutes(prepare: (validate: (routes: unknown) => Settings) => Settings, replacesInvalid = false) {
+    updateRoutes(
+      prepare: (validate: (routes: unknown) => Settings) => Settings,
+      replacesInvalid = false,
+      beforePublish?: (next: Settings, previous: Settings) => void,
+      hooks?: { beforeWrite?: (next: Settings, previous: Settings) => void; onRollback?: () => void },
+    ) {
       return serialize(() => {
         reloadForWrite(replacesInvalid);
         const config = readConfigFile();
+        const previousDisk = disk;
+        const previous = current;
         const candidate = prepare((routes) => loadValidated(config.raw, routes, dirs.homeDir));
-        return candidate === current ? current : commit(writeRoutes(candidate, config));
+        if (candidate === current) return current;
+        hooks?.beforeWrite?.(candidate, previous);
+        let written: Settings;
+        try {
+          written = writeRoutes(candidate, config);
+        } catch (error) {
+          try {
+            hooks?.onRollback?.();
+          } catch {
+            // Rollback cleanup must not mask the write error.
+          }
+          throw error;
+        }
+        if (beforePublish) {
+          try {
+            beforePublish(written, previous);
+          } catch (error) {
+            let restored = false;
+            try {
+              if (previousDisk.routesText !== undefined) atomicWrite(routesPath, previousDisk.routesText);
+              else rmSync(routesPath, { force: true });
+              disk = previousDisk;
+              restored = true;
+            } catch {
+              // Rollback I/O must not mask the beforePublish error.
+            }
+            if (restored) {
+              try {
+                hooks?.onRollback?.();
+              } catch {
+                // Rollback cleanup must not mask the beforePublish error.
+              }
+            } else {
+              try {
+                commit(written);
+              } catch {
+                // Rollback publish must not mask the beforePublish error.
+              }
+            }
+            throw error;
+          }
+        }
+        return commit(written);
       });
     },
     updateConfig(rawConfig: unknown) {

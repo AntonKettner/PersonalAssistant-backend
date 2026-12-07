@@ -26,13 +26,75 @@ export function hasGitPathSegment(inputPath: string): boolean {
     .some((segment) => segment.toLowerCase() === ".git");
 }
 
-function normalizeLexical(inputPath: string, homeDir: string): string {
+export function normalizeLexical(inputPath: string, homeDir = os.homedir()): string {
   const expanded = expandHome(inputPath, homeDir);
   if (expanded.startsWith("/")) {
     const normalized = path.posix.normalize(expanded);
     return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
   }
   return path.resolve(expanded);
+}
+
+// Checks exact-case containment on already-canonical paths without consulting the filesystem.
+export function isExactWithin(candidatePath: string, rootPath: string): boolean {
+  if (candidatePath === rootPath) return true;
+  const prefix = rootPath === path.sep ? path.sep : `${rootPath}${path.sep}`;
+  return candidatePath.startsWith(prefix);
+}
+
+// Returns true when path exists as a non-symlink file or directory.
+export function isPlainPath(targetPath: string, kind: "file" | "dir"): boolean {
+  const stat = fs.lstatSync(targetPath, { throwIfNoEntry: false });
+  return kind === "file" ? stat?.isFile() === true : stat?.isDirectory() === true;
+}
+
+// Canonicalizes a path safely, returning null on invalid or dangling paths.
+export function tryCanonicalizePath(inputPath: string, homeDir = os.homedir()): string | null {
+  try {
+    return canonicalizePath(inputPath, homeDir);
+  } catch {
+    return null;
+  }
+}
+
+// Canonical configured roots, dropping any root that cannot be canonicalized or contains '.git'.
+export function canonicalAllowedRoots(config: Pick<AppConfig, "roots">, homeDir = os.homedir()): string[] {
+  return getConfiguredRoots(config).flatMap((root) => {
+    if (hasGitPathSegment(root)) return [];
+    const real = tryCanonicalizePath(root, homeDir);
+    return real && !hasGitPathSegment(real) ? [real] : [];
+  });
+}
+
+// Confines a newly supplied path against canonical allowed roots using exact-case containment.
+export function confineNew(
+  rawPath: string,
+  allowed: readonly string[],
+  options: { homeDir?: string; requireDir?: boolean } = {},
+): string | null {
+  if (!rawPath || hasGitPathSegment(rawPath)) return null;
+  const real = tryCanonicalizePath(rawPath, options.homeDir);
+  if (!real || hasGitPathSegment(real)) return null;
+  if (!allowed.some((parent) => isExactWithin(real, parent))) return null;
+  if (options.requireDir && !isPlainPath(real, "dir")) return null;
+  return real;
+}
+
+// Checks a stored canonical path is still live-canonical, '.git'-free, and confined within allowed roots.
+export function isLiveConfined(
+  storedPath: string,
+  allowed: readonly string[],
+  options: { requireDir: boolean; allowEqual: boolean; homeDir?: string },
+): boolean {
+  if (!storedPath || hasGitPathSegment(storedPath)) return false;
+  const real = tryCanonicalizePath(storedPath, options.homeDir);
+  if (real !== storedPath || hasGitPathSegment(real)) return false;
+  const within = allowed.some((parent) =>
+    options.allowEqual ? isExactWithin(real, parent) : real !== parent && isExactWithin(real, parent),
+  );
+  if (!within) return false;
+  if (options.requireDir && !isPlainPath(real, "dir")) return false;
+  return true;
 }
 
 // Resolves config/state dirs per PA_CONFIG_DIR/PA_STATE_DIR -> XDG -> home defaults, plus the pa.sock path.

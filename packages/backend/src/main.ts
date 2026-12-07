@@ -1,12 +1,13 @@
 import { existsSync, fchmodSync, ftruncateSync, lstatSync, readFileSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
-import { expandHome } from "@pa/shared/paths";
+import { expandHome, isPlainPath } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
-import { createChatWishes, type WishesDiscovery } from "./automations/chatWishes";
+import { createChatWishes, type ManualProjects, WISHES_DIR, type WishesDiscovery } from "./automations/chatWishes";
 import { createApi, serveApi, VERSION } from "./api/server";
 import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
+import { createProjectRegistry, type ProjectRegistry, wishesEligible } from "./core/registry";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
 import { createSecretsStore } from "./core/secrets";
 import { loadSettings, privateDir, resolveRuntimeDirs } from "./core/settings";
@@ -62,6 +63,25 @@ function resolvePaBin(path: string | undefined): string | null {
   if (configured) return isAbsolute(configured) && existsSync(configured) ? configured : null;
   const bundled = join(dirname(process.execPath), "pa");
   return existsSync(bundled) ? bundled : resolveCli("pa", path);
+}
+
+// Manual Wishes projects: wishes-eligible explicit entries, plus orphaned T3 folders with a plain '.chat-wishes' dir.
+export function createManualProjects(registry: ProjectRegistry): ManualProjects {
+  return {
+    list: () => {
+      const entries = registry.list();
+      const readable = registry.t3Readable();
+      return entries
+        .filter((entry) => {
+          if (!wishesEligible(entry, readable)) return false;
+          return entry.wishes || (entry.origin === "t3" && entry.t3Status === "missing" && registry.admits(entry.root) && isPlainPath(join(entry.root, WISHES_DIR), "dir"));
+        })
+        .map(({ name, root }) => ({ name, root }));
+    },
+    add: (name, root) => registry.addToWishes(name, root),
+    remove: (root) => registry.removeRoot(root),
+    admits: (root) => registry.admits(root),
+  };
 }
 
 async function main() {
@@ -145,8 +165,10 @@ async function main() {
       db: state, config: () => settings.get().config, baseEnv, searchPath, signal: shutdown.signal, notify: events.notify,
     });
     scheduleProviderRunPruning(state, shutdown.signal);
-    const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes, homeDir: dirs.homeDir, log });
-    const watcher = createOpenWhisprWatcher({ db: state, settings, read, providers, ...dirs, signal: shutdown.signal, log, notify: events.notify });
+    const registry = createProjectRegistry({ db: state, settings: settings.get, homeDir: dirs.homeDir });
+    const projects = () => registry.catalog();
+    const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => projects().map(({ route }) => route), homeDir: dirs.homeDir, log });
+    const watcher = createOpenWhisprWatcher({ db: state, settings, read, providers, ...dirs, registry, signal: shutdown.signal, log, notify: events.notify });
     const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
     const paBin = () => resolvePaBin(baseEnv.PATH);
     const t3Path = () => cli(threadsConfig()?.t3_cli ?? "t3");
@@ -155,16 +177,17 @@ async function main() {
       baseDir: () => { const dir = threadsConfig()?.t3_base_dir; return dir ? expandHome(dir, dirs.homeDir) : undefined; },
       model: threadsConfig,
     });
-    const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null });
+    const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null, projects });
     threads.start(shutdown.signal);
+    // Registry projects bound to a T3 project, named by their T3 title.
     const discoverChatWishes: WishesDiscovery = () => {
       const read = readT3Projects(defaultStateDb(settings.get(), dirs.homeDir));
       if (!read.ok) return { ok: false, reason: "t3_discovery" };
-      return { ok: true, projects: read.rows.map((row) => ({
-        projectId: row.project_id, root: row.workspace_root,
-        name: (typeof row.title === "string" && row.title.trim()) || basename(row.workspace_root) || row.workspace_root,
-      })) };
+      const titles = new Map(read.rows.map((row) => [row.project_id, row.title?.trim()]));
+      return { ok: true, projects: registry.list().flatMap(({ t3ProjectId, root, name }) =>
+        t3ProjectId ? [{ projectId: t3ProjectId, root, name: titles.get(t3ProjectId) || basename(root) || name }] : []) };
     };
+    const manualProjects = createManualProjects(registry);
     const chatWishes = createChatWishes({
       db: state, providers, log,
       t3: {
@@ -173,12 +196,13 @@ async function main() {
       },
       config: () => settings.get().config.automations.chat_wishes,
       discover: discoverChatWishes,
+      manual: manualProjects,
     });
     chatWishes.start(shutdown.signal);
     const dispatcher = createVoiceDispatcher({
       settings: settings.get, secrets: secrets.get, paBin, resolveCli: cli, notify: events.notify, homeDir: dirs.homeDir,
       socketPath: dirs.socketPath, osascript: (args, signal) => runOsascript(args, osascriptBin, signal),
-      threads: { service: threads, t3, available: () => t3Path() !== null },
+      threads: { service: threads, t3, available: () => t3Path() !== null }, projects,
     });
     const insights = () => settings.get().config.insights;
     const definitions = () => settings.get().config.providers.definitions;
