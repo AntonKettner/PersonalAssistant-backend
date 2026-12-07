@@ -183,9 +183,13 @@ function stripReopenedOnce(
     const wsChars = trimmed.slice(index, index + wsLen).filter((c) => c.rawStart >= 0);
     if (wsChars.length > 0 && Math.max(...wsChars.map((c) => c.rawEnd)) === delStart) {
       delStart = Math.min(...wsChars.map((c) => c.rawStart));
-    } else if (delEnd - restStartIdx < bodyBeforeMarker.length && bodyBeforeMarker[delEnd - restStartIdx] === " ") {
-      // Mark sits right after an emphasis opener (e.g. `**🔁 still broken**`): remove the space after it instead.
-      delEnd++;
+    } else {
+      // Mark sits right after an emphasis opener (e.g. `**🔁 still broken**`): remove spaces/tabs after it instead.
+      while (delEnd - restStartIdx < bodyBeforeMarker.length) {
+        const ch = bodyBeforeMarker[delEnd - restStartIdx];
+        if (ch !== " " && ch !== "\t") break;
+        delEnd++;
+      }
     }
     const relStart = delStart - restStartIdx;
     const relEnd = delEnd - restStartIdx;
@@ -206,15 +210,24 @@ function stripReopenedOnce(
   for (const [start, end] of spansToDelete) {
     let loIdx = start;
     let hiIdx = end;
-    // If removing the mark empties a surrounding emphasis/strong pair (e.g. `**🔁**`), remove the empty delimiters too.
-    for (const delim of ["**", "__", "*", "_"]) {
-      const n = delim.length;
-      if (result.slice(loIdx - n, loIdx) === delim && result.slice(hiIdx, hiIdx + n) === delim) {
-        loIdx -= n;
-        hiIdx += n;
-        while (loIdx > 0 && result[loIdx - 1] === " ") loIdx--;
-        break;
+    let peeledAny = false;
+    // Peel any surrounding emphasis/strong pairs left empty (including nested `***🔁***` or `__*🔁*__`).
+    let peeled = true;
+    while (peeled) {
+      peeled = false;
+      for (const delim of ["**", "__", "*", "_"]) {
+        const n = delim.length;
+        if (loIdx >= n && result.slice(loIdx - n, loIdx) === delim && result.slice(hiIdx, hiIdx + n) === delim) {
+          loIdx -= n;
+          hiIdx += n;
+          peeled = true;
+          peeledAny = true;
+          break;
+        }
       }
+    }
+    if (peeledAny) {
+      while (loIdx > 0 && (result[loIdx - 1] === " " || result[loIdx - 1] === "\t")) loIdx--;
     }
     result = `${result.slice(0, loIdx)}${result.slice(hiIdx)}`;
   }
@@ -226,13 +239,14 @@ function stripReopenedByStatusChars(
   restStartIdx: number,
   initialStatusChars: readonly StatusChar[],
   statusPrefixForReprobe: string,
+  continuationLines = "",
 ): string {
   let current = stripReopenedOnce(bodyBeforeMarker, restStartIdx, initialStatusChars);
   if (current === bodyBeforeMarker) return current;
-  // Iterate up to 10 times so repeated adjacent `🔁 🔁` marks are all cleared cleanly.
+  // Iterate up to 10 times so repeated adjacent `🔁 🔁` marks (including before backslash hard breaks) are cleared.
   for (let pass = 0; pass < 10; pass++) {
     const probeLine = `- ${statusPrefixForReprobe}${current}`;
-    const nextChars = itemMeta(`${probeLine}\n`, 1, probeLine)?.statusChars ?? [];
+    const nextChars = itemMeta(`${probeLine}\n${continuationLines}`, 1, probeLine)?.statusChars ?? [];
     const next = stripReopenedOnce(current, 2 + statusPrefixForReprobe.length, nextChars);
     if (next === current) break;
     current = next;
@@ -315,9 +329,12 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const status = edit.status ?? wish.status;
   const restStartIdx = rawLineBody.length - rest.length;
   const statusPrefix = status === "none" ? "" : `${MARKERS[status]} `;
+  const continuationLines = range[1] > edit.line ? lines.slice(edit.line, range[1]).join("") : "";
   let body: string;
   if (edit.text === undefined) {
-    body = edit.status ? stripReopenedByStatusChars(parsed.bodyBeforeMarker, restStartIdx, statusChars, statusPrefix) : parsed.bodyBeforeMarker;
+    body = edit.status
+      ? stripReopenedByStatusChars(parsed.bodyBeforeMarker, restStartIdx, statusChars, statusPrefix, continuationLines)
+      : parsed.bodyBeforeMarker;
   } else {
     const nextOneLine = oneLine(edit.text);
     const probeLine = `- ${statusPrefix}${nextOneLine}`;

@@ -25,7 +25,7 @@ import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
 import { applyTriage, TriageError } from "../core/triage";
-import { DryRunError, type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
+import { applyNoteOwnershipUpdates, DryRunError, readNoteOwnedTodoTokens, type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
 import { ThreadsError, type ThreadService } from "../threads/service";
 import { type FeatureUsage } from "../usage/features";
 import { type UsageHistory } from "../usage/history";
@@ -590,51 +590,9 @@ export function createApi(deps: ApiDeps) {
         allowedRoots: resolved.roots,
         relPath: resolved.relPath,
         homeDir,
-        ownedTokensForNote: (noteId: number) => {
-          const readTokens = (key: string, field: "todos" | "pendingTodos"): string[] | undefined => {
-            const row = db.query<{ value: string }, [string]>("SELECT value FROM kv_state WHERE key = ?").get(key);
-            if (!row) return undefined;
-            try {
-              const parsed = JSON.parse(row.value) as Record<string, unknown>;
-              const list = parsed[field];
-              return Array.isArray(list) ? list.filter((t): t is string => typeof t === "string") : undefined;
-            } catch {
-              return undefined;
-            }
-          };
-          const owned = readTokens(`openwhispr_ownership:${noteId}`, "todos");
-          const pending = readTokens(`openwhispr_synthesis:${noteId}`, "pendingTodos");
-          if (owned === undefined && pending === undefined) return undefined;
-          return [...new Set([...(owned ?? []), ...(pending ?? [])])];
-        },
-        onOwnershipUpdate: (updates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[]) => {
-          const patchKey = (key: string, field: "todos" | "pendingTodos", revoke: ReadonlySet<string>, replace: ReadonlyMap<string, string>) => {
-            const row = db.query<{ value: string }, [string]>("SELECT value FROM kv_state WHERE key = ?").get(key);
-            if (!row) return;
-            try {
-              const obj = JSON.parse(row.value) as Record<string, unknown>;
-              const list = obj[field];
-              if (!Array.isArray(list)) return;
-              const next = [...new Set(
-                list
-                  .filter((t): t is string => typeof t === "string" && !revoke.has(t))
-                  .map((t) => replace.get(t) ?? t),
-              )];
-              if (JSON.stringify(next) === JSON.stringify(list)) return;
-              obj[field] = next;
-              db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                [key, JSON.stringify(obj), Date.now()]);
-            } catch {
-              // Ignore malformed kv_state entries.
-            }
-          };
-          for (const u of updates) {
-            const revoke = new Set(u.revoke);
-            const replace = new Map(u.replace.map((r) => [r.from, r.to]));
-            patchKey(`openwhispr_ownership:${u.noteId}`, "todos", revoke, replace);
-            patchKey(`openwhispr_synthesis:${u.noteId}`, "pendingTodos", revoke, replace);
-          }
-        },
+        ownedTokensForNote: (noteId: number) => readNoteOwnedTodoTokens(db, noteId),
+        onOwnershipUpdate: (updates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[]) =>
+          applyNoteOwnershipUpdates(db, updates),
       };
       const result = writeTodoEdit(
         resolved.path,

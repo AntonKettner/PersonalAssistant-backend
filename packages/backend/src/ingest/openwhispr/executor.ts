@@ -705,6 +705,7 @@ export async function synthesizeMeeting(options: {
   hasOpenTodoSession?: () => boolean;
   ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
   onOwnershipUpdate?: (updates: readonly AdoptionOwnershipUpdate[]) => void;
+  loadOwnershipTodos?: () => readonly string[] | undefined;
   ownership?: MeetingOwnership;
   replay: {
     load: () => SynthesisOutput | undefined;
@@ -722,19 +723,31 @@ export async function synthesizeMeeting(options: {
     const timelineDecision: ListWriteDecision = classifyListWrite(resolved.entries.timeline, isAllowed);
     return { ...resolved, todosDecision, timelineDecision };
   };
-  const pendingEntry = replay.loadPendingTodos?.();
-  const baseOwnershipTodos = options.ownership?.todos;
+  let fallbackBaseTodos = options.ownership?.todos ? [...options.ownership.todos] : undefined;
   const resolveEffectiveTodos = (fileText: string | undefined): string[] | undefined => {
+    const baseOwnershipTodos = options.loadOwnershipTodos ? options.loadOwnershipTodos() : fallbackBaseTodos;
+    const pendingEntry = replay.loadPendingTodos?.();
     let pending: readonly string[] | undefined;
     if (pendingEntry && fileText !== undefined) {
       const shaMatches = !pendingEntry.sha || contentHash(fileText) === pendingEntry.sha;
       const baseSet = new Set(baseOwnershipTodos ?? []);
-      const hasNewPublishedId = pendingEntry.todos.some((tok) => {
-        if (baseSet.has(tok) || !tok.startsWith("id:")) return false;
-        const id = tok.slice(3, tok.indexOf(":", 3));
-        return id.length > 0 && fileText.includes(`id=${id}`);
-      });
-      if (shaMatches || hasNewPublishedId) pending = pendingEntry.todos;
+      let hasNewPublishedRow = false;
+      if (!shaMatches) {
+        try {
+          const parsedDoc = parseTodoLines(fileText, "Todos file");
+          hasNewPublishedRow = pendingEntry.todos.some((tok) => {
+            if (baseSet.has(tok) || !tok.startsWith("id:")) return false;
+            const sepIdx = tok.indexOf(":", 3);
+            if (sepIdx <= 3) return false;
+            return parsedDoc.tasks.some(
+              (t) => t.marker?.noteId === note.id && matchesTodoOwnershipHash(parsedDoc.lines[t.index] ?? "", note.id, [tok]),
+            );
+          });
+        } catch {
+          hasNewPublishedRow = false;
+        }
+      }
+      if (shaMatches || hasNewPublishedRow) pending = pendingEntry.todos;
     }
     if (baseOwnershipTodos === undefined && pending === undefined) return undefined;
     return [...new Set([...(baseOwnershipTodos ?? []), ...(pending ?? [])])];
@@ -742,15 +755,19 @@ export async function synthesizeMeeting(options: {
   let effectiveOwnershipTodos: string[] | undefined;
   const handleOwnershipUpdates = (updates: readonly AdoptionOwnershipUpdate[]) => {
     options.onOwnershipUpdate?.(updates);
-    if (effectiveOwnershipTodos === undefined) return;
-    for (const u of updates) {
-      if (u.noteId !== note.id) continue;
-      const revoke = new Set(u.revoke);
-      const replace = new Map(u.replace.map((r) => [r.from, r.to]));
-      effectiveOwnershipTodos = [...new Set(
-        effectiveOwnershipTodos.filter((t) => !revoke.has(t)).map((t) => replace.get(t) ?? t),
-      )];
-    }
+    const patch = (list: string[] | undefined) => {
+      if (list === undefined) return undefined;
+      let next = list;
+      for (const u of updates) {
+        if (u.noteId !== note.id) continue;
+        const revoke = new Set(u.revoke);
+        const replace = new Map(u.replace.map((r) => [r.from, r.to]));
+        next = [...new Set(next.filter((t) => !revoke.has(t)).map((t) => replace.get(t) ?? t))];
+      }
+      return next;
+    };
+    fallbackBaseTodos = patch(fallbackBaseTodos);
+    effectiveOwnershipTodos = patch(effectiveOwnershipTodos);
   };
   const tokensForNote = (id: number) => (id === note.id ? effectiveOwnershipTodos : options.ownedTokensForNote?.(id));
   const ensureNonPaIgnored = (resolved: ReturnType<typeof preflight>, tempName: string) => {
@@ -844,10 +861,9 @@ export async function synthesizeMeeting(options: {
   const currentRaw = readText(live.paths.raw);
   let currentTodos: string | undefined;
   let todosSkipReason: string | undefined = live.todosDecision.writable ? undefined : live.todosDecision.reason;
-  if (effectiveOwnershipTodos === undefined) {
-    const liveTodosBeforeAdopt = live.todosDecision.readable && live.todosDecision.absPath ? readText(live.todosDecision.absPath) : undefined;
-    effectiveOwnershipTodos = resolveEffectiveTodos(liveTodosBeforeAdopt);
-  }
+  // Recompute live ownership after `await complete()` so concurrent app revocations/promotions are respected.
+  const liveTodosBeforeAdopt = live.todosDecision.readable && live.todosDecision.absPath ? readText(live.todosDecision.absPath) : undefined;
+  effectiveOwnershipTodos = resolveEffectiveTodos(liveTodosBeforeAdopt);
   const adoptedPaths = new Set<string>();
   if (live.todosDecision.writable) {
     adoptedPaths.add(live.todosDecision.absPath);
@@ -949,7 +965,7 @@ export async function synthesizeMeeting(options: {
     if (key === "note") return contentHash(current) === options.ownership.note;
     if (key === "timeline") return options.ownership.timeline !== null && contentHash(current) === options.ownership.timeline;
     const todoLines = splitLinesPreservingEndings(current);
-    const verified = resolveOwnership(todoLines, note.id, options.ownership.todos).matched;
+    const verified = resolveOwnership(todoLines, note.id, effectiveOwnershipTodos ?? options.ownership.todos).matched;
     return todoLines.every((line, idx) => !line || verified.has(idx));
   };
   const createdBackups: OwnedBackup[] = [];

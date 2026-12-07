@@ -119,6 +119,72 @@ const ReplayEntry = z.object({
   pendingTodosSha: z.string().optional(),
 });
 
+// Reads all known todo ownership tokens for `noteId` across kv_state, pending replay, and pending triage items.
+export function readNoteOwnedTodoTokens(db: Database, noteId: number): string[] | undefined {
+  const owned = parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)))?.todos;
+  const pending = parseStored(ReplayEntry, getKv(db, `openwhispr_synthesis:${noteId}`))?.pendingTodos;
+  const triageRow = db
+    .query<{ ownership_json: string | null }, [number]>(
+      "SELECT ownership_json FROM triage_items WHERE note_id = ? AND status = 'pending' AND ownership_json IS NOT NULL",
+    )
+    .get(noteId);
+  const triageOwned = parseStored(FiledProject, triageRow?.ownership_json)?.ownership.todos;
+  if (owned === undefined && pending === undefined && triageOwned === undefined) return undefined;
+  return [...new Set([...(owned ?? []), ...(pending ?? []), ...(triageOwned ?? [])])];
+}
+
+// Applies adoption ownership revocations/promotions across kv_state, pending replay, and pending triage items.
+export function applyNoteOwnershipUpdates(
+  db: Database,
+  updates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[],
+  now: () => number = Date.now,
+): void {
+  const patchList = (list: unknown, revoke: ReadonlySet<string>, replace: ReadonlyMap<string, string>): string[] | null => {
+    if (!Array.isArray(list)) return null;
+    const next = [...new Set(
+      list
+        .filter((t): t is string => typeof t === "string" && !revoke.has(t))
+        .map((t) => replace.get(t) ?? t),
+    )];
+    return JSON.stringify(next) === JSON.stringify(list) ? null : next;
+  };
+  const patchKv = (key: string, field: "todos" | "pendingTodos", revoke: ReadonlySet<string>, replace: ReadonlyMap<string, string>) => {
+    const raw = getKv(db, key);
+    if (!raw) return;
+    try {
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      const next = patchList(obj[field], revoke, replace);
+      if (!next) return;
+      obj[field] = next;
+      setKv(db, key, JSON.stringify(obj), now());
+    } catch {
+      // Ignore malformed kv_state entries.
+    }
+  };
+  for (const u of updates) {
+    const revoke = new Set(u.revoke);
+    const replace = new Map(u.replace.map((r) => [r.from, r.to]));
+    patchKv(ownershipKey(u.noteId), "todos", revoke, replace);
+    patchKv(`openwhispr_synthesis:${u.noteId}`, "pendingTodos", revoke, replace);
+    const rows = db
+      .query<{ id: string; ownership_json: string }, [number]>(
+        "SELECT id, ownership_json FROM triage_items WHERE note_id = ? AND status = 'pending' AND ownership_json IS NOT NULL",
+      )
+      .all(u.noteId);
+    for (const row of rows) {
+      try {
+        const obj = JSON.parse(row.ownership_json) as { ownership?: { todos?: unknown } };
+        const next = patchList(obj.ownership?.todos, revoke, replace);
+        if (!next || !obj.ownership) continue;
+        obj.ownership.todos = next;
+        db.run("UPDATE triage_items SET ownership_json = ? WHERE id = ?", [JSON.stringify(obj), row.id]);
+      } catch {
+        // Ignore malformed triage ownership_json entries.
+      }
+    }
+  }
+}
+
 export class DryRunError extends Error {}
 
 export function createOpenWhisprWatcher(options: WatcherOptions) {
@@ -382,46 +448,21 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           };
           if (!filing && !state.routed_project_id) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
           const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
-          const storedOwnership = merge ? undefined : filed?.ownership ?? parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)));
+          const readLiveStoredOwnership = () => {
+            if (merge) return undefined;
+            const liveTriage = parseStored(FiledProject, pendingFor.get(noteId)?.ownership_json)?.ownership;
+            return liveTriage ?? parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)));
+          };
+          const storedOwnership = readLiveStoredOwnership();
           return {
             replay,
             paths: await synthesizeMeeting({
               note, route, classification, config: settings().config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
               discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
               hasOpenTodoSession: options.hasOpenTodoSession,
-              ownedTokensForNote: (id) => {
-                const owned = parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(id)))?.todos;
-                const pending = parseStored(ReplayEntry, getKv(db, `openwhispr_synthesis:${id}`))?.pendingTodos;
-                if (owned === undefined && pending === undefined) return undefined;
-                return [...new Set([...(owned ?? []), ...(pending ?? [])])];
-              },
-              onOwnershipUpdate: (updates) => {
-                const patchKey = (key: string, field: "todos" | "pendingTodos", revoke: ReadonlySet<string>, replace: ReadonlyMap<string, string>) => {
-                  const raw = getKv(db, key);
-                  if (!raw) return;
-                  try {
-                    const obj = JSON.parse(raw) as Record<string, unknown>;
-                    const list = obj[field];
-                    if (!Array.isArray(list)) return;
-                    const next = [...new Set(
-                      list
-                        .filter((t): t is string => typeof t === "string" && !revoke.has(t))
-                        .map((t) => replace.get(t) ?? t),
-                    )];
-                    if (JSON.stringify(next) === JSON.stringify(list)) return;
-                    obj[field] = next;
-                    setKv(db, key, JSON.stringify(obj), now());
-                  } catch {
-                    // Ignore malformed kv_state entries.
-                  }
-                };
-                for (const u of updates) {
-                  const revoke = new Set(u.revoke);
-                  const replace = new Map(u.replace.map((r) => [r.from, r.to]));
-                  patchKey(ownershipKey(u.noteId), "todos", revoke, replace);
-                  patchKey(`openwhispr_synthesis:${u.noteId}`, "pendingTodos", revoke, replace);
-                }
-              },
+              ownedTokensForNote: (id) => readNoteOwnedTodoTokens(db, id),
+              onOwnershipUpdate: (updates) => applyNoteOwnershipUpdates(db, updates, now),
+              loadOwnershipTodos: () => readLiveStoredOwnership()?.todos,
               validateRoute, ownership: storedOwnership,
             }),
           };
@@ -445,6 +486,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         if (!paths) return idleStatus;
         const staged = stagedFor.all(noteId);
         const review = merge ? undefined : auto ?? filed;
+        const liveMergeFiled = merge ? parseStored(FiledProject, pendingFor.get(noteId)?.ownership_json) ?? merge.filed : undefined;
         const changedInbox = db.transaction(() => {
           replay.clear();
           db.run("DELETE FROM kv_state WHERE key = ?", [autoKey(noteId)]);
@@ -481,8 +523,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           }
         }
         if (changedInbox) notifyInbox(db, notify);
-        if (merge) {
-          const original = merge.filed;
+        if (merge && liveMergeFiled) {
+          const original = liveMergeFiled;
           const childProjects = registry.list(true).filter((entry) => entry.id !== original.route.id && below(entry.root, original.root));
           const createdBackups = removeMeetingFiles({ noteId, route: original.route, root: original.root, config: settings().config,
             ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline],

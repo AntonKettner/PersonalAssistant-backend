@@ -96,7 +96,14 @@ export function matchesTodoOwnershipHash(line: string, noteId: number, storedHas
   }
   const legacyOnly = storedHashes.filter((entry) => !entry.startsWith("id:"));
   if (legacyOnly.length === 0) return false;
-  if (legacyOnly.includes(contentHash) || legacyOnly.includes(sha256(line)) || legacyOnly.includes(sha256(withoutBom))) return true;
+  if (
+    legacyOnly.includes(contentHash) ||
+    legacyOnly.includes(sha256(line)) ||
+    legacyOnly.includes(sha256(withoutBom)) ||
+    legacyOnly.includes(sha256(`\uFEFF${withoutBom}`))
+  ) {
+    return true;
+  }
   if (parsed.marker && !parsed.marker.legacy && parsed.marker.noteId === noteId) {
     const withSameSpacing = `${parsed.bodyBeforeMarker}${parsed.leadingSpaces}<!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
     if (legacyOnly.includes(sha256(withSameSpacing)) || legacyOnly.includes(sha256(`\uFEFF${withSameSpacing}`))) return true;

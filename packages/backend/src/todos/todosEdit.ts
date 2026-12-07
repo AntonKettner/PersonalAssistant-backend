@@ -198,13 +198,18 @@ export function writeTodoEdit(
     let ownershipUpdates: AdoptionOwnershipUpdate[] = [];
     if (options?.adopt) {
       const adopted = adoptTodosText(edited, { ownedTokensForNote: options.adopt.ownedTokensForNote, preEditText: file.text });
-      ownershipUpdates = adopted.ownershipUpdates;
-      if (adopted.changed) {
-        if (Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
-          next = adopted.content;
-          needsSnapshot = true;
-        }
+      let adoptionApplied = !adopted.changed;
+      if (adopted.changed && Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
+        next = adopted.content;
+        needsSnapshot = true;
+        adoptionApplied = true;
       }
+      // Only promote legacy tokens to new IDs when the adopted output is actually written; always propagate revocations.
+      ownershipUpdates = adoptionApplied
+        ? adopted.ownershipUpdates
+        : adopted.ownershipUpdates
+            .filter((u) => u.revoke.length > 0)
+            .map((u) => ({ noteId: u.noteId, revoke: u.revoke, replace: [] }));
     }
     options?.prepare?.();
     if (needsSnapshot && options?.adopt) {

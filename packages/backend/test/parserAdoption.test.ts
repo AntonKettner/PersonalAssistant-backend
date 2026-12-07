@@ -1478,4 +1478,127 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(readFileSync(todosPath, "utf8")).toBe("- [ ] Untouched human\n");
     expect(existsSync(join(projectRoot, PA_DIR))).toBe(false);
   }, 15_000);
+
+  test("R13 regressions: BOM legacy moved row, MAX_BYTES no phantom promote, triage_items ownership updates, live loadOwnershipTodos mid-flight, wish repeat-hb/nested-emph/tab", async () => {
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const { applyNoteOwnershipUpdates, readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
+
+    // 1. Pre-C2 BOM legacy hash moved off line 0 still matches so adoption revokes duplicates.
+    const bomLegacyHash = Bun.CryptoHasher.hash("sha256", "\uFEFF- [ ] Task <!-- pa:n1 -->\n", "hex");
+    const movedDup = "\uFEFF# Todos\n- [ ] Task <!-- pa:n1 -->\n- [ ] Task <!-- pa:n1 -->\n";
+    expect(matchesTodoOwnershipHash("- [ ] Task <!-- pa:n1 -->\n", 1, [bomLegacyHash])).toBe(true);
+    const adoptedBomDup = adoptTodosText(movedDup, { ownedTokensForNote: (id) => (id === 1 ? [bomLegacyHash] : undefined) });
+    expect(adoptedBomDup.ownershipUpdates).toEqual([{ noteId: 1, revoke: [bomLegacyHash], replace: [] }]);
+
+    // 2. writeTodoEdit near MAX_BYTES skips adoption without promoting unwritten IDs.
+    const bigRoot = tempDir("pa-c2-r13-max-");
+    const bigPath = join(bigRoot, "todos.md");
+    const legacyLine = "- [ ] Ship <!-- pa:n1 -->\n";
+    const legacyHash = Bun.CryptoHasher.hash("sha256", legacyLine, "hex");
+    const padLine = `- [ ] ${"x".repeat(80)}\n`;
+    const padCount = Math.floor((1024 * 1024 - 100) / padLine.length);
+    const nearMaxDoc = `${legacyLine}${padLine.repeat(padCount)}`;
+    writeFileSync(bigPath, nearMaxDoc);
+    let capturedUpdates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[] = [];
+    const bigRes = writeTodoEdit(
+      bigPath,
+      bigPath,
+      todosRevision(bigPath, nearMaxDoc),
+      { type: "set", line: 2, current: "x".repeat(80), done: true },
+      () => {},
+      {
+        adopt: {
+          projectRoot: bigRoot,
+          projectId: "big",
+          allowedRoots: [bigRoot],
+          relPath: "todos.md",
+          ownedTokensForNote: (id) => (id === 1 ? [legacyHash] : undefined),
+          onOwnershipUpdate: (u) => {
+            capturedUpdates = u;
+          },
+        },
+      },
+    );
+    expect(bigRes).toBe("ok");
+    expect(capturedUpdates.every((u) => u.replace.length === 0)).toBe(true);
+
+    // 3. triage_items.ownership_json is read by readNoteOwnedTodoTokens and patched by applyNoteOwnershipUpdates.
+    const db = new Database(":memory:");
+    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
+    const filedObj = {
+      root: "/tmp/p",
+      route: ProjectRouteSchema.parse({ id: "p", root_path: "/tmp/p", notes_dir: ".meetings", raw_transcripts_dir: ".meetings/raw", todos_path: "todos.md", timeline_path: "timeline.md" }),
+      classification: { project_id: "p", confidence: 0.9, slug: "p", reason: "r", one_line_summary: "s", participants: [], suggested_new_folder_slug: "p", candidate_project_ids: ["p"] },
+      ownership: { raw: "r", note: "n", todos: [legacyHash], timeline: null, backups: [] },
+    };
+    db.run("INSERT INTO triage_items (id, note_id, status, ownership_json) VALUES (?, ?, 'pending', ?)", ["t1", 7, JSON.stringify(filedObj)]);
+    expect(readNoteOwnedTodoTokens(db, 7)).toEqual([legacyHash]);
+    applyNoteOwnershipUpdates(db, [{ noteId: 7, revoke: [legacyHash], replace: [] }]);
+    expect(readNoteOwnedTodoTokens(db, 7)).toEqual([]);
+    db.close();
+
+    // 4. Wish stripping handles repeated 🔁 before backslash hard break, nested emphasis, and tab after opener.
+    const repeatHb = "- ✅ Fix sorting 🔁 🔁\\\n  second line\n";
+    expect(parseWishes(applyWishEdit(repeatHb, { type: "set", line: 1, textMd: parseWishes(repeatHb).sections[0]!.wishes[0]!.textMd, status: "done" })).sections[0]?.wishes[0]?.status).toBe("done");
+    expect(applyWishEdit("- ✅ Fix ***🔁***\n", { type: "set", line: 1, textMd: "Fix ***🔁***", status: "done" })).toBe("- ✅ Fix\n");
+    expect(applyWishEdit("- ✅ Fix __*🔁*__\n", { type: "set", line: 1, textMd: "Fix __*🔁*__", status: "done" })).toBe("- ✅ Fix\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁\tstill broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁\tstill broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+
+    // 5. Mid-flight revocation via loadOwnershipTodos prevents deleting a surviving copy after await complete().
+    const liveRoot = tempDir("pa-c2-r13-live-");
+    const projectRoot = join(liveRoot, "proj");
+    mkdirSync(projectRoot, { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const todosPath = join(projectRoot, "todos.md");
+    const dupTask = "- [ ] Task <!-- pa:n1 -->\n";
+    const dupHash = Bun.CryptoHasher.hash("sha256", dupTask, "hex");
+    writeFileSync(todosPath, `${dupTask}${dupTask}`);
+    let liveStored: string[] = [dupHash];
+    const route = ProjectRouteSchema.parse({
+      id: "proj",
+      name: "Proj",
+      root_path: projectRoot,
+      todos_path: "todos.md",
+      timeline_path: "timeline.md",
+      notes_dir: ".personal-assistant/notes",
+      raw_transcripts_dir: ".personal-assistant/raw",
+    });
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: liveRoot, projects: liveRoot } });
+    const classification: MeetingClassification = {
+      project_id: "proj",
+      confidence: 0.99,
+      slug: "proj",
+      reason: "test",
+      one_line_summary: "Sync",
+      participants: ["Anton"],
+      suggested_new_folder_slug: "proj",
+      candidate_project_ids: ["proj"],
+    };
+    await synthesizeMeeting({
+      note: sampleNote(1, "Mid-flight"),
+      route,
+      classification,
+      config,
+      hasOpenTodoSession: () => true,
+      loadOwnershipTodos: () => liveStored,
+      ownership: { raw: "r", note: "n", todos: [dupHash], timeline: null, backups: [] },
+      complete: (async () => {
+        // Simulate concurrent app delete of copy 1 + adoption upgrading copy 2 and revoking dupHash in DB.
+        writeFileSync(todosPath, "- [ ] Task <!-- pa id=surv1111 n=1 -->\n");
+        liveStored = [];
+        return {
+          data: { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] },
+          providerId: "anthropic",
+          model: "test",
+        };
+      }) as Complete,
+      backupDir: join(liveRoot, "backups"),
+      homeDir: liveRoot,
+      isFileAllowed: () => true,
+      stillCurrent: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(readFileSync(todosPath, "utf8")).toBe("- [ ] Task <!-- pa id=surv1111 n=1 -->\n");
+  }, 15_000);
 });
