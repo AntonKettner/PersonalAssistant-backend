@@ -66,6 +66,8 @@ type Project = {
   root: string;
   todosPath: string;
   todoFiles?: readonly string[];
+  parentId?: string | null;
+  parentOverride?: string | null;
 };
 
 // Reads every mapped todos file for each project; a file that can't be read is reported, never thrown.
@@ -79,8 +81,11 @@ export function listTodos(projects: readonly Project[], deps: {
 }): TodosProject[] {
   return projects.map((project) => {
     const { projectId, name, root, todosPath } = project;
+    const tree = project.parentId !== undefined || project.parentOverride !== undefined
+      ? { parentId: project.parentId ?? null, parentOverride: project.parentOverride ?? null }
+      : {};
     const primaryPath = join(root, todosPath);
-    const none = { projectId, name, root, path: primaryPath, revision: null, editable: false, items: [] };
+    const none = { projectId, name, root, path: primaryPath, revision: null, editable: false, items: [], ...tree };
     const relPaths = project.todoFiles && project.todoFiles.length > 0
       ? [...new Set([todosPath, ...project.todoFiles])]
       : [todosPath];
@@ -102,6 +107,7 @@ export function listTodos(projects: readonly Project[], deps: {
           revision,
           editable: file.editable && !target.redirected,
           items: parseTodos(file.text, deps.meeting),
+          ...tree,
         };
       } catch {
         return { ...none, state: "unreadable" };
@@ -162,6 +168,7 @@ export function listTodos(projects: readonly Project[], deps: {
       revision: primaryRevision,
       editable: primaryEditable,
       items,
+      ...tree,
     };
   });
 }

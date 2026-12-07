@@ -25,9 +25,11 @@ export const TodosProjectSchema = z.object({
   path: z.string(),
   state: z.enum(["ready", "missing", "unreadable"]),
   revision: z.string().nullable(),
-  /** False when an edit could not write the file back byte for byte (or a symlink redirects it): shown read-only. */
+  // False when an edit could not write the file back byte for byte (or a symlink redirects it): shown read-only.
   editable: z.boolean(),
   items: z.array(TodoItemSchema),
+  parentId: z.string().nullable().optional(),
+  parentOverride: z.string().nullable().optional(),
 });
 
 export const TodosResponseSchema = z.object({
@@ -36,6 +38,21 @@ export const TodosResponseSchema = z.object({
   projects: z.array(TodosProjectSchema),
 });
 
+export const ProjectParentRequestSchema = z.object({
+  projectId: z.string().min(1),
+  parentId: z.string().min(1).nullable(),
+  reset: z.boolean().optional(),
+});
+
+export const ProjectParentResponseSchema = z.object({
+  ok: z.literal(true),
+  projectId: z.string().min(1),
+  parentId: z.string().nullable(),
+  parentOverride: z.string().nullable(),
+});
+
 export type TodoItem = z.infer<typeof TodoItemSchema>;
 export type TodosProject = z.infer<typeof TodosProjectSchema>;
 export type TodosResponse = z.infer<typeof TodosResponseSchema>;
+export type ProjectParentRequest = z.infer<typeof ProjectParentRequestSchema>;
+export type ProjectParentResponse = z.infer<typeof ProjectParentResponseSchema>;

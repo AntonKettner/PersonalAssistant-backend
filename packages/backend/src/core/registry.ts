@@ -119,11 +119,12 @@ function parseJson<T>(schema: z.ZodType<T>, json: string | null): T | undefined 
   }
 }
 
-// The effective parent: a valid override, else the nearest registered ancestor (tie-broken deterministically by id).
+// The effective parent: a valid override ("" = explicit top-level), else the nearest registered ancestor (tie-broken deterministically by id).
 export function parentOf(members: readonly Member[], id: string): string | null {
   const member = members.find((item) => item.id === id);
   if (!member) return null;
   const override = member.parentOverride;
+  if (override === "") return null;
   if (override && override !== id && members.some((item) => item.id === override)) return override;
   return members
     .filter((other) => below(member.root, other.root))
@@ -185,6 +186,9 @@ export function decide(state: RegistryState, change: Change, opts?: { breakCycle
   };
   if (change.kind === "parent") {
     if (!byId(change.id)) return refuse("unknown", `Unknown project "${change.id}"`);
+    if (change.parent === "") {
+      return { ok: true, id: change.id, ops: [{ op: "parent", id: change.id, parent: "" }] };
+    }
     if (change.parent !== null && (change.parent === change.id || !byId(change.parent))) return refuse("unknown", `Unknown parent "${change.parent}"`);
     const trial = state.members.map((member) => member.id === change.id ? { ...member, parentOverride: change.parent } : member);
     if (cycleNodes(trial).has(change.id)) {
@@ -965,6 +969,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       settleAndMap();
     },
     setParent: (id: string, parent: string | null) => apply({ kind: "parent", id, parent }).ok,
+    setParentResult: (id: string, parent: string | null) => apply({ kind: "parent", id, parent }),
     regenerateMap: (id: string) => buildMaps([id], options.settings(), { seedLinks: false }),
     effectiveMap(id: string, fresh = false): EffectiveMap | undefined {
       const all = list(fresh);

@@ -44,7 +44,7 @@ import {
 import { parseTrailingMarker } from "../core/markers";
 import { createProjectLocks } from "../core/projectLock";
 import { type ProviderRunner, ProviderError } from "../core/providers";
-import { type FileMapEntry, type ProjectRegistry } from "../core/registry";
+import { type FileMapEntry, type ProjectRegistry, type RegistryEntry } from "../core/registry";
 import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, PathSafetyError, readText, resolveSafePath, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
 import { createProjectWriter, type ProjectWriter } from "../core/writer";
@@ -108,6 +108,9 @@ type MergeStatus = Omit<StoredMerge, "lastFailure"> & { running: boolean; nextEl
 // `revision` names the file content the list was read from; an edit made against another revision is refused.
 type WishList = WishesModel & { state: "ready" | "missing" | "unreadable"; updatedAt: string | null; revision: string | null };
 type ChatWishesProject = WishesProject & {
+  registryId?: string | null;
+  parentId?: string | null;
+  parentOverride?: string | null;
   manual: boolean;
   editing: boolean;
   eligible: boolean;
@@ -824,15 +827,25 @@ export function createChatWishes(options: {
     return changed ? { ...list, sections } : list;
   }
 
-  function inspectProject(project: WishesProject, config: WishesConfig, observed: number, added: boolean): ChatWishesProject | undefined {
+  function inspectProject(
+    project: WishesProject,
+    config: WishesConfig,
+    observed: number,
+    added: boolean,
+    opts?: { forceInclude?: boolean; entry?: RegistryEntry },
+  ): ChatWishesProject | undefined {
     const { root } = project;
     if (!isAbsolute(root)) return;
+    const entry = opts?.entry ?? (registry ? registry.list().find((item) => sameRoot(item.root, root)) : undefined);
+    const treeFields = entry
+      ? { registryId: entry.id, parentId: entry.parent, parentOverride: entry.parentOverride }
+      : {};
     if (!writable(root)) {
-      if (!added) return;
+      if (!added && !opts?.forceInclude) return;
       const stored = storedMerge(root);
       const { lastFailure: _lastFailure, ...status } = stored;
       return {
-        ...project, manual: true, editing: editing(root), eligible: false,
+        ...project, ...treeFields, manual: added, editing: editing(root), eligible: false,
         list: { state: "unreadable", updatedAt: null, revision: null, ...emptyWishes() },
         cache: { pending: 0, oldestAt: null }, merge: { ...status, running: folds.has(root), nextEligibleAt: null },
         health: "problem", healthReason: "unreadable",
@@ -848,7 +861,7 @@ export function createChatWishes(options: {
 
     const canonicalRoot = canonicalizePath(root, homeDir);
     const pending = readPendingInboxEntries(db, ctx.projectId, ctx.map.inbox, canonicalRoot, ctx.allowed, homeDir);
-    if (list.state === "missing" && !pending.hasData && !pending.unreadable && !added) return;
+    if (list.state === "missing" && !pending.hasData && !pending.unreadable && !added && !opts?.forceInclude) return;
 
     const eligible = config.enabled && allowed(root, config);
     const stored = storedMerge(root);
@@ -870,7 +883,7 @@ export function createChatWishes(options: {
     }
     const health = running ? "merging" : healthReason ? "problem" : eligible && pending.entries.length > 0 ? "queued" : "ok";
     return {
-      ...project, manual: added, editing: editing(root), eligible, list,
+      ...project, ...treeFields, manual: added, editing: editing(root), eligible, list,
       cache: { pending: pending.entries.length, oldestAt },
       merge: { ...status, running, nextEligibleAt }, health, healthReason,
     };
@@ -880,10 +893,46 @@ export function createChatWishes(options: {
     const config = options.config();
     const observed = now();
     const discovery = discover();
+    const registryEntries = registry ? registry.list() : [];
+    const entryById = new Map(registryEntries.map((item) => [item.id, item]));
+    const findEntry = (root: string) => registryEntries.find((item) => sameRoot(item.root, root));
     const projects = discovery.projects.flatMap((project) => {
-      const view = inspectProject(project, config, observed, project.projectId.startsWith(MANUAL_PREFIX));
+      const view = inspectProject(project, config, observed, project.projectId.startsWith(MANUAL_PREFIX), {
+        entry: findEntry(project.root),
+      });
       return view ? [view] : [];
     });
+    // Include registered ancestors of visible projects so parent nodes appear even without their own wishes.md.
+    if (registryEntries.length > 0) {
+      const includedIds = new Set(projects.flatMap((p) => (p.registryId ? [p.registryId] : [])));
+      const queue = [...projects];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        let parentId = current.parentId ?? null;
+        const visited = new Set<string>();
+        while (parentId && !visited.has(parentId)) {
+          visited.add(parentId);
+          if (includedIds.has(parentId)) break;
+          const ancestor = entryById.get(parentId);
+          if (!ancestor) break;
+          includedIds.add(parentId);
+          const ancestorProject: WishesProject = {
+            projectId: ancestor.t3ProjectId ?? `${MANUAL_PREFIX}${hash(ancestor.root)}`,
+            name: ancestor.name,
+            root: ancestor.root,
+          };
+          const view = inspectProject(ancestorProject, config, observed, ancestor.wishes, {
+            forceInclude: true,
+            entry: ancestor,
+          });
+          if (view) {
+            projects.push(view);
+            queue.push(view);
+          }
+          parentId = ancestor.parent;
+        }
+      }
+    }
     return {
       version: 1, enabled: config.enabled, intervalMin: config.fold_interval_min,
       observedAt: new Date(observed).toISOString(), discoveryError: discovery.error,
