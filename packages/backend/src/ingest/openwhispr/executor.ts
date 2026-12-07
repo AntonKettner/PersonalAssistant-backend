@@ -25,6 +25,7 @@ import {
   ensureFileGitIgnored,
   ensureRawPathGitSafe,
   inspectRawPathGit,
+  isGitIgnored,
   isGitTracked,
   PathSafetyError,
   readText,
@@ -243,7 +244,8 @@ export function resolveMeetingPaths(noteId: number, route: ProjectRoute, config:
   if (raw !== candidates.raw || note !== candidates.note) throw new PathSafetyError("Meeting output path is redirected");
 
   // Always re-verify confinement and intermediate symlinks on disk even when effectiveMap was precomputed.
-  const resolveList = (kind: "todo_target" | "timeline", relPath: string, candidate: string, mapped?: ValidatedMapEntry) => {
+  const resolveList = (kind: "todo_target" | "timeline", relPath: string, candidate: string, rawMapped?: ValidatedMapEntry) => {
+    const mapped = rawMapped?.path === relPath ? rawMapped : undefined;
     if (mapped && !mapped.valid) return { path: candidate, entry: mapped };
     const seg = inspectPathSegments(canonicalRoot, relPath);
     if (seg !== "ok") {
@@ -339,6 +341,8 @@ export function removeMeetingFiles(options: {
       if (keepPaths.includes(path)) continue;
       if (key === "todos" && !todosDecision.writable) continue;
       if (key === "timeline" && !timelineDecision.writable) continue;
+      const requireIgnored = (key === "todos" && todosDecision.writable && todosDecision.policy === "pa_folder") ||
+        (key === "timeline" && timelineDecision.writable && timelineDecision.policy === "pa_folder");
       const stillSafe = () => {
         if (path !== join(root, relative(resolved.routeRoot, resolved.candidates[key]))) {
           throw new PathSafetyError("Meeting output was redirected");
@@ -346,6 +350,7 @@ export function removeMeetingFiles(options: {
         if (resolveSafePath(resolved.candidates[key], resolved.routeRoot, resolved.allowedRoots, homeDir) !== path) {
           throw new PathSafetyError("Meeting output path changed");
         }
+        if (requireIgnored) assertGitIgnored(path);
       };
       try {
         stillSafe();
@@ -356,6 +361,7 @@ export function removeMeetingFiles(options: {
           if (contentHash(source) === ownership[key]) unlinkSync(path);
           continue;
         }
+        if (requireIgnored && !isGitIgnored(path)) continue;
         const lines = source.split(/(?<=\n)/);
         if (key === "todos") {
           for (const index of meetingTodoIndexes(lines, noteId)) {
@@ -368,7 +374,7 @@ export function removeMeetingFiles(options: {
           }
         }
         const next = lines.join("");
-        if (next !== source) atomicWrite(path, next, { expected: source, validate: stillSafe });
+        if (next !== source) atomicWrite(path, next, { expected: source, validate: stillSafe, beforeWrite: requireIgnored ? assertGitIgnored : undefined });
       } catch {
         // Preserve files that changed, cannot be read, or no longer pass confinement.
       }
@@ -429,7 +435,7 @@ export async function synthesizeMeeting(options: {
 
   const ensureMeetingOutputIgnored = (relDir: string, filePath: string) => {
     if (isInsidePaDir(relDir)) ensureDirGitIgnored(filePath, tempName, paDir);
-    else if (relDir.split("/")[0]?.startsWith(".")) ensureDirGitIgnored(filePath, tempName, dirname(filePath));
+    else if (relDir === ".meetings" || relDir.startsWith(".meetings/")) ensureDirGitIgnored(filePath, tempName, dirname(filePath));
     else ensureFileGitIgnored(filePath, tempName);
   };
   ensureMeetingOutputIgnored(route.raw_transcripts_dir, live.paths.raw);

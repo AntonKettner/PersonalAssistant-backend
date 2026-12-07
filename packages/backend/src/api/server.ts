@@ -20,7 +20,7 @@ import { projectSummaries } from "../core/catalog";
 import { classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
 import { ProviderError } from "../core/providers";
 import { RegistryConflictError } from "../core/registry";
-import { assertGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
+import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
@@ -161,9 +161,16 @@ export function createApi(deps: ApiDeps) {
       try {
         resolveSafePath(root, root, roots, homeDir);
         confined = true;
-        const effectiveRawDir = watcher.registry.effectiveMap(route.id)?.raw_transcripts.path ?? route.raw_transcripts_dir;
-        rawGitSafe = (await inspectRawPathGitAsync(join(root, effectiveRawDir, "openwhispr-0.md"), deps.signal)).kind === "safe";
-        if (!rawGitSafe) message = "Raw transcripts directory is not yet ignored by Git";
+        const effective = watcher.registry.effectiveMap(route.id, true);
+        if (effective?.configError) {
+          message = effective.configError;
+        } else if (effective && (!effective.raw_transcripts.valid || !effective.raw_transcripts.absPath)) {
+          message = effective.raw_transcripts.reason ?? "Invalid raw transcripts path";
+        } else {
+          const probeDir = effective?.raw_transcripts.absPath ?? join(root, route.raw_transcripts_dir);
+          rawGitSafe = (await inspectRawPathGitAsync(join(probeDir, "openwhispr-0.md"), deps.signal)).kind === "safe";
+          if (!rawGitSafe) message = "Raw transcripts directory is not yet ignored by Git";
+        }
       } catch (error) {
         message = error instanceof Error ? error.message : "Path check failed";
       }
@@ -295,18 +302,26 @@ export function createApi(deps: ApiDeps) {
   // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
   function todoTarget(project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap }, roots: string[]) {
     if (project.effectiveMap) {
+      if (project.effectiveMap.configError) {
+        const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
+        return { path, redirected: true };
+      }
       const decision = classifyListWrite(project.effectiveMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
       if (decision.writable) return { path: decision.absPath, redirected: false };
       if (decision.readable && decision.absPath) return { path: decision.absPath, redirected: true };
-      const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
-      return { path, redirected: true };
+      // Preserve read-only viewing only for confined in-root symlinks; all other invalid entries are unreadable.
+      if (project.effectiveMap.todo_target.reason === "Path is a symlink") {
+        const path = resolveSafePath(join(project.root, project.effectiveMap.todo_target.path), project.root, roots, homeDir);
+        return { path, redirected: true };
+      }
+      throw new PathSafetyError(decision.reason);
     }
     const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
     return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), project.todosPath) };
   }
-  function todoProjects() {
+  function todoProjects(fresh = false) {
     const seen = new Set<string>();
-    return watcher.projects().flatMap(({ route, root, effectiveMap }) => {
+    return watcher.projects(fresh).flatMap(({ route, root, effectiveMap }) => {
       const projectRoot = root ?? expandHome(route.root_path, homeDir);
       if (seen.has(projectRoot)) return [];
       seen.add(projectRoot);
@@ -527,7 +542,7 @@ export function createApi(deps: ApiDeps) {
       return json(TodosResponseSchema.parse({
         version: 1,
         observedAt: new Date().toISOString(),
-        projects: listTodos(todoProjects(), {
+        projects: listTodos(todoProjects(true), {
           target: (project) => todoTarget(project, roots),
           read: readTodos,
           meeting: (noteId) => {
@@ -548,39 +563,43 @@ export function createApi(deps: ApiDeps) {
     }],
     ["POST", /^\/api\/todos\/items$/, async (request) => {
       const { root, session, revision, edit } = TodoEditSchema.parse(await readJson(request));
-      const project = todoProjects().find((item) => item.root === root);
+      const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
       const checkWritable = () => {
         try {
           const roots = allowedRoots();
           const freshMap = watcher.registry.effectiveMap(project.projectId, true);
-          if (freshMap) {
-            if (freshMap.configError) return null;
-            const decision = classifyListWrite(freshMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
-            if (!decision.writable) return null;
-            return { path: decision.absPath, policy: decision.policy, roots };
-          }
-          const target = todoTarget(project, roots);
-          return target.redirected ? null : { path: target.path, policy: "referenced" as const, roots };
+          if (!freshMap || freshMap.configError) return null;
+          const decision = classifyListWrite(freshMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
+          if (!decision.writable) return null;
+          return { path: decision.absPath, listed: join(project.root, freshMap.todo_target.path), policy: decision.policy, roots };
         } catch {
           return null;
         }
       };
       const resolved = checkWritable();
       if (resolved === null) return json({ error: "unsupported" }, 422);
-      if (resolved.policy === "pa_folder") {
-        try {
-          ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
-        } catch {
-          return json({ error: "unsupported" }, 422);
-        }
-      }
-      const result = writeTodoEdit(resolved.path, join(project.root, project.todosPath), revision, edit, () => {
-        const again = checkWritable();
-        if (!again || again.path !== resolved.path) throw new PathSafetyError("Todos path changed while writing");
-        if (again.policy === "pa_folder") assertGitIgnored(resolved.path);
-      });
+      const result = writeTodoEdit(
+        resolved.path,
+        resolved.listed,
+        revision,
+        edit,
+        () => {
+          const again = checkWritable();
+          if (!again || again.path !== resolved.path) throw new PathSafetyError("Todos path changed while writing");
+          if (again.policy === "pa_folder") assertGitIgnored(resolved.path);
+        },
+        resolved.policy === "pa_folder"
+          ? {
+            prepare: () => {
+              const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
+              ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
+            },
+            beforeWrite: assertGitIgnored,
+          }
+          : undefined,
+      );
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],

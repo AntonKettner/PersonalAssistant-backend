@@ -299,7 +299,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           if (!stillCurrent()) return "active";
           classification = routed.classification;
           const matched = catalog.find(({ route }) => route === routed.route);
-          project = matched ? registry.resolve(matched.route.id, matched.root, true) ?? matched : undefined;
+          project = matched ? registry.resolve(matched.route.id, matched.root, true) : undefined;
           if (routed.decision === "new_project") {
             try {
               const name = slugify(classification.suggested_new_folder_slug, "project");
@@ -333,7 +333,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           return {
             replay,
             paths: await synthesizeMeeting({
-              note, route, classification, config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
+              note, route, classification, config: settings().config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
               discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
               validateRoute, ownership: merge ? undefined : filed?.ownership,
             }),
@@ -370,7 +370,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             return true;
           }
           if (review && review.route.id === route.id && review.root === root) {
-            const saved = { ...review, ownership: paths.ownership };
+            const saved = { ...review, route, ownership: paths.ownership };
             db.run(`INSERT INTO triage_items (id, note_id, staged_path, summary, suggested_new_folder_slug, candidates_json, reason,
               status, created_at, kind, confidence, filed_project_id, ownership_json)
               VALUES (?, ?, '', ?, ?, ?, ?, 'pending', ?, 'review_new_project', ?, ?, ?)

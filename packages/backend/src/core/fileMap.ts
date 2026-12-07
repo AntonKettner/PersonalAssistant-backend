@@ -222,7 +222,10 @@ export function computeEffectiveMap(
 
   const meetingsPath = overrides?.meetings ?? firstOf("meetings") ?? PA_DEFAULTS.meetings;
   const rawPath = overrides?.raw_transcripts ?? (overrides?.meetings ? `${meetingsPath}/raw` : firstOf("raw_transcripts")) ?? `${meetingsPath}/raw`;
-  const todoTargetPath = overrides?.todo_target ?? firstOf("todo_target") ?? PA_DEFAULTS.todo_target;
+  const generatedReadme = generatedTodos
+    .filter((path) => path === "README.md" || path.endsWith("/README.md"))
+    .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b))[0];
+  const todoTargetPath = overrides?.todo_target ?? firstOf("todo_target") ?? generatedReadme ?? PA_DEFAULTS.todo_target;
   const timelinePath = overrides?.timeline ?? firstOf("timeline") ?? PA_DEFAULTS.timeline;
   const wishesPath = overrides?.wishes ?? firstOf("wishes") ?? PA_DEFAULTS.wishes;
   const inboxPath = overrides?.inbox ?? firstOf("inbox") ?? PA_DEFAULTS.inbox;

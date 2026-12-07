@@ -23,7 +23,7 @@ function scaffoldFiles(name: string) {
   };
 }
 
-const scaffoldDirs = ["", PA_DIR, `${PA_DIR}/meetings`, `${PA_DIR}/meetings/raw`];
+const scaffoldDirs = ["", PA_DIR, `${PA_DIR}/meetings`, `${PA_DIR}/meetings/raw`, ".meetings", ".meetings/raw", ".todos"];
 const optionalEmptyPaFiles = new Set<string>([PA_DEFAULTS.todo_target, PA_DEFAULTS.timeline]);
 
 function isUnmodifiedPaConfig(text: string | undefined): boolean {
@@ -34,6 +34,15 @@ function isUnmodifiedPaConfig(text: string | undefined): boolean {
   } catch {
     return false;
   }
+}
+
+function isAllowedScaffoldFile(subpath: string, content: string | undefined, files: Map<string, string>): boolean {
+  if (files.has(subpath)) return content === files.get(subpath);
+  if (subpath === ".gitignore") return content === "/.meetings/raw/\n";
+  if (subpath === ".todos/README.md") return content === "# Tasks\n";
+  if (subpath === ".meetings/timeline.md") return content === "# Timeline\n";
+  if (subpath === PA_CONFIG_FILE) return isUnmodifiedPaConfig(content);
+  return optionalEmptyPaFiles.has(subpath) && content === "";
 }
 
 function removeScaffold(root: string, name: string): boolean {
@@ -47,27 +56,13 @@ function removeScaffold(root: string, name: string): boolean {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const subpath = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory() && scaffoldDirs.includes(subpath)) continue;
-      if (!entry.isFile()) return false;
-      const content = readText(join(root, subpath));
-      const allowed = files.has(subpath)
-        ? content === files.get(subpath)
-        : subpath === PA_CONFIG_FILE
-          ? isUnmodifiedPaConfig(content)
-          : optionalEmptyPaFiles.has(subpath) && content === "";
-      if (!allowed) return false;
+      if (!entry.isFile() || !isAllowedScaffoldFile(subpath, readText(join(root, subpath)), files)) return false;
       found.push(subpath);
     }
   }
   for (const subpath of found) {
     const path = join(root, subpath);
-    if (resolveSafePath(path, root, [root]) !== path) return false;
-    const content = readText(path);
-    const stillAllowed = files.has(subpath)
-      ? content === files.get(subpath)
-      : subpath === PA_CONFIG_FILE
-        ? isUnmodifiedPaConfig(content)
-        : optionalEmptyPaFiles.has(subpath) && content === "";
-    if (!stillAllowed) return false;
+    if (resolveSafePath(path, root, [root]) !== path || !isAllowedScaffoldFile(subpath, readText(path), files)) return false;
     unlinkSync(path);
   }
   for (const dir of [...scaffoldDirs].reverse()) {
