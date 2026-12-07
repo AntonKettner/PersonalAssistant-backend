@@ -793,4 +793,40 @@ describe("C1b: Folder and file map", () => {
     expect(editRes.status).toBe(422);
     expect(readFileSync(join(h.alphaRoot, PA_DIR, "todos.md"), "utf8")).toBe("- [ ] Item A\n");
   });
+
+  test("R7 fixes: edit -> resync -> merge preserves user-edited note backup; blank todos: produces diagnostic", async () => {
+    const h = makeHarness();
+
+    // Blank `todos:` in YAML produces diagnostic instead of silently clearing generated todos.
+    const hm = join(h.privat, "blank-todos-proj");
+    mkdirSync(join(hm, "local", ".todos"), { recursive: true });
+    writeFileSync(join(hm, "local", ".todos", "tasks.md"), "- [ ] Task\n");
+    mkdirSync(join(hm, PA_DIR), { recursive: true });
+    writeFileSync(join(hm, PA_CONFIG_FILE), "id: blank-todos-proj\nmap:\n  todos:\n");
+    h.t3.run("INSERT INTO projection_projects VALUES ('t3-bt', ?, NULL, NULL)", [hm]);
+    const btMap = h.registry.effectiveMap("blank-todos-proj", true)!;
+    expect(btMap.configError).toBeNull();
+    expect(btMap.invalid.some((e) => e.kind === "todos" && e.reason === "Invalid path: expected a string")).toBe(true);
+
+    // Edit note in auto-created project -> forceResync -> merge: user's edited backup is preserved!
+    const providers = {
+      complete: fakeComplete((task) => task === "synthesis" ? synthesis : { ...classification, project_id: null, confidence: 0.05 }),
+      previewComplete: fakeComplete(() => classification),
+      untrustedReadyAt: () => 0,
+    } as unknown as ProviderRunner;
+    const watcher = createOpenWhisprWatcher({
+      db: h.db, settings: h.settings, read: h.read, providers, stateDir: h.stateDir,
+      homeDir: h.root, registry: h.registry, micInUse: async () => [], heartbeat: () => null, now: h.now,
+    });
+    h.addNote(80, 1, "Auto edit resync merge");
+    expect((await watcher.sync({ dryRun: false, noteId: 80, forceResync: false })).processed).toEqual([80]);
+    const autoRoot = join(h.privat, "roadmap");
+    const notePath = join(autoRoot, PA_DIR, "meetings", "openwhispr-80.md");
+    writeFileSync(notePath, "User edited meeting note!\n");
+    expect((await watcher.sync({ dryRun: false, noteId: 80, forceResync: true })).processed).toEqual([80]);
+    const review = h.db.query<{ id: string }, []>("SELECT id FROM triage_items WHERE note_id = 80 AND status = 'pending'").get()!;
+    await applyTriage({ watcher, settings: h.settings, id: review.id, input: { action: "merge", project_id: "alpha" }, homeDir: h.root });
+    // Auto-created project folder MUST stay intact because history contains the user's edited note backup!
+    expect(existsSync(join(autoRoot, PA_DIR, "history"))).toBe(true);
+  });
 });

@@ -13,6 +13,7 @@ import {
   validateMapEntry,
   type EffectiveMap,
   type ListWriteDecision,
+  type OwnedBackup,
   type ValidatedMapEntry,
 } from "../../core/fileMap";
 import { type Complete } from "../../core/providers";
@@ -320,9 +321,11 @@ export function preflightMeeting(
   }
 }
 
+const OwnedBackupSchema = z.object({ path: z.string(), sha256: z.string() });
+
 export const MeetingOwnershipSchema = z.object({
   raw: z.string(), note: z.string(), todos: z.array(z.string()), timeline: z.string().nullable(),
-  backups: z.array(z.string()).optional(),
+  backups: z.array(OwnedBackupSchema).optional(),
 });
 export type MeetingOwnership = z.infer<typeof MeetingOwnershipSchema>;
 const contentHash = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex");
@@ -331,10 +334,10 @@ export function removeMeetingFiles(options: {
   noteId: number; route: ProjectRoute; root: string; config: AppConfig; ownership: MeetingOwnership; homeDir?: string;
   keepPaths: readonly string[]; childProjects?: readonly { id: string; root: string }[];
   isFileAllowed?: (relPath: string) => boolean; backupDir?: string;
-}): string[] {
+}): OwnedBackup[] {
   const { noteId, route, root, config, ownership, homeDir, keepPaths, childProjects = [], backupDir } = options;
   const isAllowed = options.isFileAllowed ?? (() => false);
-  const createdBackups: string[] = [];
+  const createdBackups: OwnedBackup[] = [];
   try {
     const routeRoot = expandHome(route.root_path, homeDir);
     const allowedRoots = getConfiguredRoots(config).map((item) => expandHome(item, homeDir));
@@ -394,8 +397,13 @@ export function removeMeetingFiles(options: {
         }
         const next = lines.join("");
         if (next !== source) {
-          if (requireIgnored) createdBackups.push(...backupToPaHistory(canonicalRoot, route.id, allowedRoots, [candidate], homeDir));
-          else if (backupDir) backupFiles([candidate], backupDir, canonicalRoot, allowedRoots);
+          if (requireIgnored) {
+            const backed = backupToPaHistory(canonicalRoot, route.id, allowedRoots, [candidate], homeDir);
+            // Only mark a cleanup backup disposable when the entire source file was PA-owned (empty after removal).
+            if (next === "") createdBackups.push(...backed);
+          } else if (backupDir) {
+            backupFiles([candidate], backupDir, canonicalRoot, allowedRoots);
+          }
           atomicWrite(path, next, { expected: source, validate: stillSafe, beforeWrite: requireIgnored ? assertGitIgnored : undefined });
         }
       } catch {
@@ -492,11 +500,25 @@ export async function synthesizeMeeting(options: {
     { key: "note", content: noteMarkdown, current: readText(live.paths.note), requireIgnored: true },
   ];
   const changed = writes.filter(({ content, current }) => content !== current);
-  const backupTargets = changed.map(({ key }) => live.candidates[key]);
-  const createdBackups: string[] = [];
-  if (backupTargets.length > 0) {
-    if (touchesPa) createdBackups.push(...backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, backupTargets, homeDir));
-    else backupFiles(backupTargets, backupDir, live.routeRoot, live.allowedRoots);
+  const ownedBefore = (key: "raw" | "todos" | "timeline" | "note", current: string | undefined): boolean => {
+    if (current === undefined || !options.ownership) return false;
+    if (key === "raw") return contentHash(current) === options.ownership.raw;
+    if (key === "note") return contentHash(current) === options.ownership.note;
+    if (key === "timeline") return options.ownership.timeline !== null && contentHash(current) === options.ownership.timeline;
+    const todoLines = current.split(/(?<=\n)/);
+    const ownedIdx = new Set(meetingTodoIndexes(todoLines, note.id));
+    return todoLines.every((line, idx) => !line || (ownedIdx.has(idx) && options.ownership!.todos.includes(contentHash(line))));
+  };
+  const createdBackups: OwnedBackup[] = [];
+  if (changed.length > 0) {
+    if (touchesPa) {
+      for (const item of changed) {
+        const backed = backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, [live.candidates[item.key]], homeDir);
+        if (ownedBefore(item.key, item.current)) createdBackups.push(...backed);
+      }
+    } else {
+      backupFiles(changed.map(({ key }) => live.candidates[key]), backupDir, live.routeRoot, live.allowedRoots);
+    }
   }
 
   for (const { key, content, current, requireIgnored } of changed) {
@@ -525,7 +547,7 @@ export async function synthesizeMeeting(options: {
         .filter((line) => !oldTodos.has(line) || options.ownership?.todos.includes(contentHash(line))).map(contentHash)
       : [],
     timeline: block ? contentHash(lines.slice(block.from, block.to + 1).join("")) : null,
-    backups: [...new Set([...(options.ownership?.backups ?? []), ...createdBackups])],
+    backups: [...new Map([...(options.ownership?.backups ?? []), ...createdBackups].map((b) => [b.path, b])).values()],
   };
   return { ...live.paths, ownership };
 }

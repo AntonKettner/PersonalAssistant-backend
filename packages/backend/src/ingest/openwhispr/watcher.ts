@@ -399,7 +399,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           const createdBackups = removeMeetingFiles({ noteId, route: original.route, root: original.root, config: settings().config,
             ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline],
             childProjects, isFileAllowed: (rel) => registry.isFileWriteAllowed(original.route.id, rel), backupDir });
-          const ownedBackups = [...new Set([...(original.ownership.backups ?? []), ...createdBackups])];
+          const ownedBackups = [...new Map([...(original.ownership.backups ?? []), ...createdBackups].map((b) => [b.path, b])).values()];
           await removeAutoProject(store, registry, original, homeDir, "privat", ownedBackups).catch(() => options.log?.("openwhispr.worker"));
         }
         return "done";

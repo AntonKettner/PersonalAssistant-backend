@@ -6,7 +6,7 @@ import { parse } from "yaml";
 import { preflightMeeting } from "../ingest/openwhispr/executor";
 import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
 import { type CatalogProject, rootKey } from "./catalog";
-import { PA_CONFIG_FILE, PA_DEFAULTS, PA_DIR, ProjectConfigSchema } from "./fileMap";
+import { type OwnedBackup, PA_CONFIG_FILE, PA_DEFAULTS, PA_DIR, ProjectConfigSchema } from "./fileMap";
 import { type ProjectRegistry } from "./registry";
 import { slugify } from "./router";
 import { atomicWrite, readText, resolveSafePath } from "./safety";
@@ -45,10 +45,14 @@ function isAllowedScaffoldFile(subpath: string, content: string | undefined, fil
   return optionalEmptyPaFiles.has(subpath) && content === "";
 }
 
-function removeScaffold(root: string, name: string, ownedBackups: readonly string[] = []): boolean {
+function removeScaffold(root: string, name: string, ownedBackups: readonly OwnedBackup[] = []): boolean {
   const files = new Map(Object.entries(scaffoldFiles(name)));
-  const owned = new Set(ownedBackups);
-  const ownedBatchDirs = new Set(ownedBackups.map((rel) => rel.split("/").slice(0, 3).join("/")));
+  const owned = new Map(ownedBackups.map((b) => [b.path, b.sha256]));
+  const ownedBatchDirs = new Set(ownedBackups.map(({ path }) => path.split("/").slice(0, 3).join("/")));
+  const matchesOwnedBackup = (subpath: string, content: string | undefined) => {
+    const expected = owned.get(subpath);
+    return expected !== undefined && content !== undefined && Bun.CryptoHasher.hash("sha256", content, "hex") === expected;
+  };
   const found: string[] = [];
   const historyDirs: string[] = [];
   for (const dir of scaffoldDirs) {
@@ -59,7 +63,7 @@ function removeScaffold(root: string, name: string, ownedBackups: readonly strin
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const subpath = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory() && scaffoldDirs.includes(subpath)) continue;
-      // Only remove history files explicitly created by PA during this cleanup; never delete arbitrary user files.
+      // Only remove history files whose path and bytes match PA-owned backups from this lifecycle.
       if (subpath === `${PA_DIR}/history` && entry.isDirectory() && owned.size > 0) {
         const histPath = join(root, subpath);
         if (resolveSafePath(histPath, root, [root]) !== histPath) return false;
@@ -70,7 +74,7 @@ function removeScaffold(root: string, name: string, ownedBackups: readonly strin
           if (resolveSafePath(batchPath, root, [root]) !== batchPath) return false;
           for (const item of readdirSync(batchPath, { withFileTypes: true })) {
             const itemSub = `${batchSub}/${item.name}`;
-            if (!item.isFile() || !owned.has(itemSub)) return false;
+            if (!item.isFile() || !matchesOwnedBackup(itemSub, readText(join(root, itemSub)))) return false;
             found.push(itemSub);
           }
           historyDirs.push(batchSub);
@@ -84,7 +88,8 @@ function removeScaffold(root: string, name: string, ownedBackups: readonly strin
   }
   for (const subpath of found) {
     const path = join(root, subpath);
-    if (resolveSafePath(path, root, [root]) !== path || (!owned.has(subpath) && !isAllowedScaffoldFile(subpath, readText(path), files))) return false;
+    const content = readText(path);
+    if (resolveSafePath(path, root, [root]) !== path || (!matchesOwnedBackup(subpath, content) && !isAllowedScaffoldFile(subpath, content, files))) return false;
     unlinkSync(path);
   }
   for (const dir of [...historyDirs, ...[...scaffoldDirs].reverse()]) {
@@ -185,7 +190,7 @@ export async function scaffoldProject(options: {
 }
 
 export async function removeAutoProject(settings: SettingsStore, registry: ProjectRegistry, project: { route: ProjectRoute; root: string },
-  homeDir?: string, parentRoot: "privat" | "projects" = "privat", ownedBackups: readonly string[] = []) {
+  homeDir?: string, parentRoot: "privat" | "projects" = "privat", ownedBackups: readonly OwnedBackup[] = []) {
   let removed = false;
   await settings.updateRoutes((validate) => {
     const current = settings.get();

@@ -36,7 +36,7 @@ const mapPath = z.preprocess((value) => (typeof value === "string" ? value : val
 
 export const ProjectMapOverridesSchema = z.object({
   wishes: mapPath.optional(),
-  todos: z.preprocess((value) => (value === null ? [] : Array.isArray(value) ? value : [INVALID_TYPE_PATH]), z.array(mapPath)).optional(),
+  todos: z.preprocess((value) => (Array.isArray(value) ? value : [INVALID_TYPE_PATH]), z.array(mapPath)).optional(),
   todo_target: mapPath.optional(),
   timeline: mapPath.optional(),
   meetings: mapPath.optional(),
@@ -161,10 +161,10 @@ export function validateMapEntry(
   childProjects: readonly { id: string; root: string }[],
   homeDir?: string,
 ): ValidatedMapEntry {
-  const fail = (reason: string): ValidatedMapEntry => ({
-    kind, path: relPath, absPath: null, valid: false, readOnly: true, reason,
+  const fail = (reason: string, displayPath = relPath): ValidatedMapEntry => ({
+    kind, path: displayPath, absPath: null, valid: false, readOnly: true, reason,
   });
-  if (relPath === INVALID_TYPE_PATH) return fail("Invalid path: expected a string");
+  if (relPath === INVALID_TYPE_PATH) return fail("Invalid path: expected a string", "");
   const syntaxErr = validateRelativeSubpath(relPath);
   if (syntaxErr) return fail(`Invalid path: ${syntaxErr}`);
   if (hasNodeModulesSegment(relPath)) return fail("Path must not target node_modules");
@@ -227,7 +227,8 @@ export function computeEffectiveMap(
   const generatedTodos = entry.fileMap.filter((item) => item.kind === "todos").map((item) => item.path);
 
   const meetingsPath = overrides?.meetings ?? firstOf("meetings") ?? PA_DEFAULTS.meetings;
-  const rawPath = overrides?.raw_transcripts ?? (overrides?.meetings !== undefined ? `${meetingsPath}/raw` : firstOf("raw_transcripts")) ?? `${meetingsPath}/raw`;
+  const derivedRaw = meetingsPath === "" || meetingsPath === INVALID_TYPE_PATH ? meetingsPath : `${meetingsPath}/raw`;
+  const rawPath = overrides?.raw_transcripts ?? (overrides?.meetings !== undefined ? derivedRaw : firstOf("raw_transcripts")) ?? derivedRaw;
   const generatedReadme = generatedTodos
     .filter((path) => path === "README.md" || path.endsWith("/README.md"))
     .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b))[0];
@@ -350,6 +351,8 @@ export function ensurePersonalAssistantDir(
   return paDir;
 }
 
+export type OwnedBackup = { path: string; sha256: string };
+
 // Backs up existing project files into <project>/.personal-assistant/history/ under full confinement and Git-ignore checks.
 export function backupToPaHistory(
   projectRoot: string,
@@ -357,7 +360,7 @@ export function backupToPaHistory(
   allowedRoots: readonly string[],
   sourcePaths: readonly string[],
   homeDir?: string,
-): string[] {
+): OwnedBackup[] {
   try {
     const canonicalRoot = canonicalizePath(projectRoot, homeDir);
     const paDir = ensurePersonalAssistantDir(canonicalRoot, projectId, allowedRoots, homeDir);
@@ -383,7 +386,7 @@ export function backupToPaHistory(
     const batchDir = join(historyDir, batchName);
     const tempName = atomicTempName();
     ensureDirGitIgnored(join(batchDir, "0-probe"), tempName, paDir);
-    const created: string[] = [];
+    const created: OwnedBackup[] = [];
     for (const { index, name, content } of entries) {
       const destRel = `${historyRel}/${batchName}/${index}-${name}`;
       const dest = resolveSafePath(join(canonicalRoot, destRel), canonicalRoot, allowedRoots, homeDir);
@@ -399,7 +402,7 @@ export function backupToPaHistory(
           assertGitIgnored(dest);
         },
       });
-      created.push(destRel);
+      created.push({ path: destRel, sha256: Bun.CryptoHasher.hash("sha256", content, "hex") });
     }
     return created;
   } catch (error) {
