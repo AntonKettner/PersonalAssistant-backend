@@ -4,6 +4,7 @@ import { SynthesisOutputSchema, sanitizeSynthesis, type AppConfig, type MeetingC
 import { z } from "zod";
 import { canonicalizePath, expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import {
+  backupToPaHistory,
   classifyListWrite,
   ensurePersonalAssistantDir,
   inspectPathSegments,
@@ -333,25 +334,37 @@ export function removeMeetingFiles(options: {
   const { noteId, route, root, config, ownership, homeDir, keepPaths, childProjects = [], backupDir } = options;
   const isAllowed = options.isFileAllowed ?? (() => false);
   try {
-    const resolved = resolveMeetingPaths(noteId, route, config, homeDir);
-    if (resolveSafePath(resolved.routeRoot, resolved.routeRoot, resolved.allowedRoots, homeDir) !== root) return;
-    // Validate historical list paths against live child ownership and per-file write policy.
-    const todosEntry = validateMapEntry("todo_target", route.todos_path, resolved.routeRoot, resolved.allowedRoots, childProjects, homeDir);
-    const timelineEntry = validateMapEntry("timeline", route.timeline_path, resolved.routeRoot, resolved.allowedRoots, childProjects, homeDir);
+    const routeRoot = expandHome(route.root_path, homeDir);
+    const allowedRoots = getConfiguredRoots(config).map((item) => expandHome(item, homeDir));
+    const canonicalRoot = resolveSafePath(routeRoot, routeRoot, allowedRoots, homeDir);
+    if (canonicalRoot !== root) return;
+    const filename = `openwhispr-${noteId}.md`;
+    // Validate each historical output independently against live child ownership and per-file policy.
+    const rawDirEntry = validateMapEntry("raw_transcripts", route.raw_transcripts_dir, canonicalRoot, allowedRoots, childProjects, homeDir);
+    const noteDirEntry = validateMapEntry("meetings", route.notes_dir, canonicalRoot, allowedRoots, childProjects, homeDir);
+    const todosEntry = validateMapEntry("todo_target", route.todos_path, canonicalRoot, allowedRoots, childProjects, homeDir);
+    const timelineEntry = validateMapEntry("timeline", route.timeline_path, canonicalRoot, allowedRoots, childProjects, homeDir);
     const todosDecision = classifyListWrite(todosEntry, isAllowed);
     const timelineDecision = classifyListWrite(timelineEntry, isAllowed);
-    for (const key of ["raw", "note", "todos", "timeline"] as const) {
-      const path = resolved.paths[key];
+
+    const targets: { key: "raw" | "note" | "todos" | "timeline"; candidate: string; enabled: boolean; requireIgnored: boolean }[] = [
+      { key: "raw", candidate: join(canonicalRoot, route.raw_transcripts_dir, filename), enabled: rawDirEntry.valid, requireIgnored: isInsidePaDir(route.raw_transcripts_dir) },
+      { key: "note", candidate: join(canonicalRoot, route.notes_dir, filename), enabled: noteDirEntry.valid, requireIgnored: isInsidePaDir(route.notes_dir) },
+      { key: "todos", candidate: join(canonicalRoot, route.todos_path), enabled: todosDecision.writable, requireIgnored: todosDecision.writable && todosDecision.policy === "pa_folder" },
+      { key: "timeline", candidate: join(canonicalRoot, route.timeline_path), enabled: timelineDecision.writable, requireIgnored: timelineDecision.writable && timelineDecision.policy === "pa_folder" },
+    ];
+    for (const { key, candidate, enabled, requireIgnored } of targets) {
+      if (!enabled) continue;
+      let path: string;
+      try {
+        path = resolveSafePath(candidate, canonicalRoot, allowedRoots, homeDir);
+      } catch {
+        continue;
+      }
       if (keepPaths.includes(path)) continue;
-      if (key === "todos" && !todosDecision.writable) continue;
-      if (key === "timeline" && !timelineDecision.writable) continue;
-      const requireIgnored = (key === "todos" && todosDecision.writable && todosDecision.policy === "pa_folder") ||
-        (key === "timeline" && timelineDecision.writable && timelineDecision.policy === "pa_folder");
       const stillSafe = () => {
-        if (path !== join(root, relative(resolved.routeRoot, resolved.candidates[key]))) {
-          throw new PathSafetyError("Meeting output was redirected");
-        }
-        if (resolveSafePath(resolved.candidates[key], resolved.routeRoot, resolved.allowedRoots, homeDir) !== path) {
+        if (path !== candidate) throw new PathSafetyError("Meeting output was redirected");
+        if (resolveSafePath(candidate, canonicalRoot, allowedRoots, homeDir) !== path) {
           throw new PathSafetyError("Meeting output path changed");
         }
         if (requireIgnored) assertGitIgnored(path);
@@ -379,7 +392,8 @@ export function removeMeetingFiles(options: {
         }
         const next = lines.join("");
         if (next !== source) {
-          if (backupDir && requireIgnored) backupFiles([resolved.candidates[key]], backupDir, resolved.routeRoot, resolved.allowedRoots);
+          if (requireIgnored) backupToPaHistory(canonicalRoot, route.id, allowedRoots, [candidate], homeDir);
+          else if (backupDir) backupFiles([candidate], backupDir, canonicalRoot, allowedRoots);
           atomicWrite(path, next, { expected: source, validate: stillSafe, beforeWrite: requireIgnored ? assertGitIgnored : undefined });
         }
       } catch {
@@ -438,15 +452,17 @@ export async function synthesizeMeeting(options: {
     (live.todosDecision.writable && live.todosDecision.policy === "pa_folder") ||
     (live.timelineDecision.writable && live.timelineDecision.policy === "pa_folder");
   const paDir = join(live.routeRoot, PA_DIR);
-  if (touchesPa) ensurePersonalAssistantDir(live.routeRoot, route.id, live.allowedRoots, homeDir);
-
   const ensureMeetingOutputIgnored = (relDir: string, filePath: string) => {
     if (isInsidePaDir(relDir)) ensureDirGitIgnored(filePath, tempName, paDir);
     else if (relDir === ".meetings" || relDir.startsWith(".meetings/")) ensureDirGitIgnored(filePath, tempName, dirname(filePath));
     else ensureFileGitIgnored(filePath, tempName);
   };
-  ensureMeetingOutputIgnored(route.raw_transcripts_dir, live.paths.raw);
-  ensureMeetingOutputIgnored(route.notes_dir, live.paths.note);
+  // Verify non-PA meeting outputs before creating .personal-assistant/ so a rejected write never leaves an empty folder.
+  if (!isInsidePaDir(route.raw_transcripts_dir)) ensureMeetingOutputIgnored(route.raw_transcripts_dir, live.paths.raw);
+  if (!isInsidePaDir(route.notes_dir)) ensureMeetingOutputIgnored(route.notes_dir, live.paths.note);
+  if (touchesPa) ensurePersonalAssistantDir(live.routeRoot, route.id, live.allowedRoots, homeDir);
+  if (isInsidePaDir(route.raw_transcripts_dir)) ensureMeetingOutputIgnored(route.raw_transcripts_dir, live.paths.raw);
+  if (isInsidePaDir(route.notes_dir)) ensureMeetingOutputIgnored(route.notes_dir, live.paths.note);
   if (live.todosDecision.writable && live.todosDecision.policy === "pa_folder") {
     ensureDirGitIgnored(live.todosDecision.absPath, tempName, paDir);
   }
@@ -473,7 +489,9 @@ export async function synthesizeMeeting(options: {
     { key: "note", content: noteMarkdown, current: readText(live.paths.note), requireIgnored: true },
   ];
   const changed = writes.filter(({ content, current }) => content !== current);
-  backupFiles(writes.map(({ key }) => live.candidates[key]), backupDir, live.routeRoot, live.allowedRoots);
+  const backupTargets = writes.map(({ key }) => live.candidates[key]);
+  if (touchesPa) backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, backupTargets, homeDir);
+  else backupFiles(backupTargets, backupDir, live.routeRoot, live.allowedRoots);
 
   for (const { key, content, current, requireIgnored } of changed) {
     const path = live.paths[key];

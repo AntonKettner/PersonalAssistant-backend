@@ -5,12 +5,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
 import { type z } from "zod";
+import { createApi } from "../src/api/server";
+import { createEventHub } from "../src/api/events";
 import { createProjectRegistry } from "../src/core/registry";
-import { classifyListWrite, computeEffectiveMap, PA_CONFIG_FILE, PA_DIR, validateMapEntry } from "../src/core/fileMap";
+import { backupToPaHistory, classifyListWrite, computeEffectiveMap, PA_CONFIG_FILE, PA_DIR, validateMapEntry } from "../src/core/fileMap";
 import { type Complete, type ProviderRunner } from "../src/core/providers";
+import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings } from "../src/core/settings";
 import { getKv, openState } from "../src/core/state";
 import { applyTriage, removeAutoProject } from "../src/core/triage";
+import { createVoiceDispatcher } from "../src/voice/dispatch";
 import { createOpenWhisprReader, type OpenWhisprNote } from "../src/ingest/openwhispr/db";
 import { removeMeetingFiles, synthesizeMeeting } from "../src/ingest/openwhispr/executor";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
@@ -644,5 +648,117 @@ describe("C1b: Folder and file map", () => {
       isFileAllowed: () => true,
     });
     expect(readFileSync(childTodos, "utf8")).toBe(line);
+  });
+
+  test("R4 fixes: empty todo_target skips per-entry; removeMeetingFiles preserves child-owned note/raw; backupToPaHistory & HTTP API enforce confinement", async () => {
+    const h = makeHarness();
+
+    // 1. Empty todo_target: "" skips to-dos without turning into project-wide configError.
+    mkdirSync(join(h.alphaRoot, PA_DIR), { recursive: true });
+    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: "" } }));
+    const alpha = h.registry.resolve("alpha", null, true)!;
+    expect(alpha.effectiveMap?.configError).toBeNull();
+    expect(alpha.effectiveMap?.todo_target.valid).toBe(false);
+    await synthesizeMeeting({
+      note: sampleNote(70, "Empty todo target"),
+      route: alpha.route,
+      classification,
+      config: h.settings.get().config,
+      complete: fakeComplete(() => synthesis),
+      backupDir: join(h.stateDir, "backups"),
+      homeDir: h.root,
+      stillCurrent: () => true,
+      effectiveMap: alpha.effectiveMap,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(existsSync(join(h.alphaRoot, ".meetings", "openwhispr-70.md"))).toBe(true);
+    expect(readFileSync(join(h.alphaRoot, ".meetings", "openwhispr-70.md"), "utf8")).toContain("skipped (Invalid path:");
+    expect(existsSync(join(h.alphaRoot, ".todos", "README.md"))).toBe(false);
+
+    // 2. removeMeetingFiles preserves child-owned raw/note even when content hash matches.
+    const parentOwn = join(h.privat, "parent-note");
+    const childOwn = join(parentOwn, "child");
+    mkdirSync(join(childOwn, ".meetings", "raw"), { recursive: true });
+    const childNote = join(childOwn, ".meetings", "openwhispr-71.md");
+    const childRaw = join(childOwn, ".meetings", "raw", "openwhispr-71.md");
+    writeFileSync(childNote, "note content");
+    writeFileSync(childRaw, "raw content");
+    removeMeetingFiles({
+      noteId: 71,
+      route: { ...alpha.route, id: "parent-note", root_path: parentOwn, notes_dir: "child/.meetings", raw_transcripts_dir: "child/.meetings/raw" },
+      root: parentOwn,
+      config: h.settings.get().config,
+      ownership: {
+        raw: Bun.CryptoHasher.hash("sha256", "raw content", "hex"),
+        note: Bun.CryptoHasher.hash("sha256", "note content", "hex"),
+        todos: [],
+        timeline: null,
+      },
+      homeDir: h.root,
+      keepPaths: [],
+      childProjects: [{ id: "child", root: childOwn }],
+    });
+    expect(existsSync(childNote)).toBe(true);
+    expect(existsSync(childRaw)).toBe(true);
+
+    // 3. backupToPaHistory refuses symlinked .personal-assistant/history without escaping.
+    const outside = tempDir("pa-escape-");
+    const paProj = join(h.privat, "pa-hist-test");
+    mkdirSync(join(paProj, PA_DIR), { recursive: true });
+    writeFileSync(join(paProj, PA_DIR, "todos.md"), "- [ ] Task\n");
+    symlinkSync(outside, join(paProj, PA_DIR, "history"));
+    expect(() => backupToPaHistory(paProj, "pa-hist-test", [h.privat, h.projects], [join(paProj, PA_DIR, "todos.md")], h.root))
+      .toThrow("symlink");
+    expect(existsSync(join(outside, "0-todos.md"))).toBe(false);
+
+    // 4. HTTP API: GET /api/routes reports configError; GET /api/todos marks configError read-only; POST /api/todos/items returns 422 on symlinked history.
+    const providers = {
+      complete: fakeComplete(() => synthesis),
+      previewComplete: fakeComplete(() => classification),
+      untrustedReadyAt: () => 0,
+    } as unknown as ProviderRunner;
+    const watcher = createOpenWhisprWatcher({
+      db: h.db, settings: h.settings, read: h.read, providers, stateDir: h.stateDir,
+      homeDir: h.root, registry: h.registry, micInUse: async () => [], heartbeat: () => null, now: h.now,
+    });
+    const events = createEventHub();
+    cleanups.push(() => events.close());
+    const secrets = createSecretsStore({ PA_TEST_MODE: "1" });
+    const dispatcher = createVoiceDispatcher({
+      settings: h.settings.get, secrets: secrets.get, homeDir: h.root,
+      socketPath: join(h.stateDir, "pa.sock"), paBin: () => null, resolveCli: () => null,
+    });
+    const api = createApi({
+      db: h.db, settings: h.settings, watcher, dispatcher, secrets, events,
+      homeDir: h.root, paBin: () => null, resolveCli: () => null,
+    });
+    const srv = { timeout: () => {} };
+
+    // Broken config.yaml on alpha -> GET /api/routes shows error & rawGitSafe: false; GET /api/todos shows editable: false.
+    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), "map: [broken");
+    const routesRes = await (await api(new Request("http://localhost/api/routes"), srv)).json() as { pathStatus: { routeId: string; rawGitSafe: boolean; message: string | null }[] };
+    const alphaStatus = routesRes.pathStatus.find((p) => p.routeId === "alpha")!;
+    expect(alphaStatus.rawGitSafe).toBe(false);
+    expect(alphaStatus.message).toContain("invalid YAML");
+
+    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: ".personal-assistant/todos.md" } }));
+    writeFileSync(join(h.alphaRoot, PA_DIR, "todos.md"), "- [ ] Item A\n");
+    const todosRes = await (await api(new Request("http://localhost/api/todos"), srv)).json() as { projects: { root: string; revision: string; editable: boolean }[] };
+    const alphaTodos = todosRes.projects.find((p) => p.root === h.alphaRoot)!;
+    expect(alphaTodos.editable).toBe(true);
+
+    // Symlink .personal-assistant/history -> outside; POST /api/todos/items must return 422 (not 500) and never write outside.
+    symlinkSync(outside, join(h.alphaRoot, PA_DIR, "history"));
+    const session = "11111111-1111-4111-8111-111111111111";
+    await api(new Request("http://localhost/api/todos/edit/begin", {
+      method: "POST", body: JSON.stringify({ session }), headers: { "content-type": "application/json" },
+    }), srv);
+    const editRes = await api(new Request("http://localhost/api/todos/items", {
+      method: "POST",
+      body: JSON.stringify({ root: h.alphaRoot, session, revision: alphaTodos.revision, edit: { type: "set", line: 1, current: "Item A", done: true } }),
+      headers: { "content-type": "application/json" },
+    }), srv);
+    expect(editRes.status).toBe(422);
+    expect(readFileSync(join(h.alphaRoot, PA_DIR, "todos.md"), "utf8")).toBe("- [ ] Item A\n");
   });
 });

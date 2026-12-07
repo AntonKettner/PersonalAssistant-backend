@@ -17,10 +17,10 @@ import { type ChatWishes } from "../automations/chatWishes";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
-import { classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
+import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
 import { ProviderError } from "../core/providers";
 import { RegistryConflictError } from "../core/registry";
-import { assertGitIgnored, atomicTempName, backupFiles, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
+import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
@@ -591,7 +591,7 @@ export function createApi(deps: ApiDeps) {
             prepare: () => {
               const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
               ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
-              backupFiles([resolved.path], join(paDir, "history"), project.root, resolved.roots);
+              backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir);
             },
             beforeWrite: assertGitIgnored,
           }

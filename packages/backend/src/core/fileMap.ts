@@ -1,5 +1,6 @@
+import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { SlugIdSchema, validateRelativeSubpath } from "@pa/shared";
 import { canonicalizePath, isPlainPath } from "@pa/shared/paths";
 import { parse, stringify } from "yaml";
@@ -13,6 +14,7 @@ import {
   ensureDirGitIgnored,
   isGitTracked,
   PathSafetyError,
+  readRegularFile,
   readText,
   resolveSafePath,
 } from "./safety";
@@ -30,13 +32,13 @@ export const PA_DEFAULTS = {
 } as const;
 
 export const ProjectMapOverridesSchema = z.object({
-  wishes: z.string().min(1).optional(),
-  todos: z.array(z.string().min(1)).optional(),
-  todo_target: z.string().min(1).optional(),
-  timeline: z.string().min(1).optional(),
-  meetings: z.string().min(1).optional(),
-  raw_transcripts: z.string().min(1).optional(),
-  inbox: z.string().min(1).optional(),
+  wishes: z.string().optional(),
+  todos: z.array(z.string()).optional(),
+  todo_target: z.string().optional(),
+  timeline: z.string().optional(),
+  meetings: z.string().optional(),
+  raw_transcripts: z.string().optional(),
+  inbox: z.string().optional(),
 }).strict();
 
 export const ProjectConfigSchema = z.object({
@@ -342,4 +344,58 @@ export function ensurePersonalAssistantDir(
     throw new PathSafetyError("Project config.yaml is not a regular file");
   }
   return paDir;
+}
+
+// Backs up existing project files into <project>/.personal-assistant/history/ under full confinement and Git-ignore checks.
+export function backupToPaHistory(
+  projectRoot: string,
+  projectId: string,
+  allowedRoots: readonly string[],
+  sourcePaths: readonly string[],
+  homeDir?: string,
+): void {
+  try {
+    const canonicalRoot = canonicalizePath(projectRoot, homeDir);
+    const paDir = ensurePersonalAssistantDir(canonicalRoot, projectId, allowedRoots, homeDir);
+    const historyRel = `${PA_DIR}/history`;
+    if (inspectPathSegments(canonicalRoot, historyRel) !== "ok") {
+      throw new PathSafetyError(".personal-assistant/history is a symlink or invalid");
+    }
+    const historyDir = resolveSafePath(join(canonicalRoot, historyRel), canonicalRoot, allowedRoots, homeDir);
+    if (historyDir !== join(canonicalRoot, historyRel)) {
+      throw new PathSafetyError(".personal-assistant/history path is redirected");
+    }
+    const stat = lstatSync(historyDir, { throwIfNoEntry: false });
+    if (stat && !stat.isDirectory()) throw new PathSafetyError(".personal-assistant/history is not a directory");
+
+    const entries = sourcePaths.flatMap((candidate, index) => {
+      const safeSource = resolveSafePath(candidate, canonicalRoot, allowedRoots, homeDir);
+      const content = readRegularFile(safeSource);
+      return content === undefined ? [] : [{ index, name: basename(safeSource), content }];
+    });
+    if (entries.length === 0) return;
+
+    const batchName = `batch-${Date.now()}-${randomUUID()}`;
+    const batchDir = join(historyDir, batchName);
+    const tempName = atomicTempName();
+    ensureDirGitIgnored(join(batchDir, "0-probe"), tempName, paDir);
+    for (const { index, name, content } of entries) {
+      const destRel = `${historyRel}/${batchName}/${index}-${name}`;
+      const dest = resolveSafePath(join(canonicalRoot, destRel), canonicalRoot, allowedRoots, homeDir);
+      if (dest !== join(canonicalRoot, destRel)) throw new PathSafetyError("Backup destination is redirected");
+      atomicWrite(dest, content, {
+        tempName,
+        beforeWrite: assertGitIgnored,
+        validate: () => {
+          if (inspectPathSegments(canonicalRoot, destRel) !== "ok") {
+            throw new PathSafetyError("Backup destination is a symlink or invalid");
+          }
+          assertGitIgnored(dest);
+        },
+      });
+    }
+  } catch (error) {
+    if (error instanceof PathSafetyError) throw error;
+    throw new PathSafetyError("Could not write backup to .personal-assistant/history");
+  }
 }

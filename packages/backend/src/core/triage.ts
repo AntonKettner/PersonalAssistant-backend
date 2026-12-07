@@ -48,6 +48,7 @@ function isAllowedScaffoldFile(subpath: string, content: string | undefined, fil
 function removeScaffold(root: string, name: string): boolean {
   const files = new Map(Object.entries(scaffoldFiles(name)));
   const found: string[] = [];
+  const historyDirs: string[] = [];
   for (const dir of scaffoldDirs) {
     const path = join(root, dir);
     const stat = lstatSync(path, { throwIfNoEntry: false });
@@ -56,16 +57,34 @@ function removeScaffold(root: string, name: string): boolean {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const subpath = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory() && scaffoldDirs.includes(subpath)) continue;
+      if (subpath === `${PA_DIR}/history` && entry.isDirectory()) {
+        const histPath = join(root, subpath);
+        if (resolveSafePath(histPath, root, [root]) !== histPath) return false;
+        for (const batch of readdirSync(histPath, { withFileTypes: true })) {
+          if (!batch.isDirectory() || !batch.name.startsWith("batch-")) return false;
+          const batchSub = `${subpath}/${batch.name}`;
+          const batchPath = join(root, batchSub);
+          if (resolveSafePath(batchPath, root, [root]) !== batchPath) return false;
+          for (const item of readdirSync(batchPath, { withFileTypes: true })) {
+            if (!item.isFile()) return false;
+            found.push(`${batchSub}/${item.name}`);
+          }
+          historyDirs.push(batchSub);
+        }
+        historyDirs.push(subpath);
+        continue;
+      }
       if (!entry.isFile() || !isAllowedScaffoldFile(subpath, readText(join(root, subpath)), files)) return false;
       found.push(subpath);
     }
   }
   for (const subpath of found) {
     const path = join(root, subpath);
-    if (resolveSafePath(path, root, [root]) !== path || !isAllowedScaffoldFile(subpath, readText(path), files)) return false;
+    const isHistory = subpath.startsWith(`${PA_DIR}/history/batch-`);
+    if (resolveSafePath(path, root, [root]) !== path || (!isHistory && !isAllowedScaffoldFile(subpath, readText(path), files))) return false;
     unlinkSync(path);
   }
-  for (const dir of [...scaffoldDirs].reverse()) {
+  for (const dir of [...historyDirs, ...[...scaffoldDirs].reverse()]) {
     const path = join(root, dir);
     if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory()) rmdirSync(path);
   }

@@ -59,7 +59,7 @@ function publish(temp: string, path: string, expected: string | null | undefined
   if (expected === undefined) return fs.renameSync(temp, path);
   if (expected === null) {
     if (renameX(temp, path, RENAME_EXCL)) return;
-    if (fs.existsSync(path)) throw new WriteConflictError("File appeared while applying");
+    if (fs.lstatSync(path, { throwIfNoEntry: false })) throw new WriteConflictError("File appeared while applying");
     return fs.renameSync(temp, path);
   }
   if (!renameX(temp, path, RENAME_SWAP)) {
