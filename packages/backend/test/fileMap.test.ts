@@ -381,7 +381,7 @@ describe("C1b: Folder and file map", () => {
     expect(runGit(projRoot, "status", "--porcelain")).not.toContain(".personal-assistant");
   });
 
-  test("child project owns its files: parent's reference to a child file is read-only and skipped on write", () => {
+  test("child project owns its files: parent's reference to a child file is read-only and skipped on write", async () => {
     const h = makeHarness();
     const parentRoot = join(h.privat, "habermas");
     const childRoot = join(parentRoot, "frontend");
@@ -411,14 +411,34 @@ describe("C1b: Folder and file map", () => {
     const ownTodo = effective.todos.find((t) => t.path === "local/.todos/tasks.md")!;
     expect(ownTodo.valid).toBe(true);
     expect(ownTodo.readOnly).toBe(false);
+
+    // Executing synthesis on parent never modifies child's file and logs to-dos as skipped.
+    const parentProj = h.registry.resolve("habermas", null, true)!;
+    await synthesizeMeeting({
+      note: sampleNote(30, "Parent meeting"),
+      route: parentProj.route,
+      classification: { ...classification, project_id: "habermas" },
+      config: h.settings.get().config,
+      complete: fakeComplete(() => synthesis),
+      backupDir: join(h.stateDir, "backups"),
+      homeDir: h.root,
+      stillCurrent: () => true,
+      effectiveMap: parentProj.effectiveMap,
+      isFileAllowed: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(readFileSync(join(childRoot, ".todos", "README.md"), "utf8")).toBe("- [ ] Child task\n");
+    expect(readFileSync(join(parentRoot, PA_DIR, "meetings", "openwhispr-30.md"), "utf8")).toContain("Owned by child project");
   });
 
-  test("validation on use rejects symlinks, escapes, .git, node_modules, and non-.md list files with reasons", () => {
+  test("validation on use rejects symlinks to .md files, ENOTDIR, escapes, .git, node_modules, non-.md, and uppercase .Personal-Assistant", () => {
     const h = makeHarness();
     const proj = join(h.privat, "val-proj");
     mkdirSync(join(proj, "node_modules", "pkg"), { recursive: true });
     writeFileSync(join(proj, "notes.txt"), "not markdown");
-    symlinkSync(join(h.privat, "alpha"), join(proj, "link.md"));
+    writeFileSync(join(proj, "README.md"), "# Regular file\n");
+    writeFileSync(join(proj, "real.md"), "# Real target\n");
+    symlinkSync(join(proj, "real.md"), join(proj, "link.md"));
 
     const allowed = [h.privat, h.projects];
     expect(validateMapEntry("todo_target", "../escape.md", proj, allowed, [], h.root)).toMatchObject({ valid: false });
@@ -426,5 +446,101 @@ describe("C1b: Folder and file map", () => {
     expect(validateMapEntry("todo_target", ".git/config.md", proj, allowed, [], h.root)).toMatchObject({ valid: false });
     expect(validateMapEntry("todo_target", "notes.txt", proj, allowed, [], h.root)).toMatchObject({ valid: false, reason: expect.stringContaining(".md") });
     expect(validateMapEntry("todo_target", "link.md", proj, allowed, [], h.root)).toMatchObject({ valid: false, reason: expect.stringContaining("symlink") });
+    expect(validateMapEntry("todo_target", "README.md/tasks.md", proj, allowed, [], h.root)).toMatchObject({ valid: false, reason: expect.stringContaining("not a directory") });
+    expect(validateMapEntry("todo_target", ".Personal-Assistant/todos.md", proj, allowed, [], h.root)).toMatchObject({ valid: false, reason: expect.stringContaining("lowercase") });
+  });
+
+  test("R1 fixes: ENOTDIR in one project never breaks catalogOf; configError fails closed; HabermasMachine local/.todos/README.md becomes default todo_target", async () => {
+    const h = makeHarness();
+    const broken = join(h.privat, "broken-pa");
+    mkdirSync(broken, { recursive: true });
+    // Regular file named .personal-assistant causes ENOTDIR when reading config.yaml.
+    writeFileSync(join(broken, PA_DIR), "not a dir");
+    h.t3.run("INSERT INTO projection_projects VALUES ('t3-broken', ?, NULL, NULL)", [broken]);
+
+    const habermas = join(h.privat, "habermas-main");
+    mkdirSync(join(habermas, "local", ".todos"), { recursive: true });
+    writeFileSync(join(habermas, "local", ".todos", "README.md"), "# Habermas Tasks\n");
+    h.t3.run("INSERT INTO projection_projects VALUES ('t3-hm', ?, NULL, NULL)", [habermas]);
+
+    // Catalog builds without throwing despite broken-pa.
+    const catalog = h.registry.catalog(true);
+    expect(catalog.map((p) => p.route.id)).toContain("alpha");
+    expect(catalog.map((p) => p.route.id)).toContain("habermas-main");
+
+    // broken-pa reports configError and fails closed in synthesizeMeeting.
+    const brokenProj = h.registry.resolve("broken-pa", null, true)!;
+    expect(brokenProj.effectiveMap?.configError).toContain("not a directory");
+    await expect(synthesizeMeeting({
+      note: sampleNote(40, "Broken"),
+      route: brokenProj.route,
+      classification: { ...classification, project_id: "broken-pa" },
+      config: h.settings.get().config,
+      complete: fakeComplete(() => synthesis),
+      backupDir: join(h.stateDir, "backups"),
+      homeDir: h.root,
+      stillCurrent: () => true,
+      effectiveMap: brokenProj.effectiveMap,
+      replay: { load: () => undefined, save: () => {} },
+    })).rejects.toThrow("not a directory");
+
+    // HabermasMachine promotes local/.todos/README.md as its default todo_target and writes there.
+    const hm = h.registry.resolve("habermas-main", null, true)!;
+    expect(hm.route.todos_path).toBe("local/.todos/README.md");
+    await synthesizeMeeting({
+      note: sampleNote(41, "Habermas sync"),
+      route: hm.route,
+      classification: { ...classification, project_id: "habermas-main" },
+      config: h.settings.get().config,
+      complete: fakeComplete(() => synthesis),
+      backupDir: join(h.stateDir, "backups"),
+      homeDir: h.root,
+      stillCurrent: () => true,
+      effectiveMap: hm.effectiveMap,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(readFileSync(join(habermas, "local", ".todos", "README.md"), "utf8")).toContain("Follow up on spec");
+  });
+
+  test("R1 fixes: mid-flight child registration changes mapRevision and requeues; custom meetings dir only excludes meeting files", async () => {
+    const h = makeHarness();
+    const parentRoot = join(h.privat, "parent-live");
+    const childRoot = join(parentRoot, "sub");
+    mkdirSync(join(childRoot, ".todos"), { recursive: true });
+    writeFileSync(join(childRoot, ".todos", "README.md"), "# Sub tasks\n");
+    mkdirSync(join(parentRoot, PA_DIR), { recursive: true });
+    writeFileSync(join(parentRoot, PA_CONFIG_FILE), stringify({
+      id: "parent-live",
+      map: { todo_target: "sub/.todos/README.md", meetings: "docs" },
+    }));
+    runGit(parentRoot, "init", "-q");
+    writeFileSync(join(parentRoot, "docs-keep.md"), "unrelated");
+    mkdirSync(join(parentRoot, "docs"), { recursive: true });
+    writeFileSync(join(parentRoot, "docs", "architecture.md"), "# Architecture\n");
+    h.t3.run("INSERT INTO projection_projects VALUES ('t3-parent-live', ?, NULL, NULL)", [parentRoot]);
+
+    const beforeRev = h.registry.resolve("parent-live", null, true)!.mapRevision;
+    // Register child project -> ownership of sub/.todos/README.md changes from writable to readOnly -> mapRevision MUST change.
+    h.t3.run("INSERT INTO projection_projects VALUES ('t3-sub', ?, NULL, NULL)", [childRoot]);
+    const afterProj = h.registry.resolve("parent-live", null, true)!;
+    expect(afterProj.mapRevision).not.toBe(beforeRev);
+    expect(afterProj.effectiveMap?.raw_transcripts.path).toBe("docs/raw");
+
+    // Filing to custom meetings: "docs" must NOT hide unrelated docs/architecture.md from git status.
+    await synthesizeMeeting({
+      note: sampleNote(50, "Docs meeting"),
+      route: afterProj.route,
+      classification: { ...classification, project_id: "parent-live" },
+      config: h.settings.get().config,
+      complete: fakeComplete(() => synthesis),
+      backupDir: join(h.stateDir, "backups"),
+      homeDir: h.root,
+      stillCurrent: () => true,
+      effectiveMap: afterProj.effectiveMap,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    const status = runGit(parentRoot, "status", "--porcelain", "-uall");
+    expect(status).toContain("docs/architecture.md");
+    expect(status).not.toContain("openwhispr-50.md");
   });
 });

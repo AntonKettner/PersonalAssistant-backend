@@ -75,7 +75,10 @@ export type ListWriteDecision =
   | { writable: true; readable: true; policy: "pa_folder" | "referenced"; absPath: string; relPath: string }
   | { writable: false; readable: boolean; reason: string; absPath: string | null; relPath: string };
 
-export const isInsidePaDir = (relPath: string) => relPath === PA_DIR || relPath.startsWith(`${PA_DIR}/`);
+export const isInsidePaDir = (relPath: string) => {
+  const lower = relPath.toLowerCase();
+  return lower === PA_DIR || lower.startsWith(`${PA_DIR}/`);
+};
 
 const hasNodeModulesSegment = (relPath: string) =>
   relPath.split("/").some((segment) => segment.toLowerCase() === "node_modules");
@@ -85,16 +88,24 @@ const isMarkdownKind = (kind: FileMapKind) =>
 
 const isDirKind = (kind: FileMapKind) => kind === "meetings" || kind === "raw_transcripts";
 
-// Rejects any symlink along the relative path inside projectRoot.
-function hasSymlinkSegment(projectRoot: string, relPath: string): boolean {
+// Checks every segment along relPath inside projectRoot without throwing ENOTDIR or EACCES.
+export function inspectPathSegments(projectRoot: string, relPath: string): "ok" | "symlink" | "not_dir" | "unreadable" {
+  const segments = relPath.split("/");
   let cursor = projectRoot;
-  for (const segment of relPath.split("/")) {
-    cursor = join(cursor, segment);
-    const stat = lstatSync(cursor, { throwIfNoEntry: false });
-    if (!stat) return false;
-    if (stat.isSymbolicLink()) return true;
+  for (let i = 0; i < segments.length; i++) {
+    cursor = join(cursor, segments[i]!);
+    let stat;
+    try {
+      stat = lstatSync(cursor, { throwIfNoEntry: false });
+    } catch (error) {
+      const code = error instanceof Error && "code" in error ? error.code : undefined;
+      return code === "ENOTDIR" ? "not_dir" : "unreadable";
+    }
+    if (!stat) return "ok";
+    if (stat.isSymbolicLink()) return "symlink";
+    if (i < segments.length - 1 && !stat.isDirectory()) return "not_dir";
   }
-  return false;
+  return "ok";
 }
 
 // Reads <project>/.personal-assistant/config.yaml without following symlinks; never throws.
@@ -103,10 +114,11 @@ export function readProjectConfig(
   allowedRoots: readonly string[],
   homeDir?: string,
 ): { config: ProjectConfig | null; error: string | null } {
+  const seg = inspectPathSegments(projectRoot, PA_CONFIG_FILE);
+  if (seg === "symlink") return { config: null, error: "Project config.yaml is a symlink" };
+  if (seg === "not_dir") return { config: null, error: ".personal-assistant is not a directory" };
+  if (seg === "unreadable") return { config: null, error: "Project config.yaml is unreadable" };
   const candidate = join(projectRoot, PA_CONFIG_FILE);
-  if (hasSymlinkSegment(projectRoot, PA_CONFIG_FILE)) {
-    return { config: null, error: "Project config.yaml is a symlink" };
-  }
   let safe: string;
   try {
     safe = resolveSafePath(candidate, projectRoot, allowedRoots, homeDir);
@@ -150,10 +162,16 @@ export function validateMapEntry(
   const syntaxErr = validateRelativeSubpath(relPath);
   if (syntaxErr) return fail(`Invalid path: ${syntaxErr}`);
   if (hasNodeModulesSegment(relPath)) return fail("Path must not target node_modules");
+  if (isInsidePaDir(relPath) && relPath.split("/")[0] !== PA_DIR) {
+    return fail(".personal-assistant folder name must be lowercase");
+  }
   if (isMarkdownKind(kind) && !relPath.toLowerCase().endsWith(".md")) {
     return fail("List file must have a .md extension");
   }
-  if (hasSymlinkSegment(projectRoot, relPath)) return fail("Path is a symlink");
+  const seg = inspectPathSegments(projectRoot, relPath);
+  if (seg === "symlink") return fail("Path is a symlink");
+  if (seg === "not_dir") return fail("Parent path is not a directory");
+  if (seg === "unreadable") return fail("Path is unreadable");
 
   let safe: string;
   try {
@@ -165,7 +183,13 @@ export function validateMapEntry(
     return fail("Path is outside allowed roots");
   }
 
-  const stat = lstatSync(safe, { throwIfNoEntry: false });
+  let stat;
+  try {
+    stat = lstatSync(safe, { throwIfNoEntry: false });
+  } catch (error) {
+    const code = error instanceof Error && "code" in error ? error.code : undefined;
+    return fail(code === "ENOTDIR" ? "Parent path is not a directory" : "Path is unreadable");
+  }
   if (stat) {
     if (stat.isSymbolicLink()) return fail("Path is a symlink");
     if (isMarkdownKind(kind) && !stat.isFile()) return fail("Expected a regular .md file");
@@ -197,7 +221,7 @@ export function computeEffectiveMap(
   const generatedTodos = entry.fileMap.filter((item) => item.kind === "todos").map((item) => item.path);
 
   const meetingsPath = overrides?.meetings ?? firstOf("meetings") ?? PA_DEFAULTS.meetings;
-  const rawPath = overrides?.raw_transcripts ?? firstOf("raw_transcripts") ?? `${meetingsPath}/raw`;
+  const rawPath = overrides?.raw_transcripts ?? (overrides?.meetings ? `${meetingsPath}/raw` : firstOf("raw_transcripts")) ?? `${meetingsPath}/raw`;
   const todoTargetPath = overrides?.todo_target ?? firstOf("todo_target") ?? PA_DEFAULTS.todo_target;
   const timelinePath = overrides?.timeline ?? firstOf("timeline") ?? PA_DEFAULTS.timeline;
   const wishesPath = overrides?.wishes ?? firstOf("wishes") ?? PA_DEFAULTS.wishes;
@@ -221,16 +245,17 @@ export function computeEffectiveMap(
     if (!item.valid && item.reason) invalid.push({ kind: item.kind, path: item.path, reason: item.reason });
   }
 
+  const snap = (item: ValidatedMapEntry) => ({ path: item.path, valid: item.valid, readOnly: item.readOnly, reason: item.reason });
   const fingerprint = {
     id: entry.id,
     root: entry.root,
-    meetings: meetings.path,
-    raw_transcripts: raw_transcripts.path,
-    todo_target: todo_target.path,
-    timeline: timeline.path,
-    wishes: wishes.path,
-    inbox: inbox.path,
-    todos: todos.map((item) => item.path),
+    meetings: snap(meetings),
+    raw_transcripts: snap(raw_transcripts),
+    todo_target: snap(todo_target),
+    timeline: snap(timeline),
+    wishes: snap(wishes),
+    inbox: snap(inbox),
+    todos: todos.map(snap),
     configError,
   };
   const revision = Bun.CryptoHasher.hash("sha256", JSON.stringify(fingerprint), "hex");
@@ -282,9 +307,9 @@ export function ensurePersonalAssistantDir(
   homeDir?: string,
 ): string {
   const canonicalRoot = canonicalizePath(projectRoot, homeDir);
-  if (hasSymlinkSegment(canonicalRoot, PA_DIR)) {
-    throw new PathSafetyError(".personal-assistant is a symlink");
-  }
+  const seg = inspectPathSegments(canonicalRoot, PA_DIR);
+  if (seg === "symlink") throw new PathSafetyError(".personal-assistant is a symlink");
+  if (seg !== "ok") throw new PathSafetyError(".personal-assistant is not a directory");
   const paDir = resolveSafePath(join(canonicalRoot, PA_DIR), canonicalRoot, allowedRoots, homeDir);
   if (paDir !== join(canonicalRoot, PA_DIR)) {
     throw new PathSafetyError(".personal-assistant path is redirected");
@@ -304,8 +329,8 @@ export function ensurePersonalAssistantDir(
       expected: null,
       beforeWrite: assertGitIgnored,
       validate: () => {
-        if (hasSymlinkSegment(canonicalRoot, PA_CONFIG_FILE)) {
-          throw new PathSafetyError("Project config.yaml is a symlink");
+        if (inspectPathSegments(canonicalRoot, PA_CONFIG_FILE) !== "ok") {
+          throw new PathSafetyError("Project config.yaml is a symlink or invalid");
         }
         assertGitIgnored(configPath);
       },

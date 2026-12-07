@@ -190,21 +190,6 @@ export function assertGitUntracked(path: string): void {
   })());
 }
 
-// Ensures target and its temp sibling are untracked and ignored in Git, adding an exclude for excludeDir when needed.
-export function ensureDirGitIgnored(targetFilePath: string, tempName: string, excludeDirPath?: string): void {
-  const dir = dirname(targetFilePath);
-  const gitRoot = gitWorktreeRoot(dir);
-  if (gitRoot === null) return;
-  assertGitUntracked(targetFilePath);
-  const tempPath = join(dir, tempName);
-  if (!isGitIgnored(targetFilePath) || !isGitIgnored(tempPath)) {
-    const relExclude = relative(gitRoot, excludeDirPath ?? dir);
-    appendGitExclude(gitRoot, relExclude);
-  }
-  assertGitIgnored(targetFilePath);
-  assertGitIgnored(tempPath);
-}
-
 type RawGitStatus = { kind: "safe" } | { kind: "unignored"; gitRoot: string; relDir: string };
 
 function hasGitMarker(dir: string): boolean {
@@ -241,8 +226,7 @@ export function assertRawPathGitSafe(targetFilePath: string): void {
   }
 }
 
-export function appendGitExclude(gitRoot: string, relDir: string): void {
-  if (validateRelativeSubpath(relDir)) throw new PathSafetyError("Invalid raw directory for Git exclusion");
+function appendRawGitExcludeRule(gitRoot: string, rule: string): void {
   const result = git(gitRoot, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"]);
   if (!result.success) throw new PathSafetyError("Cannot locate Git exclude file");
   const common = git(gitRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
@@ -256,7 +240,6 @@ export function appendGitExclude(gitRoot: string, relDir: string): void {
     throw new PathSafetyError("Git exclude path is redirected");
   }
   fs.mkdirSync(parent, { recursive: true, mode: 0o700 });
-  const rule = `/${relDir.replace(/[?*\[\]]/g, "\\$&")}/`;
   const fd = fs.openSync(path, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
   try {
     if (!fs.fstatSync(fd).isFile()) throw new PathSafetyError("Git exclude must be a regular file");
@@ -266,6 +249,40 @@ export function appendGitExclude(gitRoot: string, relDir: string): void {
   } finally {
     fs.closeSync(fd);
   }
+}
+
+export function appendGitExclude(gitRoot: string, relDir: string): void {
+  if (validateRelativeSubpath(relDir)) throw new PathSafetyError("Invalid raw directory for Git exclusion");
+  appendRawGitExcludeRule(gitRoot, `/${relDir.replace(/[?*\[\]]/g, "\\$&")}/`);
+}
+
+// Ensures target and its temp sibling are untracked and excluded locally in Git, then verifies both are ignored.
+export function ensureDirGitIgnored(targetFilePath: string, tempName: string, excludeDirPath?: string): void {
+  const dir = dirname(targetFilePath);
+  const gitRoot = gitWorktreeRoot(dir);
+  if (gitRoot === null) return;
+  assertGitUntracked(targetFilePath);
+  const relExclude = relative(gitRoot, excludeDirPath ?? dir);
+  appendGitExclude(gitRoot, relExclude);
+  assertGitIgnored(targetFilePath);
+  assertGitIgnored(join(dir, tempName));
+}
+
+// File-scoped local Git exclude for meeting outputs placed in a shared non-hidden directory (e.g. docs/).
+export function ensureFileGitIgnored(targetFilePath: string, tempName: string): void {
+  const dir = dirname(targetFilePath);
+  const gitRoot = gitWorktreeRoot(dir);
+  if (gitRoot === null) return;
+  assertGitUntracked(targetFilePath);
+  const relFile = relative(gitRoot, targetFilePath);
+  if (validateRelativeSubpath(relFile)) throw new PathSafetyError("Meeting output is outside Git worktree");
+  const relDir = dirname(relFile);
+  const escape = (p: string) => p.replace(/[?*\[\]]/g, "\\$&");
+  appendRawGitExcludeRule(gitRoot, `/${escape(relFile)}`);
+  const tempPattern = relDir === "." ? "/.pa-*.tmp" : `/${escape(relDir)}/.pa-*.tmp`;
+  appendRawGitExcludeRule(gitRoot, tempPattern);
+  assertGitIgnored(targetFilePath);
+  assertGitIgnored(join(dir, tempName));
 }
 
 export function ensureRawPathGitSafe(target: string): void {

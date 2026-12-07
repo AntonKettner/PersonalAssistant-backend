@@ -6,6 +6,7 @@ import { canonicalizePath, expandHome, getConfiguredRoots } from "@pa/shared/pat
 import {
   classifyListWrite,
   ensurePersonalAssistantDir,
+  inspectPathSegments,
   isInsidePaDir,
   PA_DIR,
   type EffectiveMap,
@@ -21,8 +22,10 @@ import {
   atomicWrite,
   backupFiles,
   ensureDirGitIgnored,
+  ensureFileGitIgnored,
   ensureRawPathGitSafe,
   inspectRawPathGit,
+  isGitTracked,
   PathSafetyError,
   readText,
   resolveSafePath,
@@ -215,6 +218,7 @@ function syntheticEntry(kind: "todo_target" | "timeline", relPath: string, candi
 }
 
 export function resolveMeetingPaths(noteId: number, route: ProjectRoute, config: AppConfig, homeDir?: string, effectiveMap?: EffectiveMap) {
+  if (effectiveMap?.configError) throw new PathSafetyError(effectiveMap.configError);
   const routeRoot = expandHome(route.root_path, homeDir);
   const allowedRoots = getConfiguredRoots(config).map((root) => expandHome(root, homeDir));
   const safe = (path: string) => resolveSafePath(path, routeRoot, allowedRoots, homeDir);
@@ -224,6 +228,10 @@ export function resolveMeetingPaths(noteId: number, route: ProjectRoute, config:
     if (!effectiveMap.meetings.valid) throw new PathSafetyError(effectiveMap.meetings.reason ?? "Invalid meetings folder");
     if (!effectiveMap.raw_transcripts.valid) throw new PathSafetyError(effectiveMap.raw_transcripts.reason ?? "Invalid raw transcripts folder");
   }
+  const rawRel = `${route.raw_transcripts_dir}/${filename}`;
+  const noteRel = `${route.notes_dir}/${filename}`;
+  if (inspectPathSegments(canonicalRoot, rawRel) !== "ok") throw new PathSafetyError("Raw transcript path is a symlink or invalid");
+  if (inspectPathSegments(canonicalRoot, noteRel) !== "ok") throw new PathSafetyError("Meeting note path is a symlink or invalid");
   const candidates = {
     raw: join(canonicalRoot, route.raw_transcripts_dir, filename),
     note: join(canonicalRoot, route.notes_dir, filename),
@@ -234,10 +242,33 @@ export function resolveMeetingPaths(noteId: number, route: ProjectRoute, config:
   const note = safe(candidates.note);
   if (raw !== candidates.raw || note !== candidates.note) throw new PathSafetyError("Meeting output path is redirected");
 
+  // Always re-verify confinement and intermediate symlinks on disk even when effectiveMap was precomputed.
   const resolveList = (kind: "todo_target" | "timeline", relPath: string, candidate: string, mapped?: ValidatedMapEntry) => {
-    if (mapped) return { path: mapped.absPath ?? candidate, entry: mapped };
-    const resolved = safe(candidate);
-    return { path: resolved, entry: syntheticEntry(kind, relPath, candidate, resolved, null) };
+    if (mapped && !mapped.valid) return { path: candidate, entry: mapped };
+    const seg = inspectPathSegments(canonicalRoot, relPath);
+    if (seg !== "ok") {
+      const reason = seg === "symlink" ? "Path is a symlink" : seg === "not_dir" ? "Parent path is not a directory" : "Path is unreadable";
+      if (!mapped) throw new PathSafetyError(reason);
+      return { path: candidate, entry: { kind, path: relPath, absPath: null, valid: false, readOnly: true, reason } };
+    }
+    let resolved: string;
+    try {
+      resolved = safe(candidate);
+    } catch {
+      if (!mapped) throw new PathSafetyError("Meeting output path is unconfined");
+      return { path: candidate, entry: { kind, path: relPath, absPath: null, valid: false, readOnly: true, reason: "Path is outside allowed roots" } };
+    }
+    if (resolved !== candidate) {
+      if (!mapped) throw new PathSafetyError("Meeting output path is redirected");
+      return { path: candidate, entry: { kind, path: relPath, absPath: null, valid: false, readOnly: true, reason: "Path is redirected" } };
+    }
+    const existing = lstatSync(resolved, { throwIfNoEntry: false });
+    if (existing && !existing.isFile()) {
+      if (!mapped) throw new PathSafetyError("Meeting output path is not a regular file");
+      return { path: candidate, entry: { kind, path: relPath, absPath: null, valid: false, readOnly: true, reason: "Expected a regular .md file" } };
+    }
+    const entry = mapped ? { ...mapped, absPath: resolved } : syntheticEntry(kind, relPath, candidate, resolved, null);
+    return { path: resolved, entry };
   };
   const todosResolved = resolveList("todo_target", route.todos_path, candidates.todos, effectiveMap?.todo_target);
   const timelineResolved = resolveList("timeline", route.timeline_path, candidates.timeline, effectiveMap?.timeline);
@@ -259,6 +290,7 @@ export function resolveMeetingPaths(noteId: number, route: ProjectRoute, config:
   return {
     paths,
     candidates,
+    activeTargets,
     routeRoot: canonicalRoot,
     allowedRoots,
     entries: { todos: todosResolved.entry, timeline: timelineResolved.entry },
@@ -293,20 +325,25 @@ const contentHash = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex
 
 export function removeMeetingFiles(options: {
   noteId: number; route: ProjectRoute; root: string; config: AppConfig; ownership: MeetingOwnership; homeDir?: string;
-  keepPaths: readonly string[];
+  keepPaths: readonly string[]; effectiveMap?: EffectiveMap; isFileAllowed?: (relPath: string) => boolean;
 }) {
-  const { noteId, route, root, config, ownership, homeDir, keepPaths } = options;
+  const { noteId, route, root, config, ownership, homeDir, keepPaths, effectiveMap } = options;
+  const isAllowed = options.isFileAllowed ?? (() => false);
   try {
-    const resolved = resolveMeetingPaths(noteId, route, config, homeDir);
-    if (resolveSafePath(resolved.routeRoot, resolved.routeRoot, resolved.allowedRoots) !== root) return;
+    const resolved = resolveMeetingPaths(noteId, route, config, homeDir, effectiveMap);
+    if (resolveSafePath(resolved.routeRoot, resolved.routeRoot, resolved.allowedRoots, homeDir) !== root) return;
+    const todosDecision = classifyListWrite(resolved.entries.todos, isAllowed);
+    const timelineDecision = classifyListWrite(resolved.entries.timeline, isAllowed);
     for (const key of ["raw", "note", "todos", "timeline"] as const) {
       const path = resolved.paths[key];
       if (keepPaths.includes(path)) continue;
+      if (key === "todos" && !todosDecision.writable) continue;
+      if (key === "timeline" && !timelineDecision.writable) continue;
       const stillSafe = () => {
         if (path !== join(root, relative(resolved.routeRoot, resolved.candidates[key]))) {
           throw new PathSafetyError("Meeting output was redirected");
         }
-        if (resolveSafePath(resolved.candidates[key], resolved.routeRoot, resolved.allowedRoots) !== path) {
+        if (resolveSafePath(resolved.candidates[key], resolved.routeRoot, resolved.allowedRoots, homeDir) !== path) {
           throw new PathSafetyError("Meeting output path changed");
         }
       };
@@ -315,6 +352,7 @@ export function removeMeetingFiles(options: {
         const source = readText(path);
         if (source === undefined) continue;
         if (key === "raw" || key === "note") {
+          if (isGitTracked(path)) continue;
           if (contentHash(source) === ownership[key]) unlinkSync(path);
           continue;
         }
@@ -389,9 +427,13 @@ export async function synthesizeMeeting(options: {
   const paDir = join(live.routeRoot, PA_DIR);
   if (touchesPa) ensurePersonalAssistantDir(live.routeRoot, route.id, live.allowedRoots, homeDir);
 
-  const excludeDirFor = (rel: string, filePath: string) => (isInsidePaDir(rel) ? paDir : dirname(filePath));
-  ensureDirGitIgnored(live.paths.raw, tempName, excludeDirFor(route.raw_transcripts_dir, live.paths.raw));
-  ensureDirGitIgnored(live.paths.note, tempName, excludeDirFor(route.notes_dir, live.paths.note));
+  const ensureMeetingOutputIgnored = (relDir: string, filePath: string) => {
+    if (isInsidePaDir(relDir)) ensureDirGitIgnored(filePath, tempName, paDir);
+    else if (relDir.split("/")[0]?.startsWith(".")) ensureDirGitIgnored(filePath, tempName, dirname(filePath));
+    else ensureFileGitIgnored(filePath, tempName);
+  };
+  ensureMeetingOutputIgnored(route.raw_transcripts_dir, live.paths.raw);
+  ensureMeetingOutputIgnored(route.notes_dir, live.paths.note);
   if (live.todosDecision.writable && live.todosDecision.policy === "pa_folder") {
     ensureDirGitIgnored(live.todosDecision.absPath, tempName, paDir);
   }
@@ -399,6 +441,7 @@ export async function synthesizeMeeting(options: {
     ensureDirGitIgnored(live.timelineDecision.absPath, tempName, paDir);
   }
 
+  const currentRaw = readText(live.paths.raw);
   const currentTodos = live.todosDecision.readable && live.todosDecision.absPath ? readText(live.todosDecision.absPath) : undefined;
   const currentTimeline = live.timelineDecision.readable && live.timelineDecision.absPath ? readText(live.timelineDecision.absPath) : undefined;
   const applied = applySynthesis(currentTodos ?? "", currentTimeline ?? "", note.id, output, {
@@ -406,7 +449,8 @@ export async function synthesizeMeeting(options: {
     timeline: live.timelineDecision.writable ? undefined : live.timelineDecision.reason,
   });
   const noteMarkdown = `${meetingSummaryLine(note.id, options.classification.one_line_summary)}\n${applied.note}`;
-  const writes: { key: "todos" | "timeline" | "note"; content: string; current: string | undefined; requireIgnored: boolean }[] = [
+  const writes: { key: "raw" | "todos" | "timeline" | "note"; content: string; current: string | undefined; requireIgnored: boolean }[] = [
+    { key: "raw", content: rendered.markdown, current: currentRaw, requireIgnored: true },
     ...(live.todosDecision.writable
       ? [{ key: "todos" as const, content: applied.todos, current: currentTodos, requireIgnored: live.todosDecision.policy === "pa_folder" }]
       : []),
@@ -418,8 +462,7 @@ export async function synthesizeMeeting(options: {
   const changed = writes.filter(({ content, current }) => content !== current);
   backupFiles(writes.map(({ key }) => live.candidates[key]), backupDir, live.routeRoot, live.allowedRoots);
 
-  const rawWrite = { key: "raw" as const, content: rendered.markdown, current: undefined, requireIgnored: true };
-  for (const { key, content, current, requireIgnored } of [rawWrite, ...changed]) {
+  for (const { key, content, current, requireIgnored } of changed) {
     const path = live.paths[key];
     atomicWrite(path, content, {
       tempName,
@@ -431,7 +474,7 @@ export async function synthesizeMeeting(options: {
         if (requireIgnored) assertGitIgnored(path);
       },
       beforeWrite: requireIgnored ? assertGitIgnored : undefined,
-      expected: key === "raw" ? undefined : current ?? null,
+      expected: current ?? null,
     });
   }
   const lines = applied.timeline.split(/(?<=\n)/);

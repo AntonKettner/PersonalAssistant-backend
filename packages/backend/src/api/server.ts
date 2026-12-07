@@ -17,9 +17,10 @@ import { type ChatWishes } from "../automations/chatWishes";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
+import { classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
 import { ProviderError } from "../core/providers";
 import { RegistryConflictError } from "../core/registry";
-import { inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
+import { assertGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
@@ -160,7 +161,8 @@ export function createApi(deps: ApiDeps) {
       try {
         resolveSafePath(root, root, roots, homeDir);
         confined = true;
-        rawGitSafe = (await inspectRawPathGitAsync(join(root, route.raw_transcripts_dir, "openwhispr-0.md"), deps.signal)).kind === "safe";
+        const effectiveRawDir = watcher.registry.effectiveMap(route.id)?.raw_transcripts.path ?? route.raw_transcripts_dir;
+        rawGitSafe = (await inspectRawPathGitAsync(join(root, effectiveRawDir, "openwhispr-0.md"), deps.signal)).kind === "safe";
         if (!rawGitSafe) message = "Raw transcripts directory is not yet ignored by Git";
       } catch (error) {
         message = error instanceof Error ? error.message : "Path check failed";
@@ -290,18 +292,25 @@ export function createApi(deps: ApiDeps) {
   });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
   const todoSessions = createTodoSessions();
-  // As for the meeting pipeline, a todos path a symlink redirects elsewhere is read but never written.
-  function todoTarget(project: { root: string; todosPath: string }, roots: string[]) {
+  // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
+  function todoTarget(project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap }, roots: string[]) {
+    if (project.effectiveMap) {
+      const decision = classifyListWrite(project.effectiveMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
+      if (decision.writable) return { path: decision.absPath, redirected: false };
+      if (decision.readable && decision.absPath) return { path: decision.absPath, redirected: true };
+      const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
+      return { path, redirected: true };
+    }
     const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
     return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), project.todosPath) };
   }
   function todoProjects() {
     const seen = new Set<string>();
-    return watcher.projects().flatMap(({ route, root }) => {
+    return watcher.projects().flatMap(({ route, root, effectiveMap }) => {
       const projectRoot = root ?? expandHome(route.root_path, homeDir);
       if (seen.has(projectRoot)) return [];
       seen.add(projectRoot);
-      return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path }];
+      return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path, effectiveMap }];
     });
   }
 
@@ -542,19 +551,35 @@ export function createApi(deps: ApiDeps) {
       const project = todoProjects().find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
-      // Confinement refuses with plain errors too; any of them, or a redirect, means the file can't be edited here.
-      const writable = () => {
+      const checkWritable = () => {
         try {
-          const target = todoTarget(project, allowedRoots());
-          return target.redirected ? null : target.path;
+          const roots = allowedRoots();
+          const freshMap = watcher.registry.effectiveMap(project.projectId, true);
+          if (freshMap) {
+            if (freshMap.configError) return null;
+            const decision = classifyListWrite(freshMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
+            if (!decision.writable) return null;
+            return { path: decision.absPath, policy: decision.policy, roots };
+          }
+          const target = todoTarget(project, roots);
+          return target.redirected ? null : { path: target.path, policy: "referenced" as const, roots };
         } catch {
           return null;
         }
       };
-      const path = writable();
-      if (path === null) return json({ error: "unsupported" }, 422);
-      const result = writeTodoEdit(path, join(project.root, project.todosPath), revision, edit, () => {
-        if (writable() !== path) throw new PathSafetyError("Todos path changed while writing");
+      const resolved = checkWritable();
+      if (resolved === null) return json({ error: "unsupported" }, 422);
+      if (resolved.policy === "pa_folder") {
+        try {
+          ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
+        } catch {
+          return json({ error: "unsupported" }, 422);
+        }
+      }
+      const result = writeTodoEdit(resolved.path, join(project.root, project.todosPath), revision, edit, () => {
+        const again = checkWritable();
+        if (!again || again.path !== resolved.path) throw new PathSafetyError("Todos path changed while writing");
+        if (again.policy === "pa_folder") assertGitIgnored(resolved.path);
       });
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);

@@ -428,7 +428,11 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         db.run("UPDATE project_registry SET name = ? WHERE id = ? AND name != ?", [op.name, op.id, op.name]);
         return;
       case "origin":
-        db.run("UPDATE project_registry SET origin = ? WHERE id = ? AND origin != ?", [op.origin, op.id, op.origin]);
+        if (op.origin === "route") {
+          db.run("UPDATE project_registry SET origin = ?, file_map_json = NULL, map_generated_at = NULL WHERE id = ? AND origin != ?", [op.origin, op.id, op.origin]);
+        } else {
+          db.run("UPDATE project_registry SET origin = ? WHERE id = ? AND origin != ?", [op.origin, op.id, op.origin]);
+        }
         return;
       case "wishes":
         db.run("UPDATE project_registry SET wishes = ? WHERE id = ? AND wishes != ?", [Number(op.on), op.id, Number(op.on)]);
@@ -701,6 +705,12 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       }
     };
     walk(row.root, "", 1);
+    if (!map.some((entry) => entry.kind === "todo_target")) {
+      const readme = map
+        .filter((entry) => entry.kind === "todos" && basename(entry.path) === "README.md")
+        .sort((a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path))[0];
+      if (readme) add("todo_target", readme.path);
+    }
     return { map, links };
   }
 

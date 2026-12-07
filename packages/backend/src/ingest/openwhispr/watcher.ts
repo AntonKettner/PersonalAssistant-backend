@@ -288,7 +288,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       const merge = filing?.action === "merge" ? filing : undefined;
       const selectedId = state.routed_project_id ?? auto?.route.id;
       const selectedRoot = state.routed_root ?? auto?.root;
-      let project = filing?.project ?? (selectedId ? registry.resolve(selectedId, selectedRoot) : undefined);
+      let project = filing?.project ?? (selectedId ? registry.resolve(selectedId, selectedRoot, true) : undefined);
       let classification = filed?.classification ?? auto?.classification ??
         defaultClassification(note.title, filing?.project.route.id ?? state.routed_project_id, "Previously selected project");
       try {
@@ -298,7 +298,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           const routed = await classify(note, catalog, config, providers.complete);
           if (!stillCurrent()) return "active";
           classification = routed.classification;
-          project = catalog.find(({ route }) => route === routed.route);
+          const matched = catalog.find(({ route }) => route === routed.route);
+          project = matched ? registry.resolve(matched.route.id, matched.root, true) ?? matched : undefined;
           if (routed.decision === "new_project") {
             try {
               const name = slugify(classification.suggested_new_folder_slug, "project");
@@ -317,22 +318,43 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           stage(note, classification);
           return "needs_triage";
         }
-        const { route, root, source, mapRevision, effectiveMap } = project;
-        const validateRoute = async () => {
-          await store.reload();
-          const live = registry.resolve(route.id, root, true);
-          if (!live) throw new PathSafetyError("The selected project is no longer available");
-          if (live.source !== source || live.root !== root || live.mapRevision !== mapRevision || JSON.stringify(live.route) !== JSON.stringify(route)) {
-            throw new RouteChangedError("The selected project map changed during synthesis");
-          }
+        const runSynthesis = async (target: CatalogProject) => {
+          const { route, root, source, mapRevision, effectiveMap } = target;
+          const validateRoute = async () => {
+            await store.reload();
+            const live = registry.resolve(route.id, root, true);
+            if (!live) throw new PathSafetyError("The selected project is no longer available");
+            if (live.source !== source || live.root !== root || live.mapRevision !== mapRevision || JSON.stringify(live.route) !== JSON.stringify(route)) {
+              throw new RouteChangedError("The selected project map changed during synthesis");
+            }
+          };
+          if (!filing && !state.routed_project_id) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
+          const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
+          return {
+            replay,
+            paths: await synthesizeMeeting({
+              note, route, classification, config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
+              discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
+              validateRoute, ownership: merge ? undefined : filed?.ownership,
+            }),
+          };
         };
-        if (!filing && !state.routed_project_id) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
-        const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
-        const paths = await synthesizeMeeting({
-          note, route, classification, config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
-          discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
-          validateRoute, ownership: merge ? undefined : filed?.ownership,
-        });
+        let activeProject = project;
+        let result: Awaited<ReturnType<typeof runSynthesis>>;
+        try {
+          result = await runSynthesis(activeProject);
+        } catch (error) {
+          if (error instanceof RouteChangedError && filing) {
+            const refreshed = registry.resolve(activeProject.route.id, activeProject.root, true);
+            if (!refreshed) throw new PathSafetyError("The selected project is no longer available");
+            activeProject = refreshed;
+            result = await runSynthesis(activeProject);
+          } else {
+            throw error;
+          }
+        }
+        const { route, root } = activeProject;
+        const { replay, paths } = result;
         if (!paths) return idleStatus;
         const staged = stagedFor.all(noteId);
         const review = merge ? undefined : auto ?? filed;
@@ -373,8 +395,11 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         if (changedInbox) notifyInbox(db, notify);
         if (merge) {
           const original = merge.filed;
+          const originalProject = registry.resolve(original.route.id, original.root, true);
           removeMeetingFiles({ noteId, route: original.route, root: original.root, config: settings().config,
-            ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline] });
+            ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline],
+            effectiveMap: originalProject?.effectiveMap,
+            isFileAllowed: (rel) => registry.isFileWriteAllowed(original.route.id, rel) });
           await removeAutoProject(store, registry, original, homeDir).catch(() => options.log?.("openwhispr.worker"));
         }
         return "done";
@@ -500,12 +525,10 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       if (filed.route.id === resolution.project.route.id || filed.root === resolution.project.root) {
         throw new TriageError("Choose a different project to merge into");
       }
-      const paths = (route: CatalogProject["route"]) =>
-        Object.values(resolveMeetingPaths(current.note_id, route, settings().config, homeDir).paths);
-      const targets = paths(resolution.project.route);
+      const targets = resolveMeetingPaths(current.note_id, resolution.project.route, settings().config, homeDir, resolution.project.effectiveMap).activeTargets;
       let originals: string[] = [];
       try {
-        originals = paths(filed.route);
+        originals = resolveMeetingPaths(current.note_id, filed.route, settings().config, homeDir).activeTargets;
       } catch {
         // Preserve any source outputs whose paths can no longer be verified.
       }
