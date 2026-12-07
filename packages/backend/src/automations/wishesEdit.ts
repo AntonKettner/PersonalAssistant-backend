@@ -26,6 +26,9 @@ function oneLine(text: string): string {
   return value;
 }
 
+const endingOf = (line: string) => /\r?\n$/.exec(line)?.[0] ?? "";
+const bodyOf = (line: string) => line.replace(/\r?\n$/, "");
+
 // Line range [start, end) of the list item whose bullet is on `line`, as Markdown parses it.
 function itemRange(markdown: string, line: number): [number, number] | null {
   for (const block of fromMarkdown(markdown).children) {
@@ -44,7 +47,8 @@ function findWish(markdown: string, line: number, textMd: string) {
 }
 
 function applyOne(markdown: string, edit: WishEdit): string {
-  const lines = markdown.split("\n");
+  const lines = markdown ? markdown.split(/(?<=\n)/) : [];
+  const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
   if (edit.type === "add") {
     const model = parseWishes(markdown);
     const text = `${MARKERS[edit.status]} ${oneLine(edit.text)}`;
@@ -58,26 +62,33 @@ function applyOne(markdown: string, edit: WishEdit): string {
       // A list with only "Waiting on the user" gets its own section placed before it, so the wish isn't nested under it.
       const waiting = model.sections.find((item) => item.wishes.some((wish) => wish.waitingOnUser));
       const at = waiting ? Number(waiting.id.replace("section-", "")) - 1 : -1;
-      if (at >= 0 && /^#{1,6}\s/.test(lines[at] ?? "")) {
-        lines.splice(at, 0, "## Wishes", "", `- ${text}`, "");
-        return lines.join("\n");
+      if (at >= 0 && /^#{1,6}\s/.test(bodyOf(lines[at] ?? ""))) {
+        lines.splice(at, 0, `## Wishes${newline}`, newline, `- ${text}${newline}`, newline);
+        return lines.join("");
       }
-      const body = markdown.replace(/\n*$/, "");
-      return `${body}${body ? "\n\n" : ""}## Wishes\n\n- ${text}\n`;
+      const body = markdown.replace(/(?:\r?\n)*$/, "");
+      return `${body}${body ? `${newline}${newline}` : ""}## Wishes${newline}${newline}- ${text}${newline}`;
     }
     const range = itemRange(markdown, last.line);
-    const prefix = BULLET.exec(lines[last.line - 1] ?? "")?.[1];
+    const prefix = BULLET.exec(bodyOf(lines[last.line - 1] ?? ""))?.[1];
     if (!range || !prefix) throw new WishEditError("unsupported");
-    lines.splice(range[1], 0, `${prefix}${text}`);
-    return lines.join("\n");
+    const prevIndex = range[1] - 1;
+    if (prevIndex >= 0 && prevIndex < lines.length && !endingOf(lines[prevIndex] ?? "")) {
+      lines[prevIndex] = `${lines[prevIndex]}${newline}`;
+      lines.splice(range[1], 0, `${prefix}${text}`);
+    } else {
+      lines.splice(range[1], 0, `${prefix}${text}${newline}`);
+    }
+    return lines.join("");
   }
   const wish = findWish(markdown, edit.line, edit.textMd);
   const range = itemRange(markdown, edit.line);
-  const match = BULLET.exec(lines[edit.line - 1] ?? "");
+  const original = lines[edit.line - 1] ?? "";
+  const match = BULLET.exec(bodyOf(original));
   if (!range || !match) throw new WishEditError("unsupported");
   if (edit.type === "delete") {
     lines.splice(range[0], range[1] - range[0]);
-    return lines.join("\n");
+    return lines.join("");
   }
   const [, prefix = "- ", rest = ""] = match;
   if (/^(\*{1,2}|_{1,2})[✅🟡⬜🔁]/u.test(rest)) throw new WishEditError("unsupported");
@@ -89,8 +100,9 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const body = edit.text === undefined
     ? (edit.status ? parsed.bodyBeforeMarker.replace(REOPENED_MARKS, "") : parsed.bodyBeforeMarker)
     : oneLine(edit.text).replace(REOPENED_MARKS, "");
-  lines[edit.line - 1] = status === "none" ? `${prefix}${body}${marker}` : `${prefix}${MARKERS[status]} ${body}${marker}`;
-  return lines.join("\n");
+  const ending = endingOf(original);
+  lines[edit.line - 1] = status === "none" ? `${prefix}${body}${marker}${ending}` : `${prefix}${MARKERS[status]} ${body}${marker}${ending}`;
+  return lines.join("");
 }
 
 // An edit names its wish by line and current text; the caller also checks the file revision it was made against.

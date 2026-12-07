@@ -2,10 +2,12 @@ import { isPaMarkerComment, parseTrailingMarker, type PaMarker } from "../core/m
 import { PathSafetyError } from "../core/safety";
 
 const TASK_LINE = /^([ \t]*)([-*+]) \[([ xX])\] ([^\r\n]+)$/;
+const LIST_ITEM_LINE = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])(?:([ \t]+)|$)/;
 
 export type ParsedTask = {
   index: number;
   line: number;
+  bom: string;
   indent: string;
   bullet: "-" | "*" | "+";
   box: " " | "x" | "X";
@@ -13,6 +15,8 @@ export type ParsedTask = {
   text: string;
   bodyBeforeMarker: string;
   marker: PaMarker | null;
+  leadingSpaces: string;
+  trailingSpaces: string;
   markerSuffix: string;
   ending: string;
   raw: string;
@@ -26,21 +30,70 @@ export function splitLinesPreservingEndings(source: string): string[] {
   return source ? source.split(/(?<=\n)/) : [];
 }
 
+function visualIndent(whitespace: string): number {
+  let column = 0;
+  for (const ch of whitespace) {
+    column = ch === "\t" ? column + 4 - (column % 4) : column + 1;
+  }
+  return column;
+}
+
+// Tracks top-level and list-container code fences so indented code blocks under list items are never parsed as tasks.
 export function fencedLines(lines: readonly string[], name: string): Set<number> {
   const fenced = new Set<number>();
-  let fence: string | null = null;
+  let fence: { char: string; length: number; maxCloseIndent: number } | null = null;
+  const listContentIndents: number[] = [];
+
   lines.forEach((raw, index) => {
     // A file's leading BOM is not text, so a fence on its first line still opens.
-    const line = index === 0 ? raw.replace(/^\uFEFF/, "") : raw;
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence === null && marker) {
-      fence = marker;
+    const withoutEnding = raw.replace(/\r?\n$/, "");
+    const line = index === 0 ? withoutEnding.replace(/^\uFEFF/, "") : withoutEnding;
+    const leadMatch = /^([ \t]*)/.exec(line);
+    const col = visualIndent(leadMatch?.[1] ?? "");
+    const trimmed = line.slice(leadMatch?.[1]?.length ?? 0);
+
+    if (fence !== null) {
       fenced.add(index);
-    } else if (fence !== null) {
-      fenced.add(index);
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length && !line.trim().slice(marker.length)) fence = null;
+      const closeMatch = /^(`{3,}|~{3,})[ \t]*$/.exec(trimmed);
+      if (
+        closeMatch &&
+        closeMatch[1]![0] === fence.char &&
+        closeMatch[1]!.length >= fence.length &&
+        col <= fence.maxCloseIndent
+      ) {
+        fence = null;
+      }
+      return;
+    }
+
+    if (trimmed.length === 0) return;
+
+    while (listContentIndents.length > 0 && col < listContentIndents[listContentIndents.length - 1]!) {
+      listContentIndents.pop();
+    }
+    const containerIndent = listContentIndents[listContentIndents.length - 1] ?? 0;
+
+    const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
+    if (openMatch && col <= containerIndent + 3) {
+      const marker = openMatch[1]!;
+      const info = openMatch[2] ?? "";
+      // CommonMark: backtick fence info strings cannot contain backticks.
+      if (marker[0] !== "`" || !info.includes("`")) {
+        fence = { char: marker[0]!, length: marker.length, maxCloseIndent: Math.max(col, containerIndent) + 3 };
+        fenced.add(index);
+        return;
+      }
+    }
+
+    const listMatch = LIST_ITEM_LINE.exec(line);
+    if (listMatch && col <= containerIndent + 3) {
+      const markerPart = listMatch[0].slice(listMatch[1]!.length);
+      const afterSpaces = listMatch[2] ?? "";
+      const contentCol = col + (markerPart.length - afterSpaces.length) + Math.max(1, visualIndent(afterSpaces));
+      listContentIndents.push(contentCol);
     }
   });
+
   if (fence !== null) throw new PathSafetyError(`${name} has an unclosed code fence`);
   return fenced;
 }
@@ -49,7 +102,9 @@ export function fencedLines(lines: readonly string[], name: string): Set<number>
 export function parseTaskLine(rawLine: string, index = 0): ParsedTask | null {
   const ending = lineEnding(rawLine);
   const withoutEnding = ending ? rawLine.slice(0, -ending.length) : rawLine;
-  const match = TASK_LINE.exec(withoutEnding);
+  const bom = index === 0 && withoutEnding.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const bodyLine = bom ? withoutEnding.slice(bom.length) : withoutEnding;
+  const match = TASK_LINE.exec(bodyLine);
   if (!match) return null;
   const indent = match[1] ?? "";
   const bullet = (match[2] ?? "-") as "-" | "*" | "+";
@@ -61,6 +116,7 @@ export function parseTaskLine(rawLine: string, index = 0): ParsedTask | null {
   return {
     index,
     line: index + 1,
+    bom,
     indent,
     bullet,
     box,
@@ -68,6 +124,8 @@ export function parseTaskLine(rawLine: string, index = 0): ParsedTask | null {
     text: parsed.text,
     bodyBeforeMarker: parsed.bodyBeforeMarker,
     marker: parsed.marker,
+    leadingSpaces: parsed.leadingSpaces,
+    trailingSpaces: parsed.trailingSpaces,
     markerSuffix: parsed.markerSuffix,
     ending,
     raw: rawLine,

@@ -160,7 +160,7 @@ export function parseWishes(markdown: string): WishesModel {
   const rawLines = markdown.split(/\r\n|\r|\n/);
 
   function slice(start: number, end: number, indent: number): string {
-    const lines = markdown.slice(start, end).split("\n");
+    const lines = markdown.slice(start, end).split(/\r?\n/);
     return lines.map((line, index) => index && line.startsWith(" ".repeat(indent)) ? line.slice(indent) : line).join("\n").trim();
   }
 
@@ -195,8 +195,9 @@ export function parseWishes(markdown: string): WishesModel {
     }
     const status = wishStatus(paragraph.children);
     const line = position.start.line;
-    const id = markerId && !seenIds.has(markerId) ? markerId : `wish-${line}`;
-    if (markerId) seenIds.add(markerId);
+    const candidateId = markerId ?? `wish-${line}`;
+    const id = seenIds.has(candidateId) ? `wish:${line}` : candidateId;
+    seenIds.add(id);
     section.wishes.push({ id, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: firstSource(paragraph.children) ?? source, line });
     if (status !== "none") {
       section.counts[status]++;

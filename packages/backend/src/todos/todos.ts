@@ -5,6 +5,8 @@ import { parseTaskLine, parseTodoLines } from "./parser";
 
 export const MAX_BYTES = 1024 * 1024;
 
+export class TodosTooLargeError extends Error {}
+
 /** Names the file and the content a list was read from; an edit made against another revision is refused. */
 export const todosRevision = (path: string, text: string) => Bun.CryptoHasher.hash("sha256", `${path}\0${text}`, "hex").slice(0, 16);
 
@@ -17,7 +19,7 @@ export type TodosFile = { text: string; editable: boolean };
 export function readTodos(path: string): TodosFile | undefined {
   const bytes = readRegularFile(path, MAX_BYTES + 1);
   if (bytes === undefined) return undefined;
-  if (bytes.length > MAX_BYTES) throw new Error("Todos file is too large");
+  if (bytes.length > MAX_BYTES) throw new TodosTooLargeError("Todos file is too large");
   try {
     const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
     return { text, editable: editableText(text) };

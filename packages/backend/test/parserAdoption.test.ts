@@ -425,4 +425,184 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     });
     expect(synth.todos).toContain("  * [x] Child <!-- pa id=c2222222 n=5 -->");
   });
+
+  test("R1 regressions: nested list fences, BOM line 1, hard breaks, legacy spacing, copied-row replay, CRLF wishes, and wish ID collisions", () => {
+    // 1. Nested 4-space fences under list items are code blocks, never parsed or stamped.
+    const nestedFence = [
+      "- [ ] Real parent",
+      "    ```md",
+      "    - [ ] Example inside 4-space list fence",
+      "    ```",
+      "  - [ ] Real child",
+      "",
+    ].join("\n");
+    const parsedNested = parseTodoLines(nestedFence);
+    expect(parsedNested.tasks.map((t) => t.text)).toEqual(["Real parent", "Real child"]);
+    const adoptedNested = adoptTodosText(nestedFence);
+    expect(adoptedNested.content).toContain("    - [ ] Example inside 4-space list fence\n");
+
+    // 2. Leading UTF-8 BOM on line 1 still parses, adopts, edits, and completes while preserving BOM.
+    const bomFile = "\uFEFF- [ ] First BOM task\n- [ ] Second\n";
+    expect(parseTodoLines(bomFile).tasks.map((t) => t.text)).toEqual(["First BOM task", "Second"]);
+    const adoptedBom = adoptTodosText(bomFile);
+    expect(adoptedBom.content.startsWith("\uFEFF- [ ] First BOM task <!-- pa id=")).toBe(true);
+    const tickedBom = applyTodoEdit(adoptedBom.content, { type: "set", line: 1, current: "First BOM task", done: true });
+    expect(tickedBom.startsWith("\uFEFF- [x] First BOM task <!-- pa id=")).toBe(true);
+
+    // 3. Markdown hard breaks (2 trailing spaces) survive adoption.
+    const hardBreak = "- [ ] Line one  \n  Line two\n";
+    const adoptedBreak = adoptTodosText(hardBreak);
+    expect(adoptedBreak.content).toMatch(/^- \[ \] Line one <!-- pa id=[0-9a-f]{8} -->  \n  Line two\n$/);
+
+    // 4. Legacy extra spacing around marker preserves exact whole-line ownership hash across adoption.
+    const spacedLegacy = "- [ ] Spaced task  <!-- pa:n7 -->  \n";
+    const spacedHash = Bun.CryptoHasher.hash("sha256", spacedLegacy, "hex");
+    const adoptedSpaced = adoptTodosText(spacedLegacy);
+    expect(matchesTodoOwnershipHash(adoptedSpaced.content, 7, [spacedHash])).toBe(true);
+
+    // 5. Forced replay never deletes a user-copied row with a distinct ID and keeps trailing spaces.
+    const copied = "- [ ] Follow up <!-- pa id=aaaa1111 n=1 -->  \n- [ ] Follow up <!-- pa id=bbbb2222 n=1 -->\n";
+    const replayed = applySynthesis(copied, "", 1, {
+      summary_md: "Replay",
+      todo_adds: ["Follow up"],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(replayed.todos).toBe(copied);
+
+    // 6. CRLF wishes strip markers on multi-line paragraphs and preserve CRLF on edits.
+    const crlfWishes = "## Feature\r\n\r\n- ⬜ First line <!-- pa id=w1111111 -->\r\n  Second line\r\n- ✅ Done item 🔁 <!-- pa id=w2222222 -->\r\n";
+    const parsedCrlf = parseWishes(crlfWishes);
+    expect(parsedCrlf.sections[0]?.wishes).toMatchObject([
+      { id: "w1111111", textMd: "First line\nSecond line" },
+      { id: "w2222222", status: "reopened", textMd: "Done item 🔁" },
+    ]);
+    const editedCrlf = applyWishEdit(crlfWishes, { type: "set", line: 5, textMd: "Done item 🔁", status: "done" });
+    expect(editedCrlf).toContain("- ✅ Done item <!-- pa id=w2222222 -->\r\n");
+
+    // 7. Wish marker ID `wish-2` never collides with an unmarked wish on line 2.
+    const collidingWishes = "- ⬜ Marked <!-- pa id=wish-2 -->\n- ⬜ Unmarked\n";
+    const ids = parseWishes(collidingWishes).sections[0]!.wishes.map((w) => w.id);
+    expect(new Set(ids).size).toBe(2);
+  });
+
+  test("R1 regressions: oversized and invalid-UTF8 todos skip cleanly in synthesis, and pre-read confinement rejects parent symlink", async () => {
+    const root = tempDir("pa-c2-r1-safety-");
+    const projectRoot = join(root, "alpha");
+    mkdirSync(join(projectRoot, ".todos"), { recursive: true });
+    mkdirSync(join(projectRoot, ".meetings", "raw"), { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const todosPath = join(projectRoot, ".todos", "README.md");
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const route = ProjectRouteSchema.parse({
+      id: "alpha",
+      root_path: projectRoot,
+      notes_dir: ".meetings",
+      raw_transcripts_dir: ".meetings/raw",
+      todos_path: ".todos/README.md",
+      timeline_path: ".meetings/timeline.md",
+    });
+
+    // Invalid UTF-8 todos file is skipped rather than overwritten with replacement chars.
+    const invalidBytes = Buffer.concat([Buffer.from("- [ ] Keep\n"), Buffer.from([0xe9]), Buffer.from("\n")]);
+    writeFileSync(todosPath, invalidBytes);
+    const invalidResult = await synthesizeMeeting({
+      note: sampleNote(10, "Invalid UTF-8"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "Summary", todo_adds: ["New"], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(invalidResult).not.toBeNull();
+    expect(readFileSync(todosPath).equals(invalidBytes)).toBe(true);
+
+    // Oversized todos file (> 1 MiB) skips todos instead of aborting synthesis.
+    const huge = `- [ ] ${"x".repeat(1024 * 1024 + 32)}\n`;
+    writeFileSync(todosPath, huge);
+    const hugeResult = await synthesizeMeeting({
+      note: sampleNote(11, "Huge todos"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "Summary", todo_adds: ["New"], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(hugeResult).not.toBeNull();
+    expect(readFileSync(todosPath, "utf8")).toBe(huge);
+
+    // Parent symlink on relPath is rejected BEFORE reading or creating a pre-adoption snapshot.
+    const outside = tempDir("pa-c2-outside-parent-");
+    writeFileSync(join(outside, "README.md"), "- [ ] Outside secret\n");
+    const linkedProj = join(root, "linked");
+    mkdirSync(linkedProj, { recursive: true });
+    symlinkSync(outside, join(linkedProj, ".todos"));
+    expect(() => adoptTodoFile({
+      projectRoot: linkedProj,
+      projectId: "linked",
+      allowedRoots: [root],
+      relPath: ".todos/README.md",
+      absPath: join(linkedProj, ".todos", "README.md"),
+      policy: "referenced",
+      homeDir: root,
+    })).toThrow();
+    expect(existsSync(join(linkedProj, PA_DIR))).toBe(false);
+
+    // Sibling mapped to-do lists in effectiveMap.todos are also silently adopted during synthesis.
+    const multiRoot = join(root, "multi");
+    mkdirSync(join(multiRoot, "local", ".todos"), { recursive: true });
+    mkdirSync(join(multiRoot, ".meetings", "raw"), { recursive: true });
+    runGit(multiRoot, "init", "-q");
+    const readmeTodos = join(multiRoot, "local", ".todos", "README.md");
+    const siblingTodos = join(multiRoot, "local", ".todos", "tasks.md");
+    writeFileSync(readmeTodos, "# Index\n");
+    writeFileSync(siblingTodos, "- [ ] Sibling task\n  - [ ] Nested sibling\n");
+    const multiRoute = ProjectRouteSchema.parse({
+      id: "multi",
+      root_path: multiRoot,
+      notes_dir: ".meetings",
+      raw_transcripts_dir: ".meetings/raw",
+      todos_path: "local/.todos/README.md",
+      timeline_path: ".meetings/timeline.md",
+    });
+    const effectiveMap = {
+      projectId: "multi",
+      root: multiRoot,
+      revision: "rev-1",
+      meetings: { kind: "meetings" as const, path: ".meetings", absPath: join(multiRoot, ".meetings"), valid: true, readOnly: false, reason: null },
+      raw_transcripts: { kind: "raw_transcripts" as const, path: ".meetings/raw", absPath: join(multiRoot, ".meetings", "raw"), valid: true, readOnly: false, reason: null },
+      todo_target: { kind: "todo_target" as const, path: "local/.todos/README.md", absPath: readmeTodos, valid: true, readOnly: false, reason: null },
+      timeline: { kind: "timeline" as const, path: ".meetings/timeline.md", absPath: join(multiRoot, ".meetings", "timeline.md"), valid: true, readOnly: false, reason: null },
+      wishes: { kind: "wishes" as const, path: ".personal-assistant/wishes.md", absPath: join(multiRoot, ".personal-assistant", "wishes.md"), valid: true, readOnly: false, reason: null },
+      inbox: { kind: "inbox" as const, path: ".personal-assistant/inbox", absPath: join(multiRoot, ".personal-assistant", "inbox"), valid: true, readOnly: false, reason: null },
+      todos: [
+        { kind: "todos" as const, path: "local/.todos/README.md", absPath: readmeTodos, valid: true, readOnly: false, reason: null },
+        { kind: "todos" as const, path: "local/.todos/tasks.md", absPath: siblingTodos, valid: true, readOnly: false, reason: null },
+      ],
+      invalid: [],
+      configError: null,
+    };
+    const multiRes = await synthesizeMeeting({
+      note: sampleNote(12, "Multi list"),
+      route: multiRoute,
+      classification: { ...classification, project_id: "multi", slug: "multi" },
+      config,
+      complete: fakeComplete({ summary_md: "Summary", todo_adds: [], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      effectiveMap,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(multiRes).not.toBeNull();
+    const adoptedSibling = parseTodoLines(readFileSync(siblingTodos, "utf8")).tasks;
+    expect(adoptedSibling).toHaveLength(2);
+    expect(adoptedSibling.every((t) => t.marker?.id !== null)).toBe(true);
+  });
 });

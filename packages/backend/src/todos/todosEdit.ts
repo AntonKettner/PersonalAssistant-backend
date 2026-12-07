@@ -1,4 +1,7 @@
+import { canonicalizePath } from "@pa/shared/paths";
+import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
+import { adoptTodosText, rollbackPreAdoptionSnapshot } from "./adopt";
 import { fencedLines, lineEnding, parseTaskLine, parseTodoLines, splitLinesPreservingEndings } from "./parser";
 import { editableText, MAX_BYTES, readTodos, todosRevision, type TodosFile } from "./todos";
 
@@ -55,13 +58,13 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
     return lines.join("");
   }
   const box = edit.done === undefined ? found.box : edit.done ? "x" : " ";
-  // A tick changes only the box, so indent, bullet, text, marker, and trailing spaces stay byte for byte.
+  // A tick changes only the box, so BOM, indent, bullet, text, marker, and trailing spaces stay byte for byte.
   if (edit.text === undefined) {
-    lines[index] = original.replace(/^([ \t]*[-*+] )\[[ xX]\]/, `$1[${box}]`);
+    lines[index] = original.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ xX]\]/, `$1[${box}]`);
     return lines.join("");
   }
   const marker = found.marker ? found.markerSuffix.trimEnd() : "";
-  lines[index] = `${found.indent}${found.bullet} [${box}] ${oneLine(edit.text)}${marker}${found.ending}`;
+  lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${oneLine(edit.text)}${marker}${found.ending}`;
   return lines.join("");
 }
 
@@ -135,6 +138,14 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit): bo
   return Bun.deepEquals(expected, next.map(({ row }) => row));
 }
 
+export type TodoEditAdoptOptions = {
+  projectRoot: string;
+  projectId: string;
+  allowedRoots: readonly string[];
+  relPath: string;
+  homeDir?: string;
+};
+
 /** Writes one edit to the todos file at `path` (listed as `listed`) if it still has `revision`; a concurrent write makes it stale. */
 export function writeTodoEdit(
   path: string,
@@ -142,7 +153,7 @@ export function writeTodoEdit(
   revision: string,
   edit: TodoEdit,
   validate: () => void,
-  options?: { prepare?: () => void; beforeWrite?: (temp: string) => void },
+  options?: { prepare?: () => void; beforeWrite?: (temp: string) => void; adopt?: TodoEditAdoptOptions },
 ): "ok" | "stale" | "unsupported" {
   let file: TodosFile | undefined;
   try {
@@ -153,16 +164,56 @@ export function writeTodoEdit(
   if (file === undefined || todosRevision(listed, file.text) !== revision) return "stale";
   // The list's own rule: a file it shows read-only is never written.
   if (!file.editable) return "unsupported";
+  let createdSnapshot: { absPath: string; canonicalRoot: string; allowedRoots: readonly string[]; homeDir?: string } | null = null;
   try {
-    const next = applyTodoEdit(file.text, edit);
-    if (next === file.text) return "ok";
+    const edited = applyTodoEdit(file.text, edit);
+    if (edited === file.text) return "ok";
     // Every write leaves a file the list still shows editable, so typed text can't lock it.
-    if (Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) return "unsupported";
-    if (!listsAsEdited(file.text, next, edit)) return "unsupported";
+    if (Buffer.byteLength(edited) > MAX_BYTES || !editableText(edited)) return "unsupported";
+    if (!listsAsEdited(file.text, edited, edit)) return "unsupported";
+    let next = edited;
+    let needsSnapshot = false;
+    if (options?.adopt) {
+      const adopted = adoptTodosText(edited);
+      if (adopted.changed) {
+        if (Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
+          next = adopted.content;
+          needsSnapshot = true;
+        }
+      }
+    }
     options?.prepare?.();
+    if (needsSnapshot && options?.adopt) {
+      const canonicalRoot = canonicalizePath(options.adopt.projectRoot, options.adopt.homeDir);
+      const snapshot = writePreAdoptionSnapshot(
+        canonicalRoot,
+        options.adopt.projectId,
+        options.adopt.allowedRoots,
+        options.adopt.relPath,
+        file.text,
+        options.adopt.homeDir,
+      );
+      if (snapshot.created) {
+        createdSnapshot = {
+          absPath: snapshot.absPath,
+          canonicalRoot,
+          allowedRoots: options.adopt.allowedRoots,
+          homeDir: options.adopt.homeDir,
+        };
+      }
+    }
     atomicWrite(path, next, { expected: file.text, validate, beforeWrite: options?.beforeWrite });
     return "ok";
   } catch (error) {
+    if (createdSnapshot) {
+      rollbackPreAdoptionSnapshot(
+        createdSnapshot.absPath,
+        createdSnapshot.canonicalRoot,
+        createdSnapshot.allowedRoots,
+        file.text,
+        createdSnapshot.homeDir,
+      );
+    }
     if (error instanceof TodoEditError) return error.code;
     if (error instanceof WriteConflictError) return "stale";
     if (error instanceof PathSafetyError) return "unsupported";

@@ -1,8 +1,21 @@
-import { ensurePersonalAssistantDir, writePreAdoptionSnapshot } from "../core/fileMap";
+import { lstatSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
+import { validateRelativeSubpath } from "@pa/shared";
+import { canonicalizePath } from "@pa/shared/paths";
+import { ensurePersonalAssistantDir, inspectPathSegments, writePreAdoptionSnapshot } from "../core/fileMap";
 import { formatPaMarker, generateItemId } from "../core/markers";
-import { atomicTempName, atomicWrite, assertGitIgnored, ensureDirGitIgnored, WriteConflictError } from "../core/safety";
+import {
+  atomicTempName,
+  atomicWrite,
+  assertGitIgnored,
+  ensureDirGitIgnored,
+  PathSafetyError,
+  readRegularFile,
+  resolveSafePath,
+  WriteConflictError,
+} from "../core/safety";
 import { parseTodoLines } from "./parser";
-import { editableText, MAX_BYTES, readTodos } from "./todos";
+import { editableText, MAX_BYTES, readTodos, TodosTooLargeError, type TodosFile } from "./todos";
 
 export type AdoptTodosTextResult = {
   content: string;
@@ -36,7 +49,9 @@ export function adoptTodosText(
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);
-      lines[task.index] = `${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker.trimEnd()} ${formatPaMarker(id)}${task.ending}`;
+      const trailingMatch = /[ \t]+$/.exec(task.bodyBeforeMarker);
+      const hardBreak = trailingMatch && trailingMatch[0].length >= 2 ? trailingMatch[0] : "";
+      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker.trimEnd()} ${formatPaMarker(id)}${hardBreak}${task.ending}`;
       stamped++;
       continue;
     }
@@ -44,7 +59,8 @@ export function adoptTodosText(
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);
-      lines[task.index] = `${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker.trimEnd()} ${formatPaMarker(id, task.marker.noteId)}${task.ending}`;
+      // Preserve exact surrounding whitespace so legacy ownership hashes can still reconstruct the original line.
+      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker}${task.leadingSpaces}${formatPaMarker(id, task.marker.noteId)}${task.trailingSpaces}${task.ending}`;
       upgraded++;
       continue;
     }
@@ -52,7 +68,7 @@ export function adoptTodosText(
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);
-      lines[task.index] = `${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker.trimEnd()} ${formatPaMarker(id, task.marker.noteId)}${task.ending}`;
+      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker}${task.leadingSpaces}${formatPaMarker(id, task.marker.noteId)}${task.trailingSpaces}${task.ending}`;
       deduplicated++;
       continue;
     }
@@ -61,6 +77,27 @@ export function adoptTodosText(
 
   const changed = stamped > 0 || upgraded > 0 || deduplicated > 0;
   return { content: changed ? lines.join("") : source, changed, stamped, upgraded, deduplicated };
+}
+
+export function rollbackPreAdoptionSnapshot(
+  snapshotAbsPath: string,
+  canonicalRoot: string,
+  allowedRoots: readonly string[],
+  expectedContent: string,
+  homeDir?: string,
+): void {
+  try {
+    const safe = resolveSafePath(snapshotAbsPath, canonicalRoot, allowedRoots, homeDir);
+    if (safe !== snapshotAbsPath) return;
+    const stat = lstatSync(safe, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return;
+    const bytes = readRegularFile(safe);
+    if (!bytes) return;
+    const expectedHash = Bun.CryptoHasher.hash("sha256", expectedContent, "hex");
+    if (Bun.CryptoHasher.hash("sha256", bytes, "hex") === expectedHash) unlinkSync(safe);
+  } catch {
+    // Best-effort cleanup of a snapshot whose paired adoption publish did not commit.
+  }
 }
 
 export type AdoptTodoFileResult =
@@ -84,7 +121,29 @@ export function adoptTodoFile(options: {
   if (options.hasOpenEditSession?.()) {
     return { status: "skipped", reason: "open_edit_session" };
   }
-  const file = readTodos(options.absPath);
+  const syntaxErr = validateRelativeSubpath(options.relPath);
+  if (syntaxErr) throw new PathSafetyError(`Invalid todos path: ${syntaxErr}`);
+  const canonicalRoot = canonicalizePath(options.projectRoot, options.homeDir);
+  const expectedPath = join(canonicalRoot, options.relPath);
+  const assertTargetSafe = () => {
+    if (inspectPathSegments(canonicalRoot, options.relPath) !== "ok") {
+      throw new PathSafetyError("Todos path is a symlink or invalid");
+    }
+    const safe = resolveSafePath(options.absPath, canonicalRoot, options.allowedRoots, options.homeDir);
+    if (safe !== expectedPath || safe !== options.absPath) {
+      throw new PathSafetyError("Todos path is redirected or unconfined");
+    }
+    options.validate?.();
+  };
+  assertTargetSafe();
+
+  let file: TodosFile | undefined;
+  try {
+    file = readTodos(options.absPath);
+  } catch (error) {
+    if (error instanceof TodosTooLargeError) return { status: "skipped", reason: "too_large" };
+    throw error;
+  }
   if (file === undefined) return { status: "unchanged", content: undefined };
   if (!file.editable) return { status: "skipped", reason: "uneditable", content: file.text };
   const result = adoptTodosText(file.text, { nextId: options.nextId });
@@ -92,32 +151,36 @@ export function adoptTodoFile(options: {
   if (Buffer.byteLength(result.content) > MAX_BYTES || !editableText(result.content)) {
     return { status: "skipped", reason: "too_large", content: file.text };
   }
+  const tempName = atomicTempName();
+  if (options.policy === "pa_folder") {
+    const paDir = ensurePersonalAssistantDir(canonicalRoot, options.projectId, options.allowedRoots, options.homeDir);
+    ensureDirGitIgnored(options.absPath, tempName, paDir);
+  }
   const snapshot = writePreAdoptionSnapshot(
-    options.projectRoot,
+    canonicalRoot,
     options.projectId,
     options.allowedRoots,
     options.relPath,
     file.text,
     options.homeDir,
   );
-  const tempName = atomicTempName();
-  if (options.policy === "pa_folder") {
-    const paDir = ensurePersonalAssistantDir(options.projectRoot, options.projectId, options.allowedRoots, options.homeDir);
-    ensureDirGitIgnored(options.absPath, tempName, paDir);
-  }
   try {
     atomicWrite(options.absPath, result.content, {
       tempName,
       expected: file.text,
       beforeWrite: options.policy === "pa_folder" ? assertGitIgnored : undefined,
       validate: () => {
-        options.validate?.();
+        if (options.hasOpenEditSession?.()) throw new WriteConflictError("Edit session opened during adoption");
+        assertTargetSafe();
         if (options.policy === "pa_folder") assertGitIgnored(options.absPath);
       },
     });
   } catch (error) {
+    if (snapshot.created) {
+      rollbackPreAdoptionSnapshot(snapshot.absPath, canonicalRoot, options.allowedRoots, file.text, options.homeDir);
+    }
     if (error instanceof WriteConflictError) {
-      return { status: "skipped", reason: "concurrent_edit" };
+      return { status: "skipped", reason: options.hasOpenEditSession?.() ? "open_edit_session" : "concurrent_edit" };
     }
     throw error;
   }

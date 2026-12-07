@@ -264,7 +264,7 @@ describe("todo edits", () => {
         // Besides the one changed line, only a terminator for the old last line or blank lines before a first task appear.
         const changed = added.filter((line) => !/^\r?\n$/.test(line) && !(edit.type === "add" && [`${gone[0]}\n`, `${gone[0]}\r\n`].includes(line)));
         expect(changed.length).toBe(edit.type === "delete" ? 0 : 1);
-        expect(changed.every((line) => /^- \[[ xX]\] /.test(line))).toBe(true);
+        expect(changed.every((line) => /^(?:\xef\xbb\xbf)?[ \t]*[-*+] \[[ xX]\] /.test(line))).toBe(true);
       }
     }
     expect([seen.atoms.size, seen.ends.size, seen.bom.size]).toEqual([atoms.length, ends.length, 2]);

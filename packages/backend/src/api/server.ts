@@ -577,13 +577,20 @@ export function createApi(deps: ApiDeps) {
           if (!freshMap || freshMap.configError) return null;
           const decision = classifyListWrite(freshMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
           if (!decision.writable) return null;
-          return { path: decision.absPath, listed: join(project.root, freshMap.todo_target.path), policy: decision.policy, roots };
+          return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, freshMap.todo_target.path), policy: decision.policy, roots };
         } catch {
           return null;
         }
       };
       const resolved = checkWritable();
       if (resolved === null) return json({ error: "unsupported" }, 422);
+      const adoptOptions = {
+        projectRoot: project.root,
+        projectId: project.projectId,
+        allowedRoots: resolved.roots,
+        relPath: resolved.relPath,
+        homeDir,
+      };
       const result = writeTodoEdit(
         resolved.path,
         resolved.listed,
@@ -602,8 +609,9 @@ export function createApi(deps: ApiDeps) {
               backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir);
             },
             beforeWrite: assertGitIgnored,
+            adopt: adoptOptions,
           }
-          : undefined,
+          : { adopt: adoptOptions },
       );
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);
