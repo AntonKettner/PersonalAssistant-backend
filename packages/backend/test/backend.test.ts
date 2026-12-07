@@ -77,10 +77,17 @@ const classification = {
   project_id: "alpha", confidence: 0.3, slug: "planning", participants: ["Alice"], one_line_summary: "Planning",
   candidate_project_ids: ["alpha"], suggested_new_folder_slug: "planning", reason: "Uncertain match",
 };
-const synthesis = {
+const legacySynthesis = {
   summary_md: "## Summary\nPlanning",
   timeline_entries: [{ date: "2026-01-01", event: "Agreed on a plan" }],
   todo_adds: ["Publish plan"], todo_completes: [],
+};
+const synthesis = {
+  summary_md: "## Summary\nPlanning",
+  items: [
+    { kind: "todo.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: "Publish plan", status: null, requester: null, owner: null, due: null, date: null, event: null },
+    { kind: "progress.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, date: "2026-01-01", event: "Agreed on a plan" },
+  ],
 };
 
 function fixtureDb(path: string) {
@@ -778,11 +785,11 @@ describe("OpenWhispr", () => {
     h.fake.reply({ stdout: { is_error: true, result: "quota exceeded" }, exit: 1 });
     h.advance(900_000);
     await h.poll();
-    expect(h.state(1)).toMatchObject({ status: "active", attempts: 1, next_retry_at: h.now() + 60_000 });
-    h.advance(60_000);
+    expect(h.state(1)).toMatchObject({ status: "active", attempts: 1, next_retry_at: h.now() + 600_000 });
+    h.advance(600_000);
     await h.poll();
-    expect(h.state(1)).toMatchObject({ status: "active", attempts: 2, next_retry_at: h.now() + 300_000 });
-    h.advance(300_000);
+    expect(h.state(1)).toMatchObject({ status: "active", attempts: 2, next_retry_at: h.now() + 1_800_000 });
+    h.advance(1_800_000);
     await h.poll();
     expect(h.state(1)).toMatchObject({ status: "failed", attempts: 3, next_retry_at: null });
     h.source.change(1, "yet another transcript");
@@ -853,7 +860,7 @@ test("re-sync replaces open tagged lines, preserves [x] and untagged lines, seco
   const todos = "# Tasks\r\n\r\n- [ ] Old task <!-- pa:n1 -->\r\n- [x] Keep done <!-- pa:n1 -->\r\n" +
     "- [ ] Human task  \r\n- [ ] Other note <!-- pa:n2 -->\r\n- [ ] Close this\r\n- [x] Already done\r\n";
   const timeline = "# Timeline\n\n<!-- pa:note:2 -->\n- Keep this\n<!-- /pa:note:2 -->\n";
-  const update = { ...synthesis, todo_adds: ["- [ ] New task", "Keep done", "#"],
+  const update = { ...legacySynthesis, todo_adds: ["- [ ] New task", "Keep done", "#"],
     todo_completes: ["Close this", "Already done", "Unknown task"] };
   const first = applySynthesis(todos, timeline, 1, update);
   const second = applySynthesis(first.todos, first.timeline, 1, update);
@@ -870,7 +877,7 @@ test("re-sync replaces open tagged lines, preserves [x] and untagged lines, seco
 
 test("ambiguous and overlapping todo operations stay idempotent", () => {
   const todos = "- [ ] Duplicate\n- [ ] Duplicate <!-- pa:n1 -->\n";
-  const output = { ...synthesis, todo_adds: ["Brand new"], todo_completes: ["Duplicate", "Brand new"] };
+  const output = { ...legacySynthesis, todo_adds: ["Brand new"], todo_completes: ["Duplicate", "Brand new"] };
   const first = applySynthesis(todos, "", 1, output);
   expect(first.todos).toBe(todos);
   expect(applySynthesis(first.todos, first.timeline, 1, output).todos).toBe(todos);
@@ -1076,7 +1083,7 @@ describe("Slice 1 review regressions", () => {
   test("fenced Markdown examples are never edited", () => {
     const todos = "```md\n- [ ] Close this\n```\n";
     const timeline = "~~~\n<!-- pa:note:1 -->\n- Example\n<!-- /pa:note:1 -->\n~~~\n";
-    const out = applySynthesis(todos, timeline, 1, { ...synthesis, todo_adds: [], todo_completes: ["Close this"] });
+    const out = applySynthesis(todos, timeline, 1, { ...legacySynthesis, todo_adds: [], todo_completes: ["Close this"] });
     expect(out.todos).toBe(todos);
     expect(out.timeline.startsWith(timeline)).toBe(true);
     expect(out.timeline.match(/<!-- pa:note:1 -->/g)).toHaveLength(2);
@@ -1084,8 +1091,8 @@ describe("Slice 1 review regressions", () => {
   });
 
   test("an unclosed fence stops the apply instead of hiding PA's own lines", () => {
-    expect(() => applySynthesis("- [ ] Task\n```\n", "", 1, synthesis)).toThrow("unclosed code fence");
-    expect(() => applySynthesis("", "~~~\n", 1, synthesis)).toThrow("unclosed code fence");
+    expect(() => applySynthesis("- [ ] Task\n```\n", "", 1, legacySynthesis)).toThrow("unclosed code fence");
+    expect(() => applySynthesis("", "~~~\n", 1, legacySynthesis)).toThrow("unclosed code fence");
   });
 
   test("disabling ingest stops queued work before any provider call", async () => {
@@ -1154,12 +1161,12 @@ describe("Slice 1 review regressions", () => {
     h.source.add(1, { folder: 2 });
     await h.poll();
     const sha = h.state(1)?.transcript_sha256 ?? "";
-    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "beta", output: { ...synthesis, todo_adds: ["Wrong project"] } }));
+    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "beta", output: { ...legacySynthesis, todo_adds: ["Wrong project"] } }));
     h.fake.reply({ exit: 1, stdout: "" });
     h.advance(10_000);
     await h.poll();
     expect(h.fake.calls()).toHaveLength(1);
-    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "alpha", output: { ...synthesis, todo_adds: ["Replayed task"] } }));
+    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "alpha", output: { ...legacySynthesis, todo_adds: ["Replayed task"] } }));
     h.advance(1_000_000);
     await h.poll();
     expect(h.state(1)?.status).toBe("done");
@@ -1177,7 +1184,7 @@ describe("Slice 1 review regressions", () => {
     await h.poll();
     const sha = h.state(1)?.transcript_sha256 ?? "";
     h.db.run("UPDATE note_sync_state SET status = 'done', routed_project_id = 'fresh-old', routed_root = ? WHERE note_id = 1", [realpathSync(project)]);
-    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "fresh-old", output: { ...synthesis, todo_adds: ["Replayed task"] } }));
+    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "fresh-old", output: { ...legacySynthesis, todo_adds: ["Replayed task"] } }));
     expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: true })).processed).toEqual([1]);
     expect(h.fake.calls()).toHaveLength(0);
     expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "fresh-old" });
@@ -1198,7 +1205,7 @@ describe("Slice 1 review regressions", () => {
     await h.poll();
     const sha = h.state(1)?.transcript_sha256 ?? "";
     h.db.run("UPDATE note_sync_state SET status = 'done', routed_project_id = 'fresh-legacy', routed_root = ? WHERE note_id = 1", [realpathSync(project)]);
-    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "fresh-legacy", output: { ...synthesis, todo_adds: ["Alias replayed task"] } }));
+    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "fresh-legacy", output: { ...legacySynthesis, todo_adds: ["Alias replayed task"] } }));
     expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: true })).processed).toEqual([1]);
     expect(h.fake.calls()).toHaveLength(0);
     expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "fresh" });
@@ -1348,7 +1355,7 @@ describe("PA ingest contract for app meeting sessions", () => {
     h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.05 }, synthesis });
     await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false });
     expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "planning", applied_rev: 1 });
-    writeFileSync(join(h.root, "planning", ".personal-assistant", "todos.md"), "# Tasks\n```\n");
+    h.fake.reply({ exit: 1, stdout: "" });
     session("s1", 1, "finalized", 2);
     h.source.change(1, "republished meeting words");
     await h.poll();

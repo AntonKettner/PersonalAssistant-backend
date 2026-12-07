@@ -36,11 +36,19 @@ function runGit(cwd: string, ...args: string[]) {
   return result.stdout.toString();
 }
 
-const synthesis = {
+const legacySynthesis = {
   summary_md: "## Summary\n\nDiscussed roadmap and next steps.",
   todo_adds: ["Follow up on spec"],
   todo_completes: [],
   timeline_entries: [{ date: "2026-12-07", event: "Roadmap review" }],
+};
+
+const synthesis = {
+  summary_md: "## Summary\n\nDiscussed roadmap and next steps.",
+  items: [
+    { kind: "todo.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: "Follow up on spec", status: null, requester: null, owner: null, due: null, date: null, event: null },
+    { kind: "progress.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, date: "2026-12-07", event: "Roadmap review" },
+  ],
 };
 
 const classification = {
@@ -175,7 +183,7 @@ describe("C1b: Folder and file map", () => {
       route: legacy!.route,
       classification: { ...classification, project_id: "legacy-proj" },
       config: h.settings.get().config,
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       backupDir: join(h.stateDir, "backups"),
       homeDir: h.root,
       stillCurrent: () => true,
@@ -251,7 +259,7 @@ describe("C1b: Folder and file map", () => {
     const proj = h.registry.resolve("tracked-repo", null, true)!;
     expect(proj.effectiveMap?.todo_target.path).toBe(".todos/README.md");
 
-    const complete = fakeComplete(() => synthesis);
+    const complete = fakeComplete(() => legacySynthesis);
 
     await synthesizeMeeting({
       note: sampleNote(10, "Tracked check"),
@@ -352,7 +360,7 @@ describe("C1b: Folder and file map", () => {
     mkdirSync(projRoot, { recursive: true });
     h.t3.run("INSERT INTO projection_projects VALUES ('t3-late', ?, NULL, NULL)", [projRoot]);
     const proj = h.registry.resolve("late-git", null, true)!;
-    const complete = fakeComplete(() => synthesis);
+    const complete = fakeComplete(() => legacySynthesis);
 
     await synthesizeMeeting({
       note: sampleNote(1, "Before git"),
@@ -423,7 +431,7 @@ describe("C1b: Folder and file map", () => {
       route: parentProj.route,
       classification: { ...classification, project_id: "habermas" },
       config: h.settings.get().config,
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       backupDir: join(h.stateDir, "backups"),
       homeDir: h.root,
       stillCurrent: () => true,
@@ -480,7 +488,7 @@ describe("C1b: Folder and file map", () => {
       route: brokenProj.route,
       classification: { ...classification, project_id: "broken-pa" },
       config: h.settings.get().config,
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       backupDir: join(h.stateDir, "backups"),
       homeDir: h.root,
       stillCurrent: () => true,
@@ -496,7 +504,7 @@ describe("C1b: Folder and file map", () => {
       route: hm.route,
       classification: { ...classification, project_id: "habermas-main" },
       config: h.settings.get().config,
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       backupDir: join(h.stateDir, "backups"),
       homeDir: h.root,
       stillCurrent: () => true,
@@ -536,7 +544,7 @@ describe("C1b: Folder and file map", () => {
       route: afterProj.route,
       classification: { ...classification, project_id: "parent-live" },
       config: h.settings.get().config,
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       backupDir: join(h.stateDir, "backups"),
       homeDir: h.root,
       stillCurrent: () => true,
@@ -563,7 +571,7 @@ describe("C1b: Folder and file map", () => {
       route: alpha.route,
       classification,
       config: h.settings.get().config,
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       backupDir: join(h.stateDir, "backups"),
       homeDir: h.root,
       stillCurrent: () => true,
@@ -601,7 +609,7 @@ describe("C1b: Folder and file map", () => {
       route: dotResolved.route,
       classification: { ...classification, project_id: "dot-proj" },
       config: h.settings.get().config,
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       backupDir: join(h.stateDir, "backups"),
       homeDir: h.root,
       stillCurrent: () => true,
@@ -664,7 +672,7 @@ describe("C1b: Folder and file map", () => {
       route: alpha.route,
       classification,
       config: h.settings.get().config,
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       backupDir: join(h.stateDir, "backups"),
       homeDir: h.root,
       stillCurrent: () => true,
@@ -712,7 +720,7 @@ describe("C1b: Folder and file map", () => {
 
     // 4. HTTP API: GET /api/routes reports configError; GET /api/todos marks configError read-only; POST /api/todos/items returns 422 on symlinked history.
     const providers = {
-      complete: fakeComplete(() => synthesis),
+      complete: fakeComplete(() => legacySynthesis),
       previewComplete: fakeComplete(() => classification),
       untrustedReadyAt: () => 0,
     } as unknown as ProviderRunner;

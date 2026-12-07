@@ -182,9 +182,16 @@ export function createProviderRunner(options: {
     const provider = providers.find((id) => getCooldown(id) <= time);
     if (!provider) throw new ProviderError("cooldown", Math.min(...providers.map(getCooldown)));
 
-    const { model, timeout_sec, cli_path } = config.providers.definitions[provider];
+    const def = config.providers.definitions[provider];
+    const model =
+      feature === "meetings"
+        ? (def.models?.meetings ?? def.model)
+        : feature === "automation:chatWishes"
+          ? (def.models?.threads ?? def.model)
+          : def.model;
+    const { timeout_sec, cli_path } = def;
     const started = performance.now();
-    const budget = Math.min(deadlineMs, timeout_sec * 1000);
+    const budget = Number.isFinite(deadlineMs) ? Math.min(deadlineMs, timeout_sec * 1000) : timeout_sec * 1000;
     const temp = mkdtempSync(join(tmpdir(), "pa-provider-"));
     const cwd = join(temp, "cwd");
     let run: { status: ProviderRunStatus; errorKind: string | null; tokens: Tokens | null } =
@@ -249,7 +256,13 @@ export function createProviderRunner(options: {
       await child?.exited;
       const kind = signal?.aborted ? "cancelled" : error instanceof ProviderError ? error.kind : "unavailable";
       const message = error instanceof ProviderError ? error.message : kind;
-      run = { status: kind === "timeout" || kind === "cancelled" ? kind : "error", errorKind: kind === "cancelled" ? null : kind, tokens: null };
+      // Estimate input tokens when a CLI process was killed (timeout/cancelled) on a non-empty prompt (§6).
+      const promptBytes = Buffer.byteLength(prompt, "utf8");
+      const estimatedTokens: Tokens | null =
+        (kind === "timeout" || kind === "cancelled") && child !== undefined && promptBytes > 0
+          ? { input: Math.ceil(promptBytes / 4), output: 0, cacheRead: 0, cacheWrite: 0 }
+          : null;
+      run = { status: kind === "timeout" || kind === "cancelled" ? kind : "error", errorKind: kind === "cancelled" ? null : kind, tokens: estimatedTokens };
       if (kind === "cancelled") throw new ProviderError("cancelled");
       if (kind === "timeout" || kind === "cooldown") throw error;
       throw readOnly ? new ProviderError(kind, undefined, message) : recordFailure(provider, kind, message);

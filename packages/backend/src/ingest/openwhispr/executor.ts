@@ -7,12 +7,26 @@ import { z } from "zod";
 import { canonicalizePath, expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import {
   getIndexedItem,
+  getLatestStoredEventForSource,
   getProjectKnownIds,
+  getStoredEventById,
   indexLogEvents,
+  isItemSolelyOwnedBySource,
   listOwnedItemsForSource,
+  syncProjectLogToIndex,
+  TIMELINE_CLEAR_SENTINEL,
   type IndexedItem,
 } from "../../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem, type SourceRef, type StoredEvent } from "../../core/activityLog";
+import { buildProjectDigest, type DigestLookup } from "../../core/digest";
+import {
+  buildMeetingExtractionPrompt,
+  classifyMeetingOwnedItems,
+  MeetingExtractionSchema,
+  validateAndConvertMeetingExtraction,
+  type MeetingExtraction,
+  type RejectedMeetingItem,
+} from "../../core/extractMeetings";
 import {
   backupToPaHistory,
   classifyListWrite,
@@ -28,6 +42,7 @@ import {
 } from "../../core/fileMap";
 import { formatPaMarker, generateItemId } from "../../core/markers";
 import { type Complete } from "../../core/providers";
+import { type ProjectRegistry } from "../../core/registry";
 import { untrustedBlock } from "../../core/router";
 import {
   assertGitIgnored,
@@ -45,7 +60,7 @@ import {
   readText,
   resolveSafePath,
 } from "../../core/safety";
-import { safeRemoveTodoLines } from "../../core/writer";
+import { applyItemsToWishFile, safeRemoveTodoLines, type ProjectWriter, type WriteItemResult } from "../../core/writer";
 import { adoptTodoFile, type IndexedOwnerMatch } from "../../todos/adopt";
 import { fencedLines, lineEnding, parseTodoLines, splitLinesPreservingEndings } from "../../todos/parser";
 import { MAX_BYTES, readTodos, TodosTooLargeError } from "../../todos/todos";
@@ -93,20 +108,34 @@ function hasSurvivingChildren(lines: readonly string[], task: { line: number; en
   return false;
 }
 
-// Rule 1: meeting N owns item X iff X is in N's indexed stored items, X's marker is uniquely in the file, and its text + checkbox status equal logged values.
+// Rule 1: meeting N owns item X iff X is in N's indexed stored items, X's marker ID is uniquely in the file, and its text + checkbox status equal logged values.
 function resolveIndexedOwnedIndexes(
   tasks: readonly { index: number; id: string | null; text: string; open?: boolean; owned: boolean }[],
   ownedItems: readonly OwnedTodoRecord[],
+  requireUniqueIdInFile = true,
 ): Set<number> {
   const matched = new Set<number>();
   for (const item of ownedItems) {
-    const hits = tasks.filter(
-      (t) =>
-        t.id === item.itemId &&
-        t.text === item.text &&
-        (item.status === undefined || item.status === null || t.open === undefined || (t.open ? "open" : "done") === item.status),
-    );
-    if (hits.length === 1) matched.add(hits[0]!.index);
+    if (requireUniqueIdInFile) {
+      // Require unique ID in the entire file BEFORE checking text and status (never delete on ambiguous IDs).
+      const idHits = tasks.filter((t) => t.id === item.itemId);
+      const only = idHits.length === 1 ? idHits[0] : undefined;
+      if (
+        only &&
+        only.text === item.text &&
+        (item.status === undefined || item.status === null || only.open === undefined || (only.open ? "open" : "done") === item.status)
+      ) {
+        matched.add(only.index);
+      }
+    } else {
+      const hits = tasks.filter(
+        (t) =>
+          t.id === item.itemId &&
+          t.text === item.text &&
+          (item.status === undefined || item.status === null || t.open === undefined || (t.open ? "open" : "done") === item.status),
+      );
+      if (hits.length === 1) matched.add(hits[0]!.index);
+    }
   }
   return matched;
 }
@@ -148,7 +177,7 @@ function applyTodos(
   const completedRequests = new Set(output.todo_completes.map(normalizeTodo));
   const completedIds: { id: string; text: string }[] = [];
   const preCompleteVerified =
-    options?.ownedItems !== undefined ? resolveIndexedOwnedIndexes(tasks, options.ownedItems) : undefined;
+    options?.ownedItems !== undefined ? resolveIndexedOwnedIndexes(tasks, options.ownedItems, false) : undefined;
 
   for (const text of new Set(output.todo_completes)) {
     const matches = tasks.filter((task) => task.text === text);
@@ -522,6 +551,20 @@ export function resolveMeetingPaths(noteId: number, route: ProjectRoute, config:
     const existing = lstatSync(target, { throwIfNoEntry: false });
     if (existing && !existing.isFile()) throw new PathSafetyError("Meeting output path is not a regular file");
   }
+  // Also ensure no mapped wishes file or secondary to-do file overlaps meeting raw/note outputs.
+  if (effectiveMap) {
+    const extraMapped = [
+      ...(effectiveMap.wishes.valid && effectiveMap.wishes.absPath ? [effectiveMap.wishes.absPath] : []),
+      ...effectiveMap.todos.flatMap((t) => (t.valid && t.absPath ? [t.absPath] : [])),
+    ];
+    for (const mappedPath of extraMapped) {
+      for (const meetingOut of [raw, note]) {
+        if (mappedPath === meetingOut || mappedPath.startsWith(meetingOut + sep) || meetingOut.startsWith(mappedPath + sep)) {
+          throw new PathSafetyError("Meeting output paths overlap mapped list");
+        }
+      }
+    }
+  }
   return {
     paths,
     candidates,
@@ -552,12 +595,138 @@ export function preflightMeeting(
   }
 }
 
+export const StoredReplayRefSchema = z.object({
+  storedEventId: z.string().min(1),
+  summaryMd: z.string().min(1),
+});
+export type StoredReplayRef = z.infer<typeof StoredReplayRefSchema>;
+
+export const MeetingReplayOutputSchema = z.union([MeetingExtractionSchema, SynthesisOutputSchema, StoredReplayRefSchema]);
+export type MeetingReplayOutput = z.infer<typeof MeetingReplayOutputSchema>;
+
+function isStoredReplayRef(output: MeetingReplayOutput): output is StoredReplayRef {
+  return "storedEventId" in output;
+}
+
+function isMeetingExtraction(output: MeetingReplayOutput): output is MeetingExtraction {
+  return "items" in output;
+}
+
+const AUDIT_OP_LABEL: Record<string, string> = {
+  "todo.add": "Add",
+  "todo.done": "Complete",
+  "wish.add": "Wish",
+  "wish.status": "Wish Status",
+  "wish.detail": "Wish Detail",
+  "progress.add": "Timeline",
+};
+
+// Renders the meeting note's audit table directly from activity results and pre-store rejections (§4).
+export function renderMeetingAuditTable(
+  results: readonly WriteItemResult[],
+  rejected: readonly RejectedMeetingItem[],
+  items: readonly LogItem[],
+): string {
+  const itemById = new Map(items.map((item) => [item.id, item]));
+  const rows: AuditRow[] = [];
+  for (const res of results) {
+    if (res.itemId === TIMELINE_CLEAR_SENTINEL) continue;
+    const src = itemById.get(res.itemId);
+    const label = AUDIT_OP_LABEL[res.kind] ?? res.kind;
+    let desc = res.text ?? "";
+    if (!desc && src) {
+      if (src.kind === "progress.add") desc = `${src.date} — ${src.event}`;
+      else if ("text" in src && src.text) desc = src.text;
+      else if (src.kind === "wish.status") desc = `${src.id} -> ${src.status}`;
+      else desc = src.id;
+    }
+    const status =
+      res.status === "applied"
+        ? "applied"
+        : res.status === "deferred"
+          ? `deferred (${res.reason ?? "open_editor"})`
+          : `skipped (${res.reason ?? "skipped"})`;
+    rows.push([label, desc || res.itemId, status]);
+  }
+  for (const rej of rejected) {
+    const label = AUDIT_OP_LABEL[rej.kind] ?? rej.kind;
+    rows.push([label, rej.text ?? rej.itemId ?? "(invalid)", `skipped (${rej.reason})`]);
+  }
+  const cell = (text: string) => text.replaceAll("\\", "\\\\").replaceAll("|", "\\|");
+  return [
+    "## Task & Timeline Updates Applied",
+    "",
+    "| Operation | Item | Status |",
+    "| --- | --- | --- |",
+    ...rows.map((row) => `| ${row.map(cell).join(" | ")} |`),
+    "",
+  ].join("\n");
+}
+
+// Converts a legacy pre-C5 SynthesisOutput replay entry into LogItems so it applies cleanly through the unified writer.
+function convertLegacySynthesisToLogItems(
+  raw: SynthesisOutput,
+  lookup: DigestLookup,
+  knownIds: Set<string>,
+  todosText: string,
+): { summaryMd: string; items: LogItem[]; rejected: RejectedMeetingItem[] } {
+  const output = sanitizeSynthesis(raw);
+  const items: LogItem[] = [];
+  const rejected: RejectedMeetingItem[] = [];
+  const parsedTasks = (() => {
+    try {
+      return todosText ? parseTodoLines(todosText, "Todos file").tasks : [];
+    } catch {
+      return [];
+    }
+  })();
+
+  for (const text of new Set(output.todo_completes)) {
+    const matches = parsedTasks.filter((t) => t.text === text);
+    if (matches.length === 1 && matches[0]!.marker?.id) {
+      items.push({
+        id: matches[0]!.marker.id,
+        kind: "todo.done",
+        file: lookup.todoTargetRelPath,
+        text,
+        from: matches[0]!.done,
+      });
+    } else {
+      rejected.push({ kind: "todo.done", itemId: undefined, file: lookup.todoTargetRelPath, text, reason: "unapplied" });
+    }
+  }
+  for (const text of new Set(output.todo_adds)) {
+    const id = generateItemId(knownIds);
+    knownIds.add(id);
+    items.push({
+      id,
+      kind: "todo.add",
+      file: lookup.todoTargetRelPath,
+      heading: null,
+      text,
+    });
+  }
+  for (const entry of output.timeline_entries) {
+    const id = generateItemId(knownIds);
+    knownIds.add(id);
+    items.push({
+      id,
+      kind: "progress.add",
+      file: lookup.timelineRelPath,
+      date: entry.date,
+      event: entry.event,
+    });
+  }
+  return { summaryMd: output.summary_md.trim(), items, rejected };
+}
+
 const OwnedBackupSchema = z.object({ path: z.string(), sha256: z.string() });
 
 export const MeetingOwnershipSchema = z.object({
   raw: z.string(),
   note: z.string(),
   timeline: z.string().nullable(),
+  summaryMd: z.string().optional(),
   backups: z.array(z.union([OwnedBackupSchema, z.string()])).optional(),
 });
 export type MeetingOwnership = z.infer<typeof MeetingOwnershipSchema>;
@@ -575,10 +744,34 @@ export function removeMeetingFiles(options: {
   isFileAllowed?: (relPath: string) => boolean;
   backupDir?: string;
   ownedTodoItems?: readonly OwnedTodoRecord[];
+  ownedWishItems?: readonly OwnedTodoRecord[];
+  hasOpenTodoSession?: () => boolean;
+  hasOpenWishSession?: (projectRoot: string) => boolean;
+  onSkippedOpenEditor?: () => void;
+  db?: Database;
+  now?: () => number;
 }): OwnedBackup[] {
-  const { noteId, route, root, config, ownership, homeDir, keepPaths, childProjects = [], backupDir, ownedTodoItems } = options;
+  const {
+    noteId,
+    route,
+    root,
+    config,
+    ownership,
+    homeDir,
+    keepPaths,
+    childProjects = [],
+    backupDir,
+    ownedTodoItems,
+    ownedWishItems,
+    hasOpenTodoSession,
+    hasOpenWishSession,
+    onSkippedOpenEditor,
+    db,
+    now = Date.now,
+  } = options;
   const isAllowed = options.isFileAllowed ?? (() => false);
   const createdBackups: OwnedBackup[] = [];
+  const undoneEvents: ActivityEvent[] = [];
   try {
     const routeRoot = expandHome(route.root_path, homeDir);
     const allowedRoots = getConfiguredRoots(config).map((item) => expandHome(item, homeDir));
@@ -590,18 +783,37 @@ export function removeMeetingFiles(options: {
     const timelineEntry = validateMapEntry("timeline", route.timeline_path, canonicalRoot, allowedRoots, childProjects, homeDir);
     const timelineDecision = classifyListWrite(timelineEntry, isAllowed);
 
-    // Group owned todo items by their indexed fileRel (Rule 4: cross-file removal uses index fileRel, never todosPath).
+    // Group solely-owned todo items by their indexed fileRel (Rule 4: cross-file removal uses index fileRel, never todosPath).
     const todoFiles = new Map<string, OwnedTodoRecord[]>();
     if (ownedTodoItems && ownedTodoItems.length > 0) {
       for (const item of ownedTodoItems) {
+        if (db && !isItemSolelyOwnedBySource(db, route.id, item.itemId, "meeting", String(noteId))) continue;
         const rel = item.fileRel ?? route.todos_path;
         const list = todoFiles.get(rel) ?? [];
         list.push(item);
         todoFiles.set(rel, list);
       }
     }
+    const wishFiles = new Map<string, OwnedTodoRecord[]>();
+    if (ownedWishItems && ownedWishItems.length > 0) {
+      for (const item of ownedWishItems) {
+        if (!item.fileRel) continue;
+        if (db && !isItemSolelyOwnedBySource(db, route.id, item.itemId, "meeting", String(noteId))) continue;
+        const list = wishFiles.get(item.fileRel) ?? [];
+        list.push(item);
+        wishFiles.set(item.fileRel, list);
+      }
+    }
 
-    const targets: { key: "raw" | "note" | "todos" | "timeline"; candidate: string; enabled: boolean; requireIgnored: boolean; todoItems?: OwnedTodoRecord[] }[] = [
+    const targets: {
+      key: "raw" | "note" | "todos" | "wishes" | "timeline";
+      relPath?: string;
+      candidate: string;
+      enabled: boolean;
+      requireIgnored: boolean;
+      todoItems?: OwnedTodoRecord[];
+      wishItems?: OwnedTodoRecord[];
+    }[] = [
       { key: "raw", candidate: join(canonicalRoot, route.raw_transcripts_dir, filename), enabled: rawDirEntry.valid, requireIgnored: isInsidePaDir(route.raw_transcripts_dir) },
       { key: "note", candidate: join(canonicalRoot, route.notes_dir, filename), enabled: noteDirEntry.valid, requireIgnored: isInsidePaDir(route.notes_dir) },
       ...[...todoFiles.entries()].map(([relPath, items]) => {
@@ -609,16 +821,35 @@ export function removeMeetingFiles(options: {
         const decision = classifyListWrite(entry, isAllowed);
         return {
           key: "todos" as const,
+          relPath,
           candidate: join(canonicalRoot, relPath),
           enabled: decision.writable,
           requireIgnored: decision.writable && decision.policy === "pa_folder",
           todoItems: items,
         };
       }),
-      { key: "timeline", candidate: join(canonicalRoot, route.timeline_path), enabled: timelineDecision.writable, requireIgnored: timelineDecision.writable && timelineDecision.policy === "pa_folder" },
+      ...[...wishFiles.entries()].map(([relPath, items]) => {
+        const entry = validateMapEntry("wishes", relPath, canonicalRoot, allowedRoots, childProjects, homeDir);
+        const decision = classifyListWrite(entry, isAllowed);
+        return {
+          key: "wishes" as const,
+          relPath,
+          candidate: join(canonicalRoot, relPath),
+          enabled: decision.writable,
+          requireIgnored: decision.writable && decision.policy === "pa_folder",
+          wishItems: items,
+        };
+      }),
+      { key: "timeline", relPath: route.timeline_path, candidate: join(canonicalRoot, route.timeline_path), enabled: timelineDecision.writable, requireIgnored: timelineDecision.writable && timelineDecision.policy === "pa_folder" },
     ];
-    for (const { key, candidate, enabled, requireIgnored, todoItems } of targets) {
+    const ts = new Date(now()).toISOString();
+    const sourceRef: SourceRef = { kind: "meeting", noteId, occurredAt: ts };
+    for (const { key, relPath, candidate, enabled, requireIgnored, todoItems, wishItems } of targets) {
       if (!enabled) continue;
+      if ((key === "todos" && hasOpenTodoSession?.()) || (key === "wishes" && hasOpenWishSession?.(canonicalRoot))) {
+        onSkippedOpenEditor?.();
+        continue;
+      }
       let path: string;
       try {
         path = resolveSafePath(candidate, canonicalRoot, allowedRoots, homeDir);
@@ -650,21 +881,35 @@ export function removeMeetingFiles(options: {
           if (contentHash(source) === ownership[key]) unlinkSync(path);
           continue;
         }
-        const lines = splitLinesPreservingEndings(source);
-        const newline = source.includes("\r\n") ? "\r\n" : "\n";
-        if (key === "todos") {
-          const parsed = parseTodoLines(source, "Todos file");
-          const tasks = parsed.tasks.map((t) => ({ index: t.index, id: t.marker?.id ?? null, text: t.text, open: !t.done, owned: t.marker?.noteId === noteId }));
-          const toRemove = resolveIndexedOwnedIndexes(tasks, todoItems ?? []);
-          safeRemoveTodoLines(lines, [...toRemove], newline);
+        let next = source;
+        const removedThisFile: { id: string; kind: "todo" | "wish" }[] = [];
+        if (key === "wishes") {
+          const pure = applyItemsToWishFile(source, [], {
+            source: sourceRef,
+            removeIds: (wishItems ?? []).map((w) => ({ itemId: w.itemId, expectedText: w.text, expectedStatus: w.status })),
+          });
+          next = pure.content;
+          for (const remId of pure.removedIds ?? []) removedThisFile.push({ id: remId, kind: "wish" });
         } else {
-          const range = timelineBlock(lines, noteId);
-          if (range && ownership.timeline === contentHash(lines.slice(range.from, range.to + 1).join(""))) {
-            lines.splice(range.from, range.to - range.from + 1);
+          const lines = splitLinesPreservingEndings(source);
+          const newline = source.includes("\r\n") ? "\r\n" : "\n";
+          if (key === "todos") {
+            const parsed = parseTodoLines(source, "Todos file");
+            const tasks = parsed.tasks.map((t) => ({ index: t.index, id: t.marker?.id ?? null, text: t.text, open: !t.done, owned: t.marker?.noteId === noteId }));
+            const toRemove = resolveIndexedOwnedIndexes(tasks, todoItems ?? []);
+            const actuallyRemoved = safeRemoveTodoLines(lines, [...toRemove], newline);
+            for (const task of tasks) {
+              if (actuallyRemoved.has(task.index) && task.id) removedThisFile.push({ id: task.id, kind: "todo" });
+            }
+          } else {
+            const range = timelineBlock(lines, noteId);
+            if (range && ownership.timeline === contentHash(lines.slice(range.from, range.to + 1).join(""))) {
+              lines.splice(range.from, range.to - range.from + 1);
+            }
           }
+          next = lines.join("");
+          if (source.startsWith("\uFEFF") && next && !next.startsWith("\uFEFF")) next = `\uFEFF${next}`;
         }
-        let next = lines.join("");
-        if (source.startsWith("\uFEFF") && next && !next.startsWith("\uFEFF")) next = `\uFEFF${next}`;
         if (next !== source) {
           if (requireIgnored) {
             const backed = backupToPaHistory(canonicalRoot, route.id, allowedRoots, [candidate], homeDir);
@@ -674,10 +919,31 @@ export function removeMeetingFiles(options: {
             backupFiles([candidate], backupDir, canonicalRoot, allowedRoots);
           }
           atomicWrite(path, next, { expected: source, validate: stillSafe, beforeWrite: requireIgnored ? assertGitIgnored : undefined });
+          for (const rem of removedThisFile) {
+            undoneEvents.push({
+              v: 1,
+              eventId: randomUUID(),
+              type: "undone",
+              ts,
+              source: sourceRef,
+              itemId: rem.id,
+              itemKind: rem.kind,
+              file: relPath,
+              reason: "source_removed",
+            });
+          }
         }
       } catch {
         // Preserve files that changed, cannot be read, or no longer pass confinement.
       }
+    }
+    if (db && undoneEvents.length > 0) {
+      try {
+        appendLogEvents(canonicalRoot, route.id, allowedRoots, undoneEvents, homeDir);
+      } catch {
+        // Best-effort log append when an auto-created project is being torn down on merge.
+      }
+      indexLogEvents(db, route.id, undoneEvents, now());
     }
   } catch {
     // The source may have been moved or removed after the review item was created.
@@ -701,20 +967,311 @@ export async function synthesizeMeeting(options: {
   hasOpenTodoSession?: () => boolean;
   ownership?: MeetingOwnership;
   db?: Database;
+  writer?: ProjectWriter;
+  registry?: Pick<ProjectRegistry, "isFileWriteAllowed">;
+  forceResync?: boolean;
+  reextract?: boolean;
+  appliedSha?: string | null;
+  currentSha?: string;
+  previousProjectId?: string | null;
   now?: () => number;
   replay: {
-    load: () => SynthesisOutput | undefined;
-    save: (output: SynthesisOutput) => void;
+    load: () => MeetingReplayOutput | undefined;
+    save: (output: MeetingReplayOutput) => void;
   };
 }) {
-  const { note, route, config, backupDir, homeDir, replay, effectiveMap, db, now = Date.now } = options;
+  const { note, route, config, backupDir, homeDir, replay, effectiveMap, db, writer, now = Date.now } = options;
   const isAllowed = options.isFileAllowed ?? (() => false);
+  const registryLike: Pick<ProjectRegistry, "isFileWriteAllowed"> = options.registry ?? {
+    isFileWriteAllowed: (_projectId, rel) => isAllowed(rel),
+  };
   const preflight = () => {
     const resolved = preflightMeeting(note.id, route, config, homeDir, false, effectiveMap);
     const todosDecision: ListWriteDecision = classifyListWrite(resolved.entries.todos, isAllowed);
     const timelineDecision: ListWriteDecision = classifyListWrite(resolved.entries.timeline, isAllowed);
     return { ...resolved, todosDecision, timelineDecision };
   };
+  const ensureNonPaIgnored = (resolved: ReturnType<typeof preflight>, tempName: string) => {
+    const ensureOne = (relDir: string, filePath: string) => {
+      if (relDir === ".meetings" || relDir.startsWith(".meetings/")) ensureDirGitIgnored(filePath, tempName, dirname(filePath));
+      else ensureFileGitIgnored(filePath, tempName);
+    };
+    if (!isInsidePaDir(route.raw_transcripts_dir)) ensureOne(route.raw_transcripts_dir, resolved.paths.raw);
+    if (!isInsidePaDir(route.notes_dir)) ensureOne(route.notes_dir, resolved.paths.note);
+  };
+  const rendered = renderTranscript(note, config.self_label, route.id, options.classification.participants);
+  const occurredAt = note.created_at ?? new Date(now()).toISOString();
+  const meetingDate = /^\d{4}-\d{2}-\d{2}/.exec(occurredAt)?.[0] ?? new Date(now()).toISOString().slice(0, 10);
+  const sourceRef: SourceRef = { kind: "meeting", noteId: note.id, title: note.title, occurredAt };
+
+  // Unified C5 pipeline when writer & effectiveMap are present (all production watcher runs).
+  if (writer && effectiveMap) {
+    const writeRawAndNote = (
+      live: ReturnType<typeof preflight>,
+      summaryMd: string,
+      auditMarkdown: string,
+      timelineOwnedByPa: boolean,
+    ): { raw: string; note: string; todos: string; timeline: string; wishes: string | null; ownership: MeetingOwnership } => {
+      const tempName = atomicTempName();
+      const touchesPa = isInsidePaDir(route.raw_transcripts_dir) || isInsidePaDir(route.notes_dir);
+      const paDir = join(live.routeRoot, PA_DIR);
+      const ensureMeetingOutputIgnored = (relDir: string, filePath: string) => {
+        if (isInsidePaDir(relDir)) ensureDirGitIgnored(filePath, tempName, paDir);
+        else if (relDir === ".meetings" || relDir.startsWith(".meetings/")) ensureDirGitIgnored(filePath, tempName, dirname(filePath));
+        else ensureFileGitIgnored(filePath, tempName);
+      };
+      if (!isInsidePaDir(route.raw_transcripts_dir)) ensureMeetingOutputIgnored(route.raw_transcripts_dir, live.paths.raw);
+      if (!isInsidePaDir(route.notes_dir)) ensureMeetingOutputIgnored(route.notes_dir, live.paths.note);
+      if (touchesPa) ensurePersonalAssistantDir(live.routeRoot, route.id, live.allowedRoots, homeDir);
+      if (isInsidePaDir(route.raw_transcripts_dir)) ensureMeetingOutputIgnored(route.raw_transcripts_dir, live.paths.raw);
+      if (isInsidePaDir(route.notes_dir)) ensureMeetingOutputIgnored(route.notes_dir, live.paths.note);
+
+      const noteMarkdown = `${meetingSummaryLine(note.id, options.classification.one_line_summary)}\n${summaryMd.trim()}\n\n${auditMarkdown}`;
+      const writes: { key: "raw" | "note"; content: string; current: string | undefined }[] = [
+        { key: "raw", content: rendered.markdown, current: readText(live.paths.raw) },
+        { key: "note", content: noteMarkdown, current: readText(live.paths.note) },
+      ];
+      const changed = writes.filter(({ content, current }) => content !== current);
+      const createdBackups: OwnedBackup[] = [];
+      if (changed.length > 0) {
+        if (touchesPa) {
+          for (const item of changed) {
+            const backed = backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, [live.candidates[item.key]], homeDir);
+            if (item.current !== undefined && options.ownership && contentHash(item.current) === options.ownership[item.key]) {
+              const expectedHash = contentHash(item.current);
+              createdBackups.push(...backed.filter((b) => b.sha256 === expectedHash));
+            }
+          }
+        } else {
+          backupFiles(changed.map(({ key }) => live.candidates[key]), backupDir, live.routeRoot, live.allowedRoots);
+        }
+      }
+      for (const { key, content, current } of changed) {
+        const path = live.paths[key];
+        atomicWrite(path, content, {
+          tempName,
+          validate: () => {
+            const recheck = preflight();
+            if (recheck.paths[key] !== path) throw new PathSafetyError("Meeting output path changed while writing");
+            assertGitIgnored(path);
+          },
+          beforeWrite: assertGitIgnored,
+          expected: current ?? null,
+        });
+      }
+      const liveTimelineText = live.timelineDecision.readable && live.timelineDecision.absPath ? readText(live.timelineDecision.absPath) ?? "" : "";
+      const tlLines = splitLinesPreservingEndings(liveTimelineText);
+      const tlBlock = live.timelineDecision.writable ? timelineBlock(tlLines, note.id) : undefined;
+      const liveBlockHash = tlBlock ? contentHash(tlLines.slice(tlBlock.from, tlBlock.to + 1).join("")) : null;
+      // Never adopt a human-edited timeline block as PA-owned; keep previous ownership hash unless PA wrote/verified it.
+      const nextTimelineHash = timelineOwnedByPa
+        ? liveBlockHash
+        : (options.ownership?.timeline ?? null);
+      const ownership: MeetingOwnership = {
+        raw: contentHash(rendered.markdown),
+        note: contentHash(noteMarkdown),
+        timeline: nextTimelineHash,
+        summaryMd: summaryMd.trim(),
+        backups: [
+          ...new Map(
+            [
+              ...(options.ownership?.backups ?? []).filter((b): b is OwnedBackup => typeof b !== "string"),
+              ...createdBackups,
+            ].map((b) => [b.path, b]),
+          ).values(),
+        ],
+      };
+      return {
+        ...live.paths,
+        wishes: effectiveMap.wishes.valid ? effectiveMap.wishes.absPath : null,
+        ownership,
+      };
+    };
+
+    const cachedOutput = replay.load();
+    const unchangedSource = Boolean(
+      options.appliedSha && options.currentSha && options.appliedSha === options.currentSha && options.previousProjectId === route.id,
+    );
+
+    // Crash recovery after `stored` was committed: resume the exact stored event without minting new IDs.
+    if (cachedOutput !== undefined && isStoredReplayRef(cachedOutput) && db) {
+      if (!options.stillCurrent()) return null;
+      await options.validateRoute?.();
+      if (!options.stillCurrent()) return null;
+      const live = preflight();
+      syncProjectLogToIndex(db, route.id, live.routeRoot, live.allowedRoots, homeDir, now());
+      const storedEvent = getStoredEventById(db, route.id, cachedOutput.storedEventId);
+      if (storedEvent) {
+        writer.adoptProjectFilesUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots);
+        const results = writer.applyStoredEventUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots, storedEvent);
+        const timelineApplied = results.some(
+          (r) => (r.kind === "progress.add" || r.itemId === TIMELINE_CLEAR_SENTINEL) && r.status === "applied",
+        );
+        return writeRawAndNote(live, cachedOutput.summaryMd, renderMeetingAuditTable(results, [], storedEvent.items), timelineApplied);
+      }
+    }
+
+    // Concept §2: forced resync of an unchanged source replays its stored items with no LLM call and no ID change.
+    if (options.forceResync && !options.reextract && unchangedSource && cachedOutput === undefined && db) {
+      if (!options.stillCurrent()) return null;
+      await options.validateRoute?.();
+      if (!options.stillCurrent()) return null;
+      const live = preflight();
+      syncProjectLogToIndex(db, route.id, live.routeRoot, live.allowedRoots, homeDir, now());
+      const prevStored = getLatestStoredEventForSource(db, route.id, "meeting", String(note.id));
+      const existingNote = readText(live.paths.note) ?? "";
+      const extractedExistingSummary = existingNote
+        .replace(/^<!-- pa:meeting:\d+ one_line_summary: [^\n]* -->\r?\n/, "")
+        .split(/\r?\n\r?\n## Task & Timeline Updates Applied/)[0]
+        ?.trim();
+      const summaryMd = options.ownership?.summaryMd || extractedExistingSummary || (prevStored ? `## ${note.title}` : "");
+      if (prevStored) {
+        writer.adoptProjectFilesUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots);
+        const eventToReplay: StoredEvent =
+          prevStored.expectedTimelineHash !== undefined
+            ? prevStored
+            : { ...prevStored, expectedTimelineHash: options.ownership?.timeline ?? null };
+        const results = writer.applyStoredEventUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots, eventToReplay);
+        const timelineApplied = results.some((r) => r.kind === "progress.add" && r.status === "applied");
+        return writeRawAndNote(live, summaryMd || `## ${note.title}`, renderMeetingAuditTable(results, [], prevStored.items), timelineApplied);
+      }
+      if (summaryMd) {
+        // Legacy summary-only unchanged meeting: replay without calling the LLM.
+        return writeRawAndNote(live, summaryMd, renderMeetingAuditTable([], [], []), false);
+      }
+    }
+
+    const isReextract = Boolean(
+      options.reextract || (options.appliedSha && options.currentSha && options.appliedSha !== options.currentSha && options.previousProjectId === route.id),
+    );
+
+    let output: MeetingExtraction | SynthesisOutput;
+    let promptLookup: DigestLookup | undefined;
+    if (cachedOutput !== undefined && !isStoredReplayRef(cachedOutput)) {
+      output = cachedOutput;
+    } else {
+      if (!options.stillCurrent()) return null;
+      await options.validateRoute?.();
+      if (!options.stillCurrent()) return null;
+      const initial = preflight();
+      ensureNonPaIgnored(initial, atomicTempName());
+      if (db) syncProjectLogToIndex(db, route.id, initial.routeRoot, initial.allowedRoots, homeDir, now());
+      writer.adoptProjectFilesUnlocked(route.id, initial.routeRoot, effectiveMap, initial.allowedRoots);
+      const reextractFilter =
+        isReextract && db
+          ? {
+              kind: "meeting" as const,
+              noteId: note.id,
+              ...classifyMeetingOwnedItems({ db, projectId: route.id, noteId: note.id, effectiveMap, registry: registryLike }),
+            }
+          : undefined;
+      const digest = buildProjectDigest({
+        projectId: route.id,
+        projectName: route.name ?? route.id,
+        effectiveMap,
+        registry: registryLike,
+        reextractSource: reextractFilter,
+      });
+      promptLookup = digest.lookup;
+      const prompt = buildMeetingExtractionPrompt({
+        digestText: digest.text,
+        transcriptMarkdown: rendered.markdown,
+        noteContent: note.content,
+        meetingDate,
+        instructions: route.instructions,
+      });
+      // Pass Infinity so providers.ts enforces the chosen provider's own timeout_sec rather than Anthropic's (§2).
+      output = (await options.complete("synthesis", prompt, MeetingExtractionSchema, Infinity, "meetings")).data;
+    }
+
+    if (!options.stillCurrent()) return null;
+    replay.save(output);
+    await options.validateRoute?.();
+    if (!options.stillCurrent()) return null;
+
+    const live = preflight();
+    if (db) syncProjectLogToIndex(db, route.id, live.routeRoot, live.allowedRoots, homeDir, now());
+    const knownIds = writer.adoptProjectFilesUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots);
+    const liveOwned =
+      isReextract && db
+        ? classifyMeetingOwnedItems({ db, projectId: route.id, noteId: note.id, effectiveMap, registry: registryLike })
+        : { uneditedItemIds: new Set<string>(), editedSurvivorIds: new Set<string>() };
+    // Retain the pre-LLM digest lookup when available so `from` reflects what the model actually saw (never overwriting mid-call edits).
+    const validationLookup =
+      promptLookup ??
+      buildProjectDigest({
+        projectId: route.id,
+        projectName: route.name ?? route.id,
+        effectiveMap,
+        registry: registryLike,
+        reextractSource: isReextract ? { kind: "meeting", noteId: note.id, ...liveOwned } : undefined,
+      }).lookup;
+
+    const validated = isMeetingExtraction(output)
+      ? validateAndConvertMeetingExtraction({
+          db,
+          projectId: route.id,
+          noteId: note.id,
+          occurredAt,
+          meetingDate,
+          transcriptBody: rendered.body,
+          noteContent: note.content,
+          extraction: output,
+          lookup: validationLookup,
+          knownIds,
+        })
+      : convertLegacySynthesisToLogItems(
+          output,
+          validationLookup,
+          knownIds,
+          live.todosDecision.readable && live.todosDecision.absPath ? readText(live.todosDecision.absPath) ?? "" : "",
+        );
+
+    if (validated.rejected.length > 0) {
+      writer.logSkippedEventsUnlocked({
+        projectId: route.id,
+        canonicalRoot: live.routeRoot,
+        allowedRoots: live.allowedRoots,
+        events: validated.rejected.map((r) => ({
+          source: sourceRef,
+          itemId: r.itemId,
+          kind: r.kind,
+          file: r.file,
+          reason: r.reason,
+        })),
+      });
+    }
+
+    const clearTimeline = isReextract && !validated.items.some((item) => item.kind === "progress.add");
+    const applied = writer.storeAndApplyUnlocked({
+      projectId: route.id,
+      canonicalRoot: live.routeRoot,
+      effectiveMap,
+      allowedRoots: live.allowedRoots,
+      source: sourceRef,
+      items: validated.items,
+      removeIds: isReextract && liveOwned.uneditedItemIds.size > 0 ? [...liveOwned.uneditedItemIds] : undefined,
+      clearTimeline,
+      expectedTimelineHash: options.ownership?.timeline ?? null,
+      adopt: false,
+      onStored: (storedEventId) => {
+        // Persist storedEventId immediately after storing so a crash before `done` resumes the same IDs.
+        replay.save({ storedEventId, summaryMd: validated.summaryMd });
+      },
+    });
+    const timelineApplied = applied.results.some(
+      (r) => (r.kind === "progress.add" || r.itemId === TIMELINE_CLEAR_SENTINEL) && r.status === "applied",
+    );
+
+    return writeRawAndNote(
+      live,
+      validated.summaryMd,
+      renderMeetingAuditTable(applied.results, validated.rejected, validated.items),
+      timelineApplied,
+    );
+  }
+
+  // Legacy standalone fallback when unit tests call synthesizeMeeting directly without writer/effectiveMap.
   const readTodosBounded = (absPath: string | null | undefined, fallbackPrefixBytes?: number): string | undefined => {
     if (!absPath) return undefined;
     try {
@@ -783,19 +1340,10 @@ export async function synthesizeMeeting(options: {
       }
     }
   };
-  const ensureNonPaIgnored = (resolved: ReturnType<typeof preflight>, tempName: string) => {
-    const ensureOne = (relDir: string, filePath: string) => {
-      if (relDir === ".meetings" || relDir.startsWith(".meetings/")) ensureDirGitIgnored(filePath, tempName, dirname(filePath));
-      else ensureFileGitIgnored(filePath, tempName);
-    };
-    if (!isInsidePaDir(route.raw_transcripts_dir)) ensureOne(route.raw_transcripts_dir, resolved.paths.raw);
-    if (!isInsidePaDir(route.notes_dir)) ensureOne(route.notes_dir, resolved.paths.note);
-  };
-  const rendered = renderTranscript(note, config.self_label, route.id, options.classification.participants);
-  const cachedOutput = replay.load();
+  const cachedLegacy = replay.load();
   let output: SynthesisOutput;
-  if (cachedOutput !== undefined) {
-    output = cachedOutput;
+  if (cachedLegacy !== undefined && !isMeetingExtraction(cachedLegacy) && !isStoredReplayRef(cachedLegacy)) {
+    output = cachedLegacy;
   } else {
     if (!options.stillCurrent()) return null;
     await options.validateRoute?.();
@@ -846,7 +1394,7 @@ export async function synthesizeMeeting(options: {
       untrustedBlock(rendered.markdown),
       "Current todos:", JSON.stringify(initialTodos.slice(0, 8000)),
       "Current timeline:", JSON.stringify(initialTimeline.slice(-8000)),
-    ].join("\n\n"), SynthesisOutputSchema, config.providers.definitions.anthropic.timeout_sec * 1000, "meetings")).data;
+    ].join("\n\n"), SynthesisOutputSchema, Infinity, "meetings")).data;
   }
 
   if (!options.stillCurrent()) return null;
@@ -1004,8 +1552,6 @@ export async function synthesizeMeeting(options: {
   }
 
   // Rule 3: write `stored` event with final item IDs BEFORE touching any file so crash replay is harmless without pending fields.
-  const occurredAt = note.created_at ?? new Date(now()).toISOString();
-  const sourceRef: SourceRef = { kind: "meeting", noteId: note.id, title: note.title, occurredAt };
   let storedEventId: string | undefined;
   const plannedLogItems: LogItem[] = [];
   if (db && todosWritable && live.todosDecision.writable) {
@@ -1106,5 +1652,5 @@ export async function synthesizeMeeting(options: {
       ).values(),
     ],
   };
-  return { ...live.paths, ownership };
+  return { ...live.paths, wishes: null, ownership };
 }
