@@ -127,6 +127,7 @@ export const StoredEventSchema = z.object({
   source: SourceRefSchema,
   items: z.array(LogItemSchema),
   removeIds: z.array(z.string()).optional(),
+  clearTimeline: z.boolean().optional(),
   migrated: z.boolean().optional(),
 });
 

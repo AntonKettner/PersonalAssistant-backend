@@ -99,8 +99,16 @@ function section<T extends z.ZodTypeAny>(schema: T) {
   return z.preprocess((val) => (val === null ? undefined : val), schema);
 }
 
+const providerModelsShape = z
+  .object({
+    meetings: z.string().min(1).optional(),
+    threads: z.string().min(1).optional(),
+  })
+  .strict();
+
 const providerDefinitionShape = {
   model: z.string().min(1),
+  models: providerModelsShape.optional(),
   cli_path: z.string().min(1),
   timeout_sec: z.number().int().min(10).max(900),
   enabled: z.boolean(),
@@ -114,6 +122,7 @@ function providerDefSchema(defaultModel: string, defaultCli: string, defaultTime
     z
       .object({
         model: providerDefinitionShape.model.default(defaultModel),
+        models: providerModelsShape.optional(),
         cli_path: providerDefinitionShape.cli_path.default(defaultCli),
         timeout_sec: providerDefinitionShape.timeout_sec.default(defaultTimeout),
         enabled: providerDefinitionShape.enabled.default(true),
@@ -825,6 +834,7 @@ export const MeetingsSyncSchema = z.object({
   dryRun: z.boolean().default(false),
   noteId: z.number().int().positive().optional(),
   forceResync: z.boolean().default(false),
+  reextract: z.boolean().optional(),
 });
 export type MeetingsSyncRequest = z.infer<typeof MeetingsSyncSchema>;
 

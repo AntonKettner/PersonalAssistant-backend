@@ -937,6 +937,8 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
       wishesWritable: true,
       todoTargetRelPath: ".todos/README.md",
       todoTargetWritable: true,
+      timelineRelPath: ".meetings/timeline.md",
+      timelineWritable: true,
       writableTodoFiles: new Set([".todos/README.md"]),
       wishStatusById: new Map(),
       todoDoneById: new Map(),

@@ -362,15 +362,75 @@ export function isItemTombstoned(
   if (quote) {
     const norm = normalizeQuote(quote);
     if (norm) {
+      const baseKind = itemKind.split(".")[0] ?? itemKind;
       const byQuote = db
-        .query<{ item_id: string }, [string, string, string, string, string]>(
-          "SELECT item_id FROM item_tombstones WHERE project_id = ? AND source_kind = ? AND source_id = ? AND item_kind = ? AND normalized_quote = ?",
+        .query<{ item_id: string }, [string, string, string, string, string, string]>(
+          "SELECT item_id FROM item_tombstones WHERE project_id = ? AND source_kind = ? AND source_id = ? AND item_kind IN (?, ?) AND normalized_quote = ?",
         )
-        .get(projectId, sourceKind, sourceId, itemKind, norm);
+        .get(projectId, sourceKind, sourceId, itemKind, baseKind, norm);
       if (byQuote) return true;
     }
   }
   return false;
+}
+
+// Returns the latest non-migrated stored event for a given source (used for forced resync replay without a new LLM call).
+export function getLatestStoredEventForSource(
+  db: Database,
+  projectId: string,
+  sourceKind: string,
+  sourceId: string,
+): StoredEvent | null {
+  const row = db
+    .query<{ payload_json: string }, [string, string, string]>(
+      `SELECT payload_json FROM activity_events
+       WHERE project_id = ? AND type = 'stored' AND migrated = 0 AND source_kind = ? AND source_id = ?
+       ORDER BY ts DESC, rowid DESC LIMIT 1`,
+    )
+    .get(projectId, sourceKind, sourceId);
+  if (!row) return null;
+  try {
+    const parsed = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+// Returns the latest status-change timestamp (ms) for an item, ignoring earlier events from the excluded source (§2 re-extract rule).
+export function getLastStatusTsExcludingSource(
+  db: Database,
+  projectId: string,
+  itemId: string,
+  excludeSourceKind: string,
+  excludeSourceId: string,
+): number {
+  const rows = db
+    .query<{ payload_json: string }, [string, string, string, string]>(
+      `SELECT payload_json FROM activity_events
+       WHERE project_id = ? AND item_id = ? AND type = 'applied'
+         AND item_kind IN ('todo.done', 'todo.set', 'wish.status', 'wish.set', 'todo.add', 'wish.add')
+         AND NOT (source_kind = ? AND source_id = ?)`,
+    )
+    .all(projectId, itemId, excludeSourceKind, excludeSourceId);
+  let latest = NaN;
+  for (const row of rows) {
+    try {
+      const parsed = JSON.parse(row.payload_json) as { source?: { occurredAt?: string }; status?: string };
+      const occurredAt = parsed.source?.occurredAt;
+      if (!occurredAt) continue;
+      const ms = Date.parse(occurredAt);
+      if (Number.isFinite(ms) && (!Number.isFinite(latest) || ms > latest)) latest = ms;
+    } catch {
+      // Skip malformed payloads.
+    }
+  }
+  if (Number.isFinite(latest)) return latest;
+  const indexed = getIndexedItem(db, projectId, itemId);
+  if (!indexed?.lastStatusTs) return NaN;
+  if (indexed.sourceKind === excludeSourceKind && indexed.sourceId === excludeSourceId) return NaN;
+  const ms = Date.parse(indexed.lastStatusTs);
+  return Number.isFinite(ms) ? ms : NaN;
 }
 
 export type PendingStoredEvent = {

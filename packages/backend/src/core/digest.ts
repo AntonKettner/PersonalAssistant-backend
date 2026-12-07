@@ -14,10 +14,19 @@ export type DigestLookup = {
   wishesWritable: boolean;
   todoTargetRelPath: string;
   todoTargetWritable: boolean;
+  timelineRelPath: string;
+  timelineWritable: boolean;
   writableTodoFiles: Set<string>;
   wishStatusById: Map<string, Exclude<WishStatus, "none">>;
   todoDoneById: Map<string, boolean>;
   fileById: Map<string, string>;
+};
+
+export type ReextractDigestFilter = {
+  kind: "meeting";
+  noteId: number;
+  uneditedItemIds: ReadonlySet<string>;
+  editedSurvivorIds: ReadonlySet<string>;
 };
 
 export type ProjectDigest = {
@@ -33,6 +42,7 @@ type DigestWishEntry = {
   sectionTitle: string;
   title: string;
   detail: string | null;
+  editedSurvivor?: boolean;
 };
 
 type DigestTodoEntry = {
@@ -41,7 +51,32 @@ type DigestTodoEntry = {
   heading: string | null;
   done: boolean;
   text: string;
+  editedSurvivor?: boolean;
 };
+
+const MAX_TIMELINE_LINES = 30;
+const MAX_TIMELINE_CHARS = 4000;
+
+function stripMeetingTimelineBlock(markdown: string, noteId: number): string {
+  const start = `<!-- pa:note:${noteId} -->`;
+  const end = `<!-- /pa:note:${noteId} -->`;
+  const lines = markdown.split(/\r?\n/);
+  const kept: string[] = [];
+  let inside = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!inside && trimmed === start) {
+      inside = true;
+      continue;
+    }
+    if (inside) {
+      if (trimmed === end) inside = false;
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n");
+}
 
 function extractMarkdownHeadings(text: string): string[] {
   const headings: string[] = [];
@@ -60,25 +95,29 @@ function headingForLine(lines: readonly string[], lineNum: number): string | nul
   return null;
 }
 
-// Builds a fixed-budget per-project digest of headings, open items (full), and done items (one-line).
+// Builds a fixed-budget per-project digest of headings, open items (full), done items (one-line), and recent timeline entries.
 export function buildProjectDigest(params: {
   projectId: string;
   projectName: string;
   effectiveMap: EffectiveMap;
   registry: Pick<ProjectRegistry, "isFileWriteAllowed">;
   maxChars?: number;
+  reextractSource?: ReextractDigestFilter;
 }): ProjectDigest {
-  const { projectId, projectName, effectiveMap, registry, maxChars = DEFAULT_DIGEST_MAX_CHARS } = params;
+  const { projectId, projectName, effectiveMap, registry, maxChars = DEFAULT_DIGEST_MAX_CHARS, reextractSource } = params;
   const isAllowed = (rel: string) => registry.isFileWriteAllowed(projectId, rel);
 
   const wishesDecision = classifyListWrite(effectiveMap.wishes, isAllowed);
   const todoTargetDecision = classifyListWrite(effectiveMap.todo_target, isAllowed);
+  const timelineDecision = classifyListWrite(effectiveMap.timeline, isAllowed);
 
   const lookup: DigestLookup = {
     wishesRelPath: effectiveMap.wishes.path,
     wishesWritable: wishesDecision.writable,
     todoTargetRelPath: effectiveMap.todo_target.path,
     todoTargetWritable: todoTargetDecision.writable,
+    timelineRelPath: effectiveMap.timeline.path,
+    timelineWritable: timelineDecision.writable,
     writableTodoFiles: new Set<string>(),
     wishStatusById: new Map(),
     todoDoneById: new Map(),
@@ -106,6 +145,7 @@ export function buildProjectDigest(params: {
         const rawLine = (rawLines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
         const trailing = parseTrailingMarker(rawLine);
         const hasRealMarkerId = Boolean(trailing.marker?.id && wish.id === trailing.marker.id);
+        if (hasRealMarkerId && reextractSource?.uneditedItemIds.has(wish.id)) continue;
         // Items of read-only files or status-less wishes appear without an ID so they are not re-added or targeted.
         const id = wishesDecision.writable && hasRealMarkerId && wish.status !== "none" ? wish.id : null;
         if (id && wish.status !== "none") {
@@ -118,6 +158,7 @@ export function buildProjectDigest(params: {
           sectionTitle: section.title,
           title: wish.textMd.replace(/\s+/g, " ").trim(),
           detail: wish.detailMd,
+          editedSurvivor: Boolean(hasRealMarkerId && reextractSource?.editedSurvivorIds.has(wish.id)),
         };
         if (wish.status === "done") doneWishes.push(entry);
         else openWishes.push(entry);
@@ -151,7 +192,9 @@ export function buildProjectDigest(params: {
       if (!md) continue;
       const parsed = parseTodoLines(md, "Todos file");
       for (const task of parsed.tasks) {
-        const id = decision.writable && task.marker?.id ? task.marker.id : null;
+        const markerId = task.marker?.id ?? null;
+        if (markerId && reextractSource?.uneditedItemIds.has(markerId)) continue;
+        const id = decision.writable && markerId ? markerId : null;
         if (id) {
           lookup.todoDoneById.set(id, task.done);
           lookup.fileById.set(id, entry.path);
@@ -162,6 +205,7 @@ export function buildProjectDigest(params: {
           heading: headingForLine(parsed.lines, task.line),
           done: task.done,
           text: task.text,
+          editedSurvivor: Boolean(markerId && reextractSource?.editedSurvivorIds.has(markerId)),
         };
         if (task.done) doneTodos.push(todo);
         else openTodos.push(todo);
@@ -169,6 +213,26 @@ export function buildProjectDigest(params: {
     } catch {
       // Unreadable or oversized to-do files are skipped cleanly from the digest.
     }
+  }
+
+  let recentTimelineLines: string[] = [];
+  if (timelineDecision.readable && timelineDecision.absPath) {
+    const rawTimeline = readText(timelineDecision.absPath) ?? "";
+    const filteredTimeline = reextractSource?.kind === "meeting" ? stripMeetingTimelineBlock(rawTimeline, reextractSource.noteId) : rawTimeline;
+    const contentLines = filteredTimeline
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter((l) => l.trim().length > 0 && !/^<!--\s*\/?pa:note:/.test(l.trim()));
+    const tail = contentLines.slice(-MAX_TIMELINE_LINES);
+    let chars = 0;
+    const kept: string[] = [];
+    for (let i = tail.length - 1; i >= 0; i--) {
+      const line = tail[i]!;
+      if (chars + line.length + 1 > MAX_TIMELINE_CHARS && kept.length > 0) break;
+      kept.unshift(line);
+      chars += line.length + 1;
+    }
+    recentTimelineLines = kept;
   }
 
   const render = (dropDoneCount: number, shortenWishCount: number): string => {
@@ -190,7 +254,8 @@ export function buildProjectDigest(params: {
       for (let i = 0; i < openWishes.length; i++) {
         const w = openWishes[i]!;
         const idPart = w.id ?? "readonly";
-        out.push(`- [${idPart}] (${w.status}) [${w.sectionTitle}] ${w.title}`);
+        const editedTag = w.editedSurvivor ? " [from this meeting, edited]" : "";
+        out.push(`- [${idPart}] (${w.status}) [${w.sectionTitle}]${editedTag} ${w.title}`);
         if (w.detail && i >= shortenWishCount) {
           for (const dLine of w.detail.split(/\r?\n/)) {
             if (dLine.trim()) out.push(`  ${dLine}`);
@@ -207,14 +272,15 @@ export function buildProjectDigest(params: {
       for (const t of openTodos) {
         const idPart = t.id ?? "readonly";
         const loc = t.heading ? `${t.file} :: ${t.heading}` : t.file;
-        out.push(`- [${idPart}] (${loc}) ${t.text}`);
+        const editedTag = t.editedSurvivor ? " [from this meeting, edited]" : "";
+        out.push(`- [${idPart}] (${loc})${editedTag} ${t.text}`);
       }
     }
 
     // Done items: one line each (`id | kind | status | title`), dropped oldest-first when over budget.
     const allDone = [
-      ...doneWishes.map((w) => `${w.id ?? "-"} | wish | done | ${w.title}`),
-      ...doneTodos.map((t) => `${t.id ?? "-"} | todo | done | ${t.text}`),
+      ...doneWishes.map((w) => `${w.id ?? "-"} | wish | done | ${w.title}${w.editedSurvivor ? " [from this meeting, edited]" : ""}`),
+      ...doneTodos.map((t) => `${t.id ?? "-"} | todo | done | ${t.text}${t.editedSurvivor ? " [from this meeting, edited]" : ""}`),
     ];
     const keptDone = dropDoneCount > 0 ? allDone.slice(dropDoneCount) : allDone;
     out.push("");
@@ -223,6 +289,12 @@ export function buildProjectDigest(params: {
       out.push("(none)");
     } else {
       for (const line of keptDone) out.push(line);
+    }
+
+    if (recentTimelineLines.length > 0) {
+      out.push("");
+      out.push("## Recent timeline");
+      for (const line of recentTimelineLines) out.push(line);
     }
     return out.join("\n");
   };

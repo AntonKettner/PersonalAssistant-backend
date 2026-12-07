@@ -17,10 +17,13 @@ import { getKv, notifyInbox, setKv, type Notify } from "../../core/state";
 import { removeAutoProject, scaffoldProject, TriageError } from "../../core/triage";
 import { createProjectWriter, type ProjectWriter } from "../../core/writer";
 import { type OpenWhisprNote, type OpenWhisprReader, transcriptHash } from "./db";
-import { MeetingOwnershipSchema, removeMeetingFiles, resolveMeetingPaths, RouteChangedError, SynthesisQueue, synthesizeMeeting } from "./executor";
+import { MeetingOwnershipSchema, MeetingReplayOutputSchema, removeMeetingFiles, resolveMeetingPaths, RouteChangedError, SynthesisQueue, synthesizeMeeting, type MeetingReplayOutput } from "./executor";
 import { renderTranscript } from "./render";
 
-const RETRY_SECONDS = [60, 300, 900];
+// Concept §6: backoff per source (10 min -> 30 min -> 2 h -> 6 h).
+const RETRY_SECONDS = [600, 1800, 7200, 21600];
+const DEFAULT_DAILY_CAP = 200;
+const DAY_MS = 24 * 60 * 60_000;
 export const HEARTBEAT_FRESH_MS = 30_000;
 export const HEARTBEAT_FILE = "pa-recording-state.json";
 
@@ -28,6 +31,7 @@ type SyncState = {
   note_id: number;
   status: NoteSyncStatus;
   transcript_sha256: string;
+  applied_sha256: string | null;
   last_seen_change_at: number;
   routed_project_id: string | null;
   routed_root: string | null;
@@ -55,6 +59,7 @@ type WatcherOptions = {
   writer?: ProjectWriter;
   hasOpenTodoSession?: () => boolean;
   hasOpenWishSession?: (projectRoot: string) => boolean;
+  dailyCap?: number;
   micInUse?: () => Promise<readonly string[] | null>;
   heartbeat?: () => RecordingHeartbeat | null;
   notify?: Notify;
@@ -121,7 +126,7 @@ function parseStored<T>(schema: z.ZodType<T>, json: string | null | undefined) {
 const ReplayEntry = z.object({
   sha: z.string(),
   routeId: z.string(),
-  output: SynthesisOutputSchema,
+  output: MeetingReplayOutputSchema,
 });
 
 export class DryRunError extends Error {}
@@ -159,7 +164,18 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     // Non-fatal if legacy state cannot be read in minimal test harnesses.
   }
   const projects = createProjectCatalog(registry);
-  const queryState = db.query<SyncState, [number]>(`SELECT note_id, status, transcript_sha256, last_seen_change_at,
+  const dailyCap = options.dailyCap ?? DEFAULT_DAILY_CAP;
+  const dailyCapReached = (at: number): boolean => {
+    try {
+      const row = db
+        .query<{ n: number }, [number]>("SELECT COUNT(*) AS n FROM provider_runs WHERE occurred_at >= ?")
+        .get(at - DAY_MS);
+      return (row?.n ?? 0) >= dailyCap;
+    } catch {
+      return false;
+    }
+  };
+  const queryState = db.query<SyncState, [number]>(`SELECT note_id, status, transcript_sha256, applied_sha256, last_seen_change_at,
     routed_project_id, routed_root, attempts, next_retry_at, applied_rev, attempted_rev FROM note_sync_state WHERE note_id = ?`);
   const pendingFor = db.query<PendingTriage, [number]>(`SELECT ${PENDING_COLUMNS} FROM triage_items
     WHERE note_id = ? AND status = 'pending'`);
@@ -189,7 +205,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     };
     return {
       load: () => readEntry()?.output,
-      save: (output: z.infer<typeof SynthesisOutputSchema>) => {
+      save: (output: MeetingReplayOutput) => {
         setKv(db, key, JSON.stringify({ sha, routeId, output }), now());
       },
       clear: () => db.run("DELETE FROM kv_state WHERE key = ?", [key]),
@@ -264,7 +280,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     }
     const attempts = state.attempts + 1;
     const failed = attempts >= settings().config.openwhispr.max_attempts;
-    const delay = RETRY_SECONDS[attempts - 1] ?? 900;
+    const delay = RETRY_SECONDS[attempts - 1] ?? RETRY_SECONDS[RETRY_SECONDS.length - 1]!;
     db.run(`UPDATE note_sync_state SET status = ?, attempts = ?, next_retry_at = ?, last_error = ?, updated_at = ?, attempted_rev = ?
       WHERE note_id = ?`, [failed ? "failed" : "active", attempts, failed ? null : time + delay * 1000, kind, time,
       failed ? rev : state.attempted_rev, noteId]);
@@ -274,6 +290,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   function eligible(note: OpenWhisprNote, state: SyncState, explicit: boolean, triage = false): boolean {
     if (note.session !== null && !note.session.finalized) return false;
     if ((!triage && state.status !== "active") || !settings().config.openwhispr.enabled || signal?.aborted || (state.next_retry_at ?? 0) > now() || providers.untrustedReadyAt() > now()) return false;
+    if (!explicit && !triage && dailyCapReached(now())) return false;
     const { config } = settings();
     return explicit || (now() - state.last_seen_change_at >= config.openwhispr.quiet_window_sec * 1000 &&
       renderTranscript(note, config.self_label, null).wordCount >= config.openwhispr.min_words);
@@ -294,7 +311,12 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     }, projects.map(({ route }) => route), config, complete, homeDir);
   }
 
-  function schedule(noteId: number, explicit = false, filing?: Filing): Promise<NoteSyncStatus | undefined> {
+  function schedule(
+    noteId: number,
+    explicit = false,
+    filing?: Filing,
+    runOpts?: { forceResync?: boolean; reextract?: boolean },
+  ): Promise<NoteSyncStatus | undefined> {
     if (claimed.has(noteId) || signal?.aborted) return Promise.resolve(undefined);
     claimed.add(noteId);
     return queue.run(async () => {
@@ -375,7 +397,13 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
                 note, route, classification, config: settings().config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
                 discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
                 hasOpenTodoSession: options.hasOpenTodoSession,
-                db, now, validateRoute, ownership: storedOwnership,
+                db, writer, registry,
+                forceResync: runOpts?.forceResync,
+                reextract: runOpts?.reextract,
+                appliedSha: state.applied_sha256,
+                currentSha: state.transcript_sha256,
+                previousProjectId: state.routed_project_id,
+                now, validateRoute, ownership: storedOwnership,
               }),
             };
           });
@@ -445,12 +473,18 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             fileRel: item.fileRel,
             status: item.status,
           }));
+          const ownedWishItems = listOwnedItemsForSource(db, original.route.id, "meeting", String(noteId), "wish").map((item) => ({
+            itemId: item.itemId,
+            text: item.text,
+            fileRel: item.fileRel,
+            status: item.status,
+          }));
           const createdBackups = await locks.withProject(original.route.id, () =>
             removeMeetingFiles({
               noteId, route: original.route, root: original.root, config: settings().config,
               ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline],
               childProjects, isFileAllowed: (rel) => registry.isFileWriteAllowed(original.route.id, rel), backupDir,
-              ownedTodoItems,
+              ownedTodoItems, ownedWishItems, db, now,
             }),
           );
           const prevBackups = (original.ownership.backups ?? []).filter((b): b is { path: string; sha256: string } => typeof b !== "string");
@@ -527,11 +561,12 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     const work = notes.map(async (note) => {
       const existing = queryState.get(note.id);
       const accepted = !existing || existing.status === "active" ||
-        (existing.status === "preexisting" && request.noteId === note.id) || (existing.status === "done" && request.forceResync);
+        (existing.status === "preexisting" && request.noteId === note.id) ||
+        (existing.status === "done" && (request.forceResync || request.reextract));
       if (!accepted || request.dryRun || claimed.has(note.id)) return { id: note.id, status: undefined };
       observe(note, false, now());
       reactivate(note.id);
-      return { id: note.id, status: await schedule(note.id, true) };
+      return { id: note.id, status: await schedule(note.id, true, undefined, { forceResync: request.forceResync, reextract: request.reextract }) };
     });
     for (const { id, status } of await Promise.all(work)) {
       if (status === "done") response.processed.push(id);
