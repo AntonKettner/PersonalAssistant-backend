@@ -441,6 +441,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             itemId: item.itemId,
             text: item.text,
             fileRel: item.fileRel,
+            status: item.status,
           }));
           const createdBackups = await locks.withProject(original.route.id, () =>
             removeMeetingFiles({

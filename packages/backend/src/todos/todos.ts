@@ -138,6 +138,7 @@ export function listTodos(projects: readonly Project[], deps: {
             file: relPath,
             editable: fileEditable,
             itemRevision: todoItemRevision(listedPath, item.id, item.done, item.text),
+            fileRevision: fileRev,
           });
         }
       } catch {

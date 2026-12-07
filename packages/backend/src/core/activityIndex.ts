@@ -54,7 +54,12 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
   const sourceKind = event.source.kind;
   const sourceId = sourceIdOf(event.source);
   const migrated = "migrated" in event && event.migrated ? 1 : 0;
-  const storedEventId = "storedEventId" in event ? (event.storedEventId ?? null) : null;
+  const storedEventId =
+    "storedEventId" in event
+      ? (event.storedEventId ?? null)
+      : "targetEventId" in event
+        ? (event.targetEventId ?? null)
+        : null;
   const itemId = "itemId" in event ? (event.itemId ?? null) : null;
   const itemKind = "kind" in event && typeof event.kind === "string"
     ? event.kind
@@ -203,6 +208,31 @@ export function indexLogEvents(db: Database, projectId: string, events: readonly
   db.transaction(() => {
     for (const event of events) applyEventToIndex(db, projectId, event, nowMs);
   })();
+}
+
+// Incrementally syncs any unindexed JSONL activity log events from disk into SQLite (recovers crashes between JSONL append and DB index).
+export function syncProjectLogToIndex(
+  db: Database,
+  projectId: string,
+  projectRoot: string,
+  allowedRoots: readonly string[],
+  homeDir?: string,
+  nowMs = Date.now(),
+): { syncedEvents: number } {
+  const entries = readProjectLog(projectRoot, allowedRoots, homeDir);
+  if (entries.length === 0) return { syncedEvents: 0 };
+  let syncedEvents = 0;
+  db.transaction(() => {
+    const existsStmt = db.query<{ event_id: string }, [string, string]>(
+      "SELECT event_id FROM activity_events WHERE project_id = ? AND event_id = ?",
+    );
+    for (const { event } of entries) {
+      if (existsStmt.get(projectId, event.eventId)) continue;
+      applyEventToIndex(db, projectId, event, nowMs);
+      syncedEvents++;
+    }
+  })();
+  return { syncedEvents };
 }
 
 // Rebuilds a project's SQLite index cleanly from its append-only .personal-assistant/log/*.jsonl files.

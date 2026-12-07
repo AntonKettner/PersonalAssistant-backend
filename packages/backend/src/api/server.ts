@@ -16,6 +16,7 @@ import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
 import { getProjectKnownIds, indexLogEvents } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
+import { parseTodoLines } from "../todos/parser";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createRevisionSnapshots, createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
@@ -599,13 +600,29 @@ export function createApi(deps: ApiDeps) {
             if (!entry) return null;
             const decision = classifyListWrite(entry, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
             if (!decision.writable) return null;
-            return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, entry.path), policy: decision.policy, roots };
+            return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, entry.path), policy: decision.policy, roots, freshMap };
           } catch {
             return null;
           }
         };
         const resolved = checkWritable();
         if (resolved === null) return "unsupported" as const;
+        // Guard against legacy desktop clients omitting `file` on a multi-file project when another mapped file also has `(line, current)`.
+        if (!requestedFile && (edit.type === "set" || edit.type === "delete") && resolved.freshMap.todos.length > 1) {
+          for (const sibling of resolved.freshMap.todos) {
+            if (sibling.path === resolved.relPath || !sibling.valid || !sibling.absPath) continue;
+            try {
+              const sibFile = readTodos(sibling.absPath);
+              if (!sibFile) continue;
+              const sibTasks = parseTodoLines(sibFile.text, "Todos file").tasks;
+              if (sibTasks.some((t) => t.line === edit.line && t.text === edit.current)) {
+                return "stale" as const;
+              }
+            } catch {
+              // Ignore unreadable sibling when checking ambiguity.
+            }
+          }
+        }
         const adoptOptions = {
           projectRoot: project.root,
           projectId: project.projectId,
@@ -615,6 +632,9 @@ export function createApi(deps: ApiDeps) {
           existingIds: getProjectKnownIds(db, project.projectId),
           isIndexedOwner: watcher.writer.ownerMatcherFor(project.projectId, resolved.relPath),
         };
+        let pendingStoredEventId: string | undefined;
+        const ts = new Date().toISOString();
+        const source = { kind: "app" as const, session, occurredAt: ts };
         return writeTodoEdit(
           resolved.path,
           resolved.listed,
@@ -638,10 +658,7 @@ export function createApi(deps: ApiDeps) {
               : {}),
             adopt: adoptOptions,
             snapshots: revisionSnapshots,
-            onApplied: (info) => {
-              if (!info.itemId) return;
-              const ts = new Date().toISOString();
-              const source = { kind: "app" as const, session, occurredAt: ts };
+            beforeWriteLog: (info) => {
               const storedEventId = crypto.randomUUID();
               const logItem: LogItem =
                 info.kind === "todo.add"
@@ -649,28 +666,27 @@ export function createApi(deps: ApiDeps) {
                   : info.kind === "todo.delete"
                     ? { id: info.itemId, kind: "todo.delete", file: resolved.relPath, text: info.text }
                     : { id: info.itemId, kind: "todo.set", file: resolved.relPath, text: info.text, done: info.done };
-              const events: ActivityEvent[] = [
-                { v: 1, eventId: storedEventId, type: "stored", ts, source, items: [logItem] },
-                {
-                  v: 1,
-                  eventId: crypto.randomUUID(),
-                  type: "applied",
-                  ts,
-                  storedEventId,
-                  source,
-                  itemId: info.itemId,
-                  kind: info.kind,
-                  file: resolved.relPath,
-                  text: info.text,
-                  ...(info.done !== undefined ? { status: info.done ? "done" : "open" } : {}),
-                },
-              ];
-              try {
-                appendLogEvents(project.root, project.projectId, resolved.roots, events, homeDir);
-              } catch {
-                // Best-effort log append if .personal-assistant/ cannot be created in a constrained test repo.
-              }
-              indexLogEvents(db, project.projectId, events);
+              const storedEvent: ActivityEvent = { v: 1, eventId: storedEventId, type: "stored", ts, source, items: [logItem] };
+              appendLogEvents(project.root, project.projectId, resolved.roots, [storedEvent], homeDir);
+              indexLogEvents(db, project.projectId, [storedEvent]);
+              pendingStoredEventId = storedEventId;
+            },
+            onApplied: (info) => {
+              const appliedEvent: ActivityEvent = {
+                v: 1,
+                eventId: crypto.randomUUID(),
+                type: "applied",
+                ts,
+                storedEventId: pendingStoredEventId,
+                source,
+                itemId: info.itemId,
+                kind: info.kind,
+                file: resolved.relPath,
+                text: info.text,
+                ...(info.done !== undefined ? { status: info.done ? "done" : "open" } : {}),
+              };
+              appendLogEvents(project.root, project.projectId, resolved.roots, [appliedEvent], homeDir);
+              indexLogEvents(db, project.projectId, [appliedEvent]);
             },
           },
         );
@@ -821,7 +837,9 @@ export type ApiHandler = ReturnType<typeof createApi>;
 export function serveApi(socketPath: string, handler: ApiHandler) {
   const previous = process.umask(0o177);
   try {
-    return Bun.serve({ unix: socketPath, fetch: handler });
+    // @types/bun types idleTimeout as undefined on UnixServeOptions, but Bun honors idleTimeout: 0
+    // at runtime (otherwise its 10s default kills idle /api/events SSE streams despite server.timeout(req, 0)).
+    return Bun.serve({ unix: socketPath, fetch: handler, idleTimeout: 0 } as unknown as Bun.Serve.Options<undefined, never>);
   } finally {
     process.umask(previous);
   }

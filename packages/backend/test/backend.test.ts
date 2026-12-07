@@ -194,7 +194,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });

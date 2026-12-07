@@ -1031,7 +1031,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const origOwned = "- [ ] Original <!-- pa id=orig1111 n=1 -->\n";
     const renamedAbove = "- [ ] Renamed copy <!-- pa id=orig1111 n=1 -->\n";
     const adoptedDup = adoptTodosText(`${renamedAbove}${origOwned}`, {
-      isIndexedOwner: (id, text) => (id === "orig1111" ? (text === "Original" ? "owner" : "not_owner") : "unknown"),
+      isIndexedOwner: (id, text) => (id === "orig1111" ? (text === "Original" ? "owner" : "text_mismatch") : "unknown"),
     });
     const dupTasks = parseTodoLines(adoptedDup.content).tasks;
     expect(dupTasks[0]?.marker?.id).not.toBe("orig1111");
@@ -1108,7 +1108,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const m1Orig = "- [ ] M1 original <!-- pa id=m1111111 n=1 -->\n";
     const m1CopyAbove = "- [ ] M1 renamed copy <!-- pa id=m1111111 n=1 -->\n";
     const adoptedCross = adoptTodosText(`${m1CopyAbove}${m1Orig}`, {
-      isIndexedOwner: (id, text) => (id === "m1111111" ? (text === "M1 original" ? "owner" : "not_owner") : "unknown"),
+      isIndexedOwner: (id, text) => (id === "m1111111" ? (text === "M1 original" ? "owner" : "text_mismatch") : "unknown"),
     });
     const crossTasks = parseTodoLines(adoptedCross.content).tasks;
     expect(crossTasks[0]?.marker?.id).not.toBe("m1111111");
@@ -1120,7 +1120,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const dupLine = "- [ ] Same task <!-- pa id=same1111 n=1 -->\n";
     const dupDoc = `## My checklist\n\n${dupLine}\n## Original\n\n${dupLine}`;
     const adoptedAmb = adoptTodosText(dupDoc, {
-      isIndexedOwner: (id, text) => (id === "same1111" ? (text === "Same task" ? "owner" : "not_owner") : "unknown"),
+      isIndexedOwner: (id, text) => (id === "same1111" ? (text === "Same task" ? "owner" : "text_mismatch") : "unknown"),
     });
     const ambIds = parseTodoLines(adoptedAmb.content).tasks.map((t) => t.marker?.id);
     expect(ambIds).toHaveLength(2);
@@ -1247,7 +1247,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(matchesTodoOwnershipHash("- [ ] Follow up\u00A0 <!-- pa id=abcd1234 n=1 -->\n", 1, [origLegacyHash])).toBe(false);
     const bomLegacyHash = Bun.CryptoHasher.hash("sha256", "\uFEFF- [ ] Task <!-- pa:n1 -->\n", "hex");
     expect(matchesTodoOwnershipHash("- [ ] Task <!-- pa:n1 -->\n", 1, [bomLegacyHash])).toBe(true);
-    const siblingAdopted = adoptTodosText("- [ ] Copied <!-- pa id=abcd1234 -->\n", { existingIds: new Set(["abcd1234"]) });
+    const siblingAdopted = adoptTodosText("- [ ] Copied <!-- pa id=abcd1234 -->\n", { otherFileIds: new Set(["abcd1234"]) });
     expect(siblingAdopted.changed).toBe(true);
     expect(parseTodoLines(siblingAdopted.content).tasks[0]?.marker?.id).not.toBe("abcd1234");
 

@@ -15,6 +15,7 @@ import {
   isItemTombstoned,
   listOwnedItemsForSource,
   listPendingStoredEvents,
+  syncProjectLogToIndex,
   type IndexedItem,
 } from "./activityIndex";
 import {
@@ -62,6 +63,8 @@ export type PureWriteResult = {
   content: string;
   changed: boolean;
   results: WriteItemResult[];
+  removedIds?: string[];
+  skippedRemoveIds?: string[];
 };
 
 const taskSignature = (task: {
@@ -238,15 +241,18 @@ export function applyItemsToTodoFile(
     source?: SourceRef;
     deferredItemIds?: ReadonlySet<string>;
     deferAll?: boolean;
-    removeIds?: readonly { itemId: string; expectedText: string }[];
+    removeIds?: readonly { itemId: string; expectedText: string; expectedStatus?: string | null }[];
   },
 ): PureWriteResult {
   const results: WriteItemResult[] = [];
+  const removedIds: string[] = [];
+  const skippedRemoveIds: string[] = [];
   if (source && !editableText(source)) {
     for (const item of items) {
       results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "uneditable" });
     }
-    return { content: source, changed: false, results };
+    for (const rem of options?.removeIds ?? []) skippedRemoveIds.push(rem.itemId);
+    return { content: source, changed: false, results, removedIds, skippedRemoveIds };
   }
   let content = source;
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
@@ -259,21 +265,37 @@ export function applyItemsToTodoFile(
     for (const item of items) {
       results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unparseable" });
     }
-    return { content: source, changed: false, results };
+    for (const rem of options?.removeIds ?? []) skippedRemoveIds.push(rem.itemId);
+    return { content: source, changed: false, results, removedIds, skippedRemoveIds };
   }
 
-  // First process any requested removals (only removing lines whose marker ID and text match logged text).
+  // First process any requested removals (only removing lines whose marker ID, text, and checkbox status match logged values).
   if (options?.removeIds && options.removeIds.length > 0) {
     const parsed = parseTodoLines(content, "Todos file");
     const lines = [...parsed.lines];
     const removeIndexes: number[] = [];
+    const indexToRemId = new Map<number, string>();
     for (const rem of options.removeIds) {
       if (options.deferAll || options.deferredItemIds?.has(rem.itemId)) continue;
-      const matches = parsed.tasks.filter((t) => t.marker?.id === rem.itemId && t.text === rem.expectedText);
-      if (matches.length === 1) removeIndexes.push(matches[0]!.index);
+      const matches = parsed.tasks.filter(
+        (t) =>
+          t.marker?.id === rem.itemId &&
+          t.text === rem.expectedText &&
+          (rem.expectedStatus === undefined || rem.expectedStatus === null || (t.done ? "done" : "open") === rem.expectedStatus),
+      );
+      if (matches.length === 1) {
+        removeIndexes.push(matches[0]!.index);
+        indexToRemId.set(matches[0]!.index, rem.itemId);
+      } else {
+        skippedRemoveIds.push(rem.itemId);
+      }
     }
     if (removeIndexes.length > 0) {
-      safeRemoveTodoLines(lines, removeIndexes, newline);
+      const actuallyRemoved = safeRemoveTodoLines(lines, removeIndexes, newline);
+      for (const [idx, remId] of indexToRemId) {
+        if (actuallyRemoved.has(idx)) removedIds.push(remId);
+        else skippedRemoveIds.push(remId);
+      }
       content = lines.join("");
       if (hasBom && content && !content.startsWith("\uFEFF")) content = `\uFEFF${content}`;
     }
@@ -420,7 +442,7 @@ export function applyItemsToTodoFile(
     results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsupported_kind" });
   }
 
-  return { content, changed: content !== source, results };
+  return { content, changed: content !== source, results, removedIds, skippedRemoveIds };
 }
 
 // Pure writer for a wishes file: handles wish.add, wish.status, wish.detail, wish.set, wish.delete.
@@ -671,8 +693,8 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     return (id: string, text: string) => {
       const indexed = getIndexedItem(db, projectId, id);
       if (!indexed || indexed.deleted) return "unknown";
-      if (indexed.fileRel !== relPath) return "not_owner";
-      return indexed.text === text ? "owner" : "not_owner";
+      if (indexed.fileRel !== relPath) return "other_file";
+      return indexed.text === text ? "owner" : "text_mismatch";
     };
   }
 
@@ -704,6 +726,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     allowedRoots: readonly string[],
   ): Set<string> {
     const knownIds = getProjectKnownIds(db, projectId);
+    const otherFileIds = new Set<string>();
     const isAllowed = (rel: string) => registry.isFileWriteAllowed(projectId, rel);
     const seen = new Set<string>();
     const entries = [effectiveMap.todo_target, ...effectiveMap.todos];
@@ -716,7 +739,10 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           const ro = readTodos(decision.absPath);
           if (ro) {
             for (const task of parseTodoLines(ro.text).tasks) {
-              if (task.marker?.id) knownIds.add(task.marker.id);
+              if (task.marker?.id) {
+                knownIds.add(task.marker.id);
+                otherFileIds.add(task.marker.id);
+              }
             }
           }
         } catch {
@@ -735,12 +761,16 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           homeDir,
           hasOpenEditSession: options.hasOpenTodoSession,
           existingIds: knownIds,
+          otherFileIds,
           isIndexedOwner: ownerMatcherFor(projectId, decision.relPath),
         });
         const text = adopted.content;
         if (text) {
           for (const task of parseTodoLines(text).tasks) {
-            if (task.marker?.id) knownIds.add(task.marker.id);
+            if (task.marker?.id) {
+              knownIds.add(task.marker.id);
+              otherFileIds.add(task.marker.id);
+            }
           }
         }
       } catch {
@@ -795,7 +825,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       itemsByFile.set(item.file, list);
     }
 
-    const removesByFile = new Map<string, { itemId: string; expectedText: string }[]>();
+    const removesByFile = new Map<string, { itemId: string; expectedText: string; expectedStatus?: string | null }[]>();
     for (const remId of removesToApply) {
       const indexed = getIndexedItem(db, projectId, remId);
       if (!indexed || indexed.deleted) {
@@ -812,7 +842,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
         continue;
       }
       const list = removesByFile.get(indexed.fileRel) ?? [];
-      list.push({ itemId: remId, expectedText: indexed.text });
+      list.push({ itemId: remId, expectedText: indexed.text, expectedStatus: indexed.status });
       removesByFile.set(indexed.fileRel, list);
     }
 
@@ -992,7 +1022,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           });
         }
       }
-      for (const rem of fileRemoves) {
+      for (const remId of pureResult.removedIds ?? []) {
         logEvents.push({
           v: 1,
           eventId: randomUUID(),
@@ -1000,9 +1030,22 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           ts,
           targetEventId: stored.eventId,
           source: stored.source,
-          itemId: rem.itemId,
+          itemId: remId,
           file: relPath,
           reason: "replaced_on_reextract",
+        });
+      }
+      for (const skippedId of pureResult.skippedRemoveIds ?? []) {
+        logEvents.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: stored.eventId,
+          source: stored.source,
+          itemId: skippedId,
+          file: relPath,
+          reason: "edited_or_guarded",
         });
       }
     }
@@ -1101,8 +1144,13 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           const removeIndexes: number[] = [];
           const indexToItem = new Map<number, IndexedItem>();
           for (const item of items) {
-            // Rule 1: only remove if marker ID is uniquely in the file AND text equals logged text (otherwise edited survivor).
-            const matches = parsed.tasks.filter((t) => t.marker?.id === item.itemId && t.text === item.text);
+            // Rule 1: only remove if marker ID is uniquely in the file AND text & checkbox status equal logged values (otherwise edited survivor).
+            const matches = parsed.tasks.filter(
+              (t) =>
+                t.marker?.id === item.itemId &&
+                t.text === item.text &&
+                (item.status === null || (t.done ? "done" : "open") === item.status),
+            );
             if (matches.length === 1) {
               removeIndexes.push(matches[0]!.index);
               indexToItem.set(matches[0]!.index, item);
@@ -1174,15 +1222,16 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     });
   }
 
-  // Sweeper: replays stored-but-unapplied, deferred, and pending-removal events for one project.
+  // Sweeper: syncs any unindexed JSONL events into SQLite first, then replays stored-but-unapplied, deferred, and pending-removal events.
   async function sweepProject(projectId: string): Promise<{ processedEvents: number; appliedCount: number; deferredCount: number }> {
     return locks.withProject(projectId, () => {
-      const pending = listPendingStoredEvents(db, projectId);
-      if (pending.length === 0) return { processedEvents: 0, appliedCount: 0, deferredCount: 0 };
       const map = registry.effectiveMap(projectId, true);
       if (!map || map.configError) return { processedEvents: 0, appliedCount: 0, deferredCount: 0 };
       const allowedRoots = options.allowedRoots();
       const canonicalRoot = canonicalizePath(map.root, homeDir);
+      syncProjectLogToIndex(db, projectId, canonicalRoot, allowedRoots, homeDir, now());
+      const pending = listPendingStoredEvents(db, projectId);
+      if (pending.length === 0) return { processedEvents: 0, appliedCount: 0, deferredCount: 0 };
       let appliedCount = 0;
       let deferredCount = 0;
       for (const entry of pending) {

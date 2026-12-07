@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join, relative, sep } from "node:path";
 import { canonicalizePath } from "@pa/shared/paths";
 import { z } from "zod";
+import { adoptTodoFile } from "../todos/adopt";
 import { parseTodoLines } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "./activityLog";
@@ -239,9 +240,32 @@ export function migrateLegacyOwnership(options: {
     const candidates: CandidateTask[] = [];
     for (const [absPath, fileRel] of filesToScan) {
       try {
-        const file = readTodos(absPath);
+        let file = readTodos(absPath);
         if (!file) continue;
-        const parsed = parseTodoLines(file.text, "Todos file");
+        let parsed = parseTodoLines(file.text, "Todos file");
+        // Adopt writable files that still hold pre-adoption legacy `<!-- pa:n<id> -->` markers so unique hits resolve to stable item IDs.
+        const hasLegacyForNote = parsed.tasks.some((t) => t.marker?.noteId === claim.noteId && (t.marker.legacy || t.marker.id === null));
+        if (hasLegacyForNote && map) {
+          const entry = map.todo_target.path === fileRel ? map.todo_target : map.todos.find((e) => e.path === fileRel);
+          if (entry) {
+            const decision = classifyListWrite(entry, (rel) => registry.isFileWriteAllowed(claim.projectId, rel));
+            if (decision.writable) {
+              const adopted = adoptTodoFile({
+                projectRoot: canonicalRoot,
+                projectId: claim.projectId,
+                allowedRoots,
+                relPath: decision.relPath,
+                absPath: decision.absPath,
+                policy: decision.policy,
+                homeDir,
+              });
+              if (adopted.status === "adopted") {
+                file = { text: adopted.content, editable: true };
+                parsed = parseTodoLines(file.text, "Todos file");
+              }
+            }
+          }
+        }
         for (const task of parsed.tasks) {
           if (task.marker?.noteId !== claim.noteId) continue;
           candidates.push({

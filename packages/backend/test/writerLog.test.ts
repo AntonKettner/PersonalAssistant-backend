@@ -150,11 +150,16 @@ describe("C3: One writer, activity log, app edits through it", () => {
     const session = "editor-1";
     expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
 
-    // 2. While editor is open, another item is inserted ABOVE Task A and Task B is ticked (changing file revision & shifting lines!).
-    writeFileSync(
-      todosPath,
-      "- [ ] Inserted above <!-- pa id=cccc3333 -->\n- [ ] Task A <!-- pa id=aaaa1111 -->\n- [x] Task B <!-- pa id=bbbb2222 -->\n",
-    );
+    // 2. While editor is open, another item is applied via the real writer (changing file revision) and Task B is ticked.
+    await h.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "app", session: "other-writer", occurredAt: new Date().toISOString() },
+      adopt: false,
+      items: [
+        { id: "cccc3333", kind: "todo.add", file: ".todos/README.md", text: "Added while open" },
+        { id: "bbbb2222", kind: "todo.done", file: ".todos/README.md", from: false },
+      ],
+    });
 
     // 3. User ticks Task A using the OLD revision R1 and OLD line 1 -> succeeds by resolving ID aaaa1111!
     const editA = await h.send("POST", "/api/todos/items", {
@@ -266,20 +271,150 @@ describe("C3: One writer, activity log, app edits through it", () => {
     ]);
     expect(res.projects[0]?.items[1]?.itemRevision).toMatch(/^[0-9a-f]{16}$/);
 
-    // Edit the item in the non-target mapped file `.todos/backend.md`.
+    // Edit the item in the non-target mapped file `.todos/backend.md` using the `itemRevision` returned by GET /api/todos.
     const session = "multi-session-1";
     expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
-    const backendRev = Bun.CryptoHasher.hash("sha256", `${backendPath}\0${readFileSync(backendPath, "utf8")}`, "hex").slice(0, 16);
+    const backendItem = res.projects[0]!.items[1]!;
     const editRes = await h.send("POST", "/api/todos/items", {
       root: res.projects[0]!.root,
       session,
-      revision: backendRev,
+      revision: backendItem.itemRevision!,
       file: ".todos/backend.md",
       edit: { type: "set", line: 1, current: "Backend task", done: true },
     });
     expect(editRes.status).toBe(200);
     expect(readFileSync(backendPath, "utf8")).toBe("- [x] Backend task <!-- pa id=back2222 -->\n");
     expect(readFileSync(readmePath, "utf8")).toBe("- [ ] Primary task <!-- pa id=prim1111 -->\n");
+
+    // Sol A1 guard: when two mapped files share identical `(line, current)` and `file` is omitted, refuse without deleting primary!
+    writeFileSync(readmePath, "- [ ] Shared text <!-- pa id=prim1111 -->\n");
+    writeFileSync(backendPath, "- [ ] Shared text <!-- pa id=back2222 -->\n");
+    const ambList = (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    const ambDel = await h.send("POST", "/api/todos/items", {
+      root: ambList.projects[0]!.root,
+      session,
+      revision: ambList.projects[0]!.revision,
+      edit: { type: "delete", line: 1, current: "Shared text" },
+    });
+    expect([ambDel.status, await ambDel.json()]).toEqual([409, { error: "stale" }]);
+    expect(readFileSync(readmePath, "utf8")).toBe("- [ ] Shared text <!-- pa id=prim1111 -->\n");
+    expect(readFileSync(backendPath, "utf8")).toBe("- [ ] Shared text <!-- pa id=back2222 -->\n");
+    h.db.close();
+  });
+
+  test("R1 council regressions: adopt keeps own IDs & in-place edits, sweeper catches JSONL-only crash, guarded removal settles, legacy pa:n migrates, reroute keeps completed tasks, unmarked delete logs", async () => {
+    const h = makeEnv("pa-c3-r1-");
+    mkdirSync(join(h.alpha, ".todos"), { recursive: true });
+    const todosPath = join(h.alpha, ".todos", "README.md");
+
+    // 1. Opus B1: adoptTodosText never rekeys an already-indexed unique item or an in-place human-edited unique item.
+    const ownTask = "- [ ] Task A <!-- pa id=aaaa1111 n=10 -->\n";
+    expect(
+      adoptTodosText(ownTask, {
+        existingIds: new Set(["aaaa1111"]),
+        isIndexedOwner: () => "owner",
+      }),
+    ).toMatchObject({ changed: false, deduplicated: 0 });
+    expect(
+      adoptTodosText("- [ ] Human renamed A <!-- pa id=aaaa1111 n=10 -->\n", {
+        existingIds: new Set(["aaaa1111"]),
+        isIndexedOwner: () => "text_mismatch",
+      }),
+    ).toMatchObject({ changed: false, deduplicated: 0 });
+    // But an ID indexed in another file IS rekeyed.
+    const movedCopy = adoptTodosText(ownTask, {
+      existingIds: new Set(["aaaa1111"]),
+      isIndexedOwner: () => "other_file",
+    });
+    expect(movedCopy.changed).toBe(true);
+    expect(movedCopy.deduplicated).toBe(1);
+
+    // 2. Sol B1: sweeper catches a crash between JSONL append and SQLite indexing (JSONL-only stored event).
+    writeFileSync(todosPath, "- [ ] Base <!-- pa id=base1111 -->\n");
+    const ts = new Date().toISOString();
+    const jsonlOnly: StoredEvent = {
+      v: 1,
+      eventId: "evt-jsonl-only",
+      type: "stored",
+      ts,
+      source: { kind: "meeting", noteId: 99, title: "JSONL crash", occurredAt: ts },
+      items: [{ id: "jsnl1111", kind: "todo.add", file: ".todos/README.md", text: "Recovered from JSONL" }],
+    };
+    appendLogEvents(h.alpha, "alpha", h.allowedRoots(), [jsonlOnly], h.root);
+    // Notice: we intentionally do NOT call indexLogEvents!
+    const sweptJsonl = await h.writer.sweepProject("alpha");
+    expect(sweptJsonl).toEqual({ processedEvents: 1, appliedCount: 1, deferredCount: 0 });
+    expect(readFileSync(todosPath, "utf8")).toContain("- [ ] Recovered from JSONL <!-- pa id=jsnl1111 n=99 -->\n");
+
+    // 3. Sol A2: reroute/removeSourceTodoItems preserves a task the user checked off ([x]).
+    writeFileSync(todosPath, readFileSync(todosPath, "utf8").replace("- [ ] Recovered from JSONL", "- [x] Recovered from JSONL"));
+    const remCompleted = await h.writer.removeSourceTodoItems({
+      projectId: "alpha",
+      projectRoot: h.alpha,
+      sourceKind: "meeting",
+      sourceId: "99",
+    });
+    expect(remCompleted.removedIds).toEqual([]);
+    expect(readFileSync(todosPath, "utf8")).toContain("- [x] Recovered from JSONL <!-- pa id=jsnl1111 n=99 -->\n");
+
+    // 4. Sol B4 / Opus B3: guarded removal of an edited item emits `skipped` (not `undone`), keeps item live in SQLite, and settles pending stored event.
+    await h.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "meeting", noteId: 99, occurredAt: ts },
+      items: [],
+      removeIds: ["jsnl1111"],
+      adopt: false,
+    });
+    expect(listPendingStoredEvents(h.db, "alpha")).toHaveLength(0);
+    expect(getIndexedItem(h.db, "alpha", "jsnl1111")?.deleted).toBe(false);
+
+    // 5. Sol B2: deleting an unmarked task via POST /api/todos/items writes durable stored + applied activity events.
+    writeFileSync(todosPath, "- [ ] Unmarked task\n- [ ] Keep me\n");
+    const listRes = (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    const sess = "unmarked-del-1";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: sess })).status).toBe(200);
+    const delRes = await h.send("POST", "/api/todos/items", {
+      root: listRes.projects[0]!.root,
+      session: sess,
+      revision: listRes.projects[0]!.revision,
+      edit: { type: "delete", line: 1, current: "Unmarked task" },
+    });
+    expect(delRes.status).toBe(200);
+    const appEvents = readProjectLog(h.alpha, h.allowedRoots(), h.root);
+    expect(appEvents.some((e) => e.event.type === "applied" && e.event.source.kind === "app" && e.event.kind === "todo.delete" && e.event.text === "Unmarked task")).toBe(true);
+
+    // 6. Sol B3 / Opus B4: migrator adopts pre-adoption `<!-- pa:n<id> -->` lines and migrates unique legacy hash to an item ID.
+    const migRoot = tempDir("pa-c3-r1-mig-");
+    const migConfigDir = join(migRoot, "config");
+    const migStateDir = join(migRoot, "state");
+    const migPrivat = join(migRoot, "Privat");
+    const migProjects = join(migRoot, "Projects");
+    const migAlpha = join(migPrivat, "alpha");
+    mkdirSync(migConfigDir, { recursive: true });
+    mkdirSync(migStateDir, { recursive: true });
+    mkdirSync(migProjects, { recursive: true });
+    mkdirSync(join(migAlpha, ".todos"), { recursive: true });
+    runGit(migAlpha, "init", "-q");
+    writeFileSync(join(migConfigDir, "config.yaml"), stringify({ version: 1, roots: { privat: migPrivat, projects: migProjects } }));
+    writeFileSync(
+      join(migConfigDir, "routes.yaml"),
+      stringify({ version: 1, routes: [{ id: "alpha", name: "Alpha", root_path: migAlpha, todos_path: ".todos/README.md", timeline_path: ".meetings/timeline.md" }] }),
+    );
+    const legacyLine = "- [ ] Pre-adoption legacy task <!-- pa:n42 -->\n";
+    const legacyPath = join(migAlpha, ".todos", "README.md");
+    writeFileSync(legacyPath, legacyLine);
+    const migDb = openState(migStateDir);
+    const migSettings = loadSettings({ configDir: migConfigDir, stateDir: migStateDir, homeDir: migRoot });
+    const migRegistry = createProjectRegistry({ db: migDb, settings: migSettings.get, homeDir: migRoot });
+    setKv(
+      migDb,
+      "openwhispr_ownership:42",
+      JSON.stringify({ raw: "r", note: "n", todos: [Bun.CryptoHasher.hash("sha256", legacyLine, "hex")], todosPath: legacyPath, projectId: "alpha", projectRoot: migAlpha, timeline: null }),
+    );
+    const migResult = migrateLegacyOwnership({ db: migDb, registry: migRegistry, allowedRoots: [migPrivat, migProjects], homeDir: migRoot });
+    expect(migResult).toEqual({ ran: true, migratedItems: 1, skippedAmbiguous: 0 });
+    expect(listOwnedItemsForSource(migDb, "alpha", "meeting", "42", "todo")).toHaveLength(1);
+    migDb.close();
     h.db.close();
   });
 

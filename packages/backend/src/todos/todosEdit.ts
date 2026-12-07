@@ -1,9 +1,10 @@
 import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
+import { generateItemId } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { adoptTodosText, rollbackPreAdoptionSnapshot, type IndexedOwnerMatch } from "./adopt";
 import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
-import { editableText, MAX_BYTES, readTodos, todosRevision, type TodosFile } from "./todos";
+import { editableText, MAX_BYTES, readTodos, todoItemRevision, todosRevision, type TodosFile } from "./todos";
 
 export type TodoEdit =
   | { type: "set"; line: number; current: string; done?: boolean; text?: string }
@@ -192,17 +193,18 @@ export type TodoEditAdoptOptions = {
   relPath: string;
   homeDir?: string;
   existingIds?: ReadonlySet<string>;
+  otherFileIds?: ReadonlySet<string>;
   isIndexedOwner?: (id: string, text: string) => IndexedOwnerMatch;
 };
 
 export type TodoEditAppliedInfo = {
-  itemId: string | null;
+  itemId: string;
   kind: "todo.add" | "todo.set" | "todo.delete";
   text: string;
   done?: boolean;
 };
 
-// Writes one edit to the todos file at `path` (listed as `listed`) if it matches `revision` or per-item revision via snapshots.
+// Writes one edit to the todos file at `path` (listed as `listed`) if it matches `revision`, per-item revision, or recorded snapshot.
 export function writeTodoEdit(
   path: string,
   listed: string,
@@ -214,6 +216,7 @@ export function writeTodoEdit(
     beforeWrite?: (temp: string) => void;
     adopt?: TodoEditAdoptOptions;
     snapshots?: RevisionSnapshots;
+    beforeWriteLog?: (planned: TodoEditAppliedInfo) => void;
     onApplied?: (info: TodoEditAppliedInfo) => void;
   },
 ): "ok" | "stale" | "unsupported" {
@@ -228,20 +231,36 @@ export function writeTodoEdit(
   let effectiveEdit: TodoEdit = edit;
   const wholeMatch = todosRevision(listed, file.text) === revision;
   if (!wholeMatch) {
-    // Per-item revision check: if another item in the file changed, resolve this item by ID from the recorded revision snapshot.
-    if ((edit.type === "set" || edit.type === "delete") && options?.snapshots) {
-      const snap = options.snapshots.lookup(listed, revision, edit.line);
-      if (!snap || !snap.id || snap.text !== edit.current) return "stale";
+    if (edit.type === "set" || edit.type === "delete") {
+      let resolvedLine: number | null = null;
+      // 1. Check direct per-item revision hash against current tasks (supports multi-file items with itemRevision).
       try {
         const parsed = parseTodoLines(file.text, "Todos file");
-        const matches = parsed.tasks.filter((t) => t.marker?.id === snap.id);
-        if (matches.length !== 1) return "stale";
-        const live = matches[0]!;
-        if (live.text !== snap.text || live.done !== snap.done) return "stale";
-        effectiveEdit = { ...edit, line: live.line };
+        const directMatches = parsed.tasks.filter((t) => {
+          const itemId = t.marker?.id ?? `${t.line}:${t.text}`;
+          return t.text === edit.current && todoItemRevision(listed, itemId, t.done, t.text) === revision;
+        });
+        if (directMatches.length === 1) resolvedLine = directMatches[0]!.line;
       } catch {
         return "stale";
       }
+      // 2. Fallback: look up `(listed, revision, edit.line)` in recorded snapshots and resolve by stable marker ID.
+      if (resolvedLine === null && options?.snapshots) {
+        const snap = options.snapshots.lookup(listed, revision, edit.line);
+        if (snap && snap.id && snap.text === edit.current) {
+          try {
+            const parsed = parseTodoLines(file.text, "Todos file");
+            const matches = parsed.tasks.filter((t) => t.marker?.id === snap.id);
+            if (matches.length === 1 && matches[0]!.text === snap.text && matches[0]!.done === snap.done) {
+              resolvedLine = matches[0]!.line;
+            }
+          } catch {
+            return "stale";
+          }
+        }
+      }
+      if (resolvedLine === null) return "stale";
+      effectiveEdit = { ...edit, line: resolvedLine };
     } else {
       return "stale";
     }
@@ -261,6 +280,7 @@ export function writeTodoEdit(
     if (options?.adopt) {
       const adopted = adoptTodosText(edited, {
         existingIds: options.adopt.existingIds,
+        otherFileIds: options.adopt.otherFileIds,
         isIndexedOwner: options.adopt.isIndexedOwner,
       });
       if (adopted.changed && Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
@@ -268,6 +288,33 @@ export function writeTodoEdit(
         needsSnapshot = true;
       }
     }
+    const afterTasks = parseTodoLines(next, "Todos file").tasks;
+    const plannedInfo: TodoEditAppliedInfo =
+      effectiveEdit.type === "add"
+        ? {
+            itemId: afterTasks.at(-1)?.marker?.id ?? generateItemId(options?.adopt?.existingIds),
+            kind: "todo.add",
+            text: typed(effectiveEdit.text),
+            done: false,
+          }
+        : effectiveEdit.type === "delete"
+          ? {
+              itemId: targetBefore?.marker?.id ?? generateItemId(options?.adopt?.existingIds),
+              kind: "todo.delete",
+              text: targetBefore?.text ?? effectiveEdit.current,
+            }
+          : {
+              itemId:
+                afterTasks.find((t) => t.line === effectiveEdit.line)?.marker?.id ??
+                targetBefore?.marker?.id ??
+                generateItemId(options?.adopt?.existingIds),
+              kind: "todo.set",
+              text:
+                afterTasks.find((t) => t.line === effectiveEdit.line)?.text ??
+                (effectiveEdit.text !== undefined ? typed(effectiveEdit.text) : effectiveEdit.current),
+              done: afterTasks.find((t) => t.line === effectiveEdit.line)?.done ?? effectiveEdit.done,
+            };
+
     options?.prepare?.();
     if (needsSnapshot && options?.adopt) {
       const canonicalRoot = canonicalizePath(options.adopt.projectRoot, options.adopt.homeDir);
@@ -288,35 +335,12 @@ export function writeTodoEdit(
         };
       }
     }
+    // Rule 3: write durable `stored` activity event BEFORE mutating the Markdown file.
+    options?.beforeWriteLog?.(plannedInfo);
     atomicWrite(path, next, { expected: file.text, validate, beforeWrite: options?.beforeWrite });
     createdSnapshot = null;
     options?.snapshots?.record(listed, todosRevision(listed, next), next);
-    if (options?.onApplied) {
-      const afterTasks = parseTodoLines(next, "Todos file").tasks;
-      if (effectiveEdit.type === "add") {
-        const addedTask = afterTasks.at(-1);
-        options.onApplied({
-          itemId: addedTask?.marker?.id ?? null,
-          kind: "todo.add",
-          text: typed(effectiveEdit.text),
-          done: false,
-        });
-      } else if (effectiveEdit.type === "delete") {
-        options.onApplied({
-          itemId: targetBefore?.marker?.id ?? null,
-          kind: "todo.delete",
-          text: targetBefore?.text ?? effectiveEdit.current,
-        });
-      } else {
-        const updatedTask = afterTasks.find((t) => t.line === effectiveEdit.line);
-        options.onApplied({
-          itemId: updatedTask?.marker?.id ?? targetBefore?.marker?.id ?? null,
-          kind: "todo.set",
-          text: updatedTask?.text ?? (effectiveEdit.text !== undefined ? typed(effectiveEdit.text) : effectiveEdit.current),
-          done: updatedTask?.done ?? effectiveEdit.done,
-        });
-      }
-    }
+    options?.onApplied?.(plannedInfo);
     return "ok";
   } catch (error) {
     if (createdSnapshot) {

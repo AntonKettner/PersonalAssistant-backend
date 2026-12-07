@@ -17,7 +17,7 @@ import {
 import { isSafeMarkerStamp, parseTodoLines } from "./parser";
 import { editableText, MAX_BYTES, readTodos, TodosTooLargeError, type TodosFile } from "./todos";
 
-export type IndexedOwnerMatch = "owner" | "not_owner" | "unknown";
+export type IndexedOwnerMatch = "owner" | "other_file" | "text_mismatch" | "unknown";
 
 export type AdoptTodosTextResult = {
   content: string;
@@ -51,6 +51,7 @@ export function adoptTodosText(
   options?: {
     nextId?: (used: ReadonlySet<string>) => string;
     existingIds?: ReadonlySet<string>;
+    otherFileIds?: ReadonlySet<string>;
     isIndexedOwner?: (id: string, text: string) => IndexedOwnerMatch;
   },
 ): AdoptTodosTextResult {
@@ -58,7 +59,7 @@ export function adoptTodosText(
     return { content: source, changed: false, stamped: 0, upgraded: 0, deduplicated: 0 };
   }
   const { lines, tasks } = parseTodoLines(source);
-  const allIds = new Set<string>(options?.existingIds);
+  const allIds = new Set<string>([...(options?.existingIds ?? []), ...(options?.otherFileIds ?? [])]);
   const byId = new Map<string, typeof tasks>();
   for (const task of tasks) {
     if (task.marker?.id) {
@@ -75,7 +76,8 @@ export function adoptTodosText(
     for (const [id, group] of byId) {
       if (group.length < 2) {
         const only = group[0]!;
-        if (options.isIndexedOwner(id, only.text) === "not_owner") rekeyAllIds.add(id);
+        // Only rekey a unique ID in this file when the index proves it belongs to a different file; never rekey in-place text edits.
+        if (options.isIndexedOwner(id, only.text) === "other_file") rekeyAllIds.add(id);
         continue;
       }
       const statuses = group.map((task) => ({ task, match: options.isIndexedOwner!(id, task.text) }));
@@ -89,7 +91,7 @@ export function adoptTodosText(
     }
   }
 
-  const seenIds = new Set<string>(options?.existingIds);
+  const seenIds = new Set<string>(options?.otherFileIds);
   const alloc = options?.nextId ?? generateItemId;
   let stamped = 0;
   let upgraded = 0;
@@ -193,6 +195,7 @@ export function adoptTodoFile(options: {
   validate?: () => void;
   nextId?: (used: ReadonlySet<string>) => string;
   existingIds?: ReadonlySet<string>;
+  otherFileIds?: ReadonlySet<string>;
   isIndexedOwner?: (id: string, text: string) => IndexedOwnerMatch;
 }): AdoptTodoFileResult {
   if (options.hasOpenEditSession?.()) {
@@ -226,6 +229,7 @@ export function adoptTodoFile(options: {
   const result = adoptTodosText(file.text, {
     nextId: options.nextId,
     existingIds: options.existingIds,
+    otherFileIds: options.otherFileIds,
     isIndexedOwner: options.isIndexedOwner,
   });
   if (!result.changed) {
