@@ -156,10 +156,31 @@ export function assertGitIgnored(path: string): void {
   })());
 }
 
-function* assertUntracked(gitRoot: string, relPath: string, label: string): GitSteps<void> {
+export function isGitIgnored(path: string): boolean {
+  return runGitSync((function* () {
+    const gitRoot = yield* gitRootOf(dirname(path));
+    if (gitRoot === null) return true;
+    return yield* isIgnored(gitRoot, relative(gitRoot, path));
+  })());
+}
+
+function* isTracked(gitRoot: string, relPath: string): GitSteps<boolean> {
   const tracked = yield { cwd: gitRoot, args: ["ls-files", "--error-unmatch", "--", relPath] };
-  if (tracked.code === 0) throw new PathSafetyError(`${label} is already tracked in Git`);
-  if (tracked.code !== 1) throw new PathSafetyError("Git index check failed");
+  if (tracked.code === 0) return true;
+  if (tracked.code === 1) return false;
+  throw new PathSafetyError("Git index check failed");
+}
+
+export function isGitTracked(path: string): boolean {
+  return runGitSync((function* () {
+    const gitRoot = yield* gitRootOf(dirname(path));
+    if (gitRoot === null) return false;
+    return yield* isTracked(gitRoot, relative(gitRoot, path));
+  })());
+}
+
+function* assertUntracked(gitRoot: string, relPath: string, label: string): GitSteps<void> {
+  if (yield* isTracked(gitRoot, relPath)) throw new PathSafetyError(`${label} is already tracked in Git`);
 }
 
 export function assertGitUntracked(path: string): void {
@@ -167,6 +188,21 @@ export function assertGitUntracked(path: string): void {
     const gitRoot = yield* gitRootOf(dirname(path));
     if (gitRoot !== null) yield* assertUntracked(gitRoot, relative(gitRoot, path), "Meeting output");
   })());
+}
+
+// Ensures target and its temp sibling are untracked and ignored in Git, adding an exclude for excludeDir when needed.
+export function ensureDirGitIgnored(targetFilePath: string, tempName: string, excludeDirPath?: string): void {
+  const dir = dirname(targetFilePath);
+  const gitRoot = gitWorktreeRoot(dir);
+  if (gitRoot === null) return;
+  assertGitUntracked(targetFilePath);
+  const tempPath = join(dir, tempName);
+  if (!isGitIgnored(targetFilePath) || !isGitIgnored(tempPath)) {
+    const relExclude = relative(gitRoot, excludeDirPath ?? dir);
+    appendGitExclude(gitRoot, relExclude);
+  }
+  assertGitIgnored(targetFilePath);
+  assertGitIgnored(tempPath);
 }
 
 type RawGitStatus = { kind: "safe" } | { kind: "unignored"; gitRoot: string; relDir: string };

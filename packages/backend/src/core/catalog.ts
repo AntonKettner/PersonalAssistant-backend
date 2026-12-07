@@ -1,6 +1,6 @@
 import { lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
-import { ProjectRouteSchema, type ProjectRoute } from "@pa/shared";
+import { ProjectRouteSchema, type ProjectRoute, validateRelativeSubpath } from "@pa/shared";
 import {
   canonicalAllowedRoots,
   expandHome,
@@ -12,6 +12,7 @@ import {
   tryCanonicalizePath,
 } from "@pa/shared/paths";
 import { defaultStateDb, type ProjectRow, readT3Projects, rootKey } from "../threads/binding";
+import { computeEffectiveMap, type EffectiveMap } from "./fileMap";
 import { type ProjectRegistry, type RegistryEntry } from "./registry";
 import { slugify } from "./router";
 import { type Settings } from "./settings";
@@ -20,6 +21,8 @@ export type CatalogProject = {
   route: ProjectRoute;
   root: string | null;
   source: "config" | "discovered";
+  mapRevision?: string;
+  effectiveMap?: EffectiveMap;
 };
 
 export const canonical = tryCanonicalizePath;
@@ -102,6 +105,19 @@ export function routeFor(entry: Pick<RegistryEntry, "id" | "name" | "root" | "or
   return yamlRoot === entry.root ? route : { ...route, root_path: entry.root };
 }
 
+// Derives the executor's ProjectRoute paths from the effective file map while keeping routing hints from routes.yaml.
+function routeWithMap(route: ProjectRoute, map: EffectiveMap): ProjectRoute {
+  const safePath = (candidate: string, fallback: string) =>
+    validateRelativeSubpath(candidate) === null ? candidate : fallback;
+  return {
+    ...route,
+    notes_dir: safePath(map.meetings.path, route.notes_dir),
+    raw_transcripts_dir: safePath(map.raw_transcripts.path, route.raw_transcripts_dir),
+    todos_path: safePath(map.todo_target.path, route.todos_path),
+    timeline_path: safePath(map.timeline.path, route.timeline_path),
+  };
+}
+
 // Routes first in routes.yaml order, then the other registry projects whose folder is live-confined inside a configured root; T3 ones obey discovery.
 export function catalogOf(entries: readonly RegistryEntry[], settings: Settings, homeDir?: string): CatalogProject[] {
   const allowed = canonicalAllowedRoots(settings.config, homeDir);
@@ -109,19 +125,21 @@ export function catalogOf(entries: readonly RegistryEntry[], settings: Settings,
   const excludes = discovery.exclude.map((path) => canonical(path, homeDir) ?? normalizeLexical(path, homeDir));
   const hidden = (entry: RegistryEntry) => entry.origin === "t3" && (!discovery.t3 || excludedBy(entry.root, excludes));
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
+  const build = (entry: RegistryEntry, source: "config" | "discovered"): CatalogProject[] => {
+    const base = routeFor(entry, settings, homeDir);
+    if (!base) return [];
+    const effectiveMap = computeEffectiveMap(entry, entries, allowed, homeDir);
+    return [{ route: routeWithMap(base, effectiveMap), root: entry.root, source, mapRevision: effectiveMap.revision, effectiveMap }];
+  };
   const configured = settings.routes.routes.flatMap((yaml): CatalogProject[] => {
     const entry = byId.get(yaml.id);
     if (!entry || entry.origin !== "route" || !isLiveConfined(entry.root, allowed, { requireDir: false, allowEqual: true, homeDir })) return [];
-    const route = routeFor(entry, settings, homeDir);
-    return route ? [{ route, root: entry.root, source: "config" }] : [];
+    return build(entry, "config");
   });
   const ids = new Set(configured.map(({ route }) => route.id));
   const discovered = entries.filter((entry) => !ids.has(entry.id) && !hidden(entry) &&
     isLiveConfined(entry.root, allowed, { requireDir: true, allowEqual: false, homeDir }))
-    .flatMap((entry): CatalogProject[] => {
-      const route = routeFor(entry, settings, homeDir);
-      return route ? [{ route, root: entry.root, source: "discovered" }] : [];
-    });
+    .flatMap((entry): CatalogProject[] => build(entry, "discovered"));
   return [...configured, ...discovered];
 }
 

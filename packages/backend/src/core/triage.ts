@@ -2,9 +2,11 @@ import { lstatSync, mkdirSync, readdirSync, rmdirSync, unlinkSync } from "node:f
 import { join } from "node:path";
 import { buildChildEnv, DISPATCH_RESERVED_WORDS, type ProjectRoute, TriageApplySchema } from "@pa/shared";
 import { canonicalizePath, expandHome, getConfiguredRoots, isLexicallyWithinRoot } from "@pa/shared/paths";
+import { parse } from "yaml";
 import { preflightMeeting } from "../ingest/openwhispr/executor";
 import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
 import { type CatalogProject, rootKey } from "./catalog";
+import { PA_CONFIG_FILE, PA_DEFAULTS, PA_DIR, ProjectConfigSchema } from "./fileMap";
 import { type ProjectRegistry } from "./registry";
 import { slugify } from "./router";
 import { atomicWrite, readText, resolveSafePath } from "./safety";
@@ -16,14 +18,23 @@ const applying = new WeakMap<OpenWhisprWatcher, Set<string>>();
 
 function scaffoldFiles(name: string) {
   return {
-    ".todos/README.md": "# Tasks\n",
-    ".meetings/timeline.md": "# Timeline\n",
     "README.md": `# ${name.replace(/\s+/g, " ")}\n`,
-    ".gitignore": "/.meetings/raw/\n",
+    ".gitignore": `/${PA_DIR}/\n`,
   };
 }
 
-const scaffoldDirs = ["", ".meetings", ".meetings/raw", ".todos"];
+const scaffoldDirs = ["", PA_DIR, `${PA_DIR}/meetings`, `${PA_DIR}/meetings/raw`];
+const optionalEmptyPaFiles = new Set<string>([PA_DEFAULTS.todo_target, PA_DEFAULTS.timeline]);
+
+function isUnmodifiedPaConfig(text: string | undefined): boolean {
+  if (text === undefined) return false;
+  try {
+    const parsed = ProjectConfigSchema.safeParse(parse(text));
+    return parsed.success && parsed.data.map === undefined;
+  } catch {
+    return false;
+  }
+}
 
 function removeScaffold(root: string, name: string): boolean {
   const files = new Map(Object.entries(scaffoldFiles(name)));
@@ -34,15 +45,29 @@ function removeScaffold(root: string, name: string): boolean {
     if (!stat) continue;
     if (!stat.isDirectory() || resolveSafePath(path, root, [root]) !== path) return false;
     for (const entry of readdirSync(path, { withFileTypes: true })) {
-      const subpath = join(dir, entry.name);
+      const subpath = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory() && scaffoldDirs.includes(subpath)) continue;
-      if (!entry.isFile() || !files.has(subpath) || readText(join(root, subpath)) !== files.get(subpath)) return false;
+      if (!entry.isFile()) return false;
+      const content = readText(join(root, subpath));
+      const allowed = files.has(subpath)
+        ? content === files.get(subpath)
+        : subpath === PA_CONFIG_FILE
+          ? isUnmodifiedPaConfig(content)
+          : optionalEmptyPaFiles.has(subpath) && content === "";
+      if (!allowed) return false;
       found.push(subpath);
     }
   }
   for (const subpath of found) {
     const path = join(root, subpath);
-    if (resolveSafePath(path, root, [root]) !== path || readText(path) !== files.get(subpath)) return false;
+    if (resolveSafePath(path, root, [root]) !== path) return false;
+    const content = readText(path);
+    const stillAllowed = files.has(subpath)
+      ? content === files.get(subpath)
+      : subpath === PA_CONFIG_FILE
+        ? isUnmodifiedPaConfig(content)
+        : optionalEmptyPaFiles.has(subpath) && content === "";
+    if (!stillAllowed) return false;
     unlinkSync(path);
   }
   for (const dir of [...scaffoldDirs].reverse()) {
@@ -93,7 +118,21 @@ export async function scaffoldProject(options: {
     if (ids.has(routeId)) throw new TriageError("Project ID is already in use");
     if (reserved(routeId)) throw new TriageError("Project folder is already in use");
     const root = join(parent, routeId);
-    const candidate = validate({ ...current.routes, routes: [...current.routes.routes, { id: routeId, name, root_path: root }] });
+    const candidate = validate({
+      ...current.routes,
+      routes: [
+        ...current.routes.routes,
+        {
+          id: routeId,
+          name,
+          root_path: root,
+          raw_transcripts_dir: PA_DEFAULTS.raw_transcripts,
+          notes_dir: PA_DEFAULTS.meetings,
+          todos_path: PA_DEFAULTS.todo_target,
+          timeline_path: PA_DEFAULTS.timeline,
+        },
+      ],
+    });
     const project = resolveSafePath(root, parent, getConfiguredRoots(current.config), homeDir);
     const route = candidate.routes.routes.find(({ id }) => id === routeId);
     if (!route) throw new TriageError("Project validation failed");
@@ -105,7 +144,6 @@ export async function scaffoldProject(options: {
     if (lstatSync(root, { throwIfNoEntry: false })) throw new TriageError("Project folder is already in use");
     mkdirSync(root, { mode: 0o700 });
     scaffolded = project;
-    mkdirSync(resolveSafePath(join(root, ".meetings", "raw"), root, [parent]), { recursive: true, mode: 0o700 });
     for (const [file, content] of Object.entries(scaffoldFiles(name))) {
       atomicWrite(resolveSafePath(join(root, file), root, [parent]), content, { expected: null });
     }
@@ -125,7 +163,8 @@ export async function scaffoldProject(options: {
   });
   const route = saved.routes.routes.find(({ id }) => id === routeId);
   if (!route || !scaffolded) throw new TriageError("Project validation failed");
-  return { route, root: scaffolded, source: "config" } satisfies CatalogProject;
+  const resolved = registry.resolve(routeId, scaffolded, true);
+  return { ...(resolved ?? { route, source: "config" as const }), root: scaffolded };
 }
 
 export async function removeAutoProject(settings: SettingsStore, registry: ProjectRegistry, project: { route: ProjectRoute; root: string },
@@ -190,7 +229,7 @@ export async function applyTriage(options: {
     if (request.action === "attach" || request.action === "merge") {
       const project = watcher.registry.resolve(request.project_id, null, true);
       if (!project) throw new TriageError("Unknown project");
-      preflightMeeting(item.note_id, project.route, settings.get().config, homeDir);
+      preflightMeeting(item.note_id, project.route, settings.get().config, homeDir, false, project.effectiveMap);
       return { status: await watcher.resolveTriage(item, { action: request.action, project }), route: project.route };
     }
 

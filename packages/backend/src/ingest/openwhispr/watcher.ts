@@ -13,7 +13,7 @@ import { type SettingsStore } from "../../core/settings";
 import { getKv, notifyInbox, setKv, type Notify } from "../../core/state";
 import { removeAutoProject, scaffoldProject, TriageError } from "../../core/triage";
 import { type OpenWhisprNote, type OpenWhisprReader, transcriptHash } from "./db";
-import { MeetingOwnershipSchema, removeMeetingFiles, resolveMeetingPaths, SynthesisQueue, synthesizeMeeting } from "./executor";
+import { MeetingOwnershipSchema, removeMeetingFiles, resolveMeetingPaths, RouteChangedError, SynthesisQueue, synthesizeMeeting } from "./executor";
 import { renderTranscript } from "./render";
 
 const RETRY_SECONDS = [60, 300, 900];
@@ -317,19 +317,21 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           stage(note, classification);
           return "needs_triage";
         }
-        const { route, root, source } = project;
+        const { route, root, source, mapRevision, effectiveMap } = project;
         const validateRoute = async () => {
           await store.reload();
           const live = registry.resolve(route.id, root, true);
-          if (!live || live.source !== source || live.root !== root || JSON.stringify(live.route) !== JSON.stringify(route)) {
-            throw new PathSafetyError("The selected project changed or is no longer available");
+          if (!live) throw new PathSafetyError("The selected project is no longer available");
+          if (live.source !== source || live.root !== root || live.mapRevision !== mapRevision || JSON.stringify(live.route) !== JSON.stringify(route)) {
+            throw new RouteChangedError("The selected project map changed during synthesis");
           }
         };
         if (!filing && !state.routed_project_id) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
         const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
         const paths = await synthesizeMeeting({
           note, route, classification, config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
-          discovered: source === "discovered", validateRoute, ownership: merge ? undefined : filed?.ownership,
+          discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
+          validateRoute, ownership: merge ? undefined : filed?.ownership,
         });
         if (!paths) return idleStatus;
         const staged = stagedFor.all(noteId);
@@ -377,6 +379,12 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         }
         return "done";
       } catch (error) {
+        if (error instanceof RouteChangedError) {
+          if (merge) throw new TriageError("Could not merge the meeting. The review is still pending");
+          if (filing) throw new TriageError("The project map changed while filing. Please try again");
+          db.run("UPDATE note_sync_state SET status = 'active', next_retry_at = NULL, last_error = NULL, updated_at = ? WHERE note_id = ?", [now(), noteId]);
+          return "active";
+        }
         if (merge) throw new TriageError("Could not merge the meeting. The review is still pending");
         if (filing) {
           if (error instanceof PathSafetyError) throw error;
