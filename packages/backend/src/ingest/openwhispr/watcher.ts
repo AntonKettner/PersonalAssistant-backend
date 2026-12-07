@@ -54,6 +54,7 @@ type WatcherOptions = {
   locks?: ProjectLocks;
   writer?: ProjectWriter;
   hasOpenTodoSession?: () => boolean;
+  hasOpenWishSession?: (projectRoot: string) => boolean;
   micInUse?: () => Promise<readonly string[] | null>;
   heartbeat?: () => RecordingHeartbeat | null;
   notify?: Notify;
@@ -148,6 +149,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       homeDir,
       locks,
       hasOpenTodoSession: options.hasOpenTodoSession,
+      hasOpenWishSession: options.hasOpenWishSession,
       now,
     });
   // Rule 2: run the one-way legacy ownership migrator once on startup.

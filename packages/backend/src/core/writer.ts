@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { canonicalizePath } from "@pa/shared/paths";
 import { applyWishEdit, WishEditError } from "../automations/wishesEdit";
+import { adoptWishFile } from "../automations/wishesAdopt";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { adoptTodoFile, type IndexedOwnerMatch } from "../todos/adopt";
 import { fencedLines, lineEnding, parseTodoLines, splitLinesPreservingEndings, survivingBlockStructure } from "../todos/parser";
@@ -36,7 +37,7 @@ import {
   type ListWriteDecision,
   type OwnedBackup,
 } from "./fileMap";
-import { formatPaMarker } from "./markers";
+import { formatPaMarker, parseTrailingMarker } from "./markers";
 import { createProjectLocks, type ProjectLocks } from "./projectLock";
 import { type ProjectRegistry } from "./registry";
 import {
@@ -475,14 +476,30 @@ export function applyItemsToWishFile(
     const matches: { line: number; textMd: string; status: string }[] = [];
     for (const section of parsed.sections) {
       for (const wish of section.wishes) {
-        const rawLine = lines[wish.line - 1] ?? "";
-        if (rawLine.includes(`<!-- pa id=${id} `) || rawLine.includes(`<!-- pa id=${id} -->`)) {
+        if (wish.id !== id) continue;
+        const rawLine = (lines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
+        const trailing = parseTrailingMarker(rawLine);
+        if (trailing.marker?.id === id) {
           matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status });
         }
       }
     }
     return matches;
   };
+
+  const sourceLinkSuffix = (() => {
+    if (options?.source?.kind === "thread") {
+      const link = options.source.link;
+      if (link && !/[\s<>]/.test(link)) {
+        const label = (options.source.title ?? "").replace(/[\[\]\r\n]+/g, " ").trim() || "source";
+        return ` ([${label}](<${link}>))`;
+      }
+    } else if (options?.source?.kind === "meeting") {
+      const label = (options.source.title ?? "").replace(/[\[\]\r\n]+/g, " ").trim() || "meeting";
+      return ` ([${label}](<pa-meeting://${options.source.noteId}>))`;
+    }
+    return "";
+  })();
 
   for (const item of items) {
     if (options?.deferAll || options?.deferredItemIds?.has(item.id)) {
@@ -510,7 +527,8 @@ export function applyItemsToWishFile(
         continue;
       }
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : status === "reopened" ? "🔁" : "⬜";
-      const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, noteId)}`;
+      const withSource = sourceLinkSuffix && !cleanText.includes("](<") ? `${cleanText}${sourceLinkSuffix}` : cleanText;
+      const lineText = `- ${statusEmoji} ${withSource} ${formatPaMarker(item.id, noteId)}`;
       const lines = splitLinesPreservingEndings(content);
       const heading = item.heading ?? "New";
       let insertAt = findHeadingInsertIndex(lines, heading);
@@ -690,6 +708,7 @@ export type ProjectWriterOptions = {
   homeDir?: string;
   locks?: ProjectLocks;
   hasOpenTodoSession?: () => boolean;
+  hasOpenWishSession?: (projectRoot: string) => boolean;
   now?: () => number;
 };
 
@@ -789,6 +808,78 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     return knownIds;
   }
 
+  // Runs inside the project lock: adopts the project's writable wishes file (if any) alongside to-dos.
+  function adoptProjectWishesUnlocked(
+    projectId: string,
+    projectRoot: string,
+    effectiveMap: EffectiveMap,
+    allowedRoots: readonly string[],
+    knownIds: Set<string>,
+    otherFileIds: Set<string>,
+  ): Set<string> {
+    const isAllowed = (rel: string) => registry.isFileWriteAllowed(projectId, rel);
+    const decision = classifyListWrite(effectiveMap.wishes, isAllowed);
+    if (!decision.readable || !decision.absPath) return knownIds;
+    if (!decision.writable) {
+      try {
+        const md = readText(decision.absPath);
+        if (md) {
+          for (const section of parseWishes(md).sections) {
+            for (const wish of section.wishes) {
+              if (!wish.id.startsWith("wish-") && !wish.id.startsWith("wish:")) {
+                knownIds.add(wish.id);
+                otherFileIds.add(wish.id);
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore unreadable read-only wishes file.
+      }
+      return knownIds;
+    }
+    try {
+      const adopted = adoptWishFile({
+        projectRoot,
+        projectId,
+        allowedRoots,
+        relPath: decision.relPath,
+        absPath: decision.absPath,
+        policy: decision.policy,
+        homeDir,
+        hasOpenEditSession: () => Boolean(options.hasOpenWishSession?.(projectRoot)),
+        existingIds: knownIds,
+        otherFileIds,
+        isIndexedOwner: ownerMatcherFor(projectId, decision.relPath),
+      });
+      if (adopted.content) {
+        for (const section of parseWishes(adopted.content).sections) {
+          for (const wish of section.wishes) {
+            if (!wish.id.startsWith("wish-") && !wish.id.startsWith("wish:")) {
+              knownIds.add(wish.id);
+              otherFileIds.add(wish.id);
+            }
+          }
+        }
+      }
+    } catch {
+      // Unparseable wishes file never blocks other project files.
+    }
+    return knownIds;
+  }
+
+  // Runs inside the project lock: adopts all writable mapped to-do files AND the wishes file.
+  function adoptProjectFilesUnlocked(
+    projectId: string,
+    projectRoot: string,
+    effectiveMap: EffectiveMap,
+    allowedRoots: readonly string[],
+  ): Set<string> {
+    const knownIds = adoptProjectTodosUnlocked(projectId, projectRoot, effectiveMap, allowedRoots);
+    const otherFileIds = new Set<string>(knownIds);
+    return adoptProjectWishesUnlocked(projectId, projectRoot, effectiveMap, allowedRoots, knownIds, otherFileIds);
+  }
+
   // Applies a previously stored event (used both immediately after storing and by the sweeper on crash replay / deferral retry).
   function applyStoredEventUnlocked(
     projectId: string,
@@ -872,7 +963,8 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     }
 
     const allFiles = new Set<string>([...itemsByFile.keys(), ...removesByFile.keys()]);
-    const openEditor = stored.source.kind !== "app" && Boolean(options.hasOpenTodoSession?.());
+    const openTodoEditor = stored.source.kind !== "app" && Boolean(options.hasOpenTodoSession?.());
+    const openWishEditor = stored.source.kind !== "app" && Boolean(options.hasOpenWishSession?.(canonicalRoot));
 
     for (const relPath of allFiles) {
       const fileItems = itemsByFile.get(relPath) ?? [];
@@ -912,7 +1004,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       }
 
       const { decision, kind } = resolved;
-      if (kind === "todo" && openEditor) {
+      if ((kind === "todo" && openTodoEditor) || (kind === "wish" && openWishEditor)) {
         for (const item of fileItems) {
           results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "deferred", reason: "open_editor" });
         }
@@ -1082,6 +1174,66 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     return results;
   }
 
+  // Store-then-apply assuming the caller already holds `locks.withProject(projectId)`.
+  function storeAndApplyUnlocked(params: {
+    projectId: string;
+    canonicalRoot: string;
+    effectiveMap: EffectiveMap;
+    allowedRoots: readonly string[];
+    source: SourceRef;
+    items: readonly LogItem[];
+    removeIds?: readonly string[];
+    adopt?: boolean;
+  }): { storedEventId: string; results: WriteItemResult[] } {
+    if (params.adopt !== false) {
+      adoptProjectFilesUnlocked(params.projectId, params.canonicalRoot, params.effectiveMap, params.allowedRoots);
+    }
+    const ts = new Date(now()).toISOString();
+    const storedEvent: StoredEvent = {
+      v: 1,
+      eventId: randomUUID(),
+      type: "stored",
+      ts,
+      source: params.source,
+      items: [...params.items],
+      ...(params.removeIds && params.removeIds.length > 0 ? { removeIds: [...params.removeIds] } : {}),
+    };
+    appendLogEvents(params.canonicalRoot, params.projectId, params.allowedRoots, [storedEvent], homeDir);
+    indexLogEvents(db, params.projectId, [storedEvent], now());
+    const results = applyStoredEventUnlocked(
+      params.projectId,
+      params.canonicalRoot,
+      params.effectiveMap,
+      params.allowedRoots,
+      storedEvent,
+    );
+    return { storedEventId: storedEvent.eventId, results };
+  }
+
+  // Logs pre-store skipped items (e.g. quote check or ordering check rejections) under an already-held project lock.
+  function logSkippedEventsUnlocked(params: {
+    projectId: string;
+    canonicalRoot: string;
+    allowedRoots: readonly string[];
+    events: readonly { source: SourceRef; itemId?: string; kind?: string; file?: string; reason: string }[];
+  }): void {
+    if (params.events.length === 0) return;
+    const ts = new Date(now()).toISOString();
+    const logEvents: ActivityEvent[] = params.events.map((e) => ({
+      v: 1,
+      eventId: randomUUID(),
+      type: "skipped",
+      ts,
+      source: e.source,
+      ...(e.itemId ? { itemId: e.itemId } : {}),
+      ...(e.kind ? { kind: e.kind } : {}),
+      ...(e.file ? { file: e.file } : {}),
+      reason: e.reason,
+    }));
+    appendLogEvents(params.canonicalRoot, params.projectId, params.allowedRoots, logEvents, homeDir);
+    indexLogEvents(db, params.projectId, logEvents, now());
+  }
+
   // Store-then-apply under the project lock: writes `stored` event BEFORE touching any file (Rule 3).
   async function storeAndApply(params: {
     projectId: string;
@@ -1096,23 +1248,16 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       if (map.configError) throw new PathSafetyError(map.configError);
       const allowedRoots = options.allowedRoots();
       const canonicalRoot = canonicalizePath(map.root, homeDir);
-      if (params.adopt !== false) {
-        adoptProjectTodosUnlocked(params.projectId, canonicalRoot, map, allowedRoots);
-      }
-      const ts = new Date(now()).toISOString();
-      const storedEvent: StoredEvent = {
-        v: 1,
-        eventId: randomUUID(),
-        type: "stored",
-        ts,
+      return storeAndApplyUnlocked({
+        projectId: params.projectId,
+        canonicalRoot,
+        effectiveMap: map,
+        allowedRoots,
         source: params.source,
-        items: [...params.items],
-        ...(params.removeIds && params.removeIds.length > 0 ? { removeIds: [...params.removeIds] } : {}),
-      };
-      appendLogEvents(canonicalRoot, params.projectId, allowedRoots, [storedEvent], homeDir);
-      indexLogEvents(db, params.projectId, [storedEvent], now());
-      const results = applyStoredEventUnlocked(params.projectId, canonicalRoot, map, allowedRoots, storedEvent);
-      return { storedEventId: storedEvent.eventId, results };
+        items: params.items,
+        removeIds: params.removeIds,
+        adopt: params.adopt,
+      });
     });
   }
 
@@ -1384,7 +1529,11 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     locks,
     ownerMatcherFor,
     adoptProjectTodosUnlocked,
+    adoptProjectWishesUnlocked,
+    adoptProjectFilesUnlocked,
     storeAndApply,
+    storeAndApplyUnlocked,
+    logSkippedEventsUnlocked,
     removeSourceTodoItems,
     sweepProject,
     sweepAll,

@@ -37,12 +37,18 @@ function statusText(nodes: Inline[]): string {
 
 const V2_THREAD_LINK = /^t3-thread:\/\/v2\/([\w-]{1,200})\/([\w:-]{1,200})$/;
 const HOSTED_THREAD_LINK = /^https:\/\/app\.t3\.codes\/threads\/[\w-]{1,200}\/((?:[\w-]|%3[Aa]){1,200})$/;
+const MEETING_LINK = /^pa-meeting:\/\/(\d{1,20})$/;
 const THREAD_ID = /^[\w-]+(?::[\w-]+)*$/;
-const T3_REFERENCE = /^(?:t3(?:-thread)?:|https?:\/\/app\.t3\.codes(?::\d+)?\/threads(?:[/?#]|$))/i;
+const T3_REFERENCE = /^(?:t3(?:-thread)?:|pa-meeting:\/\/|https?:\/\/app\.t3\.codes(?::\d+)?\/threads(?:[/?#]|$))/i;
 const decodeId = (segment: string) => segment.replace(/%3a/gi, ":");
 
 function threadSource(node: Link, explicit: boolean): Source | null {
   const { url } = node;
+  const meeting = MEETING_LINK.exec(url);
+  if (meeting) {
+    const title = plain(node.children).trim();
+    return { threadId: `meeting:${meeting[1]}`, title: title || null, link: url };
+  }
   const isReference = T3_REFERENCE.test(url);
   if (!explicit && !isReference) return null;
   const v2 = V2_THREAD_LINK.exec(url);

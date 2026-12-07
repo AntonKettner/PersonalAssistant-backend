@@ -404,4 +404,16 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       );
     `,
   },
+  {
+    // Acknowledged inbox entry IDs per project for thread extraction and backlog import.
+    version: 12,
+    sql: `
+      CREATE TABLE IF NOT EXISTS inbox_ack (
+        project_id TEXT NOT NULL,
+        entry_id TEXT NOT NULL,
+        acked_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, entry_id)
+      );
+    `,
+  },
 ];

@@ -1,10 +1,11 @@
 import { existsSync, fchmodSync, ftruncateSync, lstatSync, readFileSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
-import { expandHome, isPlainPath } from "@pa/shared/paths";
+import { expandHome, getConfiguredRoots, isPlainPath } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
-import { createChatWishes, type ManualProjects, WISHES_DIR, type WishesDiscovery } from "./automations/chatWishes";
+import { createChatWishes, type ManualProjects, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "./automations/chatWishes";
+import { PA_DIR } from "./core/fileMap";
 import { createApi, serveApi, VERSION } from "./api/server";
 import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
 import { createProjectRegistry, type ProjectRegistry, wishesEligible } from "./core/registry";
@@ -75,7 +76,12 @@ export function createManualProjects(registry: ProjectRegistry): ManualProjects 
       return entries
         .filter((entry) => {
           if (!wishesEligible(entry, readable)) return false;
-          return entry.wishes || (entry.origin === "t3" && entry.t3Status === "missing" && registry.admits(entry.root) && isPlainPath(join(entry.root, WISHES_DIR), "dir"));
+          return entry.wishes || (
+            entry.origin === "t3" &&
+            entry.t3Status === "missing" &&
+            registry.admits(entry.root) &&
+            (isPlainPath(join(entry.root, WISHES_DIR), "dir") || isPlainPath(join(entry.root, PA_DIR, WISHES_FILE), "file"))
+          );
         })
         .map(({ name, root }) => ({ name, root }));
     },
@@ -170,8 +176,11 @@ async function main() {
     const projects = () => registry.catalog();
     const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => projects().map(({ route }) => route), homeDir: dirs.homeDir, log });
     const todoSessions = createTodoSessions();
+    let isWishEditing = (_root: string) => false;
     const watcher = createOpenWhisprWatcher({
-      db: state, settings, read, providers, ...dirs, registry, hasOpenTodoSession: () => todoSessions.hasActive(),
+      db: state, settings, read, providers, ...dirs, registry,
+      hasOpenTodoSession: () => todoSessions.hasActive(),
+      hasOpenWishSession: (root) => isWishEditing(root),
       signal: shutdown.signal, log, notify: events.notify,
     });
     const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
@@ -193,8 +202,13 @@ async function main() {
         t3ProjectId ? [{ projectId: t3ProjectId, root, name: titles.get(t3ProjectId) || basename(root) || name }] : []) };
     };
     const manualProjects = createManualProjects(registry);
+    const allowedRoots = () => getConfiguredRoots(settings.get().config).map((root) => expandHome(root, dirs.homeDir));
     const chatWishes = createChatWishes({
       db: state, providers, log,
+      registry,
+      writer: watcher.writer,
+      allowedRoots,
+      homeDir: dirs.homeDir,
       t3: {
         listThreads: (projectId) => t3.background(() => t3.listThreads(projectId)),
         showThread: (threadId, messages) => t3.background(() => t3.showThread(threadId, messages)),
@@ -203,6 +217,7 @@ async function main() {
       discover: discoverChatWishes,
       manual: manualProjects,
     });
+    isWishEditing = (root) => chatWishes.isEditing(root);
     chatWishes.start(shutdown.signal);
     const dispatcher = createVoiceDispatcher({
       settings: settings.get, secrets: secrets.get, paBin, resolveCli: cli, notify: events.notify, homeDir: dirs.homeDir,

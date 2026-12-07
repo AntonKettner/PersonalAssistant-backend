@@ -1,0 +1,331 @@
+import { type Database } from "bun:sqlite";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, writeSync } from "node:fs";
+import { join } from "node:path";
+import { canonicalizePath } from "@pa/shared/paths";
+import { z } from "zod";
+import { ensurePersonalAssistantDir, inspectPathSegments, isInsidePaDir, type ValidatedMapEntry } from "./fileMap";
+import {
+  assertGitIgnored,
+  atomicTempName,
+  atomicWrite,
+  ensureDirGitIgnored,
+  PathSafetyError,
+  readRegularFile,
+  readText,
+  resolveSafePath,
+  WriteConflictError,
+} from "./safety";
+
+export const ENTRY_MARK = "\n<!-- chat-wishes entry -->\n";
+const INBOX_FILE_NAME = /^\d{4}-\d{2}\.jsonl$/;
+const DEFAULT_BATCH_MAX_CHARS = 40_000;
+const DEFAULT_BATCH_MAX_ENTRIES = 20;
+
+export const InboxEntrySchema = z.object({
+  v: z.literal(1),
+  entryId: z.string().min(1),
+  kind: z.enum(["user", "final"]),
+  threadId: z.string().min(1),
+  title: z.string(),
+  link: z.string().nullable(),
+  occurredAt: z.string(),
+  text: z.string(),
+});
+
+export type InboxEntry = z.infer<typeof InboxEntrySchema> & {
+  rawSlice?: string;
+};
+
+const shortHash = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex").slice(0, 16);
+
+// Parses legacy `.chat-wishes/cache.md` into structured InboxEntry items with deterministic entry IDs.
+export function parseCacheEntries(cache: string): InboxEntry[] {
+  if (!cache) return [];
+  const parts = cache.split(ENTRY_MARK);
+  const out: InboxEntry[] = [];
+  const seenHashes = new Map<string, number>();
+
+  for (let i = 1; i < parts.length; i++) {
+    const chunk = parts[i]!;
+    const rawSlice = `${ENTRY_MARK}${chunk}`;
+    const firstNewline = chunk.indexOf("\n");
+    const header = (firstNewline >= 0 ? chunk.slice(0, firstNewline) : chunk).trim();
+    const body = (firstNewline >= 0 ? chunk.slice(firstNewline + 1) : "").trim();
+
+    let occurredAt = "";
+    let kind: "user" | "final" = "user";
+    let title = "Untitled";
+    let threadId = "unknown";
+    let link: string | null = null;
+
+    const headerMatch = /^## (\S+) · (User message|Final answer \(thread completed\)) · (.+)$/.exec(header);
+    if (headerMatch) {
+      occurredAt = headerMatch[1]!;
+      kind = headerMatch[2] === "User message" ? "user" : "final";
+      let rest = headerMatch[3]!;
+      const linkMatch = /\s+·\s+<([^>\s]+)>$/.exec(rest);
+      if (linkMatch) {
+        link = linkMatch[1]!;
+        rest = rest.slice(0, linkMatch.index);
+      }
+      const idMatch = /\s+\(([^()\s]+)\)$/.exec(rest);
+      if (idMatch) {
+        threadId = idMatch[1]!;
+        title = rest.slice(0, idMatch.index).trim() || "Untitled";
+      } else {
+        title = rest.trim() || "Untitled";
+      }
+    }
+
+    const baseHash = shortHash(`cache:${rawSlice}`);
+    const count = (seenHashes.get(baseHash) ?? 0) + 1;
+    seenHashes.set(baseHash, count);
+    const entryId = count === 1 ? `cache_${baseHash}` : `cache_${baseHash}_${count}`;
+
+    out.push({
+      v: 1,
+      entryId,
+      kind,
+      threadId,
+      title,
+      link,
+      occurredAt: occurredAt || new Date(0).toISOString(),
+      text: body,
+      rawSlice,
+    });
+  }
+  return out;
+}
+
+export function formatCacheEntry(entry: Omit<InboxEntry, "v" | "entryId" | "rawSlice">): string {
+  const label = entry.kind === "user" ? "User message" : "Final answer (thread completed)";
+  const body = entry.text.trim().replaceAll(ENTRY_MARK.trim(), "<!-- chat-wishes entry (quoted) -->");
+  const title = entry.title.replace(/\s+/g, " ").trim() || "Untitled";
+  const link = entry.link && !/[\s<>]/.test(entry.link) ? ` · <${entry.link}>` : "";
+  return `${ENTRY_MARK}## ${entry.occurredAt} · ${label} · ${title} (${entry.threadId})${link}\n\n${body}\n`;
+}
+
+export function isInboxFileMode(inbox: ValidatedMapEntry): boolean {
+  if (inbox.absPath) {
+    const stat = lstatSync(inbox.absPath, { throwIfNoEntry: false });
+    if (stat) return stat.isFile();
+  }
+  return inbox.path.toLowerCase().endsWith(".md");
+}
+
+function monthFileName(ts: string): string {
+  const match = /^(\d{4}-\d{2})/.exec(ts);
+  if (match) return `${match[1]}.jsonl`;
+  const now = new Date();
+  return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}.jsonl`;
+}
+
+// Appends captured thread entries to `.personal-assistant/inbox/YYYY-MM.jsonl` under full confinement and Git-ignore checks.
+export function appendInboxDirEntries(
+  projectRoot: string,
+  projectId: string,
+  inboxRelPath: string,
+  allowedRoots: readonly string[],
+  entries: readonly InboxEntry[],
+  homeDir?: string,
+): void {
+  if (entries.length === 0) return;
+  const canonicalRoot = canonicalizePath(projectRoot, homeDir);
+  if (inspectPathSegments(canonicalRoot, inboxRelPath) !== "ok") {
+    throw new PathSafetyError("Inbox directory is a symlink or invalid");
+  }
+  const paDir = isInsidePaDir(inboxRelPath)
+    ? ensurePersonalAssistantDir(canonicalRoot, projectId, allowedRoots, homeDir)
+    : undefined;
+  const inboxDir = resolveSafePath(join(canonicalRoot, inboxRelPath), canonicalRoot, allowedRoots, homeDir);
+  if (inboxDir !== join(canonicalRoot, inboxRelPath)) {
+    throw new PathSafetyError("Inbox directory is redirected");
+  }
+  const dirStat = lstatSync(inboxDir, { throwIfNoEntry: false });
+  if (dirStat && !dirStat.isDirectory()) throw new PathSafetyError("Inbox path is not a directory");
+
+  const byFile = new Map<string, string[]>();
+  for (const entry of entries) {
+    const file = monthFileName(entry.occurredAt);
+    const bucket = byFile.get(file) ?? [];
+    const { rawSlice: _raw, ...wire } = entry;
+    bucket.push(JSON.stringify(wire));
+    byFile.set(file, bucket);
+  }
+  const probeTemp = atomicTempName();
+  for (const [fileName, lines] of byFile) {
+    const relPath = `${inboxRelPath}/${fileName}`;
+    if (inspectPathSegments(canonicalRoot, relPath) !== "ok") {
+      throw new PathSafetyError(`Inbox file ${fileName} is a symlink or invalid`);
+    }
+    const absPath = resolveSafePath(join(canonicalRoot, relPath), canonicalRoot, allowedRoots, homeDir);
+    if (absPath !== join(canonicalRoot, relPath)) {
+      throw new PathSafetyError(`Inbox file ${fileName} is redirected`);
+    }
+    if (paDir) ensureDirGitIgnored(absPath, probeTemp, paDir);
+    mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
+    if (paDir) assertGitIgnored(absPath);
+    const fd = openSync(absPath, constants.O_CREAT | constants.O_APPEND | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+    try {
+      let prefix = "";
+      const size = fstatSync(fd).size;
+      if (size > 0) {
+        const lastByte = Buffer.alloc(1);
+        if (readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] !== 0x0a) prefix = "\n";
+      }
+      writeSync(fd, `${prefix}${lines.join("\n")}\n`, undefined, "utf8");
+    } finally {
+      closeSync(fd);
+    }
+  }
+}
+
+export function getAckedEntryIds(db: Database, projectId: string): Set<string> {
+  const rows = db.query<{ entry_id: string }, [string]>("SELECT entry_id FROM inbox_ack WHERE project_id = ?").all(projectId);
+  return new Set(rows.map((r) => r.entry_id));
+}
+
+export function ackInboxEntries(db: Database, projectId: string, entryIds: readonly string[], nowMs = Date.now()): void {
+  if (entryIds.length === 0) return;
+  db.transaction(() => {
+    const stmt = db.query("INSERT OR IGNORE INTO inbox_ack (project_id, entry_id, acked_at) VALUES (?, ?, ?)");
+    for (const entryId of entryIds) stmt.run(projectId, entryId, nowMs);
+  })();
+}
+
+export type PendingInboxResult = {
+  entries: InboxEntry[];
+  oldestAt: number;
+  mtimeMs: number;
+  isFile: boolean;
+  hasData: boolean;
+  unreadable: boolean;
+};
+
+// Reads unacknowledged inbox entries from either a legacy file inbox (cache.md) or a directory inbox (.personal-assistant/inbox/).
+export function readPendingInboxEntries(
+  db: Database,
+  projectId: string,
+  inbox: ValidatedMapEntry,
+  canonicalRoot: string,
+  allowedRoots: readonly string[],
+  homeDir?: string,
+): PendingInboxResult {
+  if (!inbox.valid || !inbox.absPath) {
+    return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: false, hasData: false, unreadable: true };
+  }
+  const acked = getAckedEntryIds(db, projectId);
+  const stat = lstatSync(inbox.absPath, { throwIfNoEntry: false });
+  if (!stat) {
+    return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: isInboxFileMode(inbox), hasData: false, unreadable: false };
+  }
+  if (stat.isFile()) {
+    try {
+      const content = readText(inbox.absPath);
+      if (!content) return { entries: [], oldestAt: Infinity, mtimeMs: stat.mtimeMs, isFile: true, hasData: false, unreadable: false };
+      const parsed = parseCacheEntries(content);
+      const pending = parsed.filter((e) => !acked.has(e.entryId));
+      let oldest = Infinity;
+      for (const e of pending) {
+        const t = Date.parse(e.occurredAt);
+        if (Number.isFinite(t)) oldest = Math.min(oldest, t);
+      }
+      return { entries: pending, oldestAt: oldest, mtimeMs: stat.mtimeMs, isFile: true, hasData: pending.length > 0, unreadable: false };
+    } catch {
+      return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: true, hasData: false, unreadable: true };
+    }
+  }
+  if (!stat.isDirectory()) {
+    return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: false, hasData: false, unreadable: true };
+  }
+  try {
+    const files = readdirSync(inbox.absPath).filter((name) => INBOX_FILE_NAME.test(name)).sort();
+    const pending: InboxEntry[] = [];
+    let latestMtime = stat.mtimeMs;
+    for (const file of files) {
+      const rel = `${inbox.path}/${file}`;
+      if (inspectPathSegments(canonicalRoot, rel) !== "ok") continue;
+      let absPath: string;
+      try {
+        absPath = resolveSafePath(join(canonicalRoot, rel), canonicalRoot, allowedRoots, homeDir);
+      } catch {
+        continue;
+      }
+      if (absPath !== join(canonicalRoot, rel)) continue;
+      const fstat = lstatSync(absPath, { throwIfNoEntry: false });
+      if (!fstat?.isFile()) continue;
+      latestMtime = Math.max(latestMtime, fstat.mtimeMs);
+      const raw = readRegularFile(absPath);
+      if (!raw) continue;
+      for (const line of raw.toString("utf8").split(/\r?\n/)) {
+        if (!line.trim()) continue;
+        try {
+          const parsed = InboxEntrySchema.safeParse(JSON.parse(line));
+          if (parsed.success && !acked.has(parsed.data.entryId)) pending.push(parsed.data);
+        } catch {
+          // Skip truncated or malformed JSONL lines.
+        }
+      }
+    }
+    pending.sort((a, b) => {
+      const ta = Date.parse(a.occurredAt);
+      const tb = Date.parse(b.occurredAt);
+      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+      return 0;
+    });
+    let oldest = Infinity;
+    for (const e of pending) {
+      const t = Date.parse(e.occurredAt);
+      if (Number.isFinite(t)) oldest = Math.min(oldest, t);
+    }
+    return { entries: pending, oldestAt: oldest, mtimeMs: latestMtime, isFile: false, hasData: pending.length > 0, unreadable: false };
+  } catch {
+    return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: false, hasData: false, unreadable: true };
+  }
+}
+
+// Selects a bounded prefix of pending inbox entries in source order for backlog import.
+export function selectInboxBatch(
+  entries: readonly InboxEntry[],
+  maxChars = DEFAULT_BATCH_MAX_CHARS,
+  maxEntries = DEFAULT_BATCH_MAX_ENTRIES,
+): InboxEntry[] {
+  const batch: InboxEntry[] = [];
+  let chars = 0;
+  for (const entry of entries) {
+    if (batch.length >= maxEntries) break;
+    const size = entry.text.length + entry.title.length + 120;
+    if (batch.length > 0 && chars + size > maxChars) break;
+    batch.push(entry);
+    chars += size;
+  }
+  return batch;
+}
+
+// Trims acknowledged leading entries from a legacy `cache.md` file without losing newly appended entries.
+export function trimAckedCachePrefix(cachePath: string, ackedIds: ReadonlySet<string>, expectedPrefix?: string): boolean {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const current = readText(cachePath);
+    if (current === undefined) return true;
+    let trimBytes = 0;
+    if (expectedPrefix) {
+      if (!current.startsWith(expectedPrefix)) return false;
+      trimBytes = expectedPrefix.length;
+    } else {
+      const entries = parseCacheEntries(current);
+      for (const entry of entries) {
+        if (!ackedIds.has(entry.entryId) || !entry.rawSlice) break;
+        trimBytes += entry.rawSlice.length;
+      }
+      if (trimBytes === 0) return true;
+    }
+    const next = current.slice(trimBytes);
+    try {
+      atomicWrite(cachePath, next, { expected: current });
+      return true;
+    } catch (error) {
+      if (!(error instanceof WriteConflictError)) throw error;
+    }
+  }
+  return false;
+}

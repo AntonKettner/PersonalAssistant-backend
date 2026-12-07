@@ -168,11 +168,31 @@ describe("pa.sock API", () => {
     let discoveryFails = false;
     const threadId = "mcp:95f23540-1de5-4b12-94e0-1e161bcbea91";
     const link = `https://app.t3.codes/threads/10e0146d-b60d-4d8c-aece-7014754f638d/${encodeURIComponent(threadId)}`;
-    const complete: Complete = async (_task, _prompt, schema) => {
+    const complete: Complete = async (_task, prompt, schema) => {
       calls++;
       started.resolve();
       await model.promise;
-      return { data: schema.parse({ markdown: `# Chat wishes\n\n- ⬜ [pending work](<${link}>)\n` }), providerId: "anthropic", model: "fixture" };
+      const entryId = /^### Entry (\S+)/m.exec(prompt)?.[1] ?? "cache_missing";
+      return {
+        data: schema.parse({
+          items: [{
+            kind: "wish.add",
+            entryId,
+            quote: "pending work",
+            ref: null,
+            id: null,
+            file: null,
+            heading: null,
+            text: "pending work",
+            status: "open",
+            requester: "user",
+            owner: null,
+            due: null,
+          }],
+        }),
+        providerId: "anthropic",
+        model: "fixture",
+      };
     };
     const h = harness({ complete, discoveryFails: () => discoveryFails });
     const path = "/api/chat-wishes";
@@ -181,7 +201,7 @@ describe("pa.sock API", () => {
     mkdirSync(dir);
     const cache = join(dir, CACHE_FILE);
     const at = new Date().toISOString();
-    writeFileSync(cache, `\n<!-- chat-wishes entry -->\n## ${at} · User message · Fixture (thread)\n\npending work\n`);
+    writeFileSync(cache, `\n<!-- chat-wishes entry -->\n## ${at} · User message · pending work (${threadId}) · <${link}>\n\npending work\n`);
     setKv(h.db, `automations.chat_wishes.fold.${h.alpha}`, String(Date.now()));
     const initial = await h.call(path);
     expect(initial.status).toBe(200);

@@ -1,0 +1,612 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
+import { CACHE_FILE, createChatWishes, WISHES_DIR, WISHES_FILE } from "../src/automations/chatWishes";
+import { adoptWishesText, adoptWishFile } from "../src/automations/wishesAdopt";
+import { parseWishes } from "../src/automations/wishesMarkdown";
+import { getIndexedItem } from "../src/core/activityIndex";
+import { readProjectLog } from "../src/core/activityLog";
+import { buildProjectDigest } from "../src/core/digest";
+import {
+  buildThreadExtractionPrompt,
+  type ExtractedThreadItem,
+  ThreadExtractionSchema,
+  validateAndConvertThreadExtraction,
+} from "../src/core/extractThreads";
+import { PA_DIR } from "../src/core/fileMap";
+import {
+  ackInboxEntries,
+  appendInboxDirEntries,
+  ENTRY_MARK,
+  formatCacheEntry,
+  parseCacheEntries,
+  readPendingInboxEntries,
+  selectInboxBatch,
+  type InboxEntry,
+} from "../src/core/inbox";
+import { type Complete } from "../src/core/providers";
+import { createProjectRegistry } from "../src/core/registry";
+import { loadSettings } from "../src/core/settings";
+import { openState } from "../src/core/state";
+import { createProjectWriter } from "../src/core/writer";
+
+const cleanups: (() => void)[] = [];
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()?.();
+});
+
+function initGitRepo(root: string): void {
+  mkdirSync(root, { recursive: true });
+  Bun.spawnSync(["git", "init", "-q", root], { stdout: "ignore", stderr: "ignore" });
+}
+
+function makeWorkspace() {
+  const base = realpathSync(mkdtempSync(join(tmpdir(), "pa-c4-")));
+  cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+  const configDir = join(base, "config");
+  const stateDir = join(base, "state");
+  const projectsRoot = join(base, "projects");
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(projectsRoot, { recursive: true });
+
+  const db = openState(stateDir);
+  cleanups.push(() => db.close());
+
+  writeFileSync(
+    join(configDir, "config.yaml"),
+    `version: 1\nroots:\n  privat: ${projectsRoot}\n  projects: ${projectsRoot}\n`,
+  );
+  writeFileSync(join(configDir, "routes.yaml"), "version: 1\nroutes: []\n");
+  const settings = loadSettings({ configDir, stateDir, homeDir: base });
+  const registry = createProjectRegistry({ db, settings: settings.get, homeDir: base });
+  const allowedRoots = () => [projectsRoot];
+  const writer = createProjectWriter({
+    db,
+    registry,
+    allowedRoots,
+    backupDir: join(stateDir, "backups"),
+    homeDir: base,
+  });
+  return { base, projectsRoot, db, settings, registry, allowedRoots, writer };
+}
+
+function item(partial: Partial<ExtractedThreadItem> & Pick<ExtractedThreadItem, "kind" | "entryId" | "quote">): ExtractedThreadItem {
+  return {
+    ref: null,
+    id: null,
+    file: null,
+    heading: null,
+    text: null,
+    status: null,
+    requester: null,
+    owner: null,
+    due: null,
+    ...partial,
+  };
+}
+
+describe("C4: Threads through the new extraction (old wishes merge off)", () => {
+  test("wishes adoption stamps unmarked bullets, keeps untouched lines byte-identical, creates permanent snapshot, and is idempotent", () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "legacy-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    const wishesPath = join(root, WISHES_DIR, WISHES_FILE);
+    const original = [
+      "# Chat wishes",
+      "",
+      "## Navigation",
+      "",
+      "From [Nav thread](<https://app.t3.codes/threads/p1/t1>)",
+      "",
+      "- ⬜ Keyboard navigation in sidebar",
+      "  - Change: app UI",
+      "  - Council: Opus / Sol r1 8/8 · r2 9.5/9.5",
+      "- ✅ Start on Home <!-- pa id=keep1111 -->",
+      "- ✅ Reopened item 🔁",
+      "",
+      "Plain intro paragraph stays untouched.",
+      "",
+    ].join("\n");
+    writeFileSync(wishesPath, original);
+    expect(ws.registry.addToWishes("Legacy", root)).toBe("ok");
+    const entry = ws.registry.list().find((e) => e.root === root)!;
+
+    let open = true;
+    const skipped = adoptWishFile({
+      projectRoot: root,
+      projectId: entry.id,
+      allowedRoots: ws.allowedRoots(),
+      relPath: `${WISHES_DIR}/${WISHES_FILE}`,
+      absPath: wishesPath,
+      policy: "referenced",
+      homeDir: ws.base,
+      hasOpenEditSession: () => open,
+    });
+    expect(skipped).toEqual({ status: "skipped", reason: "open_edit_session" });
+    expect(readFileSync(wishesPath, "utf8")).toBe(original);
+
+    open = false;
+    let seq = 0;
+    const first = adoptWishFile({
+      projectRoot: root,
+      projectId: entry.id,
+      allowedRoots: ws.allowedRoots(),
+      relPath: `${WISHES_DIR}/${WISHES_FILE}`,
+      absPath: wishesPath,
+      policy: "referenced",
+      homeDir: ws.base,
+      nextId: () => `w000000${++seq}`,
+    });
+    expect(first.status).toBe("adopted");
+    if (first.status !== "adopted") throw new Error("expected adopted");
+    expect(first.stamped).toBe(2);
+    expect(first.snapshotCreated).toBe(true);
+    expect(readFileSync(join(root, first.snapshotPath), "utf8")).toBe(original);
+
+    const adoptedText = readFileSync(wishesPath, "utf8");
+    expect(adoptedText).toContain("- ⬜ Keyboard navigation in sidebar <!-- pa id=w0000001 -->");
+    expect(adoptedText).toContain("- ✅ Start on Home <!-- pa id=keep1111 -->");
+    expect(adoptedText).toContain("- ✅ Reopened item 🔁 <!-- pa id=w0000002 -->");
+    expect(adoptedText).toContain("Plain intro paragraph stays untouched.");
+
+    // Parsed semantic meaning (titles, statuses, review metadata, source) is unchanged after adoption.
+    const beforeModel = parseWishes(original);
+    const afterModel = parseWishes(adoptedText);
+    expect(afterModel.counts).toEqual(beforeModel.counts);
+    expect(afterModel.sections[0]!.wishes.map((w) => [w.status, w.textMd, w.review])).toEqual(
+      beforeModel.sections[0]!.wishes.map((w) => [w.status, w.textMd, w.review]),
+    );
+
+    // Second run is strictly unchanged.
+    const second = adoptWishFile({
+      projectRoot: root,
+      projectId: entry.id,
+      allowedRoots: ws.allowedRoots(),
+      relPath: `${WISHES_DIR}/${WISHES_FILE}`,
+      absPath: wishesPath,
+      policy: "referenced",
+      homeDir: ws.base,
+    });
+    expect(second.status).toBe("unchanged");
+  });
+
+  test("adoptWishesText rekeys duplicate wish IDs while preserving the indexed owner", () => {
+    const doc = [
+      "## Section",
+      "",
+      "- ⬜ Copied wish <!-- pa id=dup00001 -->",
+      "- ⬜ Original wish <!-- pa id=dup00001 -->",
+      "",
+    ].join("\n");
+    let seq = 0;
+    const res = adoptWishesText(doc, {
+      nextId: () => `new0000${++seq}`,
+      isIndexedOwner: (id, text) => (id === "dup00001" && text === "Original wish" ? "owner" : "text_mismatch"),
+    });
+    expect(res.changed).toBe(true);
+    expect(res.deduplicated).toBe(1);
+    expect(res.content).toContain("- ⬜ Copied wish <!-- pa id=new00001 -->");
+    expect(res.content).toContain("- ⬜ Original wish <!-- pa id=dup00001 -->");
+  });
+
+  test("digest enforces fixed budget (drops done oldest first, then shortens oldest open wishes) and hides IDs on read-only files", () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "budget-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    const wishesPath = join(root, WISHES_DIR, WISHES_FILE);
+    writeFileSync(
+      wishesPath,
+      [
+        "# Chat wishes",
+        "",
+        "## Core",
+        "- ⬜ First open wish <!-- pa id=open0001 -->",
+        `  - ${"Long detail line for first wish. ".repeat(12)}`,
+        "- ⬜ Second open wish <!-- pa id=open0002 -->",
+        "  - Short detail for second wish.",
+        "- ✅ Oldest done wish <!-- pa id=done0001 -->",
+        "- ✅ Newer done wish <!-- pa id=done0002 -->",
+        "",
+      ].join("\n"),
+    );
+    expect(ws.registry.addToWishes("Budget", root)).toBe("ok");
+    const entry = ws.registry.list().find((e) => e.root === root)!;
+    const map = ws.registry.effectiveMap(entry.id, true)!;
+
+    // Tight budget forces dropping done items first, then shortening oldest open wish detail.
+    const tight = buildProjectDigest({
+      projectId: entry.id,
+      projectName: "Budget",
+      effectiveMap: map,
+      registry: ws.registry,
+      maxChars: 550,
+    });
+    expect(tight.text.length).toBeLessThanOrEqual(550);
+    expect(tight.truncatedDone).toBeGreaterThan(0);
+    expect(tight.shortenedWishes).toBeGreaterThan(0);
+    expect(tight.text).toContain("First open wish");
+    expect(tight.text).toContain("Second open wish");
+
+    // Read-only wishes file (simulated via child ownership / readOnly flag) exposes no IDs in digest or lookup.
+    const roMap = { ...map, wishes: { ...map.wishes, readOnly: true, reason: "Owned by child" } };
+    const roDigest = buildProjectDigest({
+      projectId: entry.id,
+      projectName: "Budget",
+      effectiveMap: roMap,
+      registry: ws.registry,
+    });
+    expect(roDigest.text).toContain("[readonly]");
+    expect(roDigest.text).not.toContain("open0001");
+    expect(roDigest.lookup.wishStatusById.size).toBe(0);
+  });
+
+  test("quote check, ordering check, local refs, and from-status conflict guard work end-to-end", async () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "checks-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, PA_DIR), { recursive: true });
+    expect(ws.registry.addToWishes("Checks", root)).toBe("ok");
+    const entry = ws.registry.list().find((e) => e.root === root)!;
+    const map = ws.registry.effectiveMap(entry.id, true)!;
+
+    // Seed one wish via writer at T2 = 12:00 so item_index records lastStatusTs = 12:00.
+    await ws.writer.storeAndApply({
+      projectId: entry.id,
+      source: { kind: "thread", threadId: "t-seed", title: "Seed", link: "https://app.t3.codes/threads/p1/t-seed", occurredAt: "2026-12-07T12:00:00.000Z" },
+      items: [
+        { id: "w_exist1", kind: "wish.add", file: map.wishes.path, heading: "Core", text: "Support dark mode", status: "open" },
+      ],
+    });
+    expect(getIndexedItem(ws.db, entry.id, "w_exist1")?.lastStatusTs).toBe("2026-12-07T12:00:00.000Z");
+
+    const digest = buildProjectDigest({
+      projectId: entry.id,
+      projectName: "Checks",
+      effectiveMap: map,
+      registry: ws.registry,
+    });
+
+    const olderEntry: InboxEntry = {
+      v: 1,
+      entryId: "e_old",
+      kind: "final",
+      threadId: "t-old",
+      title: "Old Thread",
+      link: "https://app.t3.codes/threads/p1/t-old",
+      occurredAt: "2026-12-07T10:00:00.000Z",
+      text: "We finished “dark mode” in the prototype.",
+    };
+    const newerEntry: InboxEntry = {
+      v: 1,
+      entryId: "e_new",
+      kind: "user",
+      threadId: "t-new",
+      title: "New Thread",
+      link: "https://app.t3.codes/threads/p1/t-new",
+      occurredAt: "2026-12-07T14:00:00.000Z",
+      text: "Please add export to CSV and include headers by default.",
+    };
+
+    const extraction = ThreadExtractionSchema.parse({
+      items: [
+        // 1. Rejected by ordering check (10:00 < 12:00).
+        item({ kind: "wish.status", entryId: "e_old", id: "w_exist1", status: "done", quote: 'finished "dark mode"' }),
+        // 2. Rejected by quote check (fabricated quote).
+        item({ kind: "wish.add", entryId: "e_new", text: "Hallucinated feature", requester: "user", quote: "definitely not in text" }),
+        // 3. Valid new wish with local ref n1 + attached detail referencing n1.
+        item({ kind: "wish.add", entryId: "e_new", ref: "n1", heading: "Core", text: "Export to CSV", requester: "user", status: "open", quote: "add export to CSV" }),
+        item({ kind: "wish.detail", entryId: "e_new", id: "n1", text: "Include headers by default", quote: "include headers by default" }),
+      ],
+    });
+
+    const validated = validateAndConvertThreadExtraction({
+      db: ws.db,
+      projectId: entry.id,
+      entries: [olderEntry, newerEntry],
+      extraction,
+      lookup: digest.lookup,
+      knownIds: new Set(["w_exist1"]),
+    });
+
+    expect(validated.rejected.map((r) => r.reason)).toEqual(["older_than_last_status", "quote_not_found"]);
+    expect(validated.batches).toHaveLength(1);
+    expect(validated.batches[0]!.items).toHaveLength(2);
+    const [addedWish, addedDetail] = validated.batches[0]!.items;
+    expect(addedWish!.kind).toBe("wish.add");
+    expect(addedDetail!.kind).toBe("wish.detail");
+    expect(addedDetail!.id).toBe(addedWish!.id);
+
+    await ws.writer.storeAndApply({
+      projectId: entry.id,
+      source: validated.batches[0]!.source,
+      items: validated.batches[0]!.items,
+    });
+    const wishesMd = readFileSync(map.wishes.absPath!, "utf8");
+    expect(wishesMd).toContain("Export to CSV");
+    expect(wishesMd).toContain("  - Include headers by default");
+    expect(wishesMd).toContain("https://app.t3.codes/threads/p1/t-new");
+    const parsed = parseWishes(wishesMd);
+    const csvWish = parsed.sections.flatMap((s) => s.wishes).find((w) => w.textMd.includes("Export to CSV"));
+    expect(csvWish?.source?.threadId).toBe("t-new");
+  });
+
+  test("new project uses .personal-assistant/inbox/ and .personal-assistant/wishes.md with backlog batching in source order", async () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "fresh-proj");
+    initGitRepo(root);
+    expect(ws.registry.addToWishes("Fresh", root)).toBe("ok");
+    const entry = ws.registry.list().find((e) => e.root === root)!;
+    const map = ws.registry.effectiveMap(entry.id, true)!;
+    expect(map.wishes.path).toBe(`${PA_DIR}/wishes.md`);
+    expect(map.inbox.path).toBe(`${PA_DIR}/inbox`);
+
+    // Write 25 backlog entries out of order; inbox reader must sort them in source order and batch them.
+    const backlog: InboxEntry[] = Array.from({ length: 25 }, (_, i) => ({
+      v: 1,
+      entryId: `e_${String(24 - i).padStart(2, "0")}`,
+      kind: "user",
+      threadId: `t_${24 - i}`,
+      title: `Thread ${24 - i}`,
+      link: `https://app.t3.codes/threads/p1/t_${24 - i}`,
+      occurredAt: new Date(Date.parse("2026-12-01T10:00:00Z") + (24 - i) * 60_000).toISOString(),
+      text: `Request number ${24 - i} for fresh project`,
+    }));
+    appendInboxDirEntries(root, entry.id, map.inbox.path, ws.allowedRoots(), backlog, ws.base);
+
+    const pending1 = readPendingInboxEntries(ws.db, entry.id, map.inbox, root, ws.allowedRoots(), ws.base);
+    expect(pending1.entries).toHaveLength(25);
+    expect(pending1.entries[0]!.entryId).toBe("e_00");
+    expect(pending1.entries[24]!.entryId).toBe("e_24");
+
+    const batch1 = selectInboxBatch(pending1.entries, 40_000, 10);
+    expect(batch1).toHaveLength(10);
+    expect(batch1[0]!.entryId).toBe("e_00");
+    expect(batch1[9]!.entryId).toBe("e_09");
+    ackInboxEntries(ws.db, entry.id, batch1.map((e) => e.entryId));
+
+    const pending2 = readPendingInboxEntries(ws.db, entry.id, map.inbox, root, ws.allowedRoots(), ws.base);
+    expect(pending2.entries).toHaveLength(15);
+    expect(pending2.entries[0]!.entryId).toBe("e_10");
+  });
+
+  test("Proof: hand-labelled 30-entry evaluation set — no false done, no duplicate add, sensible placement, and live thread message lands after switch", async () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "large-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+
+    // Large existing wish list with multiple sections, open/partly/done wishes, and a to-dos file.
+    const wishesPath = join(root, WISHES_DIR, WISHES_FILE);
+    writeFileSync(
+      wishesPath,
+      [
+        "# Chat wishes",
+        "",
+        "## Dictation & Voice",
+        "- ⬜ Live streaming dictation for Soniox <!-- pa id=w_voice1 -->",
+        "- 🟡 Custom hotkey for voice overlay <!-- pa id=w_voice2 -->",
+        "- ✅ Region selector for Soniox API <!-- pa id=w_voice3 -->",
+        "",
+        "## Navigation & Layout",
+        "- ⬜ Resizable sidebar widths <!-- pa id=w_nav001 -->",
+        "- ⬜ Keyboard shortcuts for tabs <!-- pa id=w_nav002 -->",
+        "- ✅ Start app on Home screen <!-- pa id=w_nav003 -->",
+        "",
+        "## Meetings & Pipeline",
+        "- ⬜ Meeting wishes extraction <!-- pa id=w_mtg001 -->",
+        "- 🟡 Activity log with undo <!-- pa id=w_mtg002 -->",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(root, ".todos"), { recursive: true });
+    const todosPath = join(root, ".todos", "README.md");
+    writeFileSync(todosPath, "# To-dos\n\n## Backend\n- [ ] Rotate API logs weekly <!-- pa id=t_back01 -->\n");
+
+    // Seed legacy cache.md with 30 hand-labelled real-style entries:
+    // - 8 discussion/planning messages (must NOT trigger false done or duplicate add)
+    // - 6 duplicate restatements of existing open/done wishes (must NOT create duplicate bullets)
+    // - 6 genuine new wishes matching existing headings (Dictation & Voice, Navigation & Layout, Meetings & Pipeline)
+    // - 3 genuine new wishes with no matching heading (must land under ## New)
+    // - 4 genuine status updates (2 wish -> done, 1 wish -> partly, 1 todo -> done)
+    // - 2 genuine concrete to-dos (must land in .todos/README.md)
+    // - 1 hallucinated/stale update rejected by code checks
+    const baseTime = Date.parse("2026-12-07T08:00:00Z");
+    const rawEntries: { text: string; kind: "user" | "final"; threadId: string; title: string }[] = [
+      // 0..7: Discussion/planning (no-op)
+      { kind: "user", threadId: "t01", title: "Plan sidebar", text: "Let's discuss how resizable sidebar widths could work with CSS grid." },
+      { kind: "final", threadId: "t02", title: "Draft plan", text: "Here is a 3-step plan for keyboard shortcuts for tabs. Not implemented yet." },
+      { kind: "user", threadId: "t03", title: "Question", text: "Does Soniox live streaming work on macOS 15?" },
+      { kind: "user", threadId: "t04", title: "Check status", text: "What is the current state of meeting wishes extraction?" },
+      { kind: "final", threadId: "t05", title: "Explainer", text: "Activity log undo will be built in slice C6 after meetings." },
+      { kind: "user", threadId: "t06", title: "Brainstorm", text: "Maybe someday we could look at custom hotkey ideas." },
+      { kind: "user", threadId: "t07", title: "Debug", text: "Can you inspect why tests took 2 seconds?" },
+      { kind: "final", threadId: "t08", title: "Answer", text: "The test suite ran in 1.8s with zero failures." },
+      // 8..13: Duplicate restatements (no duplicate add; optional detail only)
+      { kind: "user", threadId: "t09", title: "Voice reminder", text: "Reminder: we still want live streaming dictation for Soniox." },
+      { kind: "user", threadId: "t10", title: "Sidebar again", text: "Make sure sidebar widths are resizable." },
+      { kind: "user", threadId: "t11", title: "Home check", text: "App should start on Home screen (already done, just confirming)." },
+      { kind: "user", threadId: "t12", title: "Region note", text: "Region selector for Soniox API is great." },
+      { kind: "user", threadId: "t13", title: "Tab keys", text: "Keyboard shortcuts for tabs should support Cmd+1..5." },
+      { kind: "user", threadId: "t14", title: "Log undo", text: "Activity log with undo should show refusal reasons." },
+      // 14..19: 6 genuine new wishes matching existing headings
+      { kind: "user", threadId: "t15", title: "Mic indicator", text: "Add a subtle mic waveform indicator during dictation." },
+      { kind: "user", threadId: "t16", title: "Noise gate", text: "Filter out background keyboard clicks in voice capture." },
+      { kind: "user", threadId: "t17", title: "Compact nav", text: "Allow collapsing the main sidebar to icons only." },
+      { kind: "user", threadId: "t18", title: "Split pane", text: "Support side-by-side split view for wishes and threads." },
+      { kind: "user", threadId: "t19", title: "Speaker names", text: "Remember speaker names per recurring meeting series." },
+      { kind: "user", threadId: "t20", title: "Export notes", text: "Export meeting summary to Markdown clipboard in one click." },
+      // 20..22: 3 genuine new wishes with no matching heading (-> ## New)
+      { kind: "user", threadId: "t21", title: "Backup", text: "Encrypt daily state backups before syncing to iCloud." },
+      { kind: "user", threadId: "t22", title: "Themes", text: "Add a high-contrast theme for bright sunlight." },
+      { kind: "user", threadId: "t23", title: "CLI", text: "Add JSON output flag to pa health command." },
+      // 23..26: 4 genuine status updates
+      { kind: "final", threadId: "t24", title: "Sidebar shipped", text: "Merged resizable sidebar widths in commit 9a1b2c3. All tests green." },
+      { kind: "final", threadId: "t25", title: "Soniox live shipped", text: "Live streaming dictation for Soniox is now implemented and merged." },
+      { kind: "final", threadId: "t26", title: "Tabs partial", text: "Implemented Cmd+1..3 for tabs; remaining shortcuts pending." },
+      { kind: "final", threadId: "t27", title: "Logs rotated", text: "Done: weekly API log rotation is now configured and tested." },
+      // 27..28: 2 concrete to-dos
+      { kind: "user", threadId: "t28", title: "Ops", text: "Action item: prune stale worktrees on Friday." },
+      { kind: "user", threadId: "t29", title: "Docs", text: "Please update the onboarding README with Bun 1.3 instructions." },
+      // 29: Entry where model tries a hallucinated quote (must be rejected by code)
+      { kind: "user", threadId: "t30", title: "Noise", text: "Thanks, looks good!" },
+    ];
+
+    const cachePath = join(root, WISHES_DIR, CACHE_FILE);
+    const cacheContent = rawEntries.map((e, idx) =>
+      formatCacheEntry({
+        kind: e.kind,
+        threadId: e.threadId,
+        title: e.title,
+        link: `https://app.t3.codes/threads/p1/${e.threadId}`,
+        occurredAt: new Date(baseTime + idx * 60_000).toISOString(),
+        text: e.text,
+      }),
+    ).join("");
+    writeFileSync(cachePath, cacheContent);
+    expect(parseCacheEntries(cacheContent)).toHaveLength(30);
+
+    expect(ws.registry.addToWishes("Large", root)).toBe("ok");
+    const regEntry = ws.registry.list().find((e) => e.root === root)!;
+    const effMap = ws.registry.effectiveMap(regEntry.id, true)!;
+    expect(effMap.inbox.path).toBe(`${WISHES_DIR}/${CACHE_FILE}`);
+    expect(effMap.wishes.path).toBe(`${WISHES_DIR}/${WISHES_FILE}`);
+
+    // Deterministic fake provider implementing the hand-labelled ground truth for each entry in the prompt.
+    const complete: Complete = async (_task, prompt, schema) => {
+      const idsByThread = new Map<string, string>();
+      for (const m of prompt.matchAll(/### Entry (\S+)\nTime: [^\n]+ \| Thread: [^\n]+ \(([^)]+)\)/g)) {
+        idsByThread.set(m[2]!, m[1]!);
+      }
+      const out: ExtractedThreadItem[] = [];
+      const addIf = (tid: string, make: (entryId: string) => ExtractedThreadItem) => {
+        const eid = idsByThread.get(tid);
+        if (eid) out.push(make(eid));
+      };
+      // Details on existing wishes (no duplicate adds)
+      addIf("t13", (entryId) => item({ kind: "wish.detail", entryId, id: "w_nav002", text: "Support Cmd+1..5", quote: "support Cmd+1..5" }));
+      addIf("t14", (entryId) => item({ kind: "wish.detail", entryId, id: "w_mtg002", text: "Show refusal reasons", quote: "show refusal reasons" }));
+      // 6 new wishes placed under matching headings
+      addIf("t15", (entryId) => item({ kind: "wish.add", entryId, heading: "Dictation & Voice", text: "Add mic waveform indicator during dictation", requester: "user", status: "open", quote: "mic waveform indicator during dictation" }));
+      addIf("t16", (entryId) => item({ kind: "wish.add", entryId, heading: "Dictation & Voice", text: "Filter background keyboard clicks in voice capture", requester: "user", status: "open", quote: "background keyboard clicks in voice capture" }));
+      addIf("t17", (entryId) => item({ kind: "wish.add", entryId, heading: "Navigation & Layout", text: "Allow collapsing main sidebar to icons only", requester: "user", status: "open", quote: "collapsing the main sidebar to icons only" }));
+      addIf("t18", (entryId) => item({ kind: "wish.add", entryId, heading: "Navigation & Layout", text: "Support side-by-side split view for wishes and threads", requester: "user", status: "open", quote: "side-by-side split view for wishes and threads" }));
+      addIf("t19", (entryId) => item({ kind: "wish.add", entryId, heading: "Meetings & Pipeline", text: "Remember speaker names per recurring meeting series", requester: "user", status: "open", quote: "speaker names per recurring meeting series" }));
+      addIf("t20", (entryId) => item({ kind: "wish.add", entryId, heading: "Meetings & Pipeline", text: "Export meeting summary to Markdown clipboard", requester: "user", status: "open", quote: "Export meeting summary to Markdown clipboard" }));
+      // 3 new wishes with no matching heading (-> ## New)
+      addIf("t21", (entryId) => item({ kind: "wish.add", entryId, heading: null, text: "Encrypt daily state backups before iCloud sync", requester: "user", status: "open", quote: "Encrypt daily state backups" }));
+      addIf("t22", (entryId) => item({ kind: "wish.add", entryId, heading: null, text: "Add high-contrast theme for bright sunlight", requester: "user", status: "open", quote: "high-contrast theme for bright sunlight" }));
+      addIf("t23", (entryId) => item({ kind: "wish.add", entryId, heading: null, text: "Add JSON output flag to pa health command", requester: "user", status: "open", quote: "JSON output flag to pa health" }));
+      // 4 genuine status updates
+      addIf("t24", (entryId) => item({ kind: "wish.status", entryId, id: "w_nav001", status: "done", quote: "Merged resizable sidebar widths" }));
+      addIf("t25", (entryId) => item({ kind: "wish.status", entryId, id: "w_voice1", status: "done", quote: "Live streaming dictation for Soniox is now implemented" }));
+      addIf("t26", (entryId) => item({ kind: "wish.status", entryId, id: "w_nav002", status: "partly", quote: "Implemented Cmd+1..3 for tabs" }));
+      addIf("t27", (entryId) => item({ kind: "todo.done", entryId, id: "t_back01", quote: "weekly API log rotation is now configured" }));
+      // 2 concrete to-dos
+      addIf("t28", (entryId) => item({ kind: "todo.add", entryId, heading: "Backend", text: "Prune stale worktrees on Friday", quote: "prune stale worktrees on Friday" }));
+      addIf("t29", (entryId) => item({ kind: "todo.add", entryId, heading: "Backend", text: "Update onboarding README with Bun 1.3 instructions", quote: "update the onboarding README with Bun 1.3" }));
+      // 1 hallucinated quote (must be rejected by quote check)
+      addIf("t30", (entryId) => item({ kind: "wish.status", entryId, id: "w_mtg001", status: "done", quote: "meeting wishes extraction is completely finished" }));
+      // Post-switch live thread message
+      addIf("t_live", (entryId) => item({ kind: "wish.add", entryId, heading: "Navigation & Layout", text: "Pin favorite projects at the top", requester: "user", status: "open", quote: "Pin favorite projects at the top" }));
+      return { data: schema.parse({ items: out }), providerId: "anthropic", model: "eval" };
+    };
+
+    let clock = baseTime + 60 * 60_000;
+    const t3Rows: T3ThreadRow[] = [];
+    const t3Shows = new Map<string, T3ThreadShow>();
+    const chatWishes = createChatWishes({
+      db: ws.db,
+      registry: ws.registry,
+      writer: ws.writer,
+      allowedRoots: ws.allowedRoots,
+      homeDir: ws.base,
+      now: () => clock,
+      providers: { complete, untrustedReadyAt: () => 0 },
+      t3: {
+        listThreads: async () => t3Rows,
+        showThread: async (id) => t3Shows.get(id) ?? { thread: {}, messages: [] },
+      },
+      discover: () => ({ ok: true, projects: [{ projectId: "p1", name: "Large", root }] }),
+      manual: {
+        list: () => [],
+        add: () => "exists",
+        remove: () => false,
+        admits: () => true,
+      },
+      config: () => ({ enabled: true, fold_interval_min: 30, exclude_roots: [] }),
+    });
+
+    // Batch 1 (first 20 of 30 entries)
+    await chatWishes.fold();
+    expect(parseCacheEntries(readFileSync(cachePath, "utf8"))).toHaveLength(10);
+
+    // Batch 2 (remaining 10 entries) after interval
+    clock += 35 * 60_000;
+    await chatWishes.fold();
+    expect(readFileSync(cachePath, "utf8")).toBe("");
+
+    // Verify Proof criteria on wishes.md:
+    const finalWishesMd = readFileSync(wishesPath, "utf8");
+    const parsed = parseWishes(finalWishesMd);
+    const bySection = new Map(parsed.sections.map((s) => [s.title, s.wishes]));
+
+    // 1. No false done: w_mtg001 (hallucinated quote) and w_voice2 (brainstorm) and w_mtg002 (explainer) remain NOT done.
+    const allWishes = parsed.sections.flatMap((s) => s.wishes);
+    expect(allWishes.find((w) => w.id === "w_mtg001")?.status).toBe("open");
+    expect(allWishes.find((w) => w.id === "w_voice2")?.status).toBe("partly");
+    expect(allWishes.find((w) => w.id === "w_mtg002")?.status).toBe("partly");
+    // Genuine status updates applied:
+    expect(allWishes.find((w) => w.id === "w_nav001")?.status).toBe("done");
+    expect(allWishes.find((w) => w.id === "w_voice1")?.status).toBe("done");
+    expect(allWishes.find((w) => w.id === "w_nav002")?.status).toBe("partly");
+
+    // 2. No duplicate adds: original 8 wishes + 9 genuine new wishes = 17 total.
+    expect(allWishes).toHaveLength(17);
+
+    // 3. Sensible placement: matching headings got their wishes, unmatched got ## New.
+    expect(bySection.get("Dictation & Voice")?.length).toBe(5);
+    expect(bySection.get("Navigation & Layout")?.length).toBe(5);
+    expect(bySection.get("Meetings & Pipeline")?.length).toBe(4);
+    expect(bySection.get("New")?.length).toBe(3);
+
+    // 4. Todos updated: t_back01 marked done, 2 new concrete todos added.
+    const finalTodosMd = readFileSync(todosPath, "utf8");
+    expect(finalTodosMd).toContain("- [x] Rotate API logs weekly <!-- pa id=t_back01 -->");
+    expect(finalTodosMd).toContain("Prune stale worktrees on Friday");
+    expect(finalTodosMd).toContain("Update onboarding README with Bun 1.3 instructions");
+
+    // 5. Hallucinated quote logged as skipped in activity log.
+    const logEntries = readProjectLog(root, ws.allowedRoots(), ws.base);
+    expect(logEntries.some((e) => e.event.type === "skipped" && e.event.reason === "quote_not_found")).toBe(true);
+
+    // 6. A new thread message still lands after the switch!
+    await chatWishes.capture(); // baseline enabledAt
+    clock += 60_000;
+    const liveAt = new Date(clock).toISOString();
+    t3Rows.push({
+      threadId: "t_live",
+      projectId: "p1",
+      title: "Live Thread",
+      status: "running",
+      createdAt: liveAt,
+      updatedAt: liveAt,
+      link: "t3-thread://v2/p1/t_live",
+    });
+    t3Shows.set("t_live", {
+      thread: { status: "running" },
+      messages: [{ role: "user", text: "Pin favorite projects at the top please." }],
+    });
+    expect(await chatWishes.capture()).toBe(1);
+    clock += 35 * 60_000;
+    await chatWishes.fold();
+    const afterLive = parseWishes(readFileSync(wishesPath, "utf8"));
+    const pinned = afterLive.sections.find((s) => s.title === "Navigation & Layout")?.wishes.find((w) => w.textMd.includes("Pin favorite projects at the top"));
+    expect(pinned).toBeDefined();
+    expect(pinned?.source?.threadId).toBe("t_live");
+  }, 30_000);
+});

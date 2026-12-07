@@ -1,0 +1,317 @@
+import { type Database } from "bun:sqlite";
+import { z } from "zod";
+import { getIndexedItem } from "./activityIndex";
+import { normalizeQuote, type LogItem, type SourceRef, type WishStatusValue, WishStatusValueSchema } from "./activityLog";
+import { type DigestLookup } from "./digest";
+import { type InboxEntry } from "./inbox";
+import { generateItemId } from "./markers";
+
+// Flat, nullable schema compatible with Anthropic, Codex, and Google structured-output JSON schemas.
+export const ExtractedThreadItemSchema = z.object({
+  kind: z.enum(["wish.add", "wish.status", "wish.detail", "todo.add", "todo.done"]),
+  entryId: z.string().min(1),
+  quote: z.string().min(1),
+  ref: z.string().nullable(),
+  id: z.string().nullable(),
+  file: z.string().nullable(),
+  heading: z.string().nullable(),
+  text: z.string().nullable(),
+  status: WishStatusValueSchema.nullable(),
+  requester: z.string().nullable(),
+  owner: z.string().nullable(),
+  due: z.string().nullable(),
+});
+
+export const ThreadExtractionSchema = z.object({
+  items: z.array(ExtractedThreadItemSchema),
+});
+
+export type ExtractedThreadItem = z.infer<typeof ExtractedThreadItemSchema>;
+export type ThreadExtraction = z.infer<typeof ThreadExtractionSchema>;
+
+export type RejectedExtractedItem = {
+  entry: InboxEntry | null;
+  kind: ExtractedThreadItem["kind"];
+  itemId: string | undefined;
+  file: string | undefined;
+  reason: string;
+};
+
+export type ValidatedSourceBatch = {
+  entry: InboxEntry;
+  source: SourceRef;
+  items: LogItem[];
+};
+
+export type ThreadExtractionValidation = {
+  batches: ValidatedSourceBatch[];
+  rejected: RejectedExtractedItem[];
+};
+
+const LOCAL_REF = /^n[1-9]\d*$/;
+
+// Builds the structured thread extraction prompt with §5 definitions and few-shot examples.
+export function buildThreadExtractionPrompt(digestText: string, entries: readonly InboxEntry[]): string {
+  const formattedEntries = entries.map((e) => {
+    const role = e.kind === "user" ? "User message" : "Final answer (thread completed)";
+    return [
+      `### Entry ${e.entryId}`,
+      `Time: ${e.occurredAt} | Role: ${role} | Thread: ${e.title} (${e.threadId})`,
+      e.text,
+    ].join("\n");
+  }).join("\n\n");
+
+  return [
+    "You extract structured project updates (wishes and to-dos) from new chat thread entries.",
+    "Return ONLY JSON matching the schema with an `items` array. If the entries add no new wishes, status changes, details, or to-dos, return `{\"items\": []}`.",
+    "",
+    "## Item definitions",
+    "- **Wish** (`wish.add`, `wish.status`, `wish.detail`): an outcome someone wants, judged by looking at a result. Threads mostly yield wishes. `requester` is usually `user` (or a named participant).",
+    "- **To-do** (`todo.add`, `todo.done`): one concrete action by one person, ticked after doing it. Emit a to-do only when the entry states a clear concrete action item, not a general product wish.",
+    "- **No progress items**: threads emit wishes and to-dos only, never progress/timeline entries.",
+    "- **One statement -> one item**: never emit both a wish and a to-do for the same statement.",
+    "",
+    "## Strict accuracy rules",
+    "1. **No duplicates**: check both open and done items in `<project_digest>`. If a wish or to-do already exists (even if worded slightly differently or marked `readonly`), do NOT add it again. Attach new details with `wish.detail` or update its status with `wish.status` instead.",
+    "2. **No false done**: mark `wish.status: done` or `todo.done` ONLY when an entry explicitly confirms the work is completed/shipped/merged/fixed. Planning, discussing, starting work, or proposing a fix is NOT `done` (use `partly` or leave unchanged).",
+    "3. **Sensible placement**: for `wish.add` or `todo.add`, set `heading` to an existing heading from `<project_digest>` that matches the topic. If none fits, set `heading` to `null` (it will land under `## New`). Never invent new section names.",
+    "4. **Local refs**: if you add a new wish and also want to attach a detail to it in the same batch, set `ref: \"n1\"` on `wish.add` and `id: \"n1\"` on `wish.detail`.",
+    "5. **Verbatim quote**: every item MUST include `entryId` (from `### Entry <id>`) and `quote` — a short verbatim substring copied directly from that entry's text proving the update.",
+    "6. **Review info**: if a final answer reports a wish's change kind or council review rounds, emit `wish.detail` with `Change: app UI`, `Change: backend`, or `Change: both`, and `Council: <members> r1 a/b · r2 c/d` (or `Council: none`). Never invent scores.",
+    "7. **Read-only items**: items marked `[readonly]` in `<project_digest>` have no writable ID; never emit `wish.status`, `wish.detail`, or `todo.done` for them.",
+    "8. **Language**: match the existing list's language and concise style.",
+    "",
+    "## Examples",
+    "- Entry says \"Can we add keyboard navigation to the sidebar?\" and digest has heading `Navigation` with no matching wish -> `wish.add` with `heading: \"Navigation\"`, `text: \"Add keyboard navigation to the sidebar\"`, `requester: \"user\"`, `status: \"open\"`, `quote: \"add keyboard navigation to the sidebar\"`.",
+    "- Entry says \"I will look into the sidebar crash tomorrow\" and digest already has `[abc12345] (open) Fix sidebar crash` -> do NOT emit `wish.add` or `wish.status: done`.",
+    "- Entry says \"Merged the sidebar keyboard nav fix in commit deadbeef. Council: Opus / Sol r1 8/8 · r2 9.5/9.5\" and digest has `[abc12345] (open) Add keyboard navigation to the sidebar` -> emit `wish.status` (`id: \"abc12345\"`, `status: \"done\"`) and `wish.detail` (`id: \"abc12345\"`, `text: \"Council: Opus / Sol r1 8/8 · r2 9.5/9.5\"`).",
+    "",
+    "<project_digest>",
+    digestText,
+    "</project_digest>",
+    "",
+    "<new_entries>",
+    formattedEntries,
+    "</new_entries>",
+  ].join("\n");
+}
+
+// Validates quote presence, item IDs, ordering timestamps, and local refs; converts to LogItems grouped by source entry.
+export function validateAndConvertThreadExtraction(params: {
+  db: Database;
+  projectId: string;
+  entries: readonly InboxEntry[];
+  extraction: ThreadExtraction;
+  lookup: DigestLookup;
+  knownIds: Set<string>;
+  nextId?: (used: ReadonlySet<string>) => string;
+}): ThreadExtractionValidation {
+  const { db, projectId, entries, extraction, lookup, knownIds, nextId = generateItemId } = params;
+  const entryById = new Map(entries.map((e) => [e.entryId, e]));
+  const normalizedEntryText = new Map(
+    entries.map((e) => [e.entryId, normalizeQuote(`${e.title}\n${e.text}`)]),
+  );
+
+  const localRefMap = new Map<string, { id: string; kind: "wish" | "todo"; file: string }>();
+  const itemsByEntryId = new Map<string, LogItem[]>();
+  const rejected: RejectedExtractedItem[] = [];
+
+  const reject = (
+    entry: InboxEntry | null,
+    item: ExtractedThreadItem,
+    reason: string,
+    itemId?: string,
+    file?: string,
+  ) => {
+    rejected.push({ entry, kind: item.kind, itemId: itemId ?? item.id ?? undefined, file, reason });
+  };
+
+  for (const item of extraction.items) {
+    const entry = entryById.get(item.entryId) ?? null;
+    if (!entry) {
+      reject(null, item, "invalid_entry_id");
+      continue;
+    }
+
+    // Concept §3: quote must occur in the source after normalizing whitespace and quote characters.
+    const normQuote = normalizeQuote(item.quote);
+    const haystack = normalizedEntryText.get(entry.entryId) ?? "";
+    if (normQuote.length < 3 || !haystack.includes(normQuote)) {
+      reject(entry, item, "quote_not_found");
+      continue;
+    }
+
+    const pushItem = (logItem: LogItem) => {
+      const bucket = itemsByEntryId.get(entry.entryId) ?? [];
+      bucket.push(logItem);
+      itemsByEntryId.set(entry.entryId, bucket);
+    };
+
+    if (item.kind === "wish.add") {
+      const text = (item.text ?? "").replace(/\s+/g, " ").trim();
+      if (!text || text.includes("<!--")) {
+        reject(entry, item, "invalid_text", undefined, lookup.wishesRelPath);
+        continue;
+      }
+      const id = nextId(knownIds);
+      knownIds.add(id);
+      if (item.ref && LOCAL_REF.test(item.ref)) {
+        localRefMap.set(item.ref, { id, kind: "wish", file: lookup.wishesRelPath });
+      }
+      pushItem({
+        id,
+        kind: "wish.add",
+        file: lookup.wishesRelPath,
+        heading: item.heading?.trim() || null,
+        text,
+        status: item.status ?? "open",
+        requester: item.requester?.trim() || "user",
+        quote: item.quote.trim(),
+      });
+      continue;
+    }
+
+    if (item.kind === "todo.add") {
+      const text = (item.text ?? "").replace(/\s+/g, " ").trim();
+      if (!text || text.includes("<!--")) {
+        reject(entry, item, "invalid_text", undefined, lookup.todoTargetRelPath);
+        continue;
+      }
+      const targetFile = item.file && lookup.writableTodoFiles.has(item.file) ? item.file : lookup.todoTargetRelPath;
+      const id = nextId(knownIds);
+      knownIds.add(id);
+      if (item.ref && LOCAL_REF.test(item.ref)) {
+        localRefMap.set(item.ref, { id, kind: "todo", file: targetFile });
+      }
+      const parts = [text];
+      if (item.owner?.trim() && !text.toLowerCase().includes(item.owner.trim().toLowerCase())) {
+        parts.push(`(${item.owner.trim()})`);
+      }
+      if (item.due?.trim() && !text.includes(item.due.trim())) {
+        parts.push(`[due: ${item.due.trim()}]`);
+      }
+      pushItem({
+        id,
+        kind: "todo.add",
+        file: targetFile,
+        heading: item.heading?.trim() || null,
+        text: parts.join(" "),
+        owner: item.owner?.trim() || null,
+        due: item.due?.trim() || null,
+        quote: item.quote.trim(),
+      });
+      continue;
+    }
+
+    if (item.kind === "wish.status") {
+      const rawId = item.id?.trim() ?? "";
+      if (!rawId || !item.status) {
+        reject(entry, item, "missing_id_or_status");
+        continue;
+      }
+      const local = localRefMap.get(rawId);
+      const resolvedId = local?.kind === "wish" ? local.id : rawId;
+      const digestStatus: WishStatusValue | undefined = local ? undefined : lookup.wishStatusById.get(resolvedId);
+      if (!local && !digestStatus) {
+        reject(entry, item, "unknown_id", rawId, lookup.wishesRelPath);
+        continue;
+      }
+      const file = local?.file ?? lookup.fileById.get(resolvedId) ?? lookup.wishesRelPath;
+      // Concept §3: a status change from a source older than the item's last status change is dropped.
+      if (!local) {
+        const indexed = getIndexedItem(db, projectId, resolvedId);
+        const lastTs = indexed?.lastStatusTs ? Date.parse(indexed.lastStatusTs) : NaN;
+        const entryTs = Date.parse(entry.occurredAt);
+        if (Number.isFinite(lastTs) && Number.isFinite(entryTs) && entryTs < lastTs) {
+          reject(entry, item, "older_than_last_status", resolvedId, file);
+          continue;
+        }
+      }
+      pushItem({
+        id: resolvedId,
+        kind: "wish.status",
+        file,
+        ...(digestStatus ? { from: digestStatus } : {}),
+        status: item.status,
+        quote: item.quote.trim(),
+      });
+      continue;
+    }
+
+    if (item.kind === "wish.detail") {
+      const rawId = item.id?.trim() ?? "";
+      const text = (item.text ?? "").replace(/\s+/g, " ").trim();
+      if (!rawId || !text || text.includes("<!--")) {
+        reject(entry, item, "invalid_detail", rawId || undefined, lookup.wishesRelPath);
+        continue;
+      }
+      const local = localRefMap.get(rawId);
+      const resolvedId = local?.kind === "wish" ? local.id : rawId;
+      if (!local && !lookup.wishStatusById.has(resolvedId)) {
+        reject(entry, item, "unknown_id", rawId, lookup.wishesRelPath);
+        continue;
+      }
+      const file = local?.file ?? lookup.fileById.get(resolvedId) ?? lookup.wishesRelPath;
+      pushItem({
+        id: resolvedId,
+        kind: "wish.detail",
+        file,
+        text,
+        quote: item.quote.trim(),
+      });
+      continue;
+    }
+
+    if (item.kind === "todo.done") {
+      const rawId = item.id?.trim() ?? "";
+      if (!rawId) {
+        reject(entry, item, "missing_id");
+        continue;
+      }
+      const local = localRefMap.get(rawId);
+      const resolvedId = local?.kind === "todo" ? local.id : rawId;
+      const digestDone = local ? false : lookup.todoDoneById.get(resolvedId);
+      if (!local && digestDone === undefined) {
+        reject(entry, item, "unknown_id", rawId, lookup.todoTargetRelPath);
+        continue;
+      }
+      const file = local?.file ?? lookup.fileById.get(resolvedId) ?? lookup.todoTargetRelPath;
+      if (!local) {
+        const indexed = getIndexedItem(db, projectId, resolvedId);
+        const lastTs = indexed?.lastStatusTs ? Date.parse(indexed.lastStatusTs) : NaN;
+        const entryTs = Date.parse(entry.occurredAt);
+        if (Number.isFinite(lastTs) && Number.isFinite(entryTs) && entryTs < lastTs) {
+          reject(entry, item, "older_than_last_status", resolvedId, file);
+          continue;
+        }
+      }
+      pushItem({
+        id: resolvedId,
+        kind: "todo.done",
+        file,
+        from: digestDone,
+        quote: item.quote.trim(),
+      });
+    }
+  }
+
+  // Emit batches in original chronological entry order.
+  const batches: ValidatedSourceBatch[] = [];
+  for (const entry of entries) {
+    const items = itemsByEntryId.get(entry.entryId);
+    if (!items || items.length === 0) continue;
+    batches.push({
+      entry,
+      source: {
+        kind: "thread",
+        threadId: entry.threadId,
+        title: entry.title,
+        link: entry.link,
+        occurredAt: entry.occurredAt,
+      },
+      items,
+    });
+  }
+
+  return { batches, rejected };
+}
