@@ -984,5 +984,58 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     const batch20 = selectInboxBatch(pending21.entries, 40_000, 20);
     expect(batch20).toHaveLength(20);
     expect(batch20[0]!.threadId).toBe("t_earliest");
+
+    // R4 regression: two byte-identical oldest copies at positions 1 and 21 with an unprocessed entry between them;
+    // trimming position 1 shifts position 21's untrimmed ack ordinal so the 2nd fold never re-extracts it.
+    const oldestDup = formatCacheEntry({
+      kind: "user", threadId: "t_dup_oldest", title: "Oldest Dup", link: null,
+      occurredAt: "2026-12-07T08:00:00.000Z", text: "Duplicate oldest entry",
+    });
+    const middleLatest = formatCacheEntry({
+      kind: "user", threadId: "t_middle_latest", title: "Middle Latest", link: null,
+      occurredAt: "2026-12-07T20:00:00.000Z", text: "Unprocessed middle entry",
+    });
+    const middleEighteen = Array.from({ length: 18 }, (_, i) =>
+      formatCacheEntry({
+        kind: "user", threadId: `t_mid_${i}`, title: `Mid ${i}`, link: null,
+        occurredAt: new Date(Date.parse("2026-12-07T09:00:00.000Z") + i * 60_000).toISOString(),
+        text: `Middle entry ${i}`,
+      }),
+    ).join("");
+    writeFileSync(cachePath, `${oldestDup}${middleLatest}${middleEighteen}${oldestDup}`);
+    const p1 = readPendingInboxEntries(
+      ws.db,
+      "proj-r4-shift",
+      { kind: "inbox", path: `${WISHES_DIR}/${CACHE_FILE}`, absPath: cachePath, valid: true, readOnly: false, reason: null },
+      root,
+      ws.allowedRoots(),
+      ws.base,
+    );
+    const b1 = selectInboxBatch(p1.entries, 40_000, 20);
+    expect(b1).toHaveLength(20);
+    expect(b1.some((e) => e.threadId === "t_middle_latest")).toBe(false);
+    const b1Counts = cacheBaseHashCounts(parseCacheEntries(readFileSync(cachePath, "utf8")));
+    ackInboxEntries(
+      ws.db,
+      "proj-r4-shift",
+      b1.map((e) => e.entryId),
+      Date.now(),
+      new Map(b1.map((e) => [e.entryId, b1Counts.get(e.entryId.replace(/_\d+$/, "")) ?? 1])),
+    );
+    const trim1 = trimAckedCachePrefix(cachePath, getAckedEntryIds(ws.db, "proj-r4-shift", true), b1);
+    expect(trim1.ok).toBe(true);
+    expect(trim1.trimmedIds).toHaveLength(1);
+    markInboxEntriesTrimmed(ws.db, "proj-r4-shift", trim1.trimmedIds, Date.now(), trim1.remainingCounts);
+
+    // Next pending read must see ONLY `t_middle_latest`, NOT the surviving already-processed copy of `oldestDup`!
+    const p2 = readPendingInboxEntries(
+      ws.db,
+      "proj-r4-shift",
+      { kind: "inbox", path: `${WISHES_DIR}/${CACHE_FILE}`, absPath: cachePath, valid: true, readOnly: false, reason: null },
+      root,
+      ws.allowedRoots(),
+      ws.base,
+    );
+    expect(p2.entries.map((e) => e.threadId)).toEqual(["t_middle_latest"]);
   });
 });

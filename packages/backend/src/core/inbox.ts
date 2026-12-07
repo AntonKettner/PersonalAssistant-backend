@@ -225,11 +225,55 @@ export function cacheBaseHashCounts(entries: readonly InboxEntry[]): Map<string,
   return counts;
 }
 
-export function markInboxEntriesTrimmed(db: Database, projectId: string, entryIds: readonly string[], nowMs = Date.now()): void {
+const parseOrdinalId = (entryId: string): { base: string; ordinal: number } => {
+  const m = /^(.+)_(\d+)$/.exec(entryId);
+  return m ? { base: m[1]!, ordinal: Number(m[2]) } : { base: entryId, ordinal: 1 };
+};
+
+const formatOrdinalId = (base: string, ordinal: number): string => (ordinal <= 1 ? base : `${base}_${ordinal}`);
+
+export function markInboxEntriesTrimmed(
+  db: Database,
+  projectId: string,
+  entryIds: readonly string[],
+  nowMs = Date.now(),
+  remainingCounts?: ReadonlyMap<string, number>,
+): void {
   if (entryIds.length === 0) return;
   db.transaction(() => {
     const stmt = db.query("UPDATE inbox_ack SET trimmed_at = ?, pre_trim_count = NULL WHERE project_id = ? AND entry_id = ?");
-    for (const entryId of entryIds) stmt.run(nowMs, projectId, entryId);
+    const removedByBase = new Map<string, number>();
+    for (const entryId of entryIds) {
+      stmt.run(nowMs, projectId, entryId);
+      const { base } = parseOrdinalId(entryId);
+      removedByBase.set(base, (removedByBase.get(base) ?? 0) + 1);
+    }
+    if (!remainingCounts || removedByBase.size === 0) return;
+    // Shift ordinals of any surviving untrimmed acks whose earlier byte-identical copies were trimmed from the front.
+    const surviving = db
+      .query<{ entry_id: string; acked_at: number }, [string]>(
+        "SELECT entry_id, acked_at FROM inbox_ack WHERE project_id = ? AND trimmed_at IS NULL",
+      )
+      .all(projectId);
+    const toShift = surviving
+      .map((row) => ({ ...row, ...parseOrdinalId(row.entry_id) }))
+      .filter((row) => (removedByBase.get(row.base) ?? 0) > 0)
+      .sort((a, b) => a.ordinal - b.ordinal);
+    const delStmt = db.query("DELETE FROM inbox_ack WHERE project_id = ? AND entry_id = ?");
+    const upsertStmt = db.query(
+      `INSERT INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at, pre_trim_count) VALUES (?, ?, ?, NULL, ?)
+       ON CONFLICT(project_id, entry_id) DO UPDATE SET acked_at = excluded.acked_at, trimmed_at = NULL, pre_trim_count = excluded.pre_trim_count`,
+    );
+    for (const row of toShift) {
+      const shift = removedByBase.get(row.base) ?? 0;
+      const nextOrd = row.ordinal - shift;
+      delStmt.run(projectId, row.entry_id);
+      if (nextOrd >= 1) {
+        const nextId = formatOrdinalId(row.base, nextOrd);
+        const remCount = remainingCounts.get(row.base) ?? null;
+        upsertStmt.run(projectId, nextId, row.acked_at, remCount);
+      }
+    }
   })();
 }
 
@@ -395,14 +439,14 @@ export function trimAckedCachePrefix(
   ackedIds: ReadonlySet<string>,
   batch: readonly InboxEntry[],
   options?: { beforeWrite?: (tempPath: string) => void; validate?: () => void },
-): { ok: boolean; trimmedIds: string[] } {
+): { ok: boolean; trimmedIds: string[]; remainingCounts: Map<string, number> } {
   const batchById = new Map(batch.map((e) => [e.entryId, e]));
   const batchByOffset = new Map(
     batch.filter((e) => e.startOffset !== undefined).map((e) => [e.startOffset!, e]),
   );
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = readText(cachePath);
-    if (current === undefined) return { ok: true, trimmedIds: [] };
+    if (current === undefined) return { ok: true, trimmedIds: [], remainingCounts: new Map() };
     const entries = parseCacheEntries(current);
     const preambleEnd = entries[0]?.startOffset ?? current.length;
     const preamble = current.slice(0, preambleEnd);
@@ -410,7 +454,7 @@ export function trimAckedCachePrefix(
     // First verify that any batch entries at the start of the file were not overwritten by a different prefix.
     for (const b of batch) {
       if (b.startOffset !== undefined && b.rawSlice && !current.startsWith(b.rawSlice, b.startOffset)) {
-        return { ok: false, trimmedIds: [] };
+        return { ok: false, trimmedIds: [], remainingCounts: new Map() };
       }
     }
 
@@ -440,7 +484,7 @@ export function trimAckedCachePrefix(
       }
       break;
     }
-    if (trimmedIds.length === 0) return { ok: true, trimmedIds: [] };
+    if (trimmedIds.length === 0) return { ok: true, trimmedIds: [], remainingCounts: cacheBaseHashCounts(entries) };
     const next = `${preamble}${current.slice(cutAt)}`;
     try {
       atomicWrite(cachePath, next, {
@@ -448,10 +492,10 @@ export function trimAckedCachePrefix(
         beforeWrite: options?.beforeWrite,
         validate: options?.validate,
       });
-      return { ok: true, trimmedIds };
+      return { ok: true, trimmedIds, remainingCounts: cacheBaseHashCounts(parseCacheEntries(next)) };
     } catch (error) {
       if (!(error instanceof WriteConflictError)) throw error;
     }
   }
-  return { ok: false, trimmedIds: [] };
+  return { ok: false, trimmedIds: [], remainingCounts: new Map() };
 }

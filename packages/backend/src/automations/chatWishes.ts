@@ -667,7 +667,7 @@ export function createChatWishes(options: {
             finish(status, "conflict", "conflict");
             return;
           }
-          markInboxEntriesTrimmed(db, ctx.projectId, trimRes.trimmedIds, now());
+          markInboxEntriesTrimmed(db, ctx.projectId, trimRes.trimmedIds, now(), trimRes.remainingCounts);
         }
         if (anyDeferred) heldBack.add(root);
         finish(status, "folded", null);
