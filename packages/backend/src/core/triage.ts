@@ -37,8 +37,8 @@ function isUnmodifiedPaConfig(text: string | undefined): boolean {
 }
 
 function isAllowedScaffoldFile(subpath: string, content: string | undefined, files: Map<string, string>): boolean {
+  if (subpath === ".gitignore") return content === files.get(subpath) || content === "/.meetings/raw/\n";
   if (files.has(subpath)) return content === files.get(subpath);
-  if (subpath === ".gitignore") return content === "/.meetings/raw/\n";
   if (subpath === ".todos/README.md") return content === "# Tasks\n";
   if (subpath === ".meetings/timeline.md") return content === "# Timeline\n";
   if (subpath === PA_CONFIG_FILE) return isUnmodifiedPaConfig(content);

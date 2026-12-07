@@ -4,7 +4,7 @@ import { dirname, join } from "node:path";
 import { buildChildEnv, MeetingClassificationSchema, type MeetingClassification, type MeetingWaiting, type MeetingsDryRunRequest, type MeetingsDryRunResponse, type MeetingsSyncRequest, type MeetingsSyncResponse, type NoteSyncStatus, ProjectRouteSchema, SynthesisOutputSchema, type TriageKind, toSingleLine } from "@pa/shared";
 import { expandHome } from "@pa/shared/paths";
 import { z } from "zod";
-import { createProjectCatalog, projectSummaries, type CatalogProject } from "../../core/catalog";
+import { below, createProjectCatalog, projectSummaries, type CatalogProject } from "../../core/catalog";
 import { createProjectRegistry, type ProjectRegistry } from "../../core/registry";
 import { type Complete, ProviderError, type ProviderRunner } from "../../core/providers";
 import { defaultClassification, routeDocument, slugify } from "../../core/router";
@@ -395,11 +395,10 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         if (changedInbox) notifyInbox(db, notify);
         if (merge) {
           const original = merge.filed;
-          const originalProject = registry.resolve(original.route.id, original.root, true);
+          const childProjects = registry.list(true).filter((entry) => entry.id !== original.route.id && below(entry.root, original.root));
           removeMeetingFiles({ noteId, route: original.route, root: original.root, config: settings().config,
             ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline],
-            effectiveMap: originalProject?.effectiveMap,
-            isFileAllowed: (rel) => registry.isFileWriteAllowed(original.route.id, rel) });
+            childProjects, isFileAllowed: (rel) => registry.isFileWriteAllowed(original.route.id, rel), backupDir });
           await removeAutoProject(store, registry, original, homeDir).catch(() => options.log?.("openwhispr.worker"));
         }
         return "done";

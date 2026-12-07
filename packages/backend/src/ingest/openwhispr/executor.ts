@@ -9,6 +9,7 @@ import {
   inspectPathSegments,
   isInsidePaDir,
   PA_DIR,
+  validateMapEntry,
   type EffectiveMap,
   type ListWriteDecision,
   type ValidatedMapEntry,
@@ -244,8 +245,7 @@ export function resolveMeetingPaths(noteId: number, route: ProjectRoute, config:
   if (raw !== candidates.raw || note !== candidates.note) throw new PathSafetyError("Meeting output path is redirected");
 
   // Always re-verify confinement and intermediate symlinks on disk even when effectiveMap was precomputed.
-  const resolveList = (kind: "todo_target" | "timeline", relPath: string, candidate: string, rawMapped?: ValidatedMapEntry) => {
-    const mapped = rawMapped?.path === relPath ? rawMapped : undefined;
+  const resolveList = (kind: "todo_target" | "timeline", relPath: string, candidate: string, mapped?: ValidatedMapEntry) => {
     if (mapped && !mapped.valid) return { path: candidate, entry: mapped };
     const seg = inspectPathSegments(canonicalRoot, relPath);
     if (seg !== "ok") {
@@ -327,15 +327,19 @@ const contentHash = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex
 
 export function removeMeetingFiles(options: {
   noteId: number; route: ProjectRoute; root: string; config: AppConfig; ownership: MeetingOwnership; homeDir?: string;
-  keepPaths: readonly string[]; effectiveMap?: EffectiveMap; isFileAllowed?: (relPath: string) => boolean;
+  keepPaths: readonly string[]; childProjects?: readonly { id: string; root: string }[];
+  isFileAllowed?: (relPath: string) => boolean; backupDir?: string;
 }) {
-  const { noteId, route, root, config, ownership, homeDir, keepPaths, effectiveMap } = options;
+  const { noteId, route, root, config, ownership, homeDir, keepPaths, childProjects = [], backupDir } = options;
   const isAllowed = options.isFileAllowed ?? (() => false);
   try {
-    const resolved = resolveMeetingPaths(noteId, route, config, homeDir, effectiveMap);
+    const resolved = resolveMeetingPaths(noteId, route, config, homeDir);
     if (resolveSafePath(resolved.routeRoot, resolved.routeRoot, resolved.allowedRoots, homeDir) !== root) return;
-    const todosDecision = classifyListWrite(resolved.entries.todos, isAllowed);
-    const timelineDecision = classifyListWrite(resolved.entries.timeline, isAllowed);
+    // Validate historical list paths against live child ownership and per-file write policy.
+    const todosEntry = validateMapEntry("todo_target", route.todos_path, resolved.routeRoot, resolved.allowedRoots, childProjects, homeDir);
+    const timelineEntry = validateMapEntry("timeline", route.timeline_path, resolved.routeRoot, resolved.allowedRoots, childProjects, homeDir);
+    const todosDecision = classifyListWrite(todosEntry, isAllowed);
+    const timelineDecision = classifyListWrite(timelineEntry, isAllowed);
     for (const key of ["raw", "note", "todos", "timeline"] as const) {
       const path = resolved.paths[key];
       if (keepPaths.includes(path)) continue;
@@ -374,7 +378,10 @@ export function removeMeetingFiles(options: {
           }
         }
         const next = lines.join("");
-        if (next !== source) atomicWrite(path, next, { expected: source, validate: stillSafe, beforeWrite: requireIgnored ? assertGitIgnored : undefined });
+        if (next !== source) {
+          if (backupDir && requireIgnored) backupFiles([resolved.candidates[key]], backupDir, resolved.routeRoot, resolved.allowedRoots);
+          atomicWrite(path, next, { expected: source, validate: stillSafe, beforeWrite: requireIgnored ? assertGitIgnored : undefined });
+        }
       } catch {
         // Preserve files that changed, cannot be read, or no longer pass confinement.
       }

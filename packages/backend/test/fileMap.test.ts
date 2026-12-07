@@ -6,13 +6,13 @@ import { join } from "node:path";
 import { stringify } from "yaml";
 import { type z } from "zod";
 import { createProjectRegistry } from "../src/core/registry";
-import { classifyListWrite, PA_CONFIG_FILE, PA_DIR, validateMapEntry } from "../src/core/fileMap";
+import { classifyListWrite, computeEffectiveMap, PA_CONFIG_FILE, PA_DIR, validateMapEntry } from "../src/core/fileMap";
 import { type Complete, type ProviderRunner } from "../src/core/providers";
 import { loadSettings } from "../src/core/settings";
 import { getKv, openState } from "../src/core/state";
-import { applyTriage } from "../src/core/triage";
+import { applyTriage, removeAutoProject } from "../src/core/triage";
 import { createOpenWhisprReader, type OpenWhisprNote } from "../src/ingest/openwhispr/db";
-import { synthesizeMeeting } from "../src/ingest/openwhispr/executor";
+import { removeMeetingFiles, synthesizeMeeting } from "../src/ingest/openwhispr/executor";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
 
 const cleanups: (() => void)[] = [];
@@ -542,5 +542,107 @@ describe("C1b: Folder and file map", () => {
     const status = runGit(parentRoot, "status", "--porcelain", "-uall");
     expect(status).toContain("docs/architecture.md");
     expect(status).not.toContain("openwhispr-50.md");
+  });
+
+  test("R3 fixes: invalid overrides skip without writing fallback; stored C1a map promotes nested README; custom dot-dir uses file-scoped exclude; legacy scaffold cleans up; merge cleanup respects child ownership", async () => {
+    const h = makeHarness();
+
+    // 1. Syntactically invalid todo_target ("../escape.md") and timeline (".git/timeline.md") skip with reason instead of writing fallback paths.
+    mkdirSync(join(h.alphaRoot, PA_DIR), { recursive: true });
+    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), stringify({
+      id: "alpha",
+      map: { todo_target: "../escape.md", timeline: ".git/timeline.md" },
+    }));
+    const alpha = h.registry.resolve("alpha", null, true)!;
+    await synthesizeMeeting({
+      note: sampleNote(60, "Invalid override"),
+      route: alpha.route,
+      classification,
+      config: h.settings.get().config,
+      complete: fakeComplete(() => synthesis),
+      backupDir: join(h.stateDir, "backups"),
+      homeDir: h.root,
+      stillCurrent: () => true,
+      effectiveMap: alpha.effectiveMap,
+      isFileAllowed: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(existsSync(join(h.alphaRoot, ".todos", "README.md"))).toBe(false);
+    expect(existsSync(join(h.alphaRoot, ".meetings", "timeline.md"))).toBe(false);
+    const note60 = readFileSync(join(h.alphaRoot, ".meetings", "openwhispr-60.md"), "utf8");
+    expect(note60).toContain("skipped (Invalid path:");
+
+    // 2. Pre-C1b stored file_map_json with nested todos README and no todo_target promotes local/.todos/README.md.
+    const hmRoot = join(h.privat, "hm-stored");
+    mkdirSync(hmRoot, { recursive: true });
+    const storedMap = computeEffectiveMap(
+      { id: "hm", root: hmRoot, fileMap: [{ kind: "todos", path: "local/.todos/README.md" }] },
+      [{ id: "hm", root: hmRoot }],
+      [h.privat, h.projects],
+      h.root,
+    );
+    expect(storedMap.todo_target.path).toBe("local/.todos/README.md");
+
+    // 3. Custom hidden dot-dir (".github") uses file-scoped exclude so unrelated .github/ci.yml stays visible in git status.
+    const dotProj = join(h.privat, "dot-proj");
+    mkdirSync(join(dotProj, ".github"), { recursive: true });
+    writeFileSync(join(dotProj, ".github", "ci.yml"), "name: CI\n");
+    mkdirSync(join(dotProj, PA_DIR), { recursive: true });
+    writeFileSync(join(dotProj, PA_CONFIG_FILE), stringify({ id: "dot-proj", map: { meetings: ".github" } }));
+    runGit(dotProj, "init", "-q");
+    h.t3.run("INSERT INTO projection_projects VALUES ('t3-dot', ?, NULL, NULL)", [dotProj]);
+    const dotResolved = h.registry.resolve("dot-proj", null, true)!;
+    await synthesizeMeeting({
+      note: sampleNote(61, "Dot dir meeting"),
+      route: dotResolved.route,
+      classification: { ...classification, project_id: "dot-proj" },
+      config: h.settings.get().config,
+      complete: fakeComplete(() => synthesis),
+      backupDir: join(h.stateDir, "backups"),
+      homeDir: h.root,
+      stillCurrent: () => true,
+      effectiveMap: dotResolved.effectiveMap,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    const dotStatus = runGit(dotProj, "status", "--porcelain", "-uall");
+    expect(dotStatus).toContain(".github/ci.yml");
+    expect(dotStatus).not.toContain("openwhispr-61.md");
+
+    // 4. Legacy pre-C1b scaffold cleans up cleanly via removeAutoProject.
+    const legacyScaf = join(h.privat, "legacy-scaf");
+    mkdirSync(join(legacyScaf, ".todos"), { recursive: true });
+    mkdirSync(join(legacyScaf, ".meetings", "raw"), { recursive: true });
+    writeFileSync(join(legacyScaf, "README.md"), "# Legacy Scaf\n");
+    writeFileSync(join(legacyScaf, ".gitignore"), "/.meetings/raw/\n");
+    writeFileSync(join(legacyScaf, ".todos", "README.md"), "# Tasks\n");
+    writeFileSync(join(legacyScaf, ".meetings", "timeline.md"), "# Timeline\n");
+    await h.settings.updateRoutes((validate) => {
+      const { routes } = h.settings.get();
+      return validate({ ...routes, routes: [...routes.routes, { id: "legacy-scaf", name: "Legacy Scaf", root_path: legacyScaf }] });
+    });
+    const legacyRoute = h.settings.get().routes.routes.find((r) => r.id === "legacy-scaf")!;
+    await removeAutoProject(h.settings, h.registry, { route: legacyRoute, root: legacyScaf }, h.root, "privat");
+    expect(existsSync(legacyScaf)).toBe(false);
+
+    // 5. removeMeetingFiles respects live child ownership on historical paths.
+    const parentOwn = join(h.privat, "parent-own");
+    const childOwn = join(parentOwn, "child");
+    mkdirSync(join(childOwn, ".todos"), { recursive: true });
+    const childTodos = join(childOwn, ".todos", "README.md");
+    const line = "- [ ] Child task <!-- pa:n62 -->\n";
+    writeFileSync(childTodos, line);
+    const hash = Bun.CryptoHasher.hash("sha256", line, "hex");
+    removeMeetingFiles({
+      noteId: 62,
+      route: { ...legacyRoute, id: "parent-own", root_path: parentOwn, todos_path: "child/.todos/README.md" },
+      root: parentOwn,
+      config: h.settings.get().config,
+      ownership: { raw: "", note: "", todos: [hash], timeline: null },
+      homeDir: h.root,
+      keepPaths: [],
+      childProjects: [{ id: "child", root: childOwn }],
+      isFileAllowed: () => true,
+    });
+    expect(readFileSync(childTodos, "utf8")).toBe(line);
   });
 });

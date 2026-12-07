@@ -20,7 +20,7 @@ import { projectSummaries } from "../core/catalog";
 import { classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
 import { ProviderError } from "../core/providers";
 import { RegistryConflictError } from "../core/registry";
-import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
+import { assertGitIgnored, atomicTempName, backupFiles, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
@@ -302,12 +302,8 @@ export function createApi(deps: ApiDeps) {
   // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
   function todoTarget(project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap }, roots: string[]) {
     if (project.effectiveMap) {
-      if (project.effectiveMap.configError) {
-        const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
-        return { path, redirected: true };
-      }
       const decision = classifyListWrite(project.effectiveMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
-      if (decision.writable) return { path: decision.absPath, redirected: false };
+      if (decision.writable) return { path: decision.absPath, redirected: Boolean(project.effectiveMap.configError) };
       if (decision.readable && decision.absPath) return { path: decision.absPath, redirected: true };
       // Preserve read-only viewing only for confined in-root symlinks; all other invalid entries are unreadable.
       if (project.effectiveMap.todo_target.reason === "Path is a symlink") {
@@ -595,6 +591,7 @@ export function createApi(deps: ApiDeps) {
             prepare: () => {
               const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
               ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
+              backupFiles([resolved.path], join(paDir, "history"), project.root, resolved.roots);
             },
             beforeWrite: assertGitIgnored,
           }
