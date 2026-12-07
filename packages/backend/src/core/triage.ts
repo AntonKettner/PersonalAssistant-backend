@@ -9,7 +9,7 @@ import { type CatalogProject, rootKey } from "./catalog";
 import { type OwnedBackup, PA_CONFIG_FILE, PA_DEFAULTS, PA_DIR } from "./fileMap";
 import { type ProjectRegistry } from "./registry";
 import { slugify } from "./router";
-import { atomicWrite, readRegularFile, readText, resolveSafePath } from "./safety";
+import { atomicWrite, isGitTracked, readRegularFile, readText, resolveSafePath } from "./safety";
 import { type SettingsStore } from "./settings";
 
 export class TriageError extends Error {}
@@ -78,13 +78,13 @@ function removeScaffold(root: string, name: string, projectId: string, ownedBack
         historyDirs.push(subpath);
         continue;
       }
-      if (!entry.isFile() || !isAllowedScaffoldFile(subpath, readText(join(root, subpath)), files, projectId)) return false;
+      if (!entry.isFile() || isGitTracked(join(root, subpath)) || !isAllowedScaffoldFile(subpath, readText(join(root, subpath)), files, projectId)) return false;
       found.push(subpath);
     }
   }
   for (const subpath of found) {
     const path = join(root, subpath);
-    if (resolveSafePath(path, root, [root]) !== path || (!matchesOwnedBackup(subpath, path) && !isAllowedScaffoldFile(subpath, readText(path), files, projectId))) return false;
+    if (resolveSafePath(path, root, [root]) !== path || isGitTracked(path) || (!matchesOwnedBackup(subpath, path) && !isAllowedScaffoldFile(subpath, readText(path), files, projectId))) return false;
     unlinkSync(path);
   }
   for (const dir of [...historyDirs, ...[...scaffoldDirs].reverse()]) {

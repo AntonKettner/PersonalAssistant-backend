@@ -846,5 +846,22 @@ describe("C1b: Folder and file map", () => {
     const commentRoute = h.settings.get().routes.routes.find((r) => r.id === "comment-cfg")!;
     await removeAutoProject(h.settings, h.registry, { route: commentRoute, root: commentProj }, h.root, "privat");
     expect(readFileSync(join(commentProj, PA_CONFIG_FILE), "utf8")).toBe("# user comment\nid: comment-cfg\n");
+
+    // Tracked empty .personal-assistant/todos.md is NEVER deleted by removeAutoProject.
+    const trackedScaf = join(h.privat, "tracked-scaf");
+    mkdirSync(join(trackedScaf, PA_DIR), { recursive: true });
+    writeFileSync(join(trackedScaf, "README.md"), "# Tracked Scaf\n");
+    writeFileSync(join(trackedScaf, ".gitignore"), "/.personal-assistant/\n");
+    writeFileSync(join(trackedScaf, PA_CONFIG_FILE), stringify({ id: "tracked-scaf" }));
+    writeFileSync(join(trackedScaf, PA_DIR, "todos.md"), "");
+    runGit(trackedScaf, "init", "-q");
+    runGit(trackedScaf, "add", "-f", `${PA_DIR}/todos.md`);
+    await h.settings.updateRoutes((validate) => {
+      const { routes } = h.settings.get();
+      return validate({ ...routes, routes: [...routes.routes, { id: "tracked-scaf", name: "Tracked Scaf", root_path: trackedScaf }] });
+    });
+    const trackedRoute = h.settings.get().routes.routes.find((r) => r.id === "tracked-scaf")!;
+    await removeAutoProject(h.settings, h.registry, { route: trackedRoute, root: trackedScaf }, h.root, "privat");
+    expect(existsSync(join(trackedScaf, PA_DIR, "todos.md"))).toBe(true);
   });
 });
