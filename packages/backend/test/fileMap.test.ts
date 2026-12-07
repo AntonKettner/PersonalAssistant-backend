@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { stringify } from "yaml";
@@ -826,7 +826,25 @@ describe("C1b: Folder and file map", () => {
     expect((await watcher.sync({ dryRun: false, noteId: 80, forceResync: true })).processed).toEqual([80]);
     const review = h.db.query<{ id: string }, []>("SELECT id FROM triage_items WHERE note_id = 80 AND status = 'pending'").get()!;
     await applyTriage({ watcher, settings: h.settings, id: review.id, input: { action: "merge", project_id: "alpha" }, homeDir: h.root });
-    // Auto-created project folder MUST stay intact because history contains the user's edited note backup!
-    expect(existsSync(join(autoRoot, PA_DIR, "history"))).toBe(true);
+    // Auto-created project folder MUST stay intact and preserve the exact user-edited note in history!
+    const histRoot = join(autoRoot, PA_DIR, "history");
+    expect(existsSync(histRoot)).toBe(true);
+    const savedTexts = readdirSync(histRoot).flatMap((batch) =>
+      readdirSync(join(histRoot, batch)).map((f) => readFileSync(join(histRoot, batch, f), "utf8")));
+    expect(savedTexts).toContain("User edited meeting note!\n");
+
+    // Hand-edited config.yaml (even just a comment) is preserved by removeAutoProject.
+    const commentProj = join(h.privat, "comment-cfg");
+    mkdirSync(join(commentProj, PA_DIR), { recursive: true });
+    writeFileSync(join(commentProj, "README.md"), "# Comment Cfg\n");
+    writeFileSync(join(commentProj, ".gitignore"), "/.personal-assistant/\n");
+    writeFileSync(join(commentProj, PA_CONFIG_FILE), "# user comment\nid: comment-cfg\n");
+    await h.settings.updateRoutes((validate) => {
+      const { routes } = h.settings.get();
+      return validate({ ...routes, routes: [...routes.routes, { id: "comment-cfg", name: "Comment Cfg", root_path: commentProj }] });
+    });
+    const commentRoute = h.settings.get().routes.routes.find((r) => r.id === "comment-cfg")!;
+    await removeAutoProject(h.settings, h.registry, { route: commentRoute, root: commentProj }, h.root, "privat");
+    expect(readFileSync(join(commentProj, PA_CONFIG_FILE), "utf8")).toBe("# user comment\nid: comment-cfg\n");
   });
 });

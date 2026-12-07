@@ -2,14 +2,14 @@ import { lstatSync, mkdirSync, readdirSync, rmdirSync, unlinkSync } from "node:f
 import { join } from "node:path";
 import { buildChildEnv, DISPATCH_RESERVED_WORDS, type ProjectRoute, TriageApplySchema } from "@pa/shared";
 import { canonicalizePath, expandHome, getConfiguredRoots, isLexicallyWithinRoot } from "@pa/shared/paths";
-import { parse } from "yaml";
+import { stringify } from "yaml";
 import { preflightMeeting } from "../ingest/openwhispr/executor";
 import { type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
 import { type CatalogProject, rootKey } from "./catalog";
-import { type OwnedBackup, PA_CONFIG_FILE, PA_DEFAULTS, PA_DIR, ProjectConfigSchema } from "./fileMap";
+import { type OwnedBackup, PA_CONFIG_FILE, PA_DEFAULTS, PA_DIR } from "./fileMap";
 import { type ProjectRegistry } from "./registry";
 import { slugify } from "./router";
-import { atomicWrite, readText, resolveSafePath } from "./safety";
+import { atomicWrite, readRegularFile, readText, resolveSafePath } from "./safety";
 import { type SettingsStore } from "./settings";
 
 export class TriageError extends Error {}
@@ -26,32 +26,28 @@ function scaffoldFiles(name: string) {
 const scaffoldDirs = ["", PA_DIR, `${PA_DIR}/meetings`, `${PA_DIR}/meetings/raw`, ".meetings", ".meetings/raw", ".todos"];
 const optionalEmptyPaFiles = new Set<string>([PA_DEFAULTS.todo_target, PA_DEFAULTS.timeline]);
 
-function isUnmodifiedPaConfig(text: string | undefined): boolean {
-  if (text === undefined) return false;
-  try {
-    const parsed = ProjectConfigSchema.safeParse(parse(text));
-    return parsed.success && parsed.data.map === undefined;
-  } catch {
-    return false;
-  }
+function isUnmodifiedPaConfig(text: string | undefined, projectId: string): boolean {
+  return text !== undefined && text === stringify({ id: projectId });
 }
 
-function isAllowedScaffoldFile(subpath: string, content: string | undefined, files: Map<string, string>): boolean {
+function isAllowedScaffoldFile(subpath: string, content: string | undefined, files: Map<string, string>, projectId: string): boolean {
   if (subpath === ".gitignore") return content === files.get(subpath) || content === "/.meetings/raw/\n";
   if (files.has(subpath)) return content === files.get(subpath);
   if (subpath === ".todos/README.md") return content === "# Tasks\n";
   if (subpath === ".meetings/timeline.md") return content === "# Timeline\n";
-  if (subpath === PA_CONFIG_FILE) return isUnmodifiedPaConfig(content);
+  if (subpath === PA_CONFIG_FILE) return isUnmodifiedPaConfig(content, projectId);
   return optionalEmptyPaFiles.has(subpath) && content === "";
 }
 
-function removeScaffold(root: string, name: string, ownedBackups: readonly OwnedBackup[] = []): boolean {
+function removeScaffold(root: string, name: string, projectId: string, ownedBackups: readonly OwnedBackup[] = []): boolean {
   const files = new Map(Object.entries(scaffoldFiles(name)));
   const owned = new Map(ownedBackups.map((b) => [b.path, b.sha256]));
   const ownedBatchDirs = new Set(ownedBackups.map(({ path }) => path.split("/").slice(0, 3).join("/")));
-  const matchesOwnedBackup = (subpath: string, content: string | undefined) => {
+  const matchesOwnedBackup = (subpath: string, fullPath: string) => {
     const expected = owned.get(subpath);
-    return expected !== undefined && content !== undefined && Bun.CryptoHasher.hash("sha256", content, "hex") === expected;
+    if (expected === undefined) return false;
+    const raw = readRegularFile(fullPath);
+    return raw !== undefined && Bun.CryptoHasher.hash("sha256", raw, "hex") === expected;
   };
   const found: string[] = [];
   const historyDirs: string[] = [];
@@ -63,7 +59,7 @@ function removeScaffold(root: string, name: string, ownedBackups: readonly Owned
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const subpath = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory() && scaffoldDirs.includes(subpath)) continue;
-      // Only remove history files whose path and bytes match PA-owned backups from this lifecycle.
+      // Only remove history files whose path and raw bytes match PA-owned backups from this lifecycle.
       if (subpath === `${PA_DIR}/history` && entry.isDirectory() && owned.size > 0) {
         const histPath = join(root, subpath);
         if (resolveSafePath(histPath, root, [root]) !== histPath) return false;
@@ -74,7 +70,7 @@ function removeScaffold(root: string, name: string, ownedBackups: readonly Owned
           if (resolveSafePath(batchPath, root, [root]) !== batchPath) return false;
           for (const item of readdirSync(batchPath, { withFileTypes: true })) {
             const itemSub = `${batchSub}/${item.name}`;
-            if (!item.isFile() || !matchesOwnedBackup(itemSub, readText(join(root, itemSub)))) return false;
+            if (!item.isFile() || !matchesOwnedBackup(itemSub, join(root, itemSub))) return false;
             found.push(itemSub);
           }
           historyDirs.push(batchSub);
@@ -82,14 +78,13 @@ function removeScaffold(root: string, name: string, ownedBackups: readonly Owned
         historyDirs.push(subpath);
         continue;
       }
-      if (!entry.isFile() || !isAllowedScaffoldFile(subpath, readText(join(root, subpath)), files)) return false;
+      if (!entry.isFile() || !isAllowedScaffoldFile(subpath, readText(join(root, subpath)), files, projectId)) return false;
       found.push(subpath);
     }
   }
   for (const subpath of found) {
     const path = join(root, subpath);
-    const content = readText(path);
-    if (resolveSafePath(path, root, [root]) !== path || (!matchesOwnedBackup(subpath, content) && !isAllowedScaffoldFile(subpath, content, files))) return false;
+    if (resolveSafePath(path, root, [root]) !== path || (!matchesOwnedBackup(subpath, path) && !isAllowedScaffoldFile(subpath, readText(path), files, projectId))) return false;
     unlinkSync(path);
   }
   for (const dir of [...historyDirs, ...[...scaffoldDirs].reverse()]) {
@@ -177,7 +172,7 @@ export async function scaffoldProject(options: {
     }
   }).catch((error: unknown) => {
     try {
-      if (scaffolded) removeScaffold(scaffolded, name);
+      if (scaffolded) removeScaffold(scaffolded, name, routeId);
     } catch {
       // Preserve anything added to the scaffold after creation.
     }
@@ -209,7 +204,7 @@ export async function removeAutoProject(settings: SettingsStore, registry: Proje
     if (otherRoots.some((path) => same(path, root) || same(path, route.root_path))) return current;
     const next = validate({ ...current.routes, routes: current.routes.routes.filter(({ id }) => id !== route.id) });
     try {
-      removed = removeScaffold(root, route.name ?? route.id, ownedBackups);
+      removed = removeScaffold(root, route.name ?? route.id, route.id, ownedBackups);
       return removed ? next : current;
     } catch {
       return current;

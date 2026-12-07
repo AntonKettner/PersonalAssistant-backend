@@ -325,7 +325,7 @@ const OwnedBackupSchema = z.object({ path: z.string(), sha256: z.string() });
 
 export const MeetingOwnershipSchema = z.object({
   raw: z.string(), note: z.string(), todos: z.array(z.string()), timeline: z.string().nullable(),
-  backups: z.array(OwnedBackupSchema).optional(),
+  backups: z.array(z.union([OwnedBackupSchema, z.string()])).optional(),
 });
 export type MeetingOwnership = z.infer<typeof MeetingOwnershipSchema>;
 const contentHash = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex");
@@ -399,8 +399,9 @@ export function removeMeetingFiles(options: {
         if (next !== source) {
           if (requireIgnored) {
             const backed = backupToPaHistory(canonicalRoot, route.id, allowedRoots, [candidate], homeDir);
-            // Only mark a cleanup backup disposable when the entire source file was PA-owned (empty after removal).
-            if (next === "") createdBackups.push(...backed);
+            const sourceHash = contentHash(source);
+            // Only mark a cleanup backup disposable when the exact backed-up bytes were purely PA-owned.
+            if (next === "") createdBackups.push(...backed.filter((b) => b.sha256 === sourceHash));
           } else if (backupDir) {
             backupFiles([candidate], backupDir, canonicalRoot, allowedRoots);
           }
@@ -514,7 +515,10 @@ export async function synthesizeMeeting(options: {
     if (touchesPa) {
       for (const item of changed) {
         const backed = backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, [live.candidates[item.key]], homeDir);
-        if (ownedBefore(item.key, item.current)) createdBackups.push(...backed);
+        if (item.current !== undefined && ownedBefore(item.key, item.current)) {
+          const expectedHash = contentHash(item.current);
+          createdBackups.push(...backed.filter((b) => b.sha256 === expectedHash));
+        }
       }
     } else {
       backupFiles(changed.map(({ key }) => live.candidates[key]), backupDir, live.routeRoot, live.allowedRoots);
@@ -547,7 +551,14 @@ export async function synthesizeMeeting(options: {
         .filter((line) => !oldTodos.has(line) || options.ownership?.todos.includes(contentHash(line))).map(contentHash)
       : [],
     timeline: block ? contentHash(lines.slice(block.from, block.to + 1).join("")) : null,
-    backups: [...new Map([...(options.ownership?.backups ?? []), ...createdBackups].map((b) => [b.path, b])).values()],
+    backups: [
+      ...new Map(
+        [
+          ...(options.ownership?.backups ?? []).filter((b): b is OwnedBackup => typeof b !== "string"),
+          ...createdBackups,
+        ].map((b) => [b.path, b]),
+      ).values(),
+    ],
   };
   return { ...live.paths, ownership };
 }
