@@ -17,9 +17,10 @@ import { type ChatWishes } from "../automations/chatWishes";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
+import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
 import { ProviderError } from "../core/providers";
 import { RegistryConflictError } from "../core/registry";
-import { inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
+import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
@@ -157,14 +158,29 @@ export function createApi(deps: ApiDeps) {
       let confined = false;
       let rawGitSafe = false;
       let message: string | null = null;
+      const notes: string[] = [];
+      let effectiveInvalid: { kind: string; path: string; reason: string }[] = [];
       try {
         resolveSafePath(root, root, roots, homeDir);
         confined = true;
-        rawGitSafe = (await inspectRawPathGitAsync(join(root, route.raw_transcripts_dir, "openwhispr-0.md"), deps.signal)).kind === "safe";
-        if (!rawGitSafe) message = "Raw transcripts directory is not yet ignored by Git";
+        const effective = watcher.registry.effectiveMap(route.id, true);
+        effectiveInvalid = effective?.invalid ?? [];
+        if (effective?.configError) {
+          notes.push(effective.configError);
+        } else if (effective && (!effective.raw_transcripts.valid || !effective.raw_transcripts.absPath)) {
+          if (effectiveInvalid.length === 0) notes.push(effective.raw_transcripts.reason ?? "Invalid raw transcripts path");
+        } else {
+          const probeDir = effective?.raw_transcripts.absPath ?? join(root, route.raw_transcripts_dir);
+          rawGitSafe = (await inspectRawPathGitAsync(join(probeDir, "openwhispr-0.md"), deps.signal)).kind === "safe";
+          if (!rawGitSafe) notes.push("Raw transcripts directory is not yet ignored by Git");
+        }
       } catch (error) {
-        message = error instanceof Error ? error.message : "Path check failed";
+        notes.push(error instanceof Error ? error.message : "Path check failed");
       }
+      for (const entry of effectiveInvalid) {
+        notes.push(`Invalid ${entry.kind} "${entry.path}": ${entry.reason}`);
+      }
+      if (notes.length > 0) message = notes.join("; ");
       return { routeId: route.id, exists: isDirectory(root), confined, rawGitSafe, message: watcher.registry.routeIssue(route) ?? message };
     }));
     if (deps.signal?.aborted) throw new HttpError(500, "INTERNAL_ERROR", "Shutting down");
@@ -290,18 +306,29 @@ export function createApi(deps: ApiDeps) {
   });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
   const todoSessions = createTodoSessions();
-  // As for the meeting pipeline, a todos path a symlink redirects elsewhere is read but never written.
-  function todoTarget(project: { root: string; todosPath: string }, roots: string[]) {
+  // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
+  function todoTarget(project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap }, roots: string[]) {
+    if (project.effectiveMap) {
+      const decision = classifyListWrite(project.effectiveMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
+      if (decision.writable) return { path: decision.absPath, redirected: Boolean(project.effectiveMap.configError) };
+      if (decision.readable && decision.absPath) return { path: decision.absPath, redirected: true };
+      // Preserve read-only viewing only for confined in-root symlinks; all other invalid entries are unreadable.
+      if (project.effectiveMap.todo_target.reason === "Path is a symlink") {
+        const path = resolveSafePath(join(project.root, project.effectiveMap.todo_target.path), project.root, roots, homeDir);
+        return { path, redirected: true };
+      }
+      throw new PathSafetyError(decision.reason);
+    }
     const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
     return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), project.todosPath) };
   }
-  function todoProjects() {
+  function todoProjects(fresh = false) {
     const seen = new Set<string>();
-    return watcher.projects().flatMap(({ route, root }) => {
+    return watcher.projects(fresh).flatMap(({ route, root, effectiveMap }) => {
       const projectRoot = root ?? expandHome(route.root_path, homeDir);
       if (seen.has(projectRoot)) return [];
       seen.add(projectRoot);
-      return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path }];
+      return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path, effectiveMap }];
     });
   }
 
@@ -518,7 +545,7 @@ export function createApi(deps: ApiDeps) {
       return json(TodosResponseSchema.parse({
         version: 1,
         observedAt: new Date().toISOString(),
-        projects: listTodos(todoProjects(), {
+        projects: listTodos(todoProjects(true), {
           target: (project) => todoTarget(project, roots),
           read: readTodos,
           meeting: (noteId) => {
@@ -539,23 +566,44 @@ export function createApi(deps: ApiDeps) {
     }],
     ["POST", /^\/api\/todos\/items$/, async (request) => {
       const { root, session, revision, edit } = TodoEditSchema.parse(await readJson(request));
-      const project = todoProjects().find((item) => item.root === root);
+      const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
-      // Confinement refuses with plain errors too; any of them, or a redirect, means the file can't be edited here.
-      const writable = () => {
+      const checkWritable = () => {
         try {
-          const target = todoTarget(project, allowedRoots());
-          return target.redirected ? null : target.path;
+          const roots = allowedRoots();
+          const freshMap = watcher.registry.effectiveMap(project.projectId, true);
+          if (!freshMap || freshMap.configError) return null;
+          const decision = classifyListWrite(freshMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
+          if (!decision.writable) return null;
+          return { path: decision.absPath, listed: join(project.root, freshMap.todo_target.path), policy: decision.policy, roots };
         } catch {
           return null;
         }
       };
-      const path = writable();
-      if (path === null) return json({ error: "unsupported" }, 422);
-      const result = writeTodoEdit(path, join(project.root, project.todosPath), revision, edit, () => {
-        if (writable() !== path) throw new PathSafetyError("Todos path changed while writing");
-      });
+      const resolved = checkWritable();
+      if (resolved === null) return json({ error: "unsupported" }, 422);
+      const result = writeTodoEdit(
+        resolved.path,
+        resolved.listed,
+        revision,
+        edit,
+        () => {
+          const again = checkWritable();
+          if (!again || again.path !== resolved.path) throw new PathSafetyError("Todos path changed while writing");
+          if (again.policy === "pa_folder") assertGitIgnored(resolved.path);
+        },
+        resolved.policy === "pa_folder"
+          ? {
+            prepare: () => {
+              const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
+              ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
+              backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir);
+            },
+            beforeWrite: assertGitIgnored,
+          }
+          : undefined,
+      );
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],

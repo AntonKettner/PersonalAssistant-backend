@@ -122,7 +122,14 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit): bo
 }
 
 /** Writes one edit to the todos file at `path` (listed as `listed`) if it still has `revision`; a concurrent write makes it stale. */
-export function writeTodoEdit(path: string, listed: string, revision: string, edit: TodoEdit, validate: () => void): "ok" | "stale" | "unsupported" {
+export function writeTodoEdit(
+  path: string,
+  listed: string,
+  revision: string,
+  edit: TodoEdit,
+  validate: () => void,
+  options?: { prepare?: () => void; beforeWrite?: (temp: string) => void },
+): "ok" | "stale" | "unsupported" {
   let file: TodosFile | undefined;
   try {
     file = readTodos(path);
@@ -134,10 +141,12 @@ export function writeTodoEdit(path: string, listed: string, revision: string, ed
   if (!file.editable) return "unsupported";
   try {
     const next = applyTodoEdit(file.text, edit);
+    if (next === file.text) return "ok";
     // Every write leaves a file the list still shows editable, so typed text can't lock it.
     if (Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) return "unsupported";
     if (!listsAsEdited(file.text, next, edit)) return "unsupported";
-    atomicWrite(path, next, { expected: file.text, validate });
+    options?.prepare?.();
+    atomicWrite(path, next, { expected: file.text, validate, beforeWrite: options?.beforeWrite });
     return "ok";
   } catch (error) {
     if (error instanceof TodoEditError) return error.code;

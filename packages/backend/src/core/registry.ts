@@ -14,6 +14,7 @@ import {
 import { z } from "zod";
 import { defaultStateDb, t3ProjectsByRoot } from "../threads/binding";
 import { assignIds, below, canonical, type CatalogProject, catalogOf, discoverT3Projects, rootKey, routeFor, sameRoot } from "./catalog";
+import { computeEffectiveMap, type EffectiveMap, isInsidePaDir } from "./fileMap";
 import { type Settings } from "./settings";
 import { getKv, setKv } from "./state";
 
@@ -77,6 +78,7 @@ type RouteRoot = { id: string; root: string | null; name?: string };
 
 const LEGACY_MANUAL_KEY = "automations.chat_wishes.projects";
 const SEEDED_KEY = "project_registry.seeded";
+const ALLOWANCES_SEEDED_KEY = "file_write_allowances.seeded";
 const PENDING_ROUTES_KEY = "project_registry.pending_routes";
 const T3_SEEN_KEY = "project_registry.t3_seen";
 const CACHE_MS = 60_000;
@@ -417,6 +419,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         } else {
           db.run(`UPDATE project_registry SET root = ?, root_key = ?, name = COALESCE(?, name), t3_project_id = NULL, t3_status = 'missing',
             file_map_json = NULL, map_generated_at = NULL WHERE id = ?`, [op.root, rootKey(op.root), op.name ?? null, op.id]);
+          db.run("DELETE FROM file_write_allowances WHERE project_id = ?", [op.id]);
           db.run("INSERT OR IGNORE INTO project_alias (id, root, root_key, project_id) VALUES (?, ?, ?, ?)", [op.id, op.from, rootKey(op.from), op.id]);
         }
         pruneChildFromAncestors(op.root, settings);
@@ -425,7 +428,11 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         db.run("UPDATE project_registry SET name = ? WHERE id = ? AND name != ?", [op.name, op.id, op.name]);
         return;
       case "origin":
-        db.run("UPDATE project_registry SET origin = ? WHERE id = ? AND origin != ?", [op.origin, op.id, op.origin]);
+        if (op.origin === "route") {
+          db.run("UPDATE project_registry SET origin = ?, file_map_json = NULL, map_generated_at = NULL WHERE id = ? AND origin != ?", [op.origin, op.id, op.origin]);
+        } else {
+          db.run("UPDATE project_registry SET origin = ? WHERE id = ? AND origin != ?", [op.origin, op.id, op.origin]);
+        }
         return;
       case "wishes":
         db.run("UPDATE project_registry SET wishes = ? WHERE id = ? AND wishes != ?", [Number(op.on), op.id, Number(op.on)]);
@@ -438,6 +445,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         return;
       case "delete":
         db.run("UPDATE project_registry SET parent_override = NULL WHERE parent_override = ?", [op.id]);
+        db.run("DELETE FROM file_write_allowances WHERE project_id = ?", [op.id]);
         db.run("DELETE FROM project_alias WHERE project_id = ?", [op.id]);
         db.run("DELETE FROM project_registry WHERE id = ?", [op.id]);
         return;
@@ -611,6 +619,20 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       const synced = computeSync(settings, t3, state(settings, t3.ok));
       synced.ops.forEach((op) => execute(op, settings));
       if (t3.ok) bind(t3.rows);
+      if (!getKv(db, ALLOWANCES_SEEDED_KEY)) {
+        const time = now();
+        const routeIds = new Set(rows().filter((r) => r.origin === "route").map((r) => r.id));
+        for (const route of settings.routes.routes) {
+          if (!routeIds.has(route.id)) continue;
+          for (const rel of [route.todos_path, route.timeline_path]) {
+            if (!isInsidePaDir(rel)) {
+              db.run("INSERT OR IGNORE INTO file_write_allowances (project_id, rel_path, created_at) VALUES (?, ?, ?)",
+                [route.id, rel, time]);
+            }
+          }
+        }
+        setKv(db, ALLOWANCES_SEEDED_KEY, String(time), time);
+      }
     });
     mapUnmapped(settings, t3.ok);
   }
@@ -683,6 +705,12 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       }
     };
     walk(row.root, "", 1);
+    if (!map.some((entry) => entry.kind === "todo_target")) {
+      const readme = map
+        .filter((entry) => entry.kind === "todos" && basename(entry.path) === "README.md")
+        .sort((a, b) => a.path.split("/").length - b.path.split("/").length || a.path.localeCompare(b.path))[0];
+      if (readme) add("todo_target", readme.path);
+    }
     return { map, links };
   }
 
@@ -768,10 +796,11 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     if (byRoot) preview = overlayT3(preview, byRoot);
     preview = computeSync(settings, t3, preview).next;
     if (byRoot) preview = overlayT3(preview, byRoot);
+    const storedMaps = new Map(rows().map((r) => [r.id, parseJson(FileMapSchema, r.file_map_json) ?? []]));
     const previewEntries: RegistryEntry[] = preview.members.map((m) => ({
       id: m.id, root: m.root, name: m.name, origin: m.origin, wishes: m.wishes,
       t3ProjectId: null, t3Status: m.t3Status, parentOverride: m.parentOverride,
-      parent: parentOf(preview.members, m.id), fileMap: [],
+      parent: parentOf(preview.members, m.id), fileMap: storedMaps.get(m.id) ?? [],
     }));
     return catalogOf(previewEntries, settings, homeDir);
   }
@@ -937,6 +966,28 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     },
     setParent: (id: string, parent: string | null) => apply({ kind: "parent", id, parent }).ok,
     regenerateMap: (id: string) => buildMaps([id], options.settings(), { seedLinks: false }),
+    effectiveMap(id: string, fresh = false): EffectiveMap | undefined {
+      const all = list(fresh);
+      const entry = all.find((item) => item.id === id);
+      if (!entry) return undefined;
+      return computeEffectiveMap(entry, all, allowed(options.settings()), homeDir);
+    },
+    allowFileWrite(projectId: string, relPath: string): void {
+      write(() => {
+        db.run("INSERT OR IGNORE INTO file_write_allowances (project_id, rel_path, created_at) VALUES (?, ?, ?)",
+          [projectId, relPath, now()]);
+      });
+    },
+    revokeFileWrite(projectId: string, relPath: string): void {
+      write(() => {
+        db.run("DELETE FROM file_write_allowances WHERE project_id = ? AND rel_path = ?", [projectId, relPath]);
+      });
+    },
+    isFileWriteAllowed(projectId: string, relPath: string): boolean {
+      return db.query<{ ok: number }, [string, string]>(
+        "SELECT 1 AS ok FROM file_write_allowances WHERE project_id = ? AND rel_path = ? LIMIT 1",
+      ).get(projectId, relPath) !== null;
+    },
   };
 
   function routeRoots(routes: readonly ProjectRoute[]): RouteRoot[] {

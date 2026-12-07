@@ -324,4 +324,16 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       );
     `,
   },
+  {
+    // Per-file write allowances for tracked referenced list files outside .personal-assistant/.
+    version: 10,
+    sql: `
+      CREATE TABLE IF NOT EXISTS file_write_allowances (
+        project_id TEXT NOT NULL,
+        rel_path TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, rel_path)
+      );
+    `,
+  },
 ];
