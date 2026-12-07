@@ -627,10 +627,12 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
                   if (candidate !== targetTodosPath) otherPaths.add(candidate);
                 }
               }
+              const exactLegacyMarker = new RegExp(`<!--\\s*pa:n${noteId}\\s*-->`);
+              const exactIdMarker = new RegExp(`<!--\\s*pa\\s+id=[0-9a-f]{8}\\s+n=${noteId}\\s*-->`);
               for (const other of otherPaths) {
                 try {
                   const text = readText(other);
-                  if (text && (text.includes(`pa:n${noteId}`) || text.includes(`n=${noteId} -->`))) {
+                  if (text && (exactLegacyMarker.test(text) || exactIdMarker.test(text))) {
                     return { ...normalized, todos: [] };
                   }
                 } catch {

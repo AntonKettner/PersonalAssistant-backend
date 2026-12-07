@@ -642,15 +642,17 @@ export function removeMeetingFiles(options: {
     if (canonicalRoot !== root) return createdBackups;
     const filename = `openwhispr-${noteId}.md`;
     // Validate each historical output independently against live child ownership and per-file policy.
-    // Prefer preserved ownership.todosPath when confined under canonicalRoot; fall back to route.todos_path.
-    let todosRelPath = route.todos_path;
+    // Prefer preserved ownership.todosPath when confined under canonicalRoot; skip cleanup if explicit path is invalid.
+    let todosRelPath: string | null = route.todos_path;
     if (ownership.todosPath) {
       const rel = relative(canonicalRoot, ownership.todosPath);
-      if (rel && !rel.startsWith("..") && !rel.startsWith("/")) todosRelPath = rel;
+      todosRelPath = rel && rel !== ".." && !rel.startsWith(`..${sep}`) && !rel.startsWith("/") ? rel : null;
     }
     const rawDirEntry = validateMapEntry("raw_transcripts", route.raw_transcripts_dir, canonicalRoot, allowedRoots, childProjects, homeDir);
     const noteDirEntry = validateMapEntry("meetings", route.notes_dir, canonicalRoot, allowedRoots, childProjects, homeDir);
-    const todosEntry = validateMapEntry("todo_target", todosRelPath, canonicalRoot, allowedRoots, childProjects, homeDir);
+    const todosEntry = todosRelPath
+      ? validateMapEntry("todo_target", todosRelPath, canonicalRoot, allowedRoots, childProjects, homeDir)
+      : { kind: "todo_target" as const, path: "", absPath: null, valid: false, readOnly: true, reason: "Unconfined ownership.todosPath" };
     const timelineEntry = validateMapEntry("timeline", route.timeline_path, canonicalRoot, allowedRoots, childProjects, homeDir);
     const todosDecision = classifyListWrite(todosEntry, isAllowed);
     const timelineDecision = classifyListWrite(timelineEntry, isAllowed);
@@ -658,7 +660,9 @@ export function removeMeetingFiles(options: {
     const targets: { key: "raw" | "note" | "todos" | "timeline"; candidate: string; enabled: boolean; requireIgnored: boolean }[] = [
       { key: "raw", candidate: join(canonicalRoot, route.raw_transcripts_dir, filename), enabled: rawDirEntry.valid, requireIgnored: isInsidePaDir(route.raw_transcripts_dir) },
       { key: "note", candidate: join(canonicalRoot, route.notes_dir, filename), enabled: noteDirEntry.valid, requireIgnored: isInsidePaDir(route.notes_dir) },
-      { key: "todos", candidate: join(canonicalRoot, todosRelPath), enabled: todosDecision.writable, requireIgnored: todosDecision.writable && todosDecision.policy === "pa_folder" },
+      ...(todosRelPath
+        ? [{ key: "todos" as const, candidate: join(canonicalRoot, todosRelPath), enabled: todosDecision.writable, requireIgnored: todosDecision.writable && todosDecision.policy === "pa_folder" }]
+        : []),
       { key: "timeline", candidate: join(canonicalRoot, route.timeline_path), enabled: timelineDecision.writable, requireIgnored: timelineDecision.writable && timelineDecision.policy === "pa_folder" },
     ];
     for (const { key, candidate, enabled, requireIgnored } of targets) {

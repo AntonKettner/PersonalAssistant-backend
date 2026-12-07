@@ -199,19 +199,17 @@ function stripReopenedOnce(
     // Walk backwards through wsChars contiguously from delStart so non-contiguous whitespace across `**` never slices delimiters.
     const wsChars = trimmed.slice(index, index + wsLen).filter((c) => c.rawStart >= 0);
     let cursor = delStart;
-    let consumedAllWs = wsChars.length > 0;
     for (let i = wsChars.length - 1; i >= 0; i--) {
       const c = wsChars[i]!;
       if (c.rawEnd === cursor) {
         cursor = c.rawStart;
       } else if (c.rawEnd < cursor) {
-        consumedAllWs = false;
         break;
       }
     }
     delStart = cursor;
-    if (!consumedAllWs) {
-      // Mark sits right after an emphasis opener (e.g. `**🔁 still**` or `**&nbsp;🔁 still**`): trim whitespace after it.
+    if (emphasisSpans.some((s) => s.start + s.delimLen === delStart)) {
+      // Mark sits immediately after an emphasis opener (e.g. `**🔁 still**` or `**&nbsp;🔁 still**`): trim whitespace after it.
       while (delEnd - restStartIdx < bodyBeforeMarker.length && /\s/.test(bodyBeforeMarker[delEnd - restStartIdx]!)) {
         delEnd++;
       }
