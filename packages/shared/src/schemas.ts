@@ -732,6 +732,15 @@ export function downloadClassSchema(
   });
 }
 
+// Builds a JSON-schema-safe parent-suggestion schema bounded to candidate project IDs.
+export function parentSuggestionSchema(candidateIds: readonly string[]) {
+  return z.object({
+    parent_id: nullableStringEnum(candidateIds),
+    confidence: z.number().min(0).max(1),
+    reason: z.string().min(1).max(300),
+  });
+}
+
 export const SynthesisOutputSchema = z.object({
   summary_md: z.string().min(1).max(32000),
   timeline_entries: z

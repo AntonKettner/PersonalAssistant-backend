@@ -10,7 +10,10 @@ import {
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
   AutomationSettingsPatchSchema, AutomationSettingsSchema, UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
-import { ProjectParentRequestSchema, ProjectParentResponseSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
+import {
+  ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
+  ProjectParentRequestSchema, ProjectParentResponseSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema,
+} from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
@@ -27,6 +30,7 @@ import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createRevisionSnapshots, createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
 import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
+import { type ParentSuggestionsService } from "../core/parentSuggestions";
 import { ProviderError } from "../core/providers";
 import { RegistryConflictError } from "../core/registry";
 import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
@@ -67,6 +71,7 @@ export type ApiDeps = {
   paBin: () => string | null;
   threads?: ThreadService;
   chatWishes?: ChatWishes;
+  parentSuggestions?: ParentSuggestionsService;
   todoSessions?: ReturnType<typeof createTodoSessions>;
   usageLimits?: UsageLimits;
   usageHistory?: UsageHistory;
@@ -788,12 +793,29 @@ export function createApi(deps: ApiDeps) {
         return json({ error: decision.code, reason: decision.reason }, decision.code === "cycle" ? 409 : 404);
       }
       const updated = watcher.registry.list(true).find((entry) => entry.id === projectId);
+      deps.parentSuggestions?.reconcileManualParent(projectId, updated?.parent ?? null);
       return json(ProjectParentResponseSchema.parse({
         ok: true,
         projectId,
         parentId: updated?.parent ?? null,
         parentOverride: updated?.parentOverride ?? null,
       }));
+    }],
+    ["GET", /^\/api\/projects\/parent-suggestions$/, () => {
+      return json(ParentSuggestionsResponseSchema.parse({
+        version: 1,
+        suggestions: deps.parentSuggestions?.listPending() ?? [],
+      }));
+    }],
+    ["POST", /^\/api\/projects\/parent-suggestions$/, async (request) => {
+      if (!deps.parentSuggestions) throw new HttpError(404, "NOT_FOUND", "Not found");
+      const { projectId, action, suggestedParentId } = ParentSuggestionActionRequestSchema.parse(await readJson(request));
+      const result = deps.parentSuggestions.resolve(projectId, action, suggestedParentId);
+      if (!result.ok) {
+        const status = result.code === "cycle" || result.code === "conflict" ? 409 : 404;
+        return json({ error: result.code, reason: result.reason }, status);
+      }
+      return json(ParentSuggestionActionResponseSchema.parse(result));
     }],
     ["GET", /^\/api\/activity$/, (request) => {
       const params = new URL(request.url).searchParams;

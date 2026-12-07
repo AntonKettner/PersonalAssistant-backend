@@ -418,4 +418,19 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       );
     `,
   },
+  {
+    // AI-generated parent project suggestions for newly added projects.
+    version: 13,
+    sql: `
+      CREATE TABLE IF NOT EXISTS project_parent_suggestions (
+        project_id TEXT PRIMARY KEY,
+        suggested_parent_id TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        confidence REAL NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('pending', 'accepted', 'dismissed')),
+        created_at INTEGER NOT NULL,
+        resolved_at INTEGER
+      );
+    `,
+  },
 ];
