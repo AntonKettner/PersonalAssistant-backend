@@ -1601,4 +1601,116 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     });
     expect(readFileSync(todosPath, "utf8")).toBe("- [ ] Task <!-- pa id=surv1111 n=1 -->\n");
   }, 15_000);
+
+  test("R14 regressions: crashed-first-run human-edit retry, cross-project scoping, snapshot kept on post-commit callback error, cross-file dedup, wish overlap/nested/NBSP", async () => {
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const { applyNoteOwnershipUpdates, readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
+
+    // 1. Crashed first run + human rename before retry preserves the human edit (does not overwrite via marker-only fallback).
+    const root = tempDir("pa-c2-r14-");
+    const projectRoot = join(root, "proj");
+    mkdirSync(projectRoot, { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const todosPath = join(projectRoot, "todos.md");
+    const firstPublished = "- [ ] Ship <!-- pa id=e3689895 n=1 -->\n";
+    const humanEdited = "- [ ] Ship after QA <!-- pa id=e3689895 n=1 -->\n";
+    const firstTok = `id:e3689895:${todoOwnershipHash(firstPublished)}`;
+    writeFileSync(todosPath, humanEdited);
+    const route = ProjectRouteSchema.parse({
+      id: "proj",
+      name: "Proj",
+      root_path: projectRoot,
+      todos_path: "todos.md",
+      timeline_path: "timeline.md",
+      notes_dir: ".personal-assistant/notes",
+      raw_transcripts_dir: ".personal-assistant/raw",
+    });
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const classification: MeetingClassification = {
+      project_id: "proj",
+      confidence: 0.99,
+      slug: "proj",
+      reason: "test",
+      one_line_summary: "Sync",
+      participants: ["Anton"],
+      suggested_new_folder_slug: "proj",
+      candidate_project_ids: ["proj"],
+    };
+    const cachedOut: SynthesisOutput = { summary_md: "Sync", todo_adds: ["Ship"], todo_completes: [], timeline_entries: [] };
+    await synthesizeMeeting({
+      note: sampleNote(1, "Retry"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete(cachedOut),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      isFileAllowed: () => true,
+      stillCurrent: () => true,
+      replay: {
+        load: () => cachedOut,
+        save: () => {},
+        loadPendingTodos: () => ({ todos: [firstTok], sha: Bun.CryptoHasher.hash("sha256", firstPublished, "hex"), path: todosPath }),
+      },
+    });
+    expect(readFileSync(todosPath, "utf8")).toContain("Ship after QA <!-- pa id=e3689895 n=1 -->");
+
+    // 2. Cross-project scoping prevents Project B from reading or revoking Project A's tokens.
+    const db = new Database(":memory:");
+    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+    db.run("CREATE TABLE note_sync_state (note_id INTEGER PRIMARY KEY, routed_project_id TEXT, routed_root TEXT)");
+    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
+    db.run("INSERT INTO note_sync_state (note_id, routed_project_id, routed_root) VALUES (1, 'projA', '/tmp/a')");
+    db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, 1)", [
+      "openwhispr_ownership:1",
+      JSON.stringify({ raw: "r", note: "n", todos: ["tokA"], todosPath: "/tmp/a/todos.md", timeline: null }),
+    ]);
+    const scopeB = { projectId: "projB", projectRoot: "/tmp/b", absPath: "/tmp/b/todos.md", isTodoTarget: true };
+    const scopeA = { projectId: "projA", projectRoot: "/tmp/a", absPath: "/tmp/a/todos.md", isTodoTarget: true };
+    expect(readNoteOwnedTodoTokens(db, 1, scopeB)).toBeUndefined();
+    applyNoteOwnershipUpdates(db, [{ noteId: 1, revoke: ["tokA"], replace: [] }], () => 2, scopeB);
+    expect(readNoteOwnedTodoTokens(db, 1, scopeA)).toEqual(["tokA"]);
+    db.close();
+
+    // 3. Post-atomicWrite onOwnershipUpdate failure does NOT erase the permanent pre-adoption snapshot.
+    const snapRoot = tempDir("pa-c2-r14-snap-");
+    const snapTodos = join(snapRoot, "todos.md");
+    const legacyLine1 = "- [ ] Legacy task <!-- pa:n1 -->\n";
+    const legacyBefore = `${legacyLine1}- [ ] Other task\n`;
+    writeFileSync(snapTodos, legacyBefore);
+    expect(() =>
+      writeTodoEdit(
+        snapTodos,
+        snapTodos,
+        todosRevision(snapTodos, legacyBefore),
+        { type: "set", line: 2, current: "Other task", done: true },
+        () => {},
+        {
+          adopt: {
+            projectRoot: snapRoot,
+            projectId: "snap",
+            allowedRoots: [snapRoot],
+            relPath: "todos.md",
+            homeDir: snapRoot,
+            ownedTokensForNote: () => [Bun.CryptoHasher.hash("sha256", legacyLine1, "hex")],
+            onOwnershipUpdate: () => {
+              throw new Error("DB write failed");
+            },
+          },
+        },
+      ),
+    ).toThrow("DB write failed");
+    const snapDir = join(snapRoot, PA_DIR, "history", "pre-adoption");
+    expect(existsSync(snapDir)).toBe(true);
+
+    // 4. Cross-file ID inventory (existingIds) deduplicates a copied ID in a sibling list.
+    const siblingAdopted = adoptTodosText("- [ ] Copied <!-- pa id=abcd1234 -->\n", { existingIds: new Set(["abcd1234"]) });
+    expect(siblingAdopted.changed).toBe(true);
+    expect(parseTodoLines(siblingAdopted.content).tasks[0]?.marker?.id).not.toBe("abcd1234");
+
+    // 5. Wish overlapping spans (**🔁 🔁**), nested emphasis peel (***🔁* still broken**), and NBSP after opener.
+    expect(applyWishEdit("- ✅ Fix. **🔁 🔁**\n", { type: "set", line: 1, textMd: "Fix. **🔁 🔁**", status: "done" })).toBe("- ✅ Fix.\n");
+    expect(applyWishEdit("- ✅ Fix. ***🔁* still broken**\n", { type: "set", line: 1, textMd: "Fix. ***🔁* still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁\u00A0still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁\u00A0still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+  }, 15_000);
 });

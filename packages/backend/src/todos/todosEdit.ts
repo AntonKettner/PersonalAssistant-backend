@@ -232,6 +232,8 @@ export function writeTodoEdit(
       }
     }
     atomicWrite(path, next, { expected: file.text, validate, beforeWrite: options?.beforeWrite });
+    // Commit succeeded: never roll back the permanent pre-adoption snapshot if post-publish ownership updates fail.
+    createdSnapshot = null;
     if (ownershipUpdates.length > 0) options?.adopt?.onOwnershipUpdate?.(ownershipUpdates);
     return "ok";
   } catch (error) {

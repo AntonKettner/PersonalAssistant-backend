@@ -184,10 +184,8 @@ function stripReopenedOnce(
     if (wsChars.length > 0 && Math.max(...wsChars.map((c) => c.rawEnd)) === delStart) {
       delStart = Math.min(...wsChars.map((c) => c.rawStart));
     } else {
-      // Mark sits right after an emphasis opener (e.g. `**🔁 still broken**`): remove spaces/tabs after it instead.
-      while (delEnd - restStartIdx < bodyBeforeMarker.length) {
-        const ch = bodyBeforeMarker[delEnd - restStartIdx];
-        if (ch !== " " && ch !== "\t") break;
+      // Mark sits right after an emphasis opener (e.g. `**🔁 still broken**`): remove any whitespace (including NBSP) after it.
+      while (delEnd - restStartIdx < bodyBeforeMarker.length && /\s/.test(bodyBeforeMarker[delEnd - restStartIdx]!)) {
         delEnd++;
       }
     }
@@ -205,9 +203,16 @@ function stripReopenedOnce(
     collectMatch(tail.index, tail[1]!.length, tail[2]!.length);
   }
   if (spansToDelete.length === 0) return bodyBeforeMarker;
-  spansToDelete.sort((a, b) => b[0] - a[0]);
-  let result = bodyBeforeMarker;
+  // Sort ascending and merge overlapping/adjacent intervals so adjacent marks inside emphasis never slice delimiters.
+  spansToDelete.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: [number, number][] = [];
   for (const [start, end] of spansToDelete) {
+    const prev = merged.at(-1);
+    if (prev && start <= prev[1]) prev[1] = Math.max(prev[1], end);
+    else merged.push([start, end]);
+  }
+  let result = bodyBeforeMarker;
+  for (const [start, end] of merged.reverse()) {
     let loIdx = start;
     let hiIdx = end;
     let peeledAny = false;
@@ -227,7 +232,12 @@ function stripReopenedOnce(
       }
     }
     if (peeledAny) {
-      while (loIdx > 0 && (result[loIdx - 1] === " " || result[loIdx - 1] === "\t")) loIdx--;
+      const beforeTrim = loIdx;
+      while (loIdx > 0 && /\s/.test(result[loIdx - 1]!)) loIdx--;
+      // If peeling left us right after an outer emphasis opener (`***🔁* still broken**`), trim space after `hiIdx`.
+      if (loIdx === beforeTrim && loIdx > 0 && (result[loIdx - 1] === "*" || result[loIdx - 1] === "_")) {
+        while (hiIdx < result.length && /\s/.test(result[hiIdx]!)) hiIdx++;
+      }
     }
     result = `${result.slice(0, loIdx)}${result.slice(hiIdx)}`;
   }

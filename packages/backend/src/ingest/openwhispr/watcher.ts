@@ -117,27 +117,74 @@ const ReplayEntry = z.object({
   output: SynthesisOutputSchema,
   pendingTodos: z.array(z.string()).optional(),
   pendingTodosSha: z.string().optional(),
+  pendingTodosPath: z.string().optional(),
 });
 
-// Reads all known todo ownership tokens for `noteId` across kv_state, pending replay, and pending triage items.
-export function readNoteOwnedTodoTokens(db: Database, noteId: number): string[] | undefined {
-  const owned = parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)))?.todos;
-  const pending = parseStored(ReplayEntry, getKv(db, `openwhispr_synthesis:${noteId}`))?.pendingTodos;
+export type OwnershipScope = {
+  projectId: string;
+  projectRoot: string;
+  absPath: string;
+  isTodoTarget?: boolean;
+};
+
+function matchesNoteRoute(db: Database, noteId: number, scope: OwnershipScope): boolean {
+  try {
+    const row = db
+      .query<{ routed_project_id: string | null; routed_root: string | null }, [number]>(
+        "SELECT routed_project_id, routed_root FROM note_sync_state WHERE note_id = ?",
+      )
+      .get(noteId);
+    if (!row || !row.routed_project_id) return true;
+    return row.routed_project_id === scope.projectId && (!row.routed_root || row.routed_root === scope.projectRoot);
+  } catch {
+    return true;
+  }
+}
+
+// Reads all known todo ownership tokens for `noteId` scoped to `scope` (when given) across kv_state, pending replay, and triage items.
+export function readNoteOwnedTodoTokens(db: Database, noteId: number, scope?: OwnershipScope): string[] | undefined {
+  const parsedOwned = parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)));
+  const ownedMatches =
+    parsedOwned !== undefined &&
+    (!scope ||
+      (matchesNoteRoute(db, noteId, scope) &&
+        (parsedOwned.todosPath ? parsedOwned.todosPath === scope.absPath : scope.isTodoTarget !== false)));
+  const owned = ownedMatches ? parsedOwned.todos : undefined;
+
+  const parsedReplay = parseStored(ReplayEntry, getKv(db, `openwhispr_synthesis:${noteId}`));
+  const pendingMatches =
+    parsedReplay?.pendingTodos !== undefined &&
+    (!scope ||
+      (parsedReplay.routeId === scope.projectId &&
+        (!parsedReplay.pendingTodosPath || parsedReplay.pendingTodosPath === scope.absPath)));
+  const pending = pendingMatches ? parsedReplay.pendingTodos : undefined;
+
   const triageRow = db
     .query<{ ownership_json: string | null }, [number]>(
       "SELECT ownership_json FROM triage_items WHERE note_id = ? AND status = 'pending' AND ownership_json IS NOT NULL",
     )
     .get(noteId);
-  const triageOwned = parseStored(FiledProject, triageRow?.ownership_json)?.ownership.todos;
+  const parsedTriage = parseStored(FiledProject, triageRow?.ownership_json);
+  const triageMatches =
+    parsedTriage !== undefined &&
+    (!scope ||
+      (parsedTriage.route.id === scope.projectId &&
+        parsedTriage.root === scope.projectRoot &&
+        (parsedTriage.ownership.todosPath
+          ? parsedTriage.ownership.todosPath === scope.absPath
+          : join(parsedTriage.root, parsedTriage.route.todos_path) === scope.absPath)));
+  const triageOwned = triageMatches ? parsedTriage.ownership.todos : undefined;
+
   if (owned === undefined && pending === undefined && triageOwned === undefined) return undefined;
   return [...new Set([...(owned ?? []), ...(pending ?? []), ...(triageOwned ?? [])])];
 }
 
-// Applies adoption ownership revocations/promotions across kv_state, pending replay, and pending triage items.
+// Applies adoption ownership revocations/promotions scoped to `scope` (when given) across kv_state, pending replay, and triage items.
 export function applyNoteOwnershipUpdates(
   db: Database,
   updates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[],
   now: () => number = Date.now,
+  scope?: OwnershipScope,
 ): void {
   const patchList = (list: unknown, revoke: ReadonlySet<string>, replace: ReadonlyMap<string, string>): string[] | null => {
     if (!Array.isArray(list)) return null;
@@ -164,8 +211,24 @@ export function applyNoteOwnershipUpdates(
   for (const u of updates) {
     const revoke = new Set(u.revoke);
     const replace = new Map(u.replace.map((r) => [r.from, r.to]));
-    patchKv(ownershipKey(u.noteId), "todos", revoke, replace);
-    patchKv(`openwhispr_synthesis:${u.noteId}`, "pendingTodos", revoke, replace);
+    const parsedOwned = parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(u.noteId)));
+    if (
+      parsedOwned &&
+      (!scope ||
+        (matchesNoteRoute(db, u.noteId, scope) &&
+          (parsedOwned.todosPath ? parsedOwned.todosPath === scope.absPath : scope.isTodoTarget !== false)))
+    ) {
+      patchKv(ownershipKey(u.noteId), "todos", revoke, replace);
+    }
+    const parsedReplay = parseStored(ReplayEntry, getKv(db, `openwhispr_synthesis:${u.noteId}`));
+    if (
+      parsedReplay?.pendingTodos &&
+      (!scope ||
+        (parsedReplay.routeId === scope.projectId &&
+          (!parsedReplay.pendingTodosPath || parsedReplay.pendingTodosPath === scope.absPath)))
+    ) {
+      patchKv(`openwhispr_synthesis:${u.noteId}`, "pendingTodos", revoke, replace);
+    }
     const rows = db
       .query<{ id: string; ownership_json: string }, [number]>(
         "SELECT id, ownership_json FROM triage_items WHERE note_id = ? AND status = 'pending' AND ownership_json IS NOT NULL",
@@ -173,6 +236,20 @@ export function applyNoteOwnershipUpdates(
       .all(u.noteId);
     for (const row of rows) {
       try {
+        const parsedTriage = parseStored(FiledProject, row.ownership_json);
+        if (
+          scope &&
+          parsedTriage &&
+          !(
+            parsedTriage.route.id === scope.projectId &&
+            parsedTriage.root === scope.projectRoot &&
+            (parsedTriage.ownership.todosPath
+              ? parsedTriage.ownership.todosPath === scope.absPath
+              : join(parsedTriage.root, parsedTriage.route.todos_path) === scope.absPath)
+          )
+        ) {
+          continue;
+        }
         const obj = JSON.parse(row.ownership_json) as { ownership?: { todos?: unknown } };
         const next = patchList(obj.ownership?.todos, revoke, replace);
         if (!next || !obj.ownership) continue;
@@ -235,7 +312,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       load: () => readEntry()?.output,
       loadPendingTodos: () => {
         const entry = readEntryByRoute();
-        return entry?.pendingTodos ? { todos: entry.pendingTodos, sha: entry.pendingTodosSha } : undefined;
+        return entry?.pendingTodos ? { todos: entry.pendingTodos, sha: entry.pendingTodosSha, path: entry.pendingTodosPath } : undefined;
       },
       save: (output: z.infer<typeof SynthesisOutputSchema>) => {
         const existing = readEntryByRoute();
@@ -248,20 +325,21 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             output,
             ...(existing?.pendingTodos ? { pendingTodos: existing.pendingTodos } : {}),
             ...(existing?.pendingTodosSha ? { pendingTodosSha: existing.pendingTodosSha } : {}),
+            ...(existing?.pendingTodosPath ? { pendingTodosPath: existing.pendingTodosPath } : {}),
           }),
           now(),
         );
       },
-      savePendingTodos: (pendingTodos: readonly string[], pendingTodosSha: string) => {
+      savePendingTodos: (pendingTodos: readonly string[], pendingTodosSha: string, pendingTodosPath?: string) => {
         const current = readEntry() ?? readEntryByRoute();
         if (!current) return;
         const merged = [...new Set([...(current.pendingTodos ?? []), ...pendingTodos])];
-        setKv(db, key, JSON.stringify({ ...current, pendingTodos: merged, pendingTodosSha }), now());
+        setKv(db, key, JSON.stringify({ ...current, pendingTodos: merged, pendingTodosSha, ...(pendingTodosPath ? { pendingTodosPath } : {}) }), now());
       },
-      restorePendingTodos: (prev: { todos: readonly string[]; sha?: string } | undefined) => {
+      restorePendingTodos: (prev: { todos: readonly string[]; sha?: string; path?: string } | undefined) => {
         const current = readEntry() ?? readEntryByRoute();
         if (!current) return;
-        const { pendingTodos: _pt, pendingTodosSha: _ps, ...base } = current;
+        const { pendingTodos: _pt, pendingTodosSha: _ps, pendingTodosPath: _pp, ...base } = current;
         setKv(
           db,
           key,
@@ -269,6 +347,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             ...base,
             ...(prev?.todos ? { pendingTodos: [...prev.todos] } : {}),
             ...(prev?.sha ? { pendingTodosSha: prev.sha } : {}),
+            ...(prev?.path ? { pendingTodosPath: prev.path } : {}),
           }),
           now(),
         );
@@ -450,8 +529,12 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
           const readLiveStoredOwnership = () => {
             if (merge) return undefined;
-            const liveTriage = parseStored(FiledProject, pendingFor.get(noteId)?.ownership_json)?.ownership;
-            return liveTriage ?? parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)));
+            const liveTriage = parseStored(FiledProject, pendingFor.get(noteId)?.ownership_json);
+            if (liveTriage && liveTriage.route.id === route.id && liveTriage.root === root) return liveTriage.ownership;
+            if (state.routed_project_id && (state.routed_project_id !== route.id || (state.routed_root && state.routed_root !== root))) {
+              return undefined;
+            }
+            return parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)));
           };
           const storedOwnership = readLiveStoredOwnership();
           return {
@@ -460,8 +543,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
               note, route, classification, config: settings().config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
               discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
               hasOpenTodoSession: options.hasOpenTodoSession,
-              ownedTokensForNote: (id) => readNoteOwnedTodoTokens(db, id),
-              onOwnershipUpdate: (updates) => applyNoteOwnershipUpdates(db, updates, now),
+              ownedTokensForNote: (id, scope) => readNoteOwnedTodoTokens(db, id, scope),
+              onOwnershipUpdate: (updates, scope) => applyNoteOwnershipUpdates(db, updates, now, scope),
               loadOwnershipTodos: () => readLiveStoredOwnership()?.todos,
               validateRoute, ownership: storedOwnership,
             }),

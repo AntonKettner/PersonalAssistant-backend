@@ -57,13 +57,14 @@ export function adoptTodosText(
     nextId?: (used: ReadonlySet<string>) => string;
     ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
     preEditText?: string;
+    existingIds?: ReadonlySet<string>;
   },
 ): AdoptTodosTextResult {
   if (!source || !editableText(source)) {
     return { content: source, changed: false, stamped: 0, upgraded: 0, deduplicated: 0, ownershipUpdates: [] };
   }
   const { lines, tasks } = parseTodoLines(source);
-  const allIds = new Set<string>();
+  const allIds = new Set<string>(options?.existingIds);
   const byId = new Map<string, typeof tasks>();
   const noteIds = new Set<number>();
   for (const task of tasks) {
@@ -151,7 +152,7 @@ export function adoptTodosText(
       }
     }
   }
-  const seenIds = new Set<string>();
+  const seenIds = new Set<string>(options?.existingIds);
   const alloc = options?.nextId ?? generateItemId;
   let stamped = 0;
   let upgraded = 0;
@@ -274,6 +275,7 @@ export function adoptTodoFile(options: {
   nextId?: (used: ReadonlySet<string>) => string;
   ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
   onOwnershipUpdate?: (updates: readonly AdoptionOwnershipUpdate[]) => void;
+  existingIds?: ReadonlySet<string>;
 }): AdoptTodoFileResult {
   if (options.hasOpenEditSession?.()) {
     return { status: "skipped", reason: "open_edit_session" };
@@ -306,6 +308,7 @@ export function adoptTodoFile(options: {
   const result = adoptTodosText(file.text, {
     nextId: options.nextId,
     ownedTokensForNote: options.ownedTokensForNote,
+    existingIds: options.existingIds,
   });
   if (!result.changed) {
     if (result.ownershipUpdates.length > 0) options.onOwnershipUpdate?.(result.ownershipUpdates);

@@ -590,9 +590,10 @@ export function createApi(deps: ApiDeps) {
         allowedRoots: resolved.roots,
         relPath: resolved.relPath,
         homeDir,
-        ownedTokensForNote: (noteId: number) => readNoteOwnedTodoTokens(db, noteId),
+        ownedTokensForNote: (noteId: number) =>
+          readNoteOwnedTodoTokens(db, noteId, { projectId: project.projectId, projectRoot: project.root, absPath: resolved.path, isTodoTarget: true }),
         onOwnershipUpdate: (updates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[]) =>
-          applyNoteOwnershipUpdates(db, updates),
+          applyNoteOwnershipUpdates(db, updates, Date.now, { projectId: project.projectId, projectRoot: project.root, absPath: resolved.path, isTodoTarget: true }),
       };
       const result = writeTodoEdit(
         resolved.path,
