@@ -146,12 +146,13 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     rmSync(resolveSafePath(path, inboxDir, [options.stateDir]), { force: true });
   }
 
-  function replayFor(noteId: number, sha: string, routeId: string) {
+  function replayFor(noteId: number, sha: string, routeId: string, selectedId?: string) {
     const key = `openwhispr_synthesis:${noteId}`;
     return {
       load() {
         const entry = parseStored(ReplayEntry, getKv(db, key));
-        return entry?.sha === sha && entry.routeId === routeId ? entry.output : undefined;
+        if (entry?.sha !== sha) return undefined;
+        return entry.routeId === routeId || (selectedId !== undefined && entry.routeId === selectedId) ? entry.output : undefined;
       },
       save: (output: z.infer<typeof SynthesisOutputSchema>) => setKv(db, key, JSON.stringify({ sha, routeId, output }), now()),
       clear: () => db.run("DELETE FROM kv_state WHERE key = ?", [key]),
@@ -324,8 +325,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             throw new PathSafetyError("The selected project changed or is no longer available");
           }
         };
-        if (!filing) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
-        const replay = replayFor(noteId, state.transcript_sha256, route.id);
+        if (!filing && !state.routed_project_id) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
+        const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
         const paths = await synthesizeMeeting({
           note, route, classification, config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
           discovered: source === "discovered", validateRoute, ownership: merge ? undefined : filed?.ownership,
@@ -431,7 +432,9 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
   }
 
   async function sync(request: MeetingsSyncRequest): Promise<MeetingsSyncResponse> {
-    const notes = settings().config.openwhispr.enabled ? read(request.noteId)?.notes ?? [] : [];
+    const notes = settings().config.openwhispr.enabled
+      ? read(request.noteId, request.dryRun ? { routes: registry.previewCatalog().map(({ route }) => route) } : undefined)?.notes ?? []
+      : [];
     const response: MeetingsSyncResponse = { scanned: notes.length, processed: [], triage: [], skipped: [] };
     const work = notes.map(async (note) => {
       const existing = queryState.get(note.id);
@@ -454,7 +457,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     const snapshot = read(null, { meetingsOnly: true, limit });
     if (!snapshot) throw new DryRunError("Could not read the configured Meetings folder");
     const { config } = settings();
-    const catalog = projects();
+    const catalog = registry.previewCatalog();
     const results: MeetingsDryRunResponse["results"] = [];
     for (const note of snapshot.notes) {
       const { classification, decision, route } = await classify(note, catalog, config, providers.previewComplete);

@@ -49,7 +49,7 @@ export function createOpenWhisprReader(options: {
   let checkedPath = "";
 
   return function readOpenWhispr(noteId: number | null = null,
-    scopeOptions?: { meetingsOnly: true; limit?: number }): OpenWhisprSnapshot | null {
+    scopeOptions?: { meetingsOnly?: true; limit?: number; routes?: readonly ProjectRoute[] }): OpenWhisprSnapshot | null {
     const config = options.config();
     const path = expandHome(config.db_path, options.homeDir);
     if (path !== checkedPath) checked = false;
@@ -67,7 +67,7 @@ export function createOpenWhisprReader(options: {
           schemaCheck = false;
         }
         const folderNames = new Set(scopeOptions?.meetingsOnly ? [] :
-          options.routes().flatMap((route) => route.openwhispr_folders.map(folderKey)));
+          (scopeOptions?.routes ?? options.routes()).flatMap((route) => route.openwhispr_folders.map(folderKey)));
         if (config.folder_id === null) folderNames.add(folderKey(config.meetings_folder));
         const folders = z.array(Folder).parse(reader.query(`SELECT id, name FROM folders
           WHERE deleted_at IS NULL AND (?1 IS NULL OR space_id = ?1) AND (?2 IS NULL OR account_id = ?2)
@@ -83,7 +83,7 @@ export function createOpenWhisprReader(options: {
         const noteRows = z.array(Note).parse(reader.query(`SELECT n.id, n.folder_id, f.name AS folder_name, n.space_id, n.account_id,
           CAST(n.created_at AS TEXT) AS created_at, COALESCE(n.title, '') AS title,
           COALESCE(n.content, '') AS content, COALESCE(n.transcript, '') AS transcript ${scope}
-          ORDER BY n.id ${scopeOptions ? "DESC" : "ASC"} LIMIT ?5`).all(...bindings, scopeOptions?.limit ?? -1));
+          ORDER BY n.id ${scopeOptions?.meetingsOnly ? "DESC" : "ASC"} LIMIT ?5`).all(...bindings, scopeOptions?.limit ?? -1));
         const ids = JSON.stringify(noteRows.map(({ id }) => id));
         const speakerRows = z.array(Speaker).parse(reader.query(`SELECT s.note_id, s.speaker_id, s.display_name
           FROM speaker_mappings s WHERE s.note_id IN (SELECT value FROM json_each(?)) ORDER BY s.speaker_id`).all(ids));

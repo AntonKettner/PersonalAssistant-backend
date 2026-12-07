@@ -4,7 +4,7 @@ import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
 import { expandHome } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
-import { createChatWishes, type ManualProjects, type WishesDiscovery } from "./automations/chatWishes";
+import { CACHE_FILE, createChatWishes, type ManualProjects, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "./automations/chatWishes";
 import { createApi, serveApi, VERSION } from "./api/server";
 import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
 import { createProjectRegistry } from "./core/registry";
@@ -168,8 +168,13 @@ async function main() {
       return { ok: true, projects: registry.list().flatMap(({ t3ProjectId, root, name }) =>
         t3ProjectId ? [{ projectId: t3ProjectId, root, name: titles.get(t3ProjectId) || basename(root) || name }] : []) };
     };
+    const hasWishesFiles = (root: string) =>
+      existsSync(join(root, WISHES_DIR, WISHES_FILE)) || existsSync(join(root, WISHES_DIR, CACHE_FILE));
     const manualProjects: ManualProjects = {
-      list: () => registry.list().filter(({ origin, wishes, t3ProjectId }) => (wishes || origin === "t3") && t3ProjectId === null).map(({ name, root }) => ({ name, root })),
+      list: () => registry.list()
+        .filter(({ origin, wishes, t3Status, root }) =>
+          wishes || (origin === "t3" && t3Status === "missing" && registry.admits(root) && hasWishesFiles(root)))
+        .map(({ name, root }) => ({ name, root })),
       add: (name, root) => registry.addToWishes(name, root),
       remove: (root) => registry.removeRoot(root),
       admits: (root) => registry.admits(root),

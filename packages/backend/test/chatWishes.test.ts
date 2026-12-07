@@ -14,7 +14,6 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
-
 function manualStore() {
   const added: { name: string; root: string }[] = [];
   return {
@@ -137,6 +136,20 @@ describe("chat wishes automation", () => {
     renameSync(real, t.root);
     await t.wishes.capture();
     expect(readFileSync(t.cachePath, "utf8")).toContain("swapped");
+  });
+
+  test("a manual project swapped for a symlink returns an unreadable stub without reading disk and stays removable", () => {
+    const t = setup();
+    const extra = join(t.root, "extra");
+    mkdirSync(join(extra, WISHES_DIR), { recursive: true });
+    writeFileSync(join(extra, WISHES_DIR, WISHES_FILE), "# Chat wishes\n\n- ⬜ secret\n");
+    expect(t.wishes.addProject("Extra", extra)).toBe("ok");
+    const real = `${extra}-real`;
+    renameSync(extra, real);
+    symlinkSync(real, extra);
+    const view = t.wishes.snapshot().projects.find(({ root }) => root === extra);
+    expect(view).toMatchObject({ manual: true, eligible: false, list: { state: "unreadable", counts: { open: 0 } }, health: "problem" });
+    expect(t.wishes.removeProject(extra)).toBe(true);
   });
 
   test("an edit made while the model runs wins, and turning off during a fold publishes nothing", async () => {

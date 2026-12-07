@@ -309,6 +309,7 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         origin TEXT NOT NULL CHECK(origin IN ('route', 't3', 'manual')),
         wishes INTEGER NOT NULL DEFAULT 0,
         t3_project_id TEXT,
+        t3_status TEXT NOT NULL DEFAULT 'missing' CHECK(t3_status IN ('verified', 'ambiguous', 'missing')),
         parent_override TEXT,
         file_map_json TEXT,
         map_generated_at INTEGER,

@@ -344,21 +344,21 @@ export function createApi(deps: ApiDeps) {
     ["PUT", /^\/api\/routes$/, async (request) => {
       const body = await readJson(request);
       const ifMatch = request.headers.get("if-match")?.replace(/^(?:W\/)?"|"$/g, "");
-      let previous = settings.get().routes.routes;
-      const next = await updateSettings(() => settings.updateRoutes((validate) => {
+      let previous = watcher.registry.routes();
+      await updateSettings(() => settings.updateRoutes((validate) => {
         if (ifMatch !== settings.etag()) throw new HttpError(409, "CONFLICT", "Routes changed; reload and retry");
-        previous = settings.get().routes.routes;
+        previous = watcher.registry.routes();
         const candidate = validate(body);
         const conflict = watcher.registry.checkRoutes(previous, candidate.routes.routes);
         if (conflict) throw new HttpError(409, "CONFLICT", conflict);
         return candidate;
-      }, true));
-      watcher.registry.applyRoutes(previous, next.routes.routes);
+      }, true, (written) => {
+        watcher.registry.applyRoutes(previous, written.routes.routes, written);
+      }));
       return json(await routesResponse());
     }],
     ["GET", /^\/api\/secrets\/status$/, () => json(SecretsStatusSchema.parse(secrets.status()))],
     ["GET", /^\/api\/inbox$/, () => {
-      const projects = watcher.projects();
       const triage = db.query<{ id: string; note_id: number; summary: string; suggested_new_folder_slug: string;
         candidates_json: string; reason: string; status: "pending"; created_at: number; kind: TriageKind;
         title: string | null; confidence: number; filed_project_id: string | null }, []>(`SELECT t.id, t.note_id, t.summary,

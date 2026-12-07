@@ -431,9 +431,8 @@ describe("OpenWhispr", () => {
     await h.poll();
     expect(h.state(1)?.status).toBe("preexisting");
     expect(h.state(3)?.status).toBe("preexisting");
-    h.watcher.projects();
     const snapshot = () => ({
-      rows: ["note_sync_state", "triage_items", "kv_state", "provider_health", "provider_runs"].map((table) =>
+      rows: ["note_sync_state", "triage_items", "kv_state", "provider_health", "provider_runs", "project_registry", "project_alias"].map((table) =>
         h.db.query(`SELECT * FROM ${table}`).all()),
       settings: readFileSync(join(h.root, "config", "routes.yaml"), "utf8"),
       projectFiles: readdirSync(h.project, { recursive: true }).sort(),
@@ -441,6 +440,8 @@ describe("OpenWhispr", () => {
       scaffold: existsSync(join(h.root, "planning")),
     });
     const before = snapshot();
+    expect(await h.watcher.sync({ dryRun: true, forceResync: false })).toMatchObject({ processed: [], triage: [] });
+    expect(snapshot()).toEqual(before);
     h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.05 }, synthesis });
     const limited = await h.watcher.dryRun({ limit: 1 });
     expect(limited.results.map(({ noteId }) => noteId)).toEqual([3]);
@@ -1183,6 +1184,40 @@ describe("Slice 1 review regressions", () => {
     expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "fresh-old" });
     expect(readFileSync(join(project, ".todos", "README.md"), "utf8")).toContain("Replayed task");
     expect(h.watcher.projects().find(({ root }) => root === realpathSync(project))?.route.id).toBe("fresh-old");
+  });
+
+  test("resyncing after a project id migration hits the replay entry keyed by the historical alias id", async () => {
+    const h = harness();
+    const project = discoverProject(h);
+    runGit(project, "init", "-q");
+    await h.poll();
+    // Seed the registry first so `fresh` is the canonical primary id.
+    expect(h.watcher.projects().find(({ root }) => root === realpathSync(project))?.route.id).toBe("fresh");
+    h.db.run("INSERT INTO project_alias (id, root, root_key, project_id) VALUES ('fresh-legacy', ?, ?, 'fresh')",
+      [realpathSync(project), realpathSync(project).toLowerCase()]);
+    h.source.add(1);
+    await h.poll();
+    const sha = h.state(1)?.transcript_sha256 ?? "";
+    h.db.run("UPDATE note_sync_state SET status = 'done', routed_project_id = 'fresh-legacy', routed_root = ? WHERE note_id = 1", [realpathSync(project)]);
+    setKv(h.db, "openwhispr_synthesis:1", JSON.stringify({ sha, routeId: "fresh-legacy", output: { ...synthesis, todo_adds: ["Alias replayed task"] } }));
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: true })).processed).toEqual([1]);
+    expect(h.fake.calls()).toHaveLength(0);
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "fresh" });
+    expect(readFileSync(join(project, ".todos", "README.md"), "utf8")).toContain("Alias replayed task");
+  });
+
+  test("scaffoldProject avoids reserved ids from project_alias", async () => {
+    const h = harness();
+    h.watcher.projects();
+    h.db.run("INSERT INTO project_alias (id, root, root_key, project_id) VALUES ('planning', ?, ?, 'alpha')",
+      [realpathSync(h.project), realpathSync(h.project).toLowerCase()]);
+    await h.poll();
+    h.source.add(1);
+    h.fake.reply({ auto: true, classification: { ...classification, confidence: 0.05, suggested_new_folder_slug: "planning" }, synthesis });
+    await h.poll();
+    h.advance(10_000);
+    await h.poll();
+    expect(h.state(1)).toMatchObject({ status: "done", routed_project_id: "planning-2" });
   });
 
   test("attach keeps the triage item and staged copy when the OpenWhispr note is gone", async () => {

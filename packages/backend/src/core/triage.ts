@@ -70,7 +70,7 @@ export async function scaffoldProject(options: {
     const current = settings.get();
     const parent = expandHome(current.config.roots[options.parent], homeDir);
     const projects = registry.list(true);
-    const ids = new Set([...current.routes.routes, ...projects].map(({ id }) => id));
+    const ids = new Set([...current.routes.routes.map(({ id }) => id), ...registry.reservedIds()]);
     const roots = new Set([...current.routes.routes.map(({ root_path }) => root_path), ...projects.map(({ root }) => root)].map((path) => {
       try {
         return rootKey(canonicalizePath(path, homeDir));
@@ -97,6 +97,8 @@ export async function scaffoldProject(options: {
     const project = resolveSafePath(root, parent, getConfiguredRoots(current.config), homeDir);
     const route = candidate.routes.routes.find(({ id }) => id === routeId);
     if (!route) throw new TriageError("Project validation failed");
+    const decision = registry.checkRegister({ id: routeId, root: project, name, origin: "route" });
+    if (!decision.ok) throw new TriageError(decision.reason);
     preflightMeeting(noteId, route, candidate.config, homeDir);
 
     mkdirSync(parent, { recursive: true, mode: 0o700 });
@@ -108,6 +110,11 @@ export async function scaffoldProject(options: {
       atomicWrite(resolveSafePath(join(root, file), root, [parent]), content, { expected: null });
     }
     return candidate;
+  }, false, (written) => {
+    if (!scaffolded) throw new TriageError("Project validation failed");
+    if (!registry.register({ id: routeId, root: scaffolded, name, origin: "route" }, written)) {
+      throw new TriageError("Project registration failed");
+    }
   }).catch((error: unknown) => {
     try {
       if (scaffolded) removeScaffold(scaffolded, name);
@@ -118,7 +125,6 @@ export async function scaffoldProject(options: {
   });
   const route = saved.routes.routes.find(({ id }) => id === routeId);
   if (!route || !scaffolded) throw new TriageError("Project validation failed");
-  registry.register({ id: routeId, root: scaffolded, name, origin: "route" });
   return { route, root: scaffolded, source: "config" } satisfies CatalogProject;
 }
 
@@ -147,8 +153,9 @@ export async function removeAutoProject(settings: SettingsStore, registry: Proje
     } catch {
       return current;
     }
+  }, false, (written) => {
+    if (removed) registry.remove(project.route.id, written);
   });
-  if (removed) registry.remove(project.route.id);
 }
 
 function initGit(root: string): boolean {

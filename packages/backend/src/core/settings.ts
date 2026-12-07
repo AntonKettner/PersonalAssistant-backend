@@ -114,12 +114,31 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
         return current;
       }
     }),
-    updateRoutes(prepare: (validate: (routes: unknown) => Settings) => Settings, replacesInvalid = false) {
+    updateRoutes(
+      prepare: (validate: (routes: unknown) => Settings) => Settings,
+      replacesInvalid = false,
+      beforePublish?: (next: Settings, previous: Settings) => void,
+    ) {
       return serialize(() => {
         reloadForWrite(replacesInvalid);
         const config = readConfigFile();
+        const previousDisk = disk;
+        const previous = current;
         const candidate = prepare((routes) => loadValidated(config.raw, routes, dirs.homeDir));
-        return candidate === current ? current : commit(writeRoutes(candidate, config));
+        if (candidate === current) return current;
+        const written = writeRoutes(candidate, config);
+        if (beforePublish) {
+          try {
+            beforePublish(written, previous);
+          } catch (error) {
+            if (previousDisk.routesText !== undefined) {
+              atomicWrite(routesPath, previousDisk.routesText);
+              disk = previousDisk;
+            }
+            throw error;
+          }
+        }
+        return commit(written);
       });
     },
     updateConfig(rawConfig: unknown) {

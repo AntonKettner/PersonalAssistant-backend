@@ -2,6 +2,7 @@ import { type Database } from "bun:sqlite";
 import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { basename, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
+import { hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ProviderRunner, ProviderError } from "../core/providers";
 import { atomicWrite, readText, WriteConflictError } from "../core/safety";
@@ -254,8 +255,9 @@ export function createChatWishes(options: {
   const allowed = (root: string, config: WishesConfig) =>
     isAbsolute(root) && !root.split("/").includes(".t3") && !config.exclude_roots.includes(root);
 
-  // Checked right before every write: still the real folder it was registered as, still inside the configured roots.
-  const writable = (root: string) => canonical(root) === root && options.manual.admits(root);
+  // Checked right before every read/write: still the real folder it was registered as, '.git'-free, and confined inside configured roots.
+  const writable = (root: string) =>
+    !hasGitPathSegment(root) && canonical(root) === root && isPlainPath(root, "dir") && options.manual.admits(root);
 
   async function captureThread(root: string, row: T3ThreadRow, since: string): Promise<string> {
     const seen = readSeen(row.threadId);
@@ -298,7 +300,7 @@ export function createChatWishes(options: {
     if (discovery.error) log("chat_wishes.discovery");
     let count = 0;
     for (const { projectId, root } of discovery.projects) {
-      if (projectId.startsWith(MANUAL_PREFIX) || !allowed(root, options.config()) || !existsSync(root)) continue;
+      if (projectId.startsWith(MANUAL_PREFIX) || !allowed(root, options.config()) || !writable(root)) continue;
       let rows: T3ThreadRow[];
       try {
         rows = await t3.listThreads(projectId);
@@ -517,6 +519,17 @@ export function createChatWishes(options: {
   function inspectProject(project: WishesProject, config: WishesConfig, observed: number, added: boolean): ChatWishesProject | undefined {
     const { root } = project;
     if (!isAbsolute(root)) return;
+    if (!writable(root)) {
+      if (!added) return;
+      const stored = storedMerge(root);
+      const { lastFailure: _lastFailure, ...status } = stored;
+      return {
+        ...project, manual: true, editing: editing(root), eligible: false,
+        list: { state: "unreadable", updatedAt: null, revision: null, ...emptyWishes() },
+        cache: { pending: 0, oldestAt: null }, merge: { ...status, running: folds.has(root), nextEligibleAt: null },
+        health: "problem", healthReason: "unreadable",
+      };
+    }
     let dir: string;
     try {
       dir = wishesDir(root);

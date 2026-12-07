@@ -120,8 +120,10 @@ test("the registry keeps today's ids for a real tree, nests sub-repos, links rep
 
   const map = (root: string) => byRoot.get(root)?.fileMap.map(({ kind, path }) => `${kind}:${path}`);
   expect(map(t.parent)).toEqual([
-    "todo_target:.todos/README.md", "timeline:.meetings/timeline.md", "meetings:.meetings", "raw_transcripts:.meetings/raw",
     "wishes:.chat-wishes/wishes.md", "inbox:.chat-wishes/cache.md", "todos:local/.todos/backlog.md",
+  ]);
+  expect(map(t.personal)).toEqual([
+    "todo_target:.todos/README.md", "timeline:.meetings/timeline.md", "meetings:.meetings", "raw_transcripts:.meetings/raw",
   ]);
   expect(map(t.app)).toContain("todos:src/deep/.todos/list.md");
   expect(map(t.app)?.some((entry) => entry.includes("node_modules") || entry.includes("a/b/c"))).toBe(false);
@@ -139,6 +141,7 @@ test("the registry keeps today's ids for a real tree, nests sub-repos, links rep
   }
   const replay = JSON.parse(getKv(t.db, "openwhispr_synthesis:2") ?? "{}");
   expect(registry.resolve(replay.routeId, t.parent)?.root).toBe(t.parent);
+  expect(registry.resolve("machine")).toMatchObject({ route: { id: "machine-old" }, root: t.parent });
 });
 
 test("ids stay frozen as T3 changes; a removed T3 project stays registered and only then becomes removable", () => {
@@ -180,13 +183,16 @@ test("registering a folder never rescans a map, and a project map regenerates on
 });
 
 const member = (id: string, root: string, more: Partial<Member> = {}): Member =>
-  ({ id, root, name: id, origin: "t3", bound: false, wishes: false, parentOverride: null, ...more });
+  ({ id, root, name: id, origin: "t3", t3Status: "missing", wishes: false, parentOverride: null, ...more });
 const base: RegistryState = {
   allowed: ["/r"],
+  t3Readable: true,
   members: [
-    member("a", "/r/a", { origin: "route" }), member("b", "/r/b", { bound: true }), member("c", "/r/c"),
-    member("m", "/r/m", { origin: "manual", wishes: true }), member("w", "/r/w", { origin: "route", wishes: true }),
-    member("rb", "/r/rb", { origin: "route", bound: true }), member("p", "/r/p"), member("q", "/r/p/q"),
+    member("a", "/r/a", { origin: "route" }), member("b", "/r/b", { t3Status: "verified" }), member("c", "/r/c"),
+    member("amb", "/r/amb", { t3Status: "ambiguous" }),
+    member("m", "/r/m", { origin: "manual", wishes: true }), member("mt3", "/r/mt3", { origin: "manual", wishes: true, t3Status: "verified" }),
+    member("w", "/r/w", { origin: "route", wishes: true }),
+    member("rb", "/r/rb", { origin: "route", t3Status: "verified" }), member("p", "/r/p"), member("q", "/r/p/q"),
     member("x", "/r/x"), member("y", "/r/y", { parentOverride: "x" }),
   ],
   aliases: [{ id: "old", root: "/r/b", project: "b" }],
@@ -194,7 +200,8 @@ const base: RegistryState = {
 
 test.each<[string, Change, string]>([
   ["A: a root outside the configured roots is refused", { kind: "register", root: "/elsewhere/x", origin: "manual" }, "refused:outside"],
-  ["A: roots compare case-insensitively", { kind: "register", root: "/R/A", origin: "t3" }, "a:"],
+  ["A: roots compare case-insensitively inside an admitted root", { kind: "register", root: "/r/A", origin: "t3" }, "a:"],
+  ["A: confinement is exact-case", { kind: "register", root: "/R/evil", origin: "manual" }, "refused:outside"],
   ["A: a new folder gets today's slug", { kind: "register", root: "/r/new", origin: "t3" }, "new:insert"],
   ["C: a new route on another project's root is refused", { kind: "route", id: "n", root: "/r/a", known: false }, "refused:owned"],
   ["C: a changed route root is a move", { kind: "route", id: "a", root: "/r/a2", known: true }, "a:move"],
@@ -202,6 +209,7 @@ test.each<[string, Change, string]>([
   ["C: a known route can't take a T3 project's frozen id", { kind: "route", id: "c", root: "/r/c2", known: true }, "refused:id_taken"],
   ["C: a former id stays reserved", { kind: "route", id: "old", root: "/r/z", known: false }, "refused:id_taken"],
   ["C: a scaffold can't take a used id", { kind: "register", root: "/r/z", origin: "route", id: "m" }, "refused:id_taken"],
+  ["C: invalid slug id is refused", { kind: "register", root: "/r/z", origin: "t3", id: "Bad ID!" }, "refused:unknown"],
   ["D: a route on a T3 project's own root makes it a route", { kind: "route", id: "c", root: "/r/c", known: false }, "c:origin=route"],
   ["D: a route project without T3 is addable in Wishes", { kind: "register", root: "/r/a", origin: "manual", wishes: true }, "a:wishes=true"],
   ["D: a project already in Wishes is not added twice", { kind: "register", root: "/r/m", origin: "manual", wishes: true }, "refused:exists"],
@@ -210,8 +218,10 @@ test.each<[string, Change, string]>([
   ["D: a removed route with nothing else leaves", { kind: "unroute", id: "a" }, "a:delete"],
   ["D: removing from Wishes keeps the route", { kind: "unwish", id: "w" }, "w:wishes=false"],
   ["D: removing a hand-added folder deletes it", { kind: "unwish", id: "m" }, "m:delete"],
+  ["D: unwishing a T3-bound manual folder promotes origin to t3", { kind: "unwish", id: "mt3" }, "mt3:wishes=false,origin=t3"],
   ["D: a T3 project T3 no longer lists is removable", { kind: "unwish", id: "c" }, "c:delete"],
   ["D: a live T3 project is not removable", { kind: "unwish", id: "b" }, "refused:unknown"],
+  ["D: an ambiguous T3 project is not removable", { kind: "unwish", id: "amb" }, "refused:unknown"],
   ["G: a parent nested inside its child is refused", { kind: "parent", id: "p", parent: "q" }, "refused:cycle"],
   ["G: an override cycle is refused", { kind: "parent", id: "x", parent: "y" }, "refused:cycle"],
   ["G: an acyclic override is accepted", { kind: "parent", id: "a", parent: "b" }, "a:parent=b"],
@@ -226,14 +236,19 @@ test.each<[string, Change, string]>([
   expect(decision.ok ? `${decision.id}:${ops}` : `refused:${decision.code}`).toBe(expected);
 });
 
-test.each<[string, { id: string; root: string }[], { id: string; root: string }[], string | null]>([
-  ["two new routes on one root conflict", [], [{ id: "n1", root: "/r/n" }, { id: "n2", root: "/R/n" }], "/R/n already belongs to project \"n1\""],
+test.each<[string, { id: string; root: string | null }[], { id: string; root: string | null }[], string | null]>([
+  ["two new routes on one root conflict", [], [{ id: "n1", root: "/r/n" }, { id: "n2", root: "/r/N" }], "/r/N already belongs to project \"n1\""],
   ["a new route on an owned root conflicts", [], [{ id: "n", root: "/r/c" }], "/r/c already belongs to project \"c\""],
   ["an unchanged hand-edited route never locks the save", [{ id: "n", root: "/r/c" }], [{ id: "n", root: "/r/c" }, { id: "k", root: "/r/k" }], null],
   ["a removed route frees its root for a new one", [{ id: "a", root: "/r/a" }], [{ id: "n", root: "/r/a" }], null],
   ["a removed route kept by T3 still owns its root", [{ id: "rb", root: "/r/rb" }], [{ id: "n", root: "/r/rb" }], "/r/rb already belongs to project \"rb\""],
   ["a move onto a root moved away from in the same save is decided in order", [{ id: "a", root: "/r/a" }],
     [{ id: "a", root: "/r/a2" }, { id: "n", root: "/r/a" }], null],
+  ["a new route with null root (dangling symlink) is refused", [], [{ id: "dangling", root: null }], "Invalid folder"],
+  ["a chain move works regardless of input order", [{ id: "a", root: "/r/a" }, { id: "w", root: "/r/w" }],
+    [{ id: "a", root: "/r/w" }, { id: "w", root: "/r/w2" }], null],
+  ["a cyclic swap between two routes conflicts", [{ id: "a", root: "/r/a" }, { id: "w", root: "/r/w" }],
+    [{ id: "a", root: "/r/w" }, { id: "w", root: "/r/a" }], "/r/w already belongs to project \"w\""],
 ])("routes: %s", (_name, previous, next, conflict) => {
   expect(planRoutes(base, previous, next).conflict).toBe(conflict);
 });
@@ -244,7 +259,7 @@ test("B: former ids resolve at their root, also when another root holds the id, 
   file(t.db, 2, "app-old", t.app);
   const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
   expect(registry.list().find(({ root }) => root === t.app)?.id).toBe("app-old");
-  expect(registry.resolve("personal", t.app)).toMatchObject({ root: t.app, route: { id: "personal" } });
+  expect(registry.resolve("personal", t.app)).toMatchObject({ root: t.app, route: { id: "app-old" } });
   expect(registry.resolve("app-old", t.app)).toMatchObject({ root: t.app, route: { id: "app-old" } });
   expect(registry.resolve("personal", t.personal)).toMatchObject({ root: t.personal, route: { id: "personal", name: "Personal" } });
   expect(registry.resolve("personal")?.root).toBe(t.personal);
@@ -317,7 +332,7 @@ test("G, H: symlink-derived nesting never cycles, and a root swapped for a symli
   renameSync(t.app, real);
   symlinkSync(real, t.app);
   registry.regenerateMap("app-repo");
-  expect(registry.list(true).find(({ root }) => root === t.app)?.fileMap.map(({ kind }) => kind)).toEqual(["todo_target", "timeline", "meetings", "raw_transcripts"]);
+  expect(registry.list(true).find(({ root }) => root === t.app)?.fileMap).toEqual([]);
 });
 
 test("I, J: two T3 projects on one folder bind nowhere in both views, and an unchanged registry is served from cache", () => {
@@ -325,9 +340,78 @@ test("I, J: two T3 projects on one folder bind nowhere in both views, and an unc
   t.t3.run("INSERT INTO projection_projects VALUES ('second', ?, NULL, NULL, NULL)", [t.app.toUpperCase()]);
   const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
   const first = registry.list();
-  expect(first.find(({ root }) => root === t.app)?.t3ProjectId).toBeNull();
+  expect(first.find(({ root }) => root === t.app)).toMatchObject({ t3ProjectId: null, t3Status: "ambiguous" });
   expect(bindRoots([t.app], t.t3Path, t.home).get(t.app)?.status).toBe("unverified");
   expect(registry.list()).toBe(first);
+  expect(registry.removeRoot(t.app)).toBe(false);
   t.t3.run("DELETE FROM projection_projects WHERE project_id = 'second'");
-  expect(registry.list().find(({ root }) => root === t.app)?.t3ProjectId).toBe(`t3:${t.app}`);
+  expect(registry.list().find(({ root }) => root === t.app)).toMatchObject({ t3ProjectId: `t3:${t.app}`, t3Status: "verified" });
+});
+
+test("C1/C3/C4/C5/C6/C7: Round 2 structural invariants", () => {
+  const t = realTree();
+  // C7: previewCatalog computes catalog in memory with zero SQL writes.
+  const previewRegistry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  const preview = previewRegistry.previewCatalog();
+  expect(preview.some(({ route }) => route.id === "personal")).toBe(true);
+  expect(preview.some(({ route }) => route.id === "app-repo")).toBe(true);
+  expect(t.db.query("SELECT * FROM project_registry").all()).toEqual([]);
+  expect(t.db.query("SELECT * FROM project_alias").all()).toEqual([]);
+  expect(getKv(t.db, "project_registry.seeded")).toBeNull();
+
+  // C4: invalid legacy routed_project_id stays in alias only; resolve deduplicates multi-move aliases.
+  file(t.db, 10, "Bad Legacy ID!", t.app);
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  expect(registry.list().find(({ root }) => root === t.app)?.id).toBe("app-repo");
+  expect(registry.resolve("Bad Legacy ID!", t.app)).toMatchObject({ route: { id: "app-repo" }, root: t.app });
+  expect(registry.resolve("personal", "~/Privat/Personal/")).toMatchObject({ route: { id: "personal" }, root: t.personal });
+
+  // C1: removeRoot matches lexically only and never follows a symlink to delete another project.
+  const decoy = join(t.home, "Privat", "decoy-link");
+  symlinkSync(t.notes, decoy);
+  expect(registry.addToWishes("Notes", t.notes)).toBe("ok");
+  expect(registry.removeRoot(decoy)).toBe(false);
+  expect(registry.list(true).some(({ root }) => root === t.notes)).toBe(true);
+
+  // C5: file_map_json IS NULL self-heals on next refresh; regenerateMap does not re-seed cleared parent_override.
+  expect(registry.setParent("app-repo", null)).toBe(true);
+  registry.regenerateMap("linker");
+  expect(registry.list(true).find(({ id }) => id === "app-repo")?.parentOverride).toBeNull();
+  t.db.run("UPDATE project_registry SET file_map_json = NULL WHERE id = 'personal'");
+  expect(registry.list(true).find(({ id }) => id === "personal")?.fileMap.length).toBeGreaterThan(0);
+
+  // C3: unreadable T3 DB keeps orphaned T3 projects non-removable.
+  expect(decide({ ...base, t3Readable: false }, { kind: "unwish", id: "c" })).toMatchObject({ ok: false, code: "unknown" });
+
+  // C6: clearing parentOverride into a cycle gets a clean message; move and delete break parent cycles.
+  const cyclicClear: RegistryState = {
+    allowed: ["/r"],
+    members: [member("p", "/r/p", { parentOverride: "q" }), member("q", "/r/p/q", { parentOverride: "x" }), member("x", "/r/x")],
+    aliases: [],
+  };
+  const clearRefusal = decide(cyclicClear, { kind: "parent", id: "q", parent: null });
+  expect(clearRefusal).toMatchObject({ ok: false, code: "cycle" });
+  if (!clearRefusal.ok) expect(clearRefusal.reason).not.toContain('"null"');
+
+  const moveState: RegistryState = {
+    allowed: ["/r"],
+    members: [member("a", "/r/a", { origin: "route", parentOverride: "b" }), member("b", "/r/b", { origin: "route" })],
+    aliases: [],
+  };
+  const moveDecision = decide(moveState, { kind: "route", id: "b", root: "/r/a/sub", known: true });
+  expect(moveDecision).toMatchObject({ ok: true });
+  if (moveDecision.ok) expect(moveDecision.ops).toContainEqual({ op: "parent", id: "a", parent: null });
+
+  const deleteState: RegistryState = {
+    allowed: ["/r"],
+    members: [
+      member("p", "/r/p", { parentOverride: "q" }),
+      member("q", "/r/p/q", { parentOverride: "x" }),
+      member("x", "/r/x", { origin: "route" }),
+    ],
+    aliases: [],
+  };
+  const deleteDecision = decide(deleteState, { kind: "unroute", id: "x" });
+  expect(deleteDecision).toMatchObject({ ok: true });
+  if (deleteDecision.ok) expect(deleteDecision.ops).toContainEqual({ op: "parent", id: "p", parent: null });
 });

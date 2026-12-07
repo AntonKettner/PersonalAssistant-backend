@@ -24,7 +24,6 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()?.();
 });
 
-
 function manualStore() {
   const added: { name: string; root: string }[] = [];
   return {
@@ -353,6 +352,41 @@ describe("pa.sock API", () => {
     await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [...body.routes, { id: "one", root_path: shared }, { id: "two", root_path: shared }] },
       { "if-match": body.etag }), 409, "CONFLICT");
     expect(readFileSync(h.routesPath, "utf8")).not.toContain("shared");
+
+    // Dangling symlink is refused with 409 without writing routes.yaml.
+    const dangling = join(h.root, "dangling");
+    symlinkSync(join(h.root, "does-not-exist"), dangling);
+    await expectError(await h.send("PUT", "/api/routes", { version: 1, routes: [...body.routes, { id: "bad", root_path: dangling }] },
+      { "if-match": body.etag }), 409, "CONFLICT");
+    expect(readFileSync(h.routesPath, "utf8")).not.toContain("dangling");
+
+    // Non-cyclic chain move works regardless of order, while cyclic swap returns 409.
+    const betaDir = join(h.root, "beta-dir");
+    const gammaDir = join(h.root, "gamma-dir");
+    mkdirSync(betaDir);
+    mkdirSync(gammaDir);
+    const added = RoutesResponseSchema.parse(await (await h.send("PUT", "/api/routes",
+      { version: 1, routes: [...body.routes, { id: "beta", root_path: betaDir }] }, { "if-match": body.etag })).json());
+    const chained = await h.send("PUT", "/api/routes", {
+      version: 1,
+      routes: [
+        { ...added.routes[0], root_path: betaDir },
+        { ...added.routes[1], root_path: gammaDir },
+      ],
+    }, { "if-match": added.etag });
+    expect(chained.status).toBe(200);
+    const chainedBody = RoutesResponseSchema.parse(await chained.json());
+    expect(registry()).toEqual([
+      { id: "alpha", root: realpathSync(betaDir) },
+      { id: "beta", root: realpathSync(gammaDir) },
+    ]);
+    await expectError(await h.send("PUT", "/api/routes", {
+      version: 1,
+      routes: [
+        { ...chainedBody.routes[0], root_path: gammaDir },
+        { ...chainedBody.routes[1], root_path: betaDir },
+      ],
+    }, { "if-match": chainedBody.etag }), 409, "CONFLICT");
   });
 
   test("invalid settings PUTs return 400 without writing or emitting", async () => {

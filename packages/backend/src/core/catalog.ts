@@ -1,7 +1,16 @@
 import { lstatSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { ProjectRouteSchema, type ProjectRoute } from "@pa/shared";
-import { canonicalizePath, expandHome, getConfiguredRoots, hasGitPathSegment, isLexicallyWithinRoot } from "@pa/shared/paths";
+import {
+  canonicalAllowedRoots,
+  expandHome,
+  getConfiguredRoots,
+  hasGitPathSegment,
+  isLexicallyWithinRoot,
+  isLiveConfined,
+  normalizeLexical,
+  tryCanonicalizePath,
+} from "@pa/shared/paths";
 import { defaultStateDb, type ProjectRow, readT3Projects, rootKey } from "../threads/binding";
 import { type ProjectRegistry, type RegistryEntry } from "./registry";
 import { slugify } from "./router";
@@ -13,33 +22,32 @@ export type CatalogProject = {
   source: "config" | "discovered";
 };
 
-export function canonical(path: string, homeDir?: string): string | null {
-  try {
-    return canonicalizePath(path, homeDir);
-  } catch {
-    return null;
-  }
-}
-
+export const canonical = tryCanonicalizePath;
 export { rootKey };
-const isDirectory = (path: string) => lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true;
+
+const prefix = (root: string) => rootKey(root.endsWith("/") ? root : `${root}/`);
+export const sameRoot = (a: string, b: string) => rootKey(a) === rootKey(b);
+export const below = (path: string, root: string) => rootKey(path).startsWith(prefix(root)) && rootKey(path) !== rootKey(root);
+const excludedBy = (path: string, excludes: readonly string[]) => excludes.some((parent) => sameRoot(path, parent) || below(path, parent));
 
 // Live T3 projects plus the canonical roots that pass the project filters (inside configured roots, no backups, worktrees or copies).
 export function discoverT3Projects(settings: Settings, homeDir?: string): { ok: true; rows: ProjectRow[]; roots: string[] } | { ok: false } {
   const { config } = settings;
   const projects = readT3Projects(defaultStateDb(settings, homeDir));
   if (!projects.ok) return { ok: false };
-  const roots = getConfiguredRoots(config).map((path) => {
+  const roots = getConfiguredRoots(config).flatMap((path) => {
+    if (hasGitPathSegment(path)) return [];
     const lexical = resolve(expandHome(path, homeDir));
-    return { lexical, real: canonical(lexical) ?? lexical };
+    const real = canonical(lexical);
+    return real && !hasGitPathSegment(real) ? [{ lexical, real }] : [];
   });
-  const excludes = config.router.discovery.exclude.map((path) => canonical(path, homeDir) ?? expandHome(path, homeDir));
+  const excludes = config.router.discovery.exclude.map((path) => canonical(path, homeDir) ?? normalizeLexical(path, homeDir));
   const candidates = new Set<string>();
   for (const { workspace_root } of projects.rows) {
     if (!isAbsolute(workspace_root) || hasGitPathSegment(workspace_root)) continue;
     const root = canonical(workspace_root, homeDir);
-    if (!root || hasGitPathSegment(root) || roots.some(({ real }) => real === root)) continue;
-    if (excludes.some((parent) => isLexicallyWithinRoot(root, parent))) continue;
+    if (!root || hasGitPathSegment(root) || roots.some(({ real }) => sameRoot(real, root))) continue;
+    if (excludedBy(root, excludes)) continue;
     const name = basename(root).toLowerCase();
     if (name.startsWith(".") || name.endsWith("-wt") || name.includes("backup")) continue;
     try {
@@ -86,29 +94,30 @@ function plainDirectoryBelow(path: string, parent: string, realParent: string, r
   });
 }
 
-// The route a registry entry routes with: its routes.yaml hints at the registry root, else the defaults.
-export function routeFor(entry: Pick<RegistryEntry, "id" | "name" | "root">, settings: Settings, homeDir?: string): ProjectRoute | null {
-  const route = settings.routes.routes.find(({ id }) => id === entry.id);
+// The route a registry entry routes with: routes.yaml hints only for route-origin entries, else the defaults.
+export function routeFor(entry: Pick<RegistryEntry, "id" | "name" | "root" | "origin">, settings: Settings, homeDir?: string): ProjectRoute | null {
+  const route = entry.origin === "route" ? settings.routes.routes.find(({ id }) => id === entry.id) : undefined;
   if (!route) return ProjectRouteSchema.safeParse({ id: entry.id, name: entry.name, root_path: entry.root }).data ?? null;
   const yamlRoot = canonical(route.root_path, homeDir);
-  return yamlRoot && rootKey(yamlRoot) === rootKey(entry.root) ? route : { ...route, root_path: entry.root };
+  return yamlRoot && sameRoot(yamlRoot, entry.root) ? route : { ...route, root_path: entry.root };
 }
 
-// Routes first in routes.yaml order, then the other registry projects whose folder exists inside a configured root; T3 ones obey discovery.
+// Routes first in routes.yaml order, then the other registry projects whose folder is live-confined inside a configured root; T3 ones obey discovery.
 export function catalogOf(entries: readonly RegistryEntry[], settings: Settings, homeDir?: string): CatalogProject[] {
-  const allowed = getConfiguredRoots(settings.config).map((path) => canonical(path, homeDir) ?? expandHome(path, homeDir));
+  const allowed = canonicalAllowedRoots(settings.config, homeDir);
   const { discovery } = settings.config.router;
-  const excludes = discovery.exclude.map((path) => canonical(path, homeDir) ?? expandHome(path, homeDir));
-  const hidden = (entry: RegistryEntry) => entry.origin === "t3" && (!discovery.t3 || excludes.some((path) => isLexicallyWithinRoot(entry.root, path)));
+  const excludes = discovery.exclude.map((path) => canonical(path, homeDir) ?? normalizeLexical(path, homeDir));
+  const hidden = (entry: RegistryEntry) => entry.origin === "t3" && (!discovery.t3 || excludedBy(entry.root, excludes));
   const byId = new Map(entries.map((entry) => [entry.id, entry]));
   const configured = settings.routes.routes.flatMap((yaml): CatalogProject[] => {
     const entry = byId.get(yaml.id);
-    const route = entry?.origin === "route" && routeFor(entry, settings, homeDir);
-    return entry && route ? [{ route, root: entry.root, source: "config" }] : [];
+    if (!entry || entry.origin !== "route" || !isLiveConfined(entry.root, allowed, { requireDir: false, allowEqual: true, homeDir })) return [];
+    const route = routeFor(entry, settings, homeDir);
+    return route ? [{ route, root: entry.root, source: "config" }] : [];
   });
   const ids = new Set(configured.map(({ route }) => route.id));
-  const discovered = entries.filter((entry) => !ids.has(entry.id) && !hidden(entry) && isDirectory(entry.root) &&
-    allowed.some((root) => root !== entry.root && isLexicallyWithinRoot(entry.root, root)))
+  const discovered = entries.filter((entry) => !ids.has(entry.id) && !hidden(entry) &&
+    isLiveConfined(entry.root, allowed, { requireDir: true, allowEqual: false, homeDir }))
     .flatMap((entry): CatalogProject[] => {
       const route = routeFor(entry, settings, homeDir);
       return route ? [{ route, root: entry.root, source: "discovered" }] : [];
