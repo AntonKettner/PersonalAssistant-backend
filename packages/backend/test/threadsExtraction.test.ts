@@ -25,6 +25,7 @@ import {
   getAckedEntryIds,
   markInboxEntriesTrimmed,
   parseCacheEntries,
+  parseOrdinalId,
   readPendingInboxEntries,
   selectInboxBatch,
   trimAckedCachePrefix,
@@ -1037,5 +1038,40 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
       ws.base,
     );
     expect(p2.entries.map((e) => e.threadId)).toEqual(["t_middle_latest"]);
+
+    // R5 regressions: all-digit 16-hex hash is never mistaken for an ordinal, and crash before markInboxEntriesTrimmed preserves surviving duplicate ack!
+    expect(parseOrdinalId("cache_0905238986278424")).toEqual({ base: "cache_0905238986278424", ordinal: 1 });
+    expect(parseOrdinalId("cache_0905238986278424_2")).toEqual({ base: "cache_0905238986278424", ordinal: 2 });
+
+    writeFileSync(cachePath, `${oldestDup}${middleLatest}${middleEighteen}${oldestDup}`);
+    const pCrash = readPendingInboxEntries(
+      ws.db,
+      "proj-r5-crash",
+      { kind: "inbox", path: `${WISHES_DIR}/${CACHE_FILE}`, absPath: cachePath, valid: true, readOnly: false, reason: null },
+      root,
+      ws.allowedRoots(),
+      ws.base,
+    );
+    const bCrash = selectInboxBatch(pCrash.entries, 40_000, 20);
+    const crashCounts = cacheBaseHashCounts(parseCacheEntries(readFileSync(cachePath, "utf8")));
+    ackInboxEntries(
+      ws.db,
+      "proj-r5-crash",
+      bCrash.map((e) => e.entryId),
+      Date.now(),
+      new Map(bCrash.map((e) => [e.entryId, crashCounts.get(parseOrdinalId(e.entryId).base) ?? 1])),
+    );
+    // Trim on disk, then simulate crash BEFORE markInboxEntriesTrimmed!
+    const trimCrash = trimAckedCachePrefix(cachePath, getAckedEntryIds(ws.db, "proj-r5-crash", true), bCrash);
+    expect(trimCrash.ok).toBe(true);
+    const recovered = readPendingInboxEntries(
+      ws.db,
+      "proj-r5-crash",
+      { kind: "inbox", path: `${WISHES_DIR}/${CACHE_FILE}`, absPath: cachePath, valid: true, readOnly: false, reason: null },
+      root,
+      ws.allowedRoots(),
+      ws.base,
+    );
+    expect(recovered.entries.map((e) => e.threadId)).toEqual(["t_middle_latest"]);
   });
 });

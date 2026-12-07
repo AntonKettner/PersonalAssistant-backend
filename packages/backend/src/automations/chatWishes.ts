@@ -34,6 +34,7 @@ import {
   isInboxFileMode,
   markInboxEntriesTrimmed,
   parseCacheEntries,
+  parseOrdinalId,
   readPendingInboxEntries,
   selectInboxBatch,
   trimAckedCachePrefix,
@@ -652,7 +653,7 @@ export function createChatWishes(options: {
             const liveCacheText = readText(liveCtx.map.inbox.absPath) ?? "";
             const baseCounts = cacheBaseHashCounts(parseCacheEntries(liveCacheText));
             preTrimCounts = new Map(
-              batchIds.map((id) => [id, baseCounts.get(id.replace(/_\d+$/, "")) ?? 1]),
+              batchIds.map((id) => [id, baseCounts.get(parseOrdinalId(id).base) ?? 1]),
             );
           }
         }

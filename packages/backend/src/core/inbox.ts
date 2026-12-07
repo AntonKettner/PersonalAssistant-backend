@@ -215,22 +215,23 @@ export function ackInboxEntries(
   })();
 }
 
+// Parses `cache_<16-hex>` or `cache_<16-hex>_<ordinal>` without mistaking an all-digit 16-hex hash for an ordinal.
+export const parseOrdinalId = (entryId: string): { base: string; ordinal: number } => {
+  const m = /^(cache_[0-9a-f]{16})(?:_(\d+))?$/.exec(entryId);
+  return m ? { base: m[1]!, ordinal: m[2] ? Number(m[2]) : 1 } : { base: entryId, ordinal: 1 };
+};
+
+const formatOrdinalId = (base: string, ordinal: number): string => (ordinal <= 1 ? base : `${base}_${ordinal}`);
+
 // Counts total occurrences of each base cache entry hash in a parsed cache file (for crash-safe trim reconciliation).
 export function cacheBaseHashCounts(entries: readonly InboxEntry[]): Map<string, number> {
   const counts = new Map<string, number>();
   for (const e of entries) {
-    const base = e.entryId.replace(/_\d+$/, "");
+    const { base } = parseOrdinalId(e.entryId);
     counts.set(base, (counts.get(base) ?? 0) + 1);
   }
   return counts;
 }
-
-const parseOrdinalId = (entryId: string): { base: string; ordinal: number } => {
-  const m = /^(.+)_(\d+)$/.exec(entryId);
-  return m ? { base: m[1]!, ordinal: Number(m[2]) } : { base: entryId, ordinal: 1 };
-};
-
-const formatOrdinalId = (base: string, ordinal: number): string => (ordinal <= 1 ? base : `${base}_${ordinal}`);
 
 export function markInboxEntriesTrimmed(
   db: Database,
@@ -322,23 +323,29 @@ export function readPendingInboxEntries(
       const parsed = parseCacheEntries(content);
       const liveCounts = cacheBaseHashCounts(parsed);
       const ackRows = db
-        .query<{ entry_id: string; pre_trim_count: number | null }, [string]>(
-          "SELECT entry_id, pre_trim_count FROM inbox_ack WHERE project_id = ? AND trimmed_at IS NULL",
+        .query<{ entry_id: string; acked_at: number; pre_trim_count: number | null }, [string]>(
+          "SELECT entry_id, acked_at, pre_trim_count FROM inbox_ack WHERE project_id = ? AND trimmed_at IS NULL",
         )
         .all(projectId);
       const acked = new Set<string>();
       const autoTrimmed: string[] = [];
       for (const row of ackRows) {
-        const base = row.entry_id.replace(/_\d+$/, "");
+        const { base, ordinal } = parseOrdinalId(row.entry_id);
         const liveCount = liveCounts.get(base) ?? 0;
-        // If liveCount dropped below pre_trim_count (including to 0 on an emptied cache), the trim already committed before a crash.
+        // If liveCount dropped below pre_trim_count, `removed = pre_trim_count - liveCount` leading copies were trimmed before a crash.
         if (row.pre_trim_count !== null && liveCount < row.pre_trim_count) {
-          autoTrimmed.push(row.entry_id);
+          const removed = row.pre_trim_count - liveCount;
+          if (ordinal <= removed) {
+            autoTrimmed.push(row.entry_id);
+          } else {
+            // Surviving copy shifted down by `removed` ordinals on disk; keep it acknowledged under its shifted ordinal.
+            acked.add(formatOrdinalId(base, ordinal - removed));
+          }
         } else {
           acked.add(row.entry_id);
         }
       }
-      if (autoTrimmed.length > 0) markInboxEntriesTrimmed(db, projectId, autoTrimmed);
+      if (autoTrimmed.length > 0) markInboxEntriesTrimmed(db, projectId, autoTrimmed, Date.now(), liveCounts);
       if (!content) return { entries: [], oldestAt: Infinity, mtimeMs: stat.mtimeMs, isFile: true, hasData: false, unreadable: false };
       const pending = sortEntriesChronologically(parsed.filter((e) => !acked.has(e.entryId)));
       let oldest = Infinity;
