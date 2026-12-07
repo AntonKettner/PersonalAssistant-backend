@@ -376,11 +376,30 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     return result;
   }
 
+  // Drops paths now owned by a newly registered or moved child project from any ancestor's stored file map without rescanning disk.
+  function pruneChildFromAncestors(childRoot: string): void {
+    for (const row of db.query<{ id: string; root: string; file_map_json: string }, []>(
+      "SELECT id, root, file_map_json FROM project_registry WHERE file_map_json IS NOT NULL",
+    ).all()) {
+      if (!below(childRoot, row.root)) continue;
+      const entries = parseJson(FileMapSchema, row.file_map_json);
+      if (!entries) continue;
+      const kept = entries.filter(({ path }) => {
+        const full = normalizeLexical(join(row.root, path), homeDir);
+        return !sameRoot(full, childRoot) && !below(full, childRoot);
+      });
+      if (kept.length !== entries.length) {
+        db.run("UPDATE project_registry SET file_map_json = ? WHERE id = ?", [JSON.stringify(kept), row.id]);
+      }
+    }
+  }
+
   function execute(op: Op): void {
     switch (op.op) {
       case "insert":
         db.run(`INSERT OR IGNORE INTO project_registry (id, root, root_key, name, origin, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
           [op.id, op.root, rootKey(op.root), op.name, op.origin, now()]);
+        pruneChildFromAncestors(op.root);
         return;
       case "move":
         if (sameRoot(op.from, op.root)) {
@@ -391,6 +410,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
             file_map_json = NULL, map_generated_at = NULL WHERE id = ?`, [op.root, rootKey(op.root), op.name ?? null, op.id]);
           db.run("INSERT OR IGNORE INTO project_alias (id, root, root_key, project_id) VALUES (?, ?, ?, ?)", [op.id, op.from, rootKey(op.from), op.id]);
         }
+        pruneChildFromAncestors(op.root);
         return;
       case "name":
         db.run("UPDATE project_registry SET name = ? WHERE id = ? AND name != ?", [op.name, op.id, op.name]);

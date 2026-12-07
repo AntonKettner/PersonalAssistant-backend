@@ -842,6 +842,36 @@ test("Round 5 fixes: failed YAML rollback keeps journal, case-only move keeps T3
   expect(soloRecovered.find(({ root }) => root === soloChild)?.fileMap).toContainEqual({ kind: "todo_target", path: ".todos/README.md" });
   expect(soloRecovered.find(({ id }) => id === "solo")?.fileMap.some(({ path }) => path.includes("SoloChild"))).toBe(false);
 
+  // 3d. Cold startup during a T3 outage prunes child paths from the parent's stored map once T3 recovers and registers the child.
+  const coldRoot = realpathSync(mkdtempSync(join(tmpdir(), "pa-r8-cold-")));
+  cleanups.push(() => rmSync(coldRoot, { recursive: true, force: true }));
+  const coldParent = join(coldRoot, "Privat", "ColdParent");
+  const coldChild = join(coldParent, "ColdChild");
+  mkdirSync(join(coldChild, ".todos"), { recursive: true });
+  writeFileSync(join(coldChild, ".todos", "README.md"), "- [ ] cold child task\n");
+  const coldT3Path = join(coldRoot, "t3.sqlite");
+  const coldT3 = new Database(coldT3Path);
+  coldT3.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, title TEXT, archived_at TEXT, deleted_at TEXT)");
+  coldT3.run("INSERT INTO projection_projects VALUES ('t3:cold-child', ?, NULL, NULL, NULL)", [coldChild]);
+  cleanups.push(() => coldT3.close());
+  mkdirSync(join(coldRoot, "state"), { recursive: true });
+  const coldDb = openState(join(coldRoot, "state"));
+  cleanups.push(() => coldDb.close());
+  const coldBase = loadSettings({ configDir: join(coldRoot, "cfg"), stateDir: join(coldRoot, "state"), homeDir: coldRoot }).get();
+  const coldRoute = { ...personal, id: "cold-parent", name: "ColdParent", root_path: coldParent };
+  const coldOnline = {
+    ...coldBase,
+    config: { ...coldBase.config, roots: { privat: join(coldRoot, "Privat"), projects: join(coldRoot, "Projects"), extra: [] }, threads: { ...coldBase.config.threads, t3_state_db: coldT3Path } },
+    routes: { version: 1 as const, routes: [coldRoute] },
+  };
+  let coldSettings = { ...coldOnline, config: { ...coldOnline.config, threads: { ...coldOnline.config.threads, t3_state_db: "/dev/null/state.sqlite" } } };
+  const coldReg = createProjectRegistry({ db: coldDb, settings: () => coldSettings, homeDir: coldRoot });
+  expect(coldReg.list().find(({ id }) => id === "cold-parent")?.fileMap.some(({ path }) => path.includes("ColdChild"))).toBe(true);
+  coldSettings = coldOnline;
+  const coldRecovered = coldReg.list(true);
+  expect(coldRecovered.find(({ root }) => root === coldChild)?.fileMap).toContainEqual({ kind: "todo_target", path: ".todos/README.md" });
+  expect(coldRecovered.find(({ id }) => id === "cold-parent")?.fileMap.some(({ path }) => path.includes("ColdChild"))).toBe(false);
+
   // 4. Unified wishesEligible across addToWishes, createManualProjects().list(), and removeRoot.
   expect(wishesEligible({ origin: "route", t3Status: "missing" }, false)).toBe(true);
   expect(wishesEligible({ origin: "manual", t3Status: "missing" }, false)).toBe(true);
