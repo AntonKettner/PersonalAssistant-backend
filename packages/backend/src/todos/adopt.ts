@@ -152,9 +152,9 @@ export function adoptTodosText(
       upgraded++;
       continue;
     }
-    if (ambiguousIds.has(task.marker.id)) continue;
+    // Rekey every row in an ambiguous duplicate-ID group so no copy inherits the old owned ID.
     const reservedFor = reservedOwnerById.get(task.marker.id);
-    if (seenIds.has(task.marker.id) || (reservedFor !== undefined && reservedFor !== task.index)) {
+    if (ambiguousIds.has(task.marker.id) || seenIds.has(task.marker.id) || (reservedFor !== undefined && reservedFor !== task.index)) {
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);

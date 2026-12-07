@@ -100,7 +100,7 @@ export function matchesTodoOwnershipHash(line: string, noteId: number, storedHas
   if (parsed.marker && !parsed.marker.legacy && parsed.marker.noteId === noteId) {
     const withSameSpacing = `${parsed.bodyBeforeMarker}${parsed.leadingSpaces}<!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
     if (legacyOnly.includes(sha256(withSameSpacing)) || legacyOnly.includes(sha256(`\uFEFF${withSameSpacing}`))) return true;
-    const canonicalLegacy = `${parsed.bodyBeforeMarker.trimEnd()} <!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
+    const canonicalLegacy = `${parsed.bodyBeforeMarker.replace(/[ \t]+$/, "")} <!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
     if (canonicalLegacy !== withSameSpacing && (legacyOnly.includes(sha256(canonicalLegacy)) || legacyOnly.includes(sha256(`\uFEFF${canonicalLegacy}`)))) return true;
   }
   return false;

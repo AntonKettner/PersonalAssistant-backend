@@ -207,6 +207,11 @@ function applyTodos(
   const audit: AuditRow[] = [];
   const ambiguous = new Set<number>();
   const completedRequests = new Set(output.todo_completes.map(normalizeTodo));
+  // Resolve ownership against the pre-completion lines so PA-initiated completions keep their verified ownership.
+  const preCompleteVerified =
+    options?.ownershipTodos !== undefined
+      ? resolveOwnership(lines, noteId, options.ownershipTodos, tasks.filter((t) => t.owned).map((t) => t.index)).matched
+      : undefined;
 
   for (const text of new Set(output.todo_completes)) {
     const matches = tasks.filter((task) => task.text === text);
@@ -230,9 +235,8 @@ function applyTodos(
   const ownedExistingIndexes = new Set<number>();
   const ownedAppendedIds = new Set<string>();
   let replaced: typeof openOwned;
-  if (options?.ownershipTodos !== undefined) {
-    const allOwnedIndexes = tasks.filter((t) => t.owned).map((t) => t.index);
-    const { matched: verified } = resolveOwnership(lines, noteId, options.ownershipTodos, allOwnedIndexes);
+  if (preCompleteVerified !== undefined) {
+    const verified = preCompleteVerified;
     for (const task of tasks) {
       if (task.owned && (!task.open || ambiguous.has(task.index)) && verified.has(task.index)) {
         ownedExistingIndexes.add(task.index);
@@ -362,11 +366,17 @@ function applyTodos(
   if (newAdditions.length) {
     const appendItems = (base: string, items: typeof newAdditions): string | null => {
       const block = items.map((a) => a.line).join(newline) + newline;
-      const expectedCount = parseTodoLines(base, "Todos file").tasks.length + items.length;
+      const beforeBase = parseTodoLines(base, "Todos file");
+      const expectedCount = beforeBase.tasks.length + items.length;
       const parsesAll = (text: string) => {
         try {
           const parsedAfter = parseTodoLines(text, "Todos file");
-          return parsedAfter.tasks.length === expectedCount && items.every((a) => parsedAfter.tasks.some((t) => t.marker?.id === a.id));
+          return (
+            parsedAfter.tasks.length === expectedCount &&
+            Bun.deepEquals(parsedAfter.codeBlockSignatures, beforeBase.codeBlockSignatures) &&
+            Bun.deepEquals(parsedAfter.headingSignatures, beforeBase.headingSignatures) &&
+            items.every((a) => parsedAfter.tasks.some((t) => t.marker?.id === a.id && t.text === a.text))
+          );
         } catch {
           return false;
         }
@@ -710,7 +720,37 @@ export async function synthesizeMeeting(options: {
     const timelineDecision: ListWriteDecision = classifyListWrite(resolved.entries.timeline, isAllowed);
     return { ...resolved, todosDecision, timelineDecision };
   };
+  const pendingOwnershipTodos = replay.loadPendingTodos?.();
+  const effectiveOwnershipTodos =
+    options.ownership?.todos !== undefined || pendingOwnershipTodos !== undefined
+      ? [...new Set([...(options.ownership?.todos ?? []), ...(pendingOwnershipTodos ?? [])])]
+      : undefined;
+  const tokensForNote = (id: number) => (id === note.id ? effectiveOwnershipTodos : options.ownedTokensForNote?.(id));
   const initial = preflight();
+  // Silently adopt the writable target to-do file before building the synthesis prompt so the provider sees adopted IDs.
+  if (initial.todosDecision.writable) {
+    try {
+      adoptTodoFile({
+        projectRoot: initial.routeRoot,
+        projectId: route.id,
+        allowedRoots: initial.allowedRoots,
+        relPath: initial.todosDecision.relPath,
+        absPath: initial.todosDecision.absPath,
+        policy: initial.todosDecision.policy,
+        homeDir,
+        hasOpenEditSession: options.hasOpenTodoSession,
+        ownedTokensForNote: tokensForNote,
+        validate: () => {
+          const recheck = preflight();
+          if (recheck.paths.todos !== initial.todosDecision.absPath || !recheck.todosDecision.writable) {
+            throw new PathSafetyError("Todos path changed during adoption");
+          }
+        },
+      });
+    } catch {
+      // Prompt-time adoption failures (e.g. unclosed fence or symlink) are handled cleanly during the live write phase.
+    }
+  }
   const rendered = renderTranscript(note, config.self_label, route.id, options.classification.participants);
   const initialTodos = initial.todosDecision.readable && initial.todosDecision.absPath ? readText(initial.todosDecision.absPath) ?? "" : "";
   const initialTimeline = initial.timelineDecision.readable && initial.timelineDecision.absPath ? readText(initial.timelineDecision.absPath) ?? "" : "";
@@ -766,7 +806,7 @@ export async function synthesizeMeeting(options: {
       policy: live.todosDecision.policy,
       homeDir,
       hasOpenEditSession: options.hasOpenTodoSession,
-      ownedTokensForNote: (id) => (id === note.id ? options.ownership?.todos : options.ownedTokensForNote?.(id)),
+      ownedTokensForNote: tokensForNote,
       validate: () => {
         const recheck = preflight();
         if (recheck.paths.todos !== live.todosDecision.absPath || !recheck.todosDecision.writable) {
@@ -821,11 +861,6 @@ export async function synthesizeMeeting(options: {
   }
   let todosWritable = live.todosDecision.writable && todosSkipReason === undefined;
   const currentTimeline = live.timelineDecision.readable && live.timelineDecision.absPath ? readText(live.timelineDecision.absPath) : undefined;
-  const pendingOwnershipTodos = replay.loadPendingTodos?.();
-  const effectiveOwnershipTodos =
-    options.ownership?.todos !== undefined || pendingOwnershipTodos !== undefined
-      ? [...new Set([...(options.ownership?.todos ?? []), ...(pendingOwnershipTodos ?? [])])]
-      : undefined;
   let applied = applySynthesis(currentTodos ?? "", currentTimeline ?? "", note.id, output, {
     todos: todosSkipReason,
     timeline: live.timelineDecision.writable ? undefined : live.timelineDecision.reason,
@@ -875,10 +910,9 @@ export async function synthesizeMeeting(options: {
     }
   }
 
-  // Persist planned todo ownership tokens before publishing so an interrupted resync recovers them on retry.
-  if (todosWritable) replay.savePendingTodos?.(applied.ownedTodos);
-
   for (const { key, content, current, requireIgnored } of changed) {
+    // Persist planned todo ownership right before publishing todos.md so failures before todos never fabricate pending tokens.
+    if (key === "todos") replay.savePendingTodos?.(applied.ownedTodos);
     const path = live.paths[key];
     atomicWrite(path, content, {
       tempName,
@@ -898,7 +932,7 @@ export async function synthesizeMeeting(options: {
   const ownership: MeetingOwnership = {
     raw: contentHash(rendered.markdown),
     note: contentHash(noteMarkdown),
-    todos: todosWritable ? applied.ownedTodos : [...(options.ownership?.todos ?? [])],
+    todos: todosWritable ? applied.ownedTodos : [...(effectiveOwnershipTodos ?? [])],
     timeline: block ? contentHash(lines.slice(block.from, block.to + 1).join("")) : null,
     backups: [
       ...new Map(

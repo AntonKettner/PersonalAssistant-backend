@@ -591,14 +591,21 @@ export function createApi(deps: ApiDeps) {
         relPath: resolved.relPath,
         homeDir,
         ownedTokensForNote: (noteId: number) => {
-          const row = db.query<{ value: string }, [string]>("SELECT value FROM kv_state WHERE key = ?").get(`openwhispr_ownership:${noteId}`);
-          if (!row) return undefined;
-          try {
-            const parsed = JSON.parse(row.value) as { todos?: unknown };
-            return Array.isArray(parsed.todos) ? parsed.todos.filter((t): t is string => typeof t === "string") : undefined;
-          } catch {
-            return undefined;
-          }
+          const readTokens = (key: string, field: "todos" | "pendingTodos"): string[] | undefined => {
+            const row = db.query<{ value: string }, [string]>("SELECT value FROM kv_state WHERE key = ?").get(key);
+            if (!row) return undefined;
+            try {
+              const parsed = JSON.parse(row.value) as Record<string, unknown>;
+              const list = parsed[field];
+              return Array.isArray(list) ? list.filter((t): t is string => typeof t === "string") : undefined;
+            } catch {
+              return undefined;
+            }
+          };
+          const owned = readTokens(`openwhispr_ownership:${noteId}`, "todos");
+          const pending = readTokens(`openwhispr_synthesis:${noteId}`, "pendingTodos");
+          if (owned === undefined && pending === undefined) return undefined;
+          return [...new Set([...(owned ?? []), ...(pending ?? [])])];
         },
       };
       const result = writeTodoEdit(

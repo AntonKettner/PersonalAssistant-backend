@@ -1126,14 +1126,18 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
   test("R8 structural fixes: ambiguity never touches, note-scoped only, shared AST invariant, AST text-span wish toggle", () => {
     const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
 
-    // 1. Identical copy of a marked task pasted above its original is ambiguous: neither rekeyed by adopt nor deleted by replay.
+    // 1. Identical copy of a marked task pasted above its original is ambiguous: adopt rekeys BOTH copies (severing old ID), and replay deletes neither.
     const dupLine = "- [ ] Same task <!-- pa id=same1111 n=1 -->\n";
     const dupDoc = `## My checklist\n\n${dupLine}\n## Original\n\n${dupLine}`;
     const tok = todoOwnershipToken(dupLine);
     const adoptedAmb = adoptTodosText(dupDoc, {
       ownedTokensForNote: (id) => (id === 1 ? [tok] : undefined),
     });
-    expect(adoptedAmb.content).toBe(dupDoc);
+    const ambIds = parseTodoLines(adoptedAmb.content).tasks.map((t) => t.marker?.id);
+    expect(ambIds).toHaveLength(2);
+    expect(ambIds[0]).not.toBe("same1111");
+    expect(ambIds[1]).not.toBe("same1111");
+    expect(ambIds[0]).not.toBe(ambIds[1]);
     const replayedAmb = applySynthesis(dupDoc, "", 1, {
       summary_md: "Drop",
       todo_adds: [],
@@ -1241,12 +1245,16 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const afterOrigDeleted = applySynthesis(dupLine, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: resyncDup.ownedTodos });
     expect(afterOrigDeleted.todos).toBe(dupLine);
 
-    // 2. Ticking one copy in writeTodoEdit preserves pre-edit ambiguity so adoption does not hand dup11111 to the open copy.
+    // 2. Ticking one copy in writeTodoEdit preserves pre-edit ambiguity and rekeys BOTH rows so neither inherits dup11111.
     const preEditAdopted = adoptTodosText(`- [x] Task <!-- pa id=dup11111 n=1 -->\n${dupLine}`, {
       ownedTokensForNote: (id) => (id === 1 ? [dupTok] : undefined),
       preEditText: `${dupLine}${dupLine}`,
     });
-    expect(preEditAdopted.changed).toBe(false);
+    const preEditIds = parseTodoLines(preEditAdopted.content).tasks.map((t) => t.marker?.id);
+    expect(preEditAdopted.changed).toBe(true);
+    expect(preEditIds[0]).not.toBe("dup11111");
+    expect(preEditIds[1]).not.toBe("dup11111");
+    expect(preEditIds[0]).not.toBe(preEditIds[1]);
 
     // 3. Verified completed task keeps its ownership across an unchanged resync.
     const doneRow = "- [x] Shipped <!-- pa id=done1111 n=1 -->\n";
@@ -1278,4 +1286,121 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const adoptedNbsp = adoptTodosText(nbspDoc);
     expect(adoptedNbsp.content).toMatch(/^- \[ \] Keep nbsp\u00A0 <!-- pa id=[0-9a-f]{8} -->\n$/);
   });
+
+  test("R11 regressions: pendingTodos retry recovery, self-completion ownership, NBSP legacy hash, prompt-time adoption, wish statusText parity & marker guard", async () => {
+    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
+
+    // 1. Self-completing a verified open task carries forward the updated [x] ownership token.
+    const openRow = "- [ ] Ship release <!-- pa id=ship1111 n=1 -->\n";
+    const openTok = todoOwnershipToken(openRow);
+    const selfDone = applySynthesis(openRow, "", 1, {
+      summary_md: "Done",
+      todo_adds: [],
+      todo_completes: ["Ship release"],
+      timeline_entries: [],
+    }, { ownershipTodos: [openTok] });
+    expect(selfDone.todos).toBe("- [x] Ship release <!-- pa id=ship1111 n=1 -->\n");
+    expect(selfDone.ownedTodos).toEqual([todoOwnershipToken("- [x] Ship release <!-- pa id=ship1111 n=1 -->\n")]);
+
+    // 2. Legacy hash fallback preserves trailing NBSP so adding NBSP invalidates legacy ownership.
+    const origLegacyHash = Bun.CryptoHasher.hash("sha256", "- [ ] Follow up <!-- pa:n1 -->\n", "hex");
+    expect(matchesTodoOwnershipHash("- [ ] Follow up\u00A0 <!-- pa id=abcd1234 n=1 -->\n", 1, [origLegacyHash])).toBe(false);
+
+    // 3. Wish statusText parity: all 4 reopened forms + HTML entity clear to done; inline-code period does not strip literal 🔁; marker-swallowing rename throws.
+    for (const md of [
+      "- ✅ **Fix sorting 🔁**\n",
+      "- ✅ **Fix sorting. 🔁** still broken\n",
+      "- ✅ Fix sorting 🔁\\\n  second line\n",
+      "- ✅ Fix sorting. **🔁 still broken**\n",
+      "- ✅ Fix. &#128257; still broken\n",
+    ]) {
+      const wish = parseWishes(md).sections[0]!.wishes[0]!;
+      expect(wish.status).toBe("reopened");
+      const edited = applyWishEdit(md, { type: "set", line: 1, textMd: wish.textMd, status: "done" });
+      expect(parseWishes(edited).sections[0]?.wishes[0]?.status).toBe("done");
+    }
+    const literalArrow = "- ✅ Keep `foo.` 🔁 details\n";
+    const literalWish = parseWishes(literalArrow).sections[0]!.wishes[0]!;
+    expect(literalWish.status).toBe("done");
+    expect(applyWishEdit(literalArrow, { type: "set", line: 1, textMd: literalWish.textMd, status: "done" })).toBe(literalArrow);
+    expect(() =>
+      applyWishEdit("- ✅ Old <!-- pa id=w1111111 -->\n", { type: "set", line: 1, textMd: "Old", text: "Fix <!DOCTYPE x" }),
+    ).toThrow(WishEditError);
+
+    // 4. Prompt-time adoption + pendingTodos retry recovery across replay.save().
+    const root = tempDir("pa-c2-r11-");
+    const projectRoot = join(root, "proj");
+    mkdirSync(projectRoot, { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const todosPath = join(projectRoot, "todos.md");
+    writeFileSync(todosPath, "- [ ] Existing human\n");
+    const route = ProjectRouteSchema.parse({
+      id: "proj",
+      name: "Proj",
+      root_path: projectRoot,
+      todos_path: "todos.md",
+      timeline_path: "timeline.md",
+      notes_dir: ".personal-assistant/notes",
+      raw_transcripts_dir: ".personal-assistant/raw",
+    });
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const classification: MeetingClassification = {
+      project_id: "proj",
+      confidence: 0.99,
+      slug: "proj",
+      reason: "test",
+      one_line_summary: "Sync",
+      participants: ["Anton"],
+      suggested_new_folder_slug: "proj",
+      candidate_project_ids: ["proj"],
+    };
+    let seenPrompt = "";
+    const storedReplay: { output?: SynthesisOutput; pendingTodos?: string[] } = {};
+    const replay = {
+      load: () => storedReplay.output,
+      loadPendingTodos: () => storedReplay.pendingTodos,
+      save: (output: SynthesisOutput) => {
+        storedReplay.output = output;
+      },
+      savePendingTodos: (todos: readonly string[]) => {
+        storedReplay.pendingTodos = [...new Set([...(storedReplay.pendingTodos ?? []), ...todos])];
+      },
+    };
+    const first = await synthesizeMeeting({
+      note: sampleNote(91, "Prompt adopt"),
+      route,
+      classification,
+      config,
+      complete: (async (_t, prompt) => {
+        seenPrompt = prompt;
+        return {
+          data: { summary_md: "Sync", todo_adds: ["New PA task"], todo_completes: [], timeline_entries: [] },
+          providerId: "anthropic",
+          model: "test",
+        };
+      }) as Complete,
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      isFileAllowed: () => true,
+      stillCurrent: () => true,
+      replay,
+    });
+    expect(seenPrompt).toMatch(/- \[ \] Existing human <!-- pa id=[0-9a-f]{8} -->/);
+    expect(first!.ownership.todos).toHaveLength(1);
+    // Simulate a retry where todos.md already has the written task, stored ownership is empty, and pendingTodos is in replay.
+    const retried = await synthesizeMeeting({
+      note: sampleNote(91, "Prompt adopt"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "Unused", todo_adds: [], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      isFileAllowed: () => true,
+      stillCurrent: () => true,
+      ownership: { ...first!.ownership, todos: [] },
+      replay,
+    });
+    expect(retried!.ownership.todos).toEqual(first!.ownership.todos);
+  }, 15_000);
 });

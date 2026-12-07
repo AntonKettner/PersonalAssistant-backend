@@ -155,18 +155,32 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
 
   function replayFor(noteId: number, sha: string, routeId: string, selectedId?: string) {
     const key = `openwhispr_synthesis:${noteId}`;
-    const readEntry = () => {
+    const readEntryByRoute = () => {
       const entry = parseStored(ReplayEntry, getKv(db, key));
-      if (entry?.sha !== sha) return undefined;
+      if (!entry) return undefined;
       return entry.routeId === routeId || (selectedId !== undefined && entry.routeId === selectedId) ? entry : undefined;
+    };
+    const readEntry = () => {
+      const entry = readEntryByRoute();
+      return entry?.sha === sha ? entry : undefined;
     };
     return {
       load: () => readEntry()?.output,
-      loadPendingTodos: () => readEntry()?.pendingTodos,
-      save: (output: z.infer<typeof SynthesisOutputSchema>) => setKv(db, key, JSON.stringify({ sha, routeId, output }), now()),
+      loadPendingTodos: () => readEntryByRoute()?.pendingTodos,
+      save: (output: z.infer<typeof SynthesisOutputSchema>) => {
+        const existing = readEntryByRoute();
+        setKv(
+          db,
+          key,
+          JSON.stringify({ sha, routeId, output, ...(existing?.pendingTodos ? { pendingTodos: existing.pendingTodos } : {}) }),
+          now(),
+        );
+      },
       savePendingTodos: (pendingTodos: readonly string[]) => {
-        const current = readEntry();
-        if (current) setKv(db, key, JSON.stringify({ ...current, pendingTodos: [...pendingTodos] }), now());
+        const current = readEntry() ?? readEntryByRoute();
+        if (!current) return;
+        const merged = [...new Set([...(current.pendingTodos ?? []), ...pendingTodos])];
+        setKv(db, key, JSON.stringify({ ...current, pendingTodos: merged }), now());
       },
       clear: () => db.run("DELETE FROM kv_state WHERE key = ?", [key]),
     };
@@ -350,7 +364,12 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
               note, route, classification, config: settings().config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
               discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
               hasOpenTodoSession: options.hasOpenTodoSession,
-              ownedTokensForNote: (id) => parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(id)))?.todos,
+              ownedTokensForNote: (id) => {
+                const owned = parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(id)))?.todos;
+                const pending = parseStored(ReplayEntry, getKv(db, `openwhispr_synthesis:${id}`))?.pendingTodos;
+                if (owned === undefined && pending === undefined) return undefined;
+                return [...new Set([...(owned ?? []), ...(pending ?? [])])];
+              },
               validateRoute, ownership: storedOwnership,
             }),
           };
