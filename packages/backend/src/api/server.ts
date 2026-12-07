@@ -10,7 +10,7 @@ import {
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
   AutomationSettingsPatchSchema, AutomationSettingsSchema, UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
-import { TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
+import { ProjectParentRequestSchema, ProjectParentResponseSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
@@ -354,6 +354,7 @@ export function createApi(deps: ApiDeps) {
   }
   function todoProjects(fresh = false) {
     const seen = new Set<string>();
+    const registryById = new Map(watcher.registry.list(fresh).map((entry) => [entry.id, entry]));
     return watcher.projects(fresh).flatMap(({ route, root, effectiveMap }) => {
       const projectRoot = root ?? expandHome(route.root_path, homeDir);
       if (seen.has(projectRoot)) return [];
@@ -361,7 +362,17 @@ export function createApi(deps: ApiDeps) {
       const todoFiles = effectiveMap
         ? [...new Set([effectiveMap.todo_target.path, ...effectiveMap.todos.map((entry) => entry.path)])]
         : [route.todos_path];
-      return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path, todoFiles, effectiveMap }];
+      const reg = registryById.get(route.id);
+      return [{
+        projectId: route.id,
+        name: route.name ?? route.id,
+        root: projectRoot,
+        todosPath: route.todos_path,
+        todoFiles,
+        effectiveMap,
+        parentId: reg?.parent ?? null,
+        parentOverride: reg?.parentOverride ?? null,
+      }];
     });
   }
 
@@ -768,6 +779,21 @@ export function createApi(deps: ApiDeps) {
     ["POST", /^\/api\/chat-wishes\/projects\/remove$/, async (request) => {
       const { root } = z.object({ root: z.string() }).parse(await readJson(request));
       return chatWishesDeps().removeProject(root) ? json({ ok: true }) : json({ error: "unknown_root" }, 404);
+    }],
+    ["POST", /^\/api\/projects\/parent$/, async (request) => {
+      const { projectId, parentId, reset } = ProjectParentRequestSchema.parse(await readJson(request));
+      const nextOverride = reset ? null : (parentId ?? "");
+      const decision = watcher.registry.setParentResult(projectId, nextOverride);
+      if (!decision.ok) {
+        return json({ error: decision.code, reason: decision.reason }, decision.code === "cycle" ? 409 : 404);
+      }
+      const updated = watcher.registry.list(true).find((entry) => entry.id === projectId);
+      return json(ProjectParentResponseSchema.parse({
+        ok: true,
+        projectId,
+        parentId: updated?.parent ?? null,
+        parentOverride: updated?.parentOverride ?? null,
+      }));
     }],
     ["GET", /^\/api\/activity$/, (request) => {
       const params = new URL(request.url).searchParams;
