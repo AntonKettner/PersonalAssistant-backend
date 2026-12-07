@@ -1283,9 +1283,12 @@ export function createProjectWriter(options: ProjectWriterOptions) {
                   observedText = match.text;
                   observedStatus = match.done ? "done" : "open";
                 }
-              } else if (item.kind === "todo.delete" && !match) {
-                committed = true;
-                observedText = item.text;
+              } else if (item.kind === "todo.delete") {
+                const existed = getIndexedItem(db, projectId, item.id);
+                if (existed && !match) {
+                  committed = true;
+                  observedText = item.text;
+                }
               }
             }
           } catch {

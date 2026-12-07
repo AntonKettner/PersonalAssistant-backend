@@ -258,12 +258,12 @@ export function writeTodoEdit(
   if (!wholeMatch) {
     if (edit.type === "set" || edit.type === "delete") {
       let resolvedLine: number | null = null;
-      // 1. Check direct per-item revision hash against current tasks (supports multi-file items with itemRevision).
+      // 1. Check direct per-item revision hash against current tasks with a stable marker ID (unmarked tasks require whole-file revision or unique snapshot).
       try {
         const parsed = parseTodoLines(file.text, "Todos file");
         const directMatches = parsed.tasks.filter((t) => {
-          const itemId = t.marker?.id ?? `${t.line}:${t.text}`;
-          return t.text === edit.current && todoItemRevision(listed, itemId, t.done, t.text) === revision;
+          if (!t.marker?.id) return false;
+          return t.text === edit.current && todoItemRevision(listed, t.marker.id, t.done, t.text) === revision;
         });
         if (directMatches.length === 1) resolvedLine = directMatches[0]!.line;
       } catch {

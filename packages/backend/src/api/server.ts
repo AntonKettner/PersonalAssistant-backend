@@ -608,22 +608,24 @@ export function createApi(deps: ApiDeps) {
         };
         const resolved = checkWritable();
         if (resolved === null) return "unsupported" as const;
-        // Guard against legacy desktop clients omitting `file` on a multi-file project when any sibling file had or has a matching task text.
-        if (!requestedFile && (edit.type === "set" || edit.type === "delete") && resolved.freshMap.todos.length > 1) {
+        // Guard against legacy desktop clients omitting `file` when any sibling file had (at `revision`) or currently has a matching task text.
+        if (!requestedFile && (edit.type === "set" || edit.type === "delete")) {
           if (revisionSnapshots.hasSecondaryText(resolved.listed, revision, edit.current)) {
             return "stale" as const;
           }
-          for (const sibling of resolved.freshMap.todos) {
-            if (sibling.path === resolved.relPath || !sibling.valid || !sibling.absPath) continue;
-            try {
-              const sibFile = readTodos(sibling.absPath);
-              if (!sibFile) continue;
-              const sibTasks = parseTodoLines(sibFile.text, "Todos file").tasks;
-              if (sibTasks.some((t) => t.text === edit.current)) {
-                return "stale" as const;
+          if (resolved.freshMap.todos.length > 1) {
+            for (const sibling of resolved.freshMap.todos) {
+              if (sibling.path === resolved.relPath || !sibling.valid || !sibling.absPath) continue;
+              try {
+                const sibFile = readTodos(sibling.absPath);
+                if (!sibFile) continue;
+                const sibTasks = parseTodoLines(sibFile.text, "Todos file").tasks;
+                if (sibTasks.some((t) => t.text === edit.current)) {
+                  return "stale" as const;
+                }
+              } catch {
+                // Ignore unreadable sibling when checking ambiguity.
               }
-            } catch {
-              // Ignore unreadable sibling when checking ambiguity.
             }
           }
         }
