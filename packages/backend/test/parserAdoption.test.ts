@@ -714,7 +714,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       ownership: filed!.ownership,
       replay: { load: () => undefined, save: () => {} },
     });
-    expect(resynced!.ownership.todos).toHaveLength(1);
+    expect(resynced!.ownership.todos).toHaveLength(0);
     removeMeetingFiles({
       noteId: 21,
       route,
@@ -1191,12 +1191,15 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
 
     // 2. Order-independent ownership resolution excludes rows implicated in an ambiguous token regardless of token order.
     const spacedRows = "- [ ] Task  <!-- pa id=aaaa1111 n=1 -->\n- [ ] Task <!-- pa id=bbbb2222 n=1 -->\n";
-    const narrowTok = todoOwnershipHash("- [ ] Task  <!-- pa:n1 -->\n");
-    const broadTok = todoOwnershipHash("- [ ] Task <!-- pa:n1 -->\n");
+    const narrowTok = Bun.CryptoHasher.hash("sha256", "- [ ] Task  <!-- pa:n1 -->\n", "hex");
+    const broadTok = Bun.CryptoHasher.hash("sha256", "- [ ] Task <!-- pa:n1 -->\n", "hex");
+    expect(narrowTok).not.toBe(broadTok);
     const orderA = applySynthesis(spacedRows, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [narrowTok, broadTok] });
     const orderB = applySynthesis(spacedRows, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [broadTok, narrowTok] });
     expect(orderA.todos).toBe(spacedRows);
     expect(orderB.todos).toBe(spacedRows);
+    expect(orderA.ownedTodos).toEqual([]);
+    expect(orderB.ownedTodos).toEqual([]);
 
     // 3. Vacated slot with human sub-bullet or continuation is preserved (not hijacked) when new tasks are added.
     const withHumanCont = "- [ ] Old <!-- pa id=old11111 n=1 -->\n  human words**\n";
@@ -1225,5 +1228,54 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     writeFileSync(mixPath, mixDoc);
     expect(writeTodoEdit(mixPath, mixPath, todosRevision(mixPath, mixDoc), { type: "delete", line: 2, current: "Delete me" }, () => {})).toBe("ok");
     expect(readFileSync(mixPath, "utf8")).toBe("- [ ] Keep A\n- [ ] Keep B\n");
+  });
+
+  test("R10 regressions: dropped ambiguity, pre-edit tick ambiguity, completed ownership, vacated PA subtree + add, failed slot fallback, wish bold/hardbreak/block-prefix, NBSP", () => {
+    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
+
+    // 1. Ambiguous token is dropped from active ownership so deleting the original later never deletes the personal copy.
+    const dupLine = "- [ ] Task <!-- pa id=dup11111 n=1 -->\n";
+    const dupTok = todoOwnershipToken(dupLine);
+    const resyncDup = applySynthesis(`${dupLine}${dupLine}`, "", 1, { summary_md: "Same", todo_adds: ["Task"], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [dupTok] });
+    expect(resyncDup.ownedTodos).toEqual([]);
+    const afterOrigDeleted = applySynthesis(dupLine, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: resyncDup.ownedTodos });
+    expect(afterOrigDeleted.todos).toBe(dupLine);
+
+    // 2. Ticking one copy in writeTodoEdit preserves pre-edit ambiguity so adoption does not hand dup11111 to the open copy.
+    const preEditAdopted = adoptTodosText(`- [x] Task <!-- pa id=dup11111 n=1 -->\n${dupLine}`, {
+      ownedTokensForNote: (id) => (id === 1 ? [dupTok] : undefined),
+      preEditText: `${dupLine}${dupLine}`,
+    });
+    expect(preEditAdopted.changed).toBe(false);
+
+    // 3. Verified completed task keeps its ownership across an unchanged resync.
+    const doneRow = "- [x] Shipped <!-- pa id=done1111 n=1 -->\n";
+    const doneTok = todoOwnershipToken(doneRow);
+    const resyncDone = applySynthesis(doneRow, "", 1, { summary_md: "Same", todo_adds: ["Shipped"], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [doneTok] });
+    expect(resyncDone.ownedTodos).toEqual([doneTok]);
+
+    // 4. Vacated PA parent + vacated PA child with a new addition deletes BOTH old rows and appends the new task at top level.
+    const paSubtree = "- [ ] Old parent <!-- pa id=p1111111 n=1 -->\n  - [ ] Old child <!-- pa id=c2222222 n=1 -->\n- [ ] Keep\n";
+    const replacedSubtree = applySynthesis(paSubtree, "", 1, { summary_md: "Swap", todo_adds: ["New top"], todo_completes: [], timeline_entries: [] });
+    expect(parseTodoLines(replacedSubtree.todos).tasks.map((t) => `${t.indent}${t.text}`)).toEqual(["Keep", "New top"]);
+
+    // 5. Failed slot candidate ("Fix <!DOCTYPE x") does not strand Old 1 or poison valid sibling ("Good task").
+    const slotDoc = "- [ ] Old 1 <!-- pa id=old11111 n=1 -->\n- [ ] Keep human\n";
+    const resSlot = applySynthesis(slotDoc, "", 1, { summary_md: "Mix", todo_adds: ["Fix <!DOCTYPE x", "Good task"], todo_completes: [], timeline_entries: [] });
+    expect(parseTodoLines(resSlot.todos).tasks.map((t) => t.text)).toEqual(["Good task", "Keep human"]);
+
+    // 6. Bold punctuation, trailing 2-space hard break, and block-prefix text edits all clear 🔁 cleanly.
+    const boldWish = "- ✅ **Fix sorting.** 🔁 still broken\n  second line\n";
+    expect(parseWishes(applyWishEdit(boldWish, { type: "set", line: 1, textMd: parseWishes(boldWish).sections[0]!.wishes[0]!.textMd, status: "done" })).sections[0]?.wishes[0]?.status).toBe("done");
+    const hbWish = "- ✅ Fix sorting 🔁  \n  second line\n";
+    expect(parseWishes(applyWishEdit(hbWish, { type: "set", line: 1, textMd: parseWishes(hbWish).sections[0]!.wishes[0]!.textMd, status: "done" })).sections[0]?.wishes[0]?.status).toBe("done");
+    const blockWish = "- ✅ Old text <!-- pa id=w1111111 -->\n";
+    const blockEdited = applyWishEdit(blockWish, { type: "set", line: 1, textMd: "Old text", text: "# Heading. 🔁 still broken" });
+    expect(parseWishes(blockEdited).sections[0]?.wishes[0]?.status).toBe("done");
+
+    // 7. Adoption preserves trailing Unicode nonbreaking space (\u00A0).
+    const nbspDoc = "- [ ] Keep nbsp\u00A0\n";
+    const adoptedNbsp = adoptTodosText(nbspDoc);
+    expect(adoptedNbsp.content).toMatch(/^- \[ \] Keep nbsp\u00A0 <!-- pa id=[0-9a-f]{8} -->\n$/);
   });
 });

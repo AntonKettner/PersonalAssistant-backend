@@ -111,7 +111,12 @@ function parseStored<T>(schema: z.ZodType<T>, json: string | null | undefined) {
   }
 }
 
-const ReplayEntry = z.object({ sha: z.string(), routeId: z.string(), output: SynthesisOutputSchema });
+const ReplayEntry = z.object({
+  sha: z.string(),
+  routeId: z.string(),
+  output: SynthesisOutputSchema,
+  pendingTodos: z.array(z.string()).optional(),
+});
 
 export class DryRunError extends Error {}
 
@@ -150,13 +155,19 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
 
   function replayFor(noteId: number, sha: string, routeId: string, selectedId?: string) {
     const key = `openwhispr_synthesis:${noteId}`;
+    const readEntry = () => {
+      const entry = parseStored(ReplayEntry, getKv(db, key));
+      if (entry?.sha !== sha) return undefined;
+      return entry.routeId === routeId || (selectedId !== undefined && entry.routeId === selectedId) ? entry : undefined;
+    };
     return {
-      load() {
-        const entry = parseStored(ReplayEntry, getKv(db, key));
-        if (entry?.sha !== sha) return undefined;
-        return entry.routeId === routeId || (selectedId !== undefined && entry.routeId === selectedId) ? entry.output : undefined;
-      },
+      load: () => readEntry()?.output,
+      loadPendingTodos: () => readEntry()?.pendingTodos,
       save: (output: z.infer<typeof SynthesisOutputSchema>) => setKv(db, key, JSON.stringify({ sha, routeId, output }), now()),
+      savePendingTodos: (pendingTodos: readonly string[]) => {
+        const current = readEntry();
+        if (current) setKv(db, key, JSON.stringify({ ...current, pendingTodos: [...pendingTodos] }), now());
+      },
       clear: () => db.run("DELETE FROM kv_state WHERE key = ?", [key]),
     };
   }

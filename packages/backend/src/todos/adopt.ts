@@ -49,6 +49,7 @@ export function adoptTodosText(
   options?: {
     nextId?: (used: ReadonlySet<string>) => string;
     ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
+    preEditText?: string;
   },
 ): AdoptTodosTextResult {
   if (!source || !editableText(source)) {
@@ -68,8 +69,28 @@ export function adoptTodosText(
   // Reserve duplicate IDs for a uniquely verified owner; defer rekeying when multiple rows match the same owned token.
   const reservedOwnerById = new Map<string, number>();
   const ambiguousIds = new Set<string>();
+  if (options?.preEditText && options.ownedTokensForNote) {
+    const pre = parseTodoLines(options.preEditText);
+    const preById = new Map<string, typeof pre.tasks>();
+    for (const task of pre.tasks) {
+      if (!task.marker?.id) continue;
+      const group = preById.get(task.marker.id) ?? [];
+      group.push(task);
+      preById.set(task.marker.id, group);
+    }
+    for (const [id, group] of preById) {
+      if (group.length < 2) continue;
+      const matches = group.filter((task) => {
+        const noteId = task.marker?.noteId;
+        if (noteId === null || noteId === undefined) return false;
+        const tokens = options.ownedTokensForNote?.(noteId);
+        return tokens !== undefined && tokens.length > 0 && matchesTodoOwnershipHash(pre.lines[task.index] ?? "", noteId, tokens);
+      });
+      if (matches.length > 1) ambiguousIds.add(id);
+    }
+  }
   for (const [id, group] of byId) {
-    if (group.length < 2) continue;
+    if (group.length < 2 || ambiguousIds.has(id)) continue;
     const matches = group.filter((task) => {
       const noteId = task.marker?.noteId;
       if (noteId === null || noteId === undefined) return false;
@@ -93,16 +114,16 @@ export function adoptTodosText(
       const markerRaw = formatPaMarker(id);
       const body = task.bodyBeforeMarker;
       let hardBreak = "";
-      let baseBody = body.trimEnd();
+      let baseBody = body.replace(/[ \t]+$/, "");
       if (task.hasHardBreak) {
         const spaceBreak = / {2,}$/.exec(body);
         const backslashBreak = !spaceBreak && /([ \t]*\\)$/.exec(body);
         if (spaceBreak) {
           hardBreak = spaceBreak[0];
-          baseBody = body.slice(0, -hardBreak.length).trimEnd();
+          baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
         } else if (backslashBreak) {
           hardBreak = backslashBreak[1]!;
-          baseBody = body.slice(0, -hardBreak.length).trimEnd();
+          baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
         }
       }
       const candidateLine = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${baseBody} ${markerRaw}${hardBreak}${task.ending}`;

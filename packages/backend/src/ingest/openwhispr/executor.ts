@@ -229,14 +229,12 @@ function applyTodos(
   // Track exact pre-append owned row indexes separately from newly appended IDs so copies can never be claimed.
   const ownedExistingIndexes = new Set<number>();
   const ownedAppendedIds = new Set<string>();
-  const preservedAmbiguousTokens: string[] = [];
   let replaced: typeof openOwned;
   if (options?.ownershipTodos !== undefined) {
-    const allOpenOwnedIndexes = tasks.filter((t) => t.owned && t.open).map((t) => t.index);
-    const { matched: verified, ambiguousTokens } = resolveOwnership(lines, noteId, options.ownershipTodos, allOpenOwnedIndexes);
-    preservedAmbiguousTokens.push(...ambiguousTokens);
+    const allOwnedIndexes = tasks.filter((t) => t.owned).map((t) => t.index);
+    const { matched: verified } = resolveOwnership(lines, noteId, options.ownershipTodos, allOwnedIndexes);
     for (const task of tasks) {
-      if (task.owned && task.open && ambiguous.has(task.index) && verified.has(task.index)) {
+      if (task.owned && (!task.open || ambiguous.has(task.index)) && verified.has(task.index)) {
         ownedExistingIndexes.add(task.index);
       }
     }
@@ -298,16 +296,24 @@ function applyTodos(
       return { id, text, line: `- [ ] ${text} ${formatPaMarker(id, noteId)}` };
     });
   const toDelete: number[] = [];
+  const vacatedParsed = vacatedSlots.map((slot) => parsedByIndex.get(slot.index)).filter((t): t is NonNullable<typeof t> => t !== undefined);
+  const vacatedDescendants = new Set(
+    vacatedParsed
+      .filter((child) => vacatedParsed.some((parent) => parent.index !== child.index && child.line > parent.line && child.line <= parent.endLine))
+      .map((child) => child.index),
+  );
+  const unplaced: typeof newAdditions = [];
   for (const task of vacatedSlots) {
-    // Route any slot with surviving children/continuations to safeRemoveTodoLines so human notes are never hijacked.
+    // Route vacated descendants and slots with surviving children/continuations to safeRemoveTodoLines so notes are never hijacked.
     const parsedTask = parsedByIndex.get(task.index);
-    if (parsedTask && hasSurvivingChildren(lines, parsedTask, new Set([task.index]))) {
+    if (vacatedDescendants.has(task.index) || (parsedTask && hasSurvivingChildren(lines, parsedTask, new Set([task.index])))) {
       toDelete.push(task.index);
       continue;
     }
     const original = lines[task.index] ?? "";
-    const next = newAdditions.shift();
-    if (next !== undefined) {
+    let placed = false;
+    while (newAdditions.length > 0) {
+      const next = newAdditions.shift()!;
       const before = parseTodoLines(lines.join(""), "Todos file");
       const otherSigs = before.tasks.filter((t) => t.index !== task.index).map(taskSignature);
       // Preserve the vacated slot's indent and bullet so nested human children are never orphaned.
@@ -328,14 +334,15 @@ function applyTodos(
       }
       if (ok) {
         ownedExistingIndexes.add(task.index);
-      } else {
-        lines[task.index] = original;
-        newAdditions.push(next);
+        placed = true;
+        break;
       }
-      continue;
+      lines[task.index] = original;
+      unplaced.push(next);
     }
-    toDelete.push(task.index);
+    if (!placed) toDelete.push(task.index);
   }
+  newAdditions.unshift(...unplaced);
   safeRemoveTodoLines(lines, toDelete, newline);
   // Preserve ownership of any vacated slot that a structural guard kept intact on disk.
   for (const [idx, original] of vacatedOriginals) {
@@ -353,48 +360,52 @@ function applyTodos(
 
   let content = lines.join("");
   if (newAdditions.length) {
-    const block = newAdditions.map((a) => a.line).join(newline) + newline;
-    const tight = `${content}${content && !content.endsWith("\n") ? newline : ""}${block}`;
-    const expectedCount = parseTodoLines(content, "Todos file").tasks.length + newAdditions.length;
-    let candidate = tight;
-    const parsesAll = (text: string) => {
-      try {
-        const parsedAfter = parseTodoLines(text, "Todos file");
-        return parsedAfter.tasks.length === expectedCount && newAdditions.every((a) => parsedAfter.tasks.some((t) => t.marker?.id === a.id));
-      } catch {
-        return false;
-      }
-    };
-    if (!parsesAll(tight)) {
-      const gapped = `${content}${!content || /(?:^|\n)\r?\n$/.test(content) ? "" : content.endsWith("\n") ? newline : newline + newline}${block}`;
-      if (parsesAll(gapped)) {
-        candidate = gapped;
-        for (const a of newAdditions) ownedAppendedIds.add(a.id);
-      } else {
-        // Fallback: mark any addition that could not become a visible task as unapplied instead of hiding it.
-        const addedSet = new Set(newAdditions.map((a) => a.text));
-        for (const row of audit) {
-          if (row[0] === "Add" && row[2] === "applied" && addedSet.has(row[1])) row[2] = "unapplied";
+    const appendItems = (base: string, items: typeof newAdditions): string | null => {
+      const block = items.map((a) => a.line).join(newline) + newline;
+      const expectedCount = parseTodoLines(base, "Todos file").tasks.length + items.length;
+      const parsesAll = (text: string) => {
+        try {
+          const parsedAfter = parseTodoLines(text, "Todos file");
+          return parsedAfter.tasks.length === expectedCount && items.every((a) => parsedAfter.tasks.some((t) => t.marker?.id === a.id));
+        } catch {
+          return false;
         }
-        candidate = content;
-      }
-    } else {
+      };
+      const tight = `${base}${base && !base.endsWith("\n") ? newline : ""}${block}`;
+      if (parsesAll(tight)) return tight;
+      const gapped = `${base}${!base || /(?:^|\n)\r?\n$/.test(base) ? "" : base.endsWith("\n") ? newline : newline + newline}${block}`;
+      return parsesAll(gapped) ? gapped : null;
+    };
+    const batch = appendItems(content, newAdditions);
+    if (batch !== null) {
+      content = batch;
       for (const a of newAdditions) ownedAppendedIds.add(a.id);
+    } else {
+      // Fall back to appending individually so one unparseable item cannot drop valid sibling additions.
+      const failedTexts = new Set<string>();
+      for (const item of newAdditions) {
+        const one = appendItems(content, [item]);
+        if (one !== null) {
+          content = one;
+          ownedAppendedIds.add(item.id);
+        } else {
+          failedTexts.add(item.text);
+        }
+      }
+      for (const row of audit) {
+        if (row[0] === "Add" && row[2] === "applied" && failedTexts.has(row[1])) row[2] = "unapplied";
+      }
     }
-    content = candidate;
   }
   if (hasBom && content && !content.startsWith("\uFEFF")) content = `\uFEFF${content}`;
   // Compute final ownership tokens from the post-edit document (after EOF newline and BOM normalization).
   const finalLines = splitLinesPreservingEndings(content);
   const ownedTodos: string[] = [];
   for (const task of parseTodoLines(content, "Todos file").tasks) {
-    if (task.marker?.noteId !== noteId || task.done) continue;
+    if (task.marker?.noteId !== noteId) continue;
     if (ownedFinalIndexes.has(task.index) || (task.marker.id !== null && ownedAppendedIds.has(task.marker.id))) {
       ownedTodos.push(todoOwnershipToken(finalLines[task.index] ?? ""));
     }
-  }
-  for (const token of preservedAmbiguousTokens) {
-    if (!ownedTodos.includes(token)) ownedTodos.push(token);
   }
   return { content, audit, ownedTodos };
 }
@@ -684,7 +695,12 @@ export async function synthesizeMeeting(options: {
   hasOpenTodoSession?: () => boolean;
   ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
   ownership?: MeetingOwnership;
-  replay: { load: () => SynthesisOutput | undefined; save: (output: SynthesisOutput) => void };
+  replay: {
+    load: () => SynthesisOutput | undefined;
+    save: (output: SynthesisOutput) => void;
+    loadPendingTodos?: () => readonly string[] | undefined;
+    savePendingTodos?: (todos: readonly string[]) => void;
+  };
 }) {
   const { note, route, config, backupDir, homeDir, replay, effectiveMap } = options;
   const isAllowed = options.isFileAllowed ?? (() => false);
@@ -805,10 +821,15 @@ export async function synthesizeMeeting(options: {
   }
   let todosWritable = live.todosDecision.writable && todosSkipReason === undefined;
   const currentTimeline = live.timelineDecision.readable && live.timelineDecision.absPath ? readText(live.timelineDecision.absPath) : undefined;
+  const pendingOwnershipTodos = replay.loadPendingTodos?.();
+  const effectiveOwnershipTodos =
+    options.ownership?.todos !== undefined || pendingOwnershipTodos !== undefined
+      ? [...new Set([...(options.ownership?.todos ?? []), ...(pendingOwnershipTodos ?? [])])]
+      : undefined;
   let applied = applySynthesis(currentTodos ?? "", currentTimeline ?? "", note.id, output, {
     todos: todosSkipReason,
     timeline: live.timelineDecision.writable ? undefined : live.timelineDecision.reason,
-    ownershipTodos: options.ownership?.todos,
+    ownershipTodos: effectiveOwnershipTodos,
   });
   if (todosWritable && Buffer.byteLength(applied.todos) > MAX_BYTES) {
     todosSkipReason = "todos file exceeds size limit";
@@ -853,6 +874,9 @@ export async function synthesizeMeeting(options: {
       backupFiles(changed.map(({ key }) => live.candidates[key]), backupDir, live.routeRoot, live.allowedRoots);
     }
   }
+
+  // Persist planned todo ownership tokens before publishing so an interrupted resync recovers them on retry.
+  if (todosWritable) replay.savePendingTodos?.(applied.ownedTodos);
 
   for (const { key, content, current, requireIgnored } of changed) {
     const path = live.paths[key];

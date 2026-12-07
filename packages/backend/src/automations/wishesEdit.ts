@@ -17,8 +17,8 @@ export class WishEditError extends Error {
 const MARKERS: Record<EditStatus, string> = { open: "⬜", partly: "🟡", done: "✅", reopened: "🔁" };
 // Only plain one-line bullets are edited; anything fancier is left to the file itself.
 const BULLET = /^(\s*[-*+] )(?:[✅🟡⬜🔁]️? ?)?(.*)$/u;
-// The parser also reads a done wish as reopened from a 🔁 at its end or after a sentence.
-const REOPENED_MARKS = /\s+🔁️?$|(?<=[.!?;:])\s+🔁️?(?=\s)/gu;
+// The parser also reads a done wish as reopened from a 🔁 at its end or after a sentence (including closing emphasis).
+const REOPENED_MARKS = /\s+🔁️?(?=[ \t]*$)|(?<=[.!?;:][*_`)\]]*)\s+🔁️?(?=\s)/gu;
 
 function oneLine(text: string): string {
   const value = text.replace(/\s+/g, " ").trim();
@@ -167,8 +167,9 @@ function applyOne(markdown: string, edit: WishEdit): string {
     body = edit.status ? stripReopenedInTextSpans(parsed.bodyBeforeMarker, restStartCol, textSpans) : parsed.bodyBeforeMarker;
   } else {
     const nextOneLine = oneLine(edit.text);
-    const nextSpans = itemMeta(`- ${nextOneLine}\n`, 1)?.textSpans ?? [];
-    body = stripReopenedInTextSpans(nextOneLine, 3, nextSpans);
+    const statusPrefix = status === "none" ? "" : `${MARKERS[status]} `;
+    const nextSpans = itemMeta(`- ${statusPrefix}${nextOneLine}\n`, 1)?.textSpans ?? [];
+    body = stripReopenedInTextSpans(nextOneLine, 3 + statusPrefix.length, nextSpans);
   }
   const ending = endingOf(original);
   lines[edit.line - 1] = status === "none" ? `${lineBom}${prefix}${body}${marker}${ending}` : `${lineBom}${prefix}${MARKERS[status]} ${body}${marker}${ending}`;

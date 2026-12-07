@@ -195,7 +195,7 @@ export function writeTodoEdit(
     let next = edited;
     let needsSnapshot = false;
     if (options?.adopt) {
-      const adopted = adoptTodosText(edited, { ownedTokensForNote: options.adopt.ownedTokensForNote });
+      const adopted = adoptTodosText(edited, { ownedTokensForNote: options.adopt.ownedTokensForNote, preEditText: file.text });
       if (adopted.changed) {
         if (Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
           next = adopted.content;
