@@ -143,17 +143,21 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
           try {
             beforePublish(written, previous);
           } catch (error) {
+            let restored = false;
             try {
               if (previousDisk.routesText !== undefined) atomicWrite(routesPath, previousDisk.routesText);
               else rmSync(routesPath, { force: true });
               disk = previousDisk;
+              restored = true;
             } catch {
               // Rollback I/O must not mask the beforePublish error.
             }
-            try {
-              hooks?.onRollback?.();
-            } catch {
-              // Rollback cleanup must not mask the beforePublish error.
+            if (restored) {
+              try {
+                hooks?.onRollback?.();
+              } catch {
+                // Rollback cleanup must not mask the beforePublish error.
+              }
             }
             throw error;
           }

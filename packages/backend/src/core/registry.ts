@@ -164,6 +164,13 @@ function breakCycles(members: readonly Member[]): Op[] {
 
 const refuse = (code: Refusal["code"], reason: string): Refusal => ({ ok: false, code, reason });
 
+// Whether an existing member can be viewed, added, or removed in Wishes under current T3 readability.
+export function wishesEligible(member: { origin: ProjectOrigin; t3Status: T3Status }, t3Readable: boolean): boolean {
+  if (member.t3Status === "ambiguous") return false;
+  if (!t3Readable) return member.origin !== "t3" && member.t3Status === "missing";
+  return true;
+}
+
 // The one decision point for membership, identity and nesting; every registry write asks it first.
 export function decide(state: RegistryState, change: Change, opts?: { breakCycles?: boolean }): Decision {
   const byId = (id: string) => state.members.find((member) => member.id === id);
@@ -197,10 +204,7 @@ export function decide(state: RegistryState, change: Change, opts?: { breakCycle
       if (!t3Readable) return done({ op: "origin", id: member.id, origin: "t3" });
       return withCycleBreaks(member.id, { op: "delete", id: member.id });
     }
-    if (member.t3Status === "ambiguous") return refuse("unknown", `${member.root} was not added by hand`);
-    if (!t3Readable && !(member.origin === "manual" && member.t3Status === "missing")) {
-      return refuse("unknown", `${member.root} was not added by hand`);
-    }
+    if (!wishesEligible(member, t3Readable)) return refuse("unknown", `${member.root} was not added by hand`);
     if (member.wishes) {
       if (member.origin === "manual" && hasLiveT3(member)) {
         return done({ op: "wishes", id: member.id, on: false }, { op: "origin", id: member.id, origin: "t3" });
@@ -268,11 +272,13 @@ export function step(state: RegistryState, op: Op): RegistryState {
         ...state,
         members: [...state.members, { id: op.id, root: op.root, name: op.name, origin: op.origin, t3Status: "missing", wishes: false, parentOverride: null }],
       };
-    case "move":
+    case "move": {
+      const same = sameRoot(op.from, op.root);
       return {
-        ...members((m) => m.id === op.id ? { ...m, root: op.root, name: op.name ?? m.name, t3Status: "missing" } : m),
-        aliases: sameRoot(op.from, op.root) ? state.aliases : [...state.aliases, { id: op.id, root: op.from, project: op.id }],
+        ...members((m) => m.id === op.id ? { ...m, root: op.root, name: op.name ?? m.name, t3Status: same ? m.t3Status : "missing" } : m),
+        aliases: same ? state.aliases : [...state.aliases, { id: op.id, root: op.from, project: op.id }],
       };
+    }
     case "name":
       return members((m) => m.id === op.id ? { ...m, name: op.name } : m);
     case "origin":
@@ -376,9 +382,12 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
           [op.id, op.root, rootKey(op.root), op.name, op.origin, now()]);
         return;
       case "move":
-        db.run(`UPDATE project_registry SET root = ?, root_key = ?, name = COALESCE(?, name), t3_project_id = NULL, t3_status = 'missing',
-          file_map_json = NULL, map_generated_at = NULL WHERE id = ?`, [op.root, rootKey(op.root), op.name ?? null, op.id]);
-        if (!sameRoot(op.from, op.root)) {
+        if (sameRoot(op.from, op.root)) {
+          db.run(`UPDATE project_registry SET root = ?, name = COALESCE(?, name),
+            file_map_json = NULL, map_generated_at = NULL WHERE id = ?`, [op.root, op.name ?? null, op.id]);
+        } else {
+          db.run(`UPDATE project_registry SET root = ?, root_key = ?, name = COALESCE(?, name), t3_project_id = NULL, t3_status = 'missing',
+            file_map_json = NULL, map_generated_at = NULL WHERE id = ?`, [op.root, rootKey(op.root), op.name ?? null, op.id]);
           db.run("INSERT OR IGNORE INTO project_alias (id, root, root_key, project_id) VALUES (?, ?, ?, ?)", [op.id, op.from, rootKey(op.from), op.id]);
         }
         return;
@@ -822,9 +831,12 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     },
     // A folder added in Wishes: registered if new, listed in Wishes either way.
     addToWishes(name: string, rawRoot: string): "ok" | "invalid_root" | "exists" {
-      const root = confineNew(rawRoot, allowed(options.settings()), { homeDir, requireDir: true });
+      const settings = options.settings();
+      const root = confineNew(rawRoot, allowed(settings), { homeDir, requireDir: true });
       if (!root) return "invalid_root";
-      const decision = apply({ kind: "register", origin: "manual", root, name, wishes: true });
+      const owner = list().find((entry) => sameRoot(entry.root, root));
+      if (owner && !wishesEligible(owner, lastT3Readable)) return "invalid_root";
+      const decision = apply({ kind: "register", origin: "manual", root, name, wishes: true }, settings);
       return decision.ok ? "ok" : decision.code === "outside" ? "invalid_root" : "exists";
     },
     // Removes a rolled-back or merged auto-scaffold whose folder was already deleted on disk.
@@ -858,13 +870,20 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     // A settings save: a changed root moves its route project, a new route registers, a removed one keeps its other memberships.
     applyRoutes(previous: readonly ProjectRoute[], next: readonly ProjectRoute[], nextSettings?: Settings): void {
       const settings = nextSettings ?? options.settings();
+      const settleAndMap = () => {
+        try {
+          sync(settings);
+        } catch {
+          mapUnmapped(settings);
+        }
+      };
       const pending = readPendingRoutes();
       if (pending && pending.routesHash === routesHash(settings.routes)) {
         write(() => {
           pending.ops.forEach(execute);
           deletePendingRoutes();
         });
-        mapUnmapped(settings);
+        settleAndMap();
         return;
       }
       list();
@@ -874,7 +893,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         plan.ops.forEach(execute);
         deletePendingRoutes();
       });
-      mapUnmapped(settings);
+      settleAndMap();
     },
     setParent: (id: string, parent: string | null) => apply({ kind: "parent", id, parent }).ok,
     regenerateMap: (id: string) => buildMaps([id], options.settings(), { seedLinks: false }),

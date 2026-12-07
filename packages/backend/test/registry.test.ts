@@ -1,12 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadValidated } from "@pa/shared/paths";
 import { projectSummaries, routeFor } from "../src/core/catalog";
 import { createManualProjects } from "../src/main";
-import { type Change, createProjectRegistry, decide, type Member, planRoutes, RegistryConflictError, type RegistryState, routesHash } from "../src/core/registry";
+import { type Change, createProjectRegistry, decide, type Member, planRoutes, RegistryConflictError, type RegistryState, routesHash, step, wishesEligible } from "../src/core/registry";
 import { loadSettings } from "../src/core/settings";
 import { bindRoots } from "../src/threads/binding";
 import { getKv, openState, setKv } from "../src/core/state";
@@ -674,4 +674,151 @@ test("Round 4 fixes: case-only move, route journal crash recovery, t3Stamp ENOTD
     () => { throw new Error("boom"); },
   )).rejects.toThrow("boom");
   expect(existsSync(routesFile)).toBe(false);
+});
+
+test("Round 5 fixes: failed YAML rollback keeps journal, case-only move keeps T3 binding, applyRoutes settles T3 before scan, unified wishesEligible", async () => {
+  // 1. Failed YAML rollback preserves pending_routes in kv_state so reopening replays the move.
+  const cfgRoot = realpathSync(mkdtempSync(join(tmpdir(), "pa-r5-rb-")));
+  cleanups.push(() => {
+    try { chmodSync(join(cfgRoot, "config"), 0o700); } catch { /* ignore */ }
+    rmSync(cfgRoot, { recursive: true, force: true });
+  });
+  const configDir = join(cfgRoot, "config");
+  const stateDir = join(cfgRoot, "state");
+  const alphaDir = join(cfgRoot, "Privat", "Alpha");
+  const betaDir = join(cfgRoot, "Privat", "Beta");
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(alphaDir, { recursive: true });
+  mkdirSync(betaDir, { recursive: true });
+  const store = loadSettings({ configDir, stateDir, homeDir: cfgRoot });
+  await store.updateConfig({ version: 1, roots: { privat: join(cfgRoot, "Privat"), projects: join(cfgRoot, "Projects") } });
+  await store.updateRoutes((validate) => validate({ version: 1, routes: [{ id: "alpha", name: "Alpha", root_path: alphaDir }] }));
+  const rbDb = openState(stateDir);
+  cleanups.push(() => rbDb.close());
+  const rbReg = createProjectRegistry({ db: rbDb, settings: () => store.get(), homeDir: cfgRoot });
+  expect(rbReg.list().find(({ id }) => id === "alpha")?.root).toBe(alphaDir);
+
+  try {
+    await expect(store.updateRoutes(
+      (validate) => validate({ version: 1, routes: [{ id: "alpha", name: "Alpha", root_path: betaDir }] }),
+      false,
+      () => {
+        chmodSync(configDir, 0o500);
+        throw new Error("beforePublish boom");
+      },
+      {
+        beforeWrite: (next, previous) => rbReg.stageRoutes(previous.routes.routes, next.routes.routes, next),
+        onRollback: () => rbReg.clearPendingRoutes(),
+      },
+    )).rejects.toThrow("beforePublish boom");
+  } finally {
+    chmodSync(configDir, 0o700);
+  }
+  expect(getKv(rbDb, "project_registry.pending_routes")).not.toBeNull();
+  const reopenedSettings = loadSettings({ configDir, stateDir, homeDir: cfgRoot });
+  const reopenedReg = createProjectRegistry({ db: rbDb, settings: () => reopenedSettings.get(), homeDir: cfgRoot });
+  expect(reopenedReg.list().find(({ id }) => id === "alpha")?.root).toBe(betaDir);
+  expect(reopenedReg.resolve("alpha", alphaDir)).toMatchObject({ root: betaDir, route: { id: "alpha" } });
+  expect(getKv(rbDb, "project_registry.pending_routes")).toBeNull();
+
+  // 2. Case-only move preserves t3Status and t3ProjectId both in step() and during a T3 outage.
+  const stepState: RegistryState = {
+    allowed: ["/r"],
+    members: [member("a", "/r/Alpha", { origin: "route", t3Status: "verified" })],
+    aliases: [],
+  };
+  expect(step(stepState, { op: "move", id: "a", from: "/r/Alpha", root: "/r/alpha" }).members[0]?.t3Status).toBe("verified");
+  expect(step(stepState, { op: "move", id: "a", from: "/r/Alpha", root: "/r/Beta" }).members[0]?.t3Status).toBe("missing");
+
+  const t = realTree();
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  const [personal] = t.settings.routes.routes;
+  if (!personal) throw new Error("Expected personal route");
+  const caseDir = join(t.home, "Privat", "CaseT3");
+  const caseLower = join(t.home, "Privat", "caset3");
+  mkdirSync(caseDir, { recursive: true });
+  t.t3.run("INSERT INTO projection_projects VALUES ('t3:case-t3', ?, NULL, NULL, NULL)", [caseDir]);
+  const withCase = [...t.settings.routes.routes, { ...personal, id: "case-t3", name: "CaseT3", root_path: caseDir }];
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: withCase } };
+  expect(registry.list(true).find(({ id }) => id === "case-t3")).toMatchObject({ root: caseDir, t3Status: "verified", t3ProjectId: "t3:case-t3" });
+
+  // Switch to an unreadable T3 DB and run a case-only move.
+  const outageFor = (routes: typeof t.settings.routes) => loadValidated(
+    { version: 1, roots: { privat: join(t.home, "Privat"), projects: join(t.home, "Projects") }, threads: { t3_state_db: "/dev/null/state.sqlite" } },
+    routes,
+    t.home,
+  );
+  const onlineSettings = t.settings;
+  t.settings = outageFor(t.settings.routes);
+  expect(registry.t3Readable()).toBe(false);
+  t.db.run("UPDATE project_registry SET root = ? WHERE id = 'case-t3'", [caseLower]);
+  registry.applyRoutes(withCase, withCase, t.settings);
+  expect(registry.list(true).find(({ id }) => id === "case-t3")).toMatchObject({ root: caseDir, t3Status: "verified", t3ProjectId: "t3:case-t3" });
+  t.settings = onlineSettings;
+
+  // 3. Moving a route from Parent/Child (a T3 project with .todos/README.md) to Parent settles Child before scanning Parent.
+  const moveParent = join(t.home, "Privat", "MoveParent");
+  const moveChild = join(moveParent, "MoveChild");
+  mkdirSync(join(moveChild, ".todos"), { recursive: true });
+  writeFileSync(join(moveChild, ".todos", "README.md"), "- [ ] child task\n");
+  t.t3.run("INSERT INTO projection_projects VALUES ('t3:move-child', ?, NULL, NULL, NULL)", [moveChild]);
+  const atChildRoutes = [...t.settings.routes.routes, { ...personal, id: "mover", name: "Mover", root_path: moveChild }];
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: atChildRoutes } };
+  expect(registry.list(true).find(({ id }) => id === "mover")?.root).toBe(moveChild);
+
+  const atParentRoutes = atChildRoutes.map((r) => r.id === "mover" ? { ...r, root_path: moveParent } : r);
+  const atParentSettings = { ...t.settings, routes: { ...t.settings.routes, routes: atParentRoutes } };
+  registry.applyRoutes(atChildRoutes, atParentRoutes, atParentSettings);
+  t.settings = atParentSettings;
+  const afterMove = registry.list();
+  const parentEntry = afterMove.find(({ id }) => id === "mover");
+  const childEntry = afterMove.find(({ root }) => root === moveChild);
+  expect(parentEntry?.root).toBe(moveParent);
+  expect(childEntry).toMatchObject({ origin: "t3", t3Status: "verified", t3ProjectId: "t3:move-child" });
+  expect(childEntry?.fileMap).toContainEqual({ kind: "todo_target", path: ".todos/README.md" });
+  expect(parentEntry?.fileMap.some(({ path }) => path.includes("MoveChild"))).toBe(false);
+
+  // 4. Unified wishesEligible across addToWishes, createManualProjects().list(), and removeRoot.
+  expect(wishesEligible({ origin: "route", t3Status: "missing" }, false)).toBe(true);
+  expect(wishesEligible({ origin: "manual", t3Status: "missing" }, false)).toBe(true);
+  expect(wishesEligible({ origin: "t3", t3Status: "missing" }, false)).toBe(false);
+  expect(wishesEligible({ origin: "route", t3Status: "verified" }, false)).toBe(false);
+  expect(wishesEligible({ origin: "manual", t3Status: "ambiguous" }, true)).toBe(false);
+
+  const routeNoT3 = join(t.home, "Privat", "RouteNoT3");
+  mkdirSync(routeNoT3, { recursive: true });
+  const withRouteNoT3 = [...t.settings.routes.routes, { ...personal, id: "route-no-t3", name: "RouteNoT3", root_path: routeNoT3 }];
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: withRouteNoT3 } };
+  expect(registry.list(true).find(({ id }) => id === "route-no-t3")).toMatchObject({ origin: "route", t3Status: "missing", wishes: false });
+
+  // Ambiguous project (wishes = 0 initially) is refused by addToWishes without mutating wishes.
+  t.t3.run("INSERT INTO projection_projects VALUES ('dup-app', ?, NULL, NULL, NULL)", [t.app.toUpperCase()]);
+  expect(registry.list(true).find(({ id }) => id === "app-repo")).toMatchObject({ t3Status: "ambiguous", wishes: false });
+  const manual = createManualProjects(registry);
+  expect(registry.addToWishes("App", t.app)).toBe("invalid_root");
+  expect(registry.list(true).find(({ id }) => id === "app-repo")?.wishes).toBe(false);
+  expect(manual.list().map(({ root }) => root)).not.toContain(t.app);
+  expect(manual.remove(t.app)).toBe(false);
+
+  // During T3 outage: route+missing can be added, listed, and removed in Wishes; verified/t3-origin are refused by addToWishes.
+  const preOutage = t.settings;
+  t.settings = outageFor(t.settings.routes);
+  expect(registry.t3Readable()).toBe(false);
+  expect(registry.addToWishes("RouteNoT3", routeNoT3)).toBe("ok");
+  expect(manual.list().map(({ root }) => root)).toContain(routeNoT3);
+  expect(manual.remove(routeNoT3)).toBe(true);
+  expect(manual.list().map(({ root }) => root)).not.toContain(routeNoT3);
+  expect(registry.list(true).find(({ id }) => id === "route-no-t3")).toMatchObject({ origin: "route", wishes: false });
+
+  // Outage-frozen verified project (t.backend) is refused by addToWishes without mutating wishes.
+  expect(registry.list(true).find(({ root }) => root === t.backend)).toMatchObject({ origin: "t3", t3Status: "verified", wishes: false });
+  expect(registry.addToWishes("Backend", t.backend)).toBe("invalid_root");
+  expect(registry.list(true).find(({ root }) => root === t.backend)?.wishes).toBe(false);
+
+  // Outage-frozen t3+missing project is also refused by addToWishes without mutating wishes.
+  t.db.run("UPDATE project_registry SET t3_status = 'missing', t3_project_id = NULL WHERE root = ?", [t.backend]);
+  expect(registry.list(true).find(({ root }) => root === t.backend)).toMatchObject({ origin: "t3", t3Status: "missing", wishes: false });
+  expect(registry.addToWishes("Backend", t.backend)).toBe("invalid_root");
+  expect(registry.list(true).find(({ root }) => root === t.backend)?.wishes).toBe(false);
+  t.settings = preOutage;
 });

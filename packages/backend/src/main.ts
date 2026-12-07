@@ -7,7 +7,7 @@ import { createEventHub } from "./api/events";
 import { createChatWishes, type ManualProjects, WISHES_DIR, type WishesDiscovery } from "./automations/chatWishes";
 import { createApi, serveApi, VERSION } from "./api/server";
 import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
-import { createProjectRegistry, type ProjectRegistry } from "./core/registry";
+import { createProjectRegistry, type ProjectRegistry, wishesEligible } from "./core/registry";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
 import { createSecretsStore } from "./core/secrets";
 import { loadSettings, privateDir, resolveRuntimeDirs } from "./core/settings";
@@ -65,17 +65,16 @@ function resolvePaBin(path: string | undefined): string | null {
   return existsSync(bundled) ? bundled : resolveCli("pa", path);
 }
 
-// Manual Wishes projects: explicit wishes entries (excluding ambiguous or outage-frozen T3 entries), plus orphaned T3 folders with a plain '.chat-wishes' dir.
+// Manual Wishes projects: wishes-eligible explicit entries, plus orphaned T3 folders with a plain '.chat-wishes' dir.
 export function createManualProjects(registry: ProjectRegistry): ManualProjects {
   return {
     list: () => {
       const entries = registry.list();
       const readable = registry.t3Readable();
       return entries
-        .filter(({ origin, wishes, t3Status, root }) => {
-          if (t3Status === "ambiguous") return false;
-          if (!readable) return wishes && origin === "manual" && t3Status === "missing";
-          return wishes || (origin === "t3" && t3Status === "missing" && registry.admits(root) && isPlainPath(join(root, WISHES_DIR), "dir"));
+        .filter((entry) => {
+          if (!wishesEligible(entry, readable)) return false;
+          return entry.wishes || (entry.origin === "t3" && entry.t3Status === "missing" && registry.admits(entry.root) && isPlainPath(join(entry.root, WISHES_DIR), "dir"));
         })
         .map(({ name, root }) => ({ name, root }));
     },
