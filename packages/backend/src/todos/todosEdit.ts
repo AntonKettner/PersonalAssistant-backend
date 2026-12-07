@@ -1,6 +1,9 @@
-import { fencedLines } from "../ingest/openwhispr/executor";
+import { canonicalizePath } from "@pa/shared/paths";
+import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
-import { editableText, MAX_BYTES, parseTodos, readTodos, taskLine, todosRevision, type TodosFile } from "./todos";
+import { adoptTodosText, rollbackPreAdoptionSnapshot, type AdoptionOwnershipUpdate } from "./adopt";
+import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
+import { editableText, MAX_BYTES, readTodos, todosRevision, type TodosFile } from "./todos";
 
 export type TodoEdit =
   | { type: "set"; line: number; current: string; done?: boolean; text?: string }
@@ -13,7 +16,7 @@ export class TodoEditError extends Error {
   }
 }
 
-// A to-do is one task line; the meeting marker is the pipeline's, so typed text can never start one.
+// A to-do is one task line; PA markers belong to the pipeline, so typed text can never start a comment.
 function oneLine(text: string): string {
   const value = text.replace(/\s+/g, " ").trim();
   if (!value || value.includes("<!--")) throw new TodoEditError("unsupported");
@@ -23,47 +26,55 @@ function oneLine(text: string): string {
 /** Applies one edit to a todos file; the task it names must still be on its line with the same text. */
 export function applyTodoEdit(source: string, edit: TodoEdit): string {
   // Each line keeps its own terminator, so every line the edit doesn't touch stays byte for byte.
-  const lines = source ? source.split(/(?<=\n)/) : [];
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
-  const ending = (line: string) => /\r?\n$/.exec(line)?.[0] ?? "";
-  let fenced: Set<number>;
+  let lines: string[];
+  let tasks: ParsedTask[];
   try {
-    fenced = fencedLines(lines, "Todos file");
+    ({ lines, tasks } = parseTodoLines(source, "Todos file"));
   } catch (error) {
     if (error instanceof PathSafetyError) throw new TodoEditError("unsupported");
     throw error;
   }
-  const task = (index: number) => (fenced.has(index) ? null : taskLine(lines[index] ?? ""));
+  const byIndex = new Map(tasks.map((item) => [item.index, item]));
   if (edit.type === "add") {
     const line = `- [ ] ${oneLine(edit.text)}`;
-    const last = lines.findLastIndex((_, index) => task(index) !== null);
+    const last = tasks.reduce((max, task) => Math.max(max, (task.outerEndLine ?? task.endLine) - 1), -1);
     // The first task follows the file as is, one blank line after any text before it.
     if (last < 0) {
       const gap = !source || /(?:^|\n)\r?\n$/.test(source) ? "" : source.endsWith("\n") ? newline : newline + newline;
       return `${source}${gap}${line}${newline}`;
     }
     // After a final line without a terminator, the new line becomes the final one instead.
-    if (ending(lines[last] ?? "")) lines.splice(last + 1, 0, line + newline);
+    if (lineEnding(lines[last] ?? "")) lines.splice(last + 1, 0, line + newline);
     else lines.splice(last, 1, `${lines[last]}${newline}`, line);
     return lines.join("");
   }
   const index = edit.line - 1;
   const original = lines[index] ?? "";
-  const found = task(index);
+  const found = byIndex.get(index);
   if (!found || found.text !== edit.current) throw new TodoEditError("stale");
-  const { box: current, tag } = found;
   if (edit.type === "delete") {
     lines.splice(index, 1);
     return lines.join("");
   }
-  const box = edit.done === undefined ? current : edit.done ? "x" : " ";
-  // A tick changes only the box, so the rest of the line stays byte for byte.
+  const box = edit.done === undefined ? found.box : edit.done ? "x" : " ";
+  // A tick changes only the box, so BOM, indent, bullet, text, marker, and trailing spaces stay byte for byte.
   if (edit.text === undefined) {
-    lines[index] = original.replace(/^- \[[ xX]\]/, `- [${box}]`);
+    lines[index] = original.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ xX]\]/, `$1[${box}]`);
     return lines.join("");
   }
-  const marker = tag ? tag[0].trimEnd() : "";
-  lines[index] = `- [${box}] ${oneLine(edit.text)}${marker}${ending(original)}`;
+  const nextText = oneLine(edit.text);
+  const hasBreakContext = Boolean(found.hasHardBreak || found.hasContinuationLine);
+  if (found.marker) {
+    const bsMatch = hasBreakContext && /(?:^|[^\\])(?:\\\\)*\\$/.test(nextText) ? /([ \t]*\\)$/.exec(nextText) : null;
+    const spaceBreak = !bsMatch && found.hasHardBreak && / {2,}$/.test(found.trailingSpaces) ? found.trailingSpaces : "";
+    const body = bsMatch ? nextText.slice(0, -bsMatch[1]!.length) : nextText;
+    const hardBreak = bsMatch ? bsMatch[1]! : spaceBreak;
+    lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${body}${found.leadingSpaces}${found.marker.raw}${hardBreak}${found.ending}`;
+  } else {
+    const spaceBreak = found.hasHardBreak ? (/ {2,}$/.exec(found.bodyBeforeMarker)?.[0] ?? "") : "";
+    lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${nextText}${spaceBreak}${found.ending}`;
+  }
   return lines.join("");
 }
 
@@ -93,25 +104,51 @@ export function createTodoSessions(now: () => number = Date.now) {
     end(session: string) {
       leases.delete(session);
     },
+    /** True while any To-dos editor lease is live; silent adoption skips while editing. */
+    hasActive(): boolean {
+      prune();
+      return leases.size > 0;
+    },
   };
 }
 
-const rows = (text: string) =>
-  parseTodos(text, () => null).map(({ line, done, source, text: item }) => ({ line, row: { done, noteId: source?.noteId ?? null, text: item } }));
 const typed = (text: string) => text.replace(/\s+/g, " ").trim();
 
 /** The list the new text shows is the old list with exactly this edit, so no edit changes what another line means. */
 export function listsAsEdited(before: string, after: string, edit: TodoEdit): boolean {
-  let old: ReturnType<typeof rows>;
-  let next: ReturnType<typeof rows>;
+  let oldParsed: ReturnType<typeof parseTodoLines>;
+  let nextParsed: ReturnType<typeof parseTodoLines>;
   try {
-    [old, next] = [rows(before), rows(after)];
+    [oldParsed, nextParsed] = [parseTodoLines(before, "Todos file"), parseTodoLines(after, "Todos file")];
   } catch {
     return false;
   }
+  if (
+    !Bun.deepEquals(oldParsed.codeBlockSignatures, nextParsed.codeBlockSignatures) ||
+    !Bun.deepEquals(oldParsed.headingSignatures, nextParsed.headingSignatures)
+  ) {
+    return false;
+  }
+  if (edit.type === "delete") {
+    if (survivingBlockStructure(before, new Set([edit.line])) !== survivingBlockStructure(after)) return false;
+  }
+  const mapRows = (parsed: ReturnType<typeof parseTodoLines>) =>
+    parsed.tasks.map((task) => ({
+      line: task.line,
+      row: {
+        done: task.done,
+        indent: task.indent,
+        bullet: task.bullet,
+        itemId: task.marker?.id ?? null,
+        noteId: task.marker?.noteId ?? null,
+        text: task.text,
+      },
+    }));
+  const [old, next] = [mapRows(oldParsed), mapRows(nextParsed)];
   const expected = old.map(({ row }) => row);
-  if (edit.type === "add") expected.push({ done: false, noteId: null, text: typed(edit.text) });
-  else {
+  if (edit.type === "add") {
+    expected.push({ done: false, indent: "", bullet: "-", itemId: null, noteId: null, text: typed(edit.text) });
+  } else {
     const at = old.findIndex(({ line }) => line === edit.line);
     const row = expected[at];
     if (!row) return false;
@@ -121,6 +158,17 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit): bo
   return Bun.deepEquals(expected, next.map(({ row }) => row));
 }
 
+export type TodoEditAdoptOptions = {
+  projectRoot: string;
+  projectId: string;
+  allowedRoots: readonly string[];
+  relPath: string;
+  homeDir?: string;
+  ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
+  onOwnershipUpdate?: (updates: readonly AdoptionOwnershipUpdate[]) => void;
+  existingIds?: ReadonlySet<string>;
+};
+
 /** Writes one edit to the todos file at `path` (listed as `listed`) if it still has `revision`; a concurrent write makes it stale. */
 export function writeTodoEdit(
   path: string,
@@ -128,7 +176,7 @@ export function writeTodoEdit(
   revision: string,
   edit: TodoEdit,
   validate: () => void,
-  options?: { prepare?: () => void; beforeWrite?: (temp: string) => void },
+  options?: { prepare?: () => void; beforeWrite?: (temp: string) => void; adopt?: TodoEditAdoptOptions },
 ): "ok" | "stale" | "unsupported" {
   let file: TodosFile | undefined;
   try {
@@ -139,16 +187,70 @@ export function writeTodoEdit(
   if (file === undefined || todosRevision(listed, file.text) !== revision) return "stale";
   // The list's own rule: a file it shows read-only is never written.
   if (!file.editable) return "unsupported";
+  let createdSnapshot: { absPath: string; canonicalRoot: string; allowedRoots: readonly string[]; homeDir?: string } | null = null;
   try {
-    const next = applyTodoEdit(file.text, edit);
-    if (next === file.text) return "ok";
+    const edited = applyTodoEdit(file.text, edit);
+    if (edited === file.text) return "ok";
     // Every write leaves a file the list still shows editable, so typed text can't lock it.
-    if (Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) return "unsupported";
-    if (!listsAsEdited(file.text, next, edit)) return "unsupported";
+    if (Buffer.byteLength(edited) > MAX_BYTES || !editableText(edited)) return "unsupported";
+    if (!listsAsEdited(file.text, edited, edit)) return "unsupported";
+    let next = edited;
+    let needsSnapshot = false;
+    let ownershipUpdates: AdoptionOwnershipUpdate[] = [];
+    if (options?.adopt) {
+      const adopted = adoptTodosText(edited, {
+        ownedTokensForNote: options.adopt.ownedTokensForNote,
+        preEditText: file.text,
+        existingIds: options.adopt.existingIds,
+      });
+      let adoptionApplied = !adopted.changed;
+      if (adopted.changed && Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
+        next = adopted.content;
+        needsSnapshot = true;
+        adoptionApplied = true;
+      }
+      // Only promote legacy tokens to new IDs when the adopted output is actually written; always propagate revocations.
+      ownershipUpdates = adoptionApplied
+        ? adopted.ownershipUpdates
+        : adopted.ownershipUpdates
+            .filter((u) => u.revoke.length > 0)
+            .map((u) => ({ noteId: u.noteId, revoke: u.revoke, replace: [] }));
+    }
     options?.prepare?.();
+    if (needsSnapshot && options?.adopt) {
+      const canonicalRoot = canonicalizePath(options.adopt.projectRoot, options.adopt.homeDir);
+      const snapshot = writePreAdoptionSnapshot(
+        canonicalRoot,
+        options.adopt.projectId,
+        options.adopt.allowedRoots,
+        options.adopt.relPath,
+        file.text,
+        options.adopt.homeDir,
+      );
+      if (snapshot.created) {
+        createdSnapshot = {
+          absPath: snapshot.absPath,
+          canonicalRoot,
+          allowedRoots: options.adopt.allowedRoots,
+          homeDir: options.adopt.homeDir,
+        };
+      }
+    }
     atomicWrite(path, next, { expected: file.text, validate, beforeWrite: options?.beforeWrite });
+    // Commit succeeded: never roll back the permanent pre-adoption snapshot if post-publish ownership updates fail.
+    createdSnapshot = null;
+    if (ownershipUpdates.length > 0) options?.adopt?.onOwnershipUpdate?.(ownershipUpdates);
     return "ok";
   } catch (error) {
+    if (createdSnapshot) {
+      rollbackPreAdoptionSnapshot(
+        createdSnapshot.absPath,
+        createdSnapshot.canonicalRoot,
+        createdSnapshot.allowedRoots,
+        file.text,
+        createdSnapshot.homeDir,
+      );
+    }
     if (error instanceof TodoEditError) return error.code;
     if (error instanceof WriteConflictError) return "stale";
     if (error instanceof PathSafetyError) return "unsupported";

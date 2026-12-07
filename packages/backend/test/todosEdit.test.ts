@@ -191,9 +191,11 @@ describe("todo edits", () => {
               const kept = edit.type === "delete" ? after : after.filter((_, i) => i !== index);
               expect(kept).toEqual(before.filter((_, i) => i !== index));
               if (edit.type === "set" && edit.text === undefined) {
-                expect(after[index]!.slice(5)).toBe(before[index]!.slice(5));
+                const boxEnd = before[index]!.indexOf("]") + 1;
+                expect(after[index]!.slice(boxEnd)).toBe(before[index]!.slice(boxEnd));
+                expect(after[index]!.slice(0, boxEnd - 2)).toBe(before[index]!.slice(0, boxEnd - 2));
               }
-              if (edit.type === "set") expect(/<!-- pa:n\d+ -->/.exec(after[index]!)?.[0]).toBe(/<!-- pa:n\d+ -->/.exec(before[index]!)?.[0]);
+              if (edit.type === "set") expect(/<!-- pa(?::n\d+| id=[A-Za-z0-9_-]+(?: n=\d+)?) -->/.exec(after[index]!)?.[0]).toBe(/<!-- pa(?::n\d+| id=[A-Za-z0-9_-]+(?: n=\d+)?) -->/.exec(before[index]!)?.[0]);
             }
           }
         }
@@ -262,7 +264,7 @@ describe("todo edits", () => {
         // Besides the one changed line, only a terminator for the old last line or blank lines before a first task appear.
         const changed = added.filter((line) => !/^\r?\n$/.test(line) && !(edit.type === "add" && [`${gone[0]}\n`, `${gone[0]}\r\n`].includes(line)));
         expect(changed.length).toBe(edit.type === "delete" ? 0 : 1);
-        expect(changed.every((line) => /^- \[[ xX]\] /.test(line))).toBe(true);
+        expect(changed.every((line) => /^(?:\xef\xbb\xbf)?[ \t]*[-*+] \[[ xX]\] /.test(line))).toBe(true);
       }
     }
     expect([seen.atoms.size, seen.ends.size, seen.bom.size]).toEqual([atoms.length, ends.length, 2]);

@@ -25,7 +25,7 @@ import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
 import { applyTriage, TriageError } from "../core/triage";
-import { DryRunError, type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
+import { applyNoteOwnershipUpdates, DryRunError, readNoteOwnedTodoTokens, type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
 import { ThreadsError, type ThreadService } from "../threads/service";
 import { type FeatureUsage } from "../usage/features";
 import { type UsageHistory } from "../usage/history";
@@ -58,6 +58,7 @@ export type ApiDeps = {
   paBin: () => string | null;
   threads?: ThreadService;
   chatWishes?: ChatWishes;
+  todoSessions?: ReturnType<typeof createTodoSessions>;
   usageLimits?: UsageLimits;
   usageHistory?: UsageHistory;
   featureUsage?: FeatureUsage;
@@ -305,7 +306,7 @@ export function createApi(deps: ApiDeps) {
     ]),
   });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
-  const todoSessions = createTodoSessions();
+  const todoSessions = deps.todoSessions ?? createTodoSessions();
   // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
   function todoTarget(project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap }, roots: string[]) {
     if (project.effectiveMap) {
@@ -576,13 +577,24 @@ export function createApi(deps: ApiDeps) {
           if (!freshMap || freshMap.configError) return null;
           const decision = classifyListWrite(freshMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
           if (!decision.writable) return null;
-          return { path: decision.absPath, listed: join(project.root, freshMap.todo_target.path), policy: decision.policy, roots };
+          return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, freshMap.todo_target.path), policy: decision.policy, roots };
         } catch {
           return null;
         }
       };
       const resolved = checkWritable();
       if (resolved === null) return json({ error: "unsupported" }, 422);
+      const adoptOptions = {
+        projectRoot: project.root,
+        projectId: project.projectId,
+        allowedRoots: resolved.roots,
+        relPath: resolved.relPath,
+        homeDir,
+        ownedTokensForNote: (noteId: number) =>
+          readNoteOwnedTodoTokens(db, noteId, { projectId: project.projectId, projectRoot: project.root, absPath: resolved.path, isTodoTarget: true }),
+        onOwnershipUpdate: (updates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[]) =>
+          applyNoteOwnershipUpdates(db, updates, Date.now, { projectId: project.projectId, projectRoot: project.root, absPath: resolved.path, isTodoTarget: true }),
+      };
       const result = writeTodoEdit(
         resolved.path,
         resolved.listed,
@@ -601,8 +613,9 @@ export function createApi(deps: ApiDeps) {
               backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir);
             },
             beforeWrite: assertGitIgnored,
+            adopt: adoptOptions,
           }
-          : undefined,
+          : { adopt: adoptOptions },
       );
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);

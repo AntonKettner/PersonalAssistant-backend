@@ -1,4 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { isPaMarkerComment, parseTrailingMarker } from "../core/markers";
 
 type Block = ReturnType<typeof fromMarkdown>["children"][number];
 type Paragraph = Extract<Block, { type: "paragraph" }>;
@@ -27,6 +28,7 @@ function plain(nodes: Inline[]): string {
 function statusText(nodes: Inline[]): string {
   return nodes.map((node) => {
     if (node.type === "text") return node.value;
+    if (node.type === "html" && isPaMarkerComment(node.value)) return "";
     if (node.type === "emphasis" || node.type === "strong") return statusText(node.children);
     if (node.type === "break") return "\n";
     return node.position && node.position.start.line !== node.position.end.line ? "\uFFFC\n" : "\uFFFC";
@@ -71,7 +73,7 @@ function sourceLine(nodes: Inline[]): Source | null {
 function wishStatus(nodes: Inline[]): WishStatus {
   const line = statusText(nodes).split("\n", 1)[0]?.trim() ?? "";
   const leading = /^[✅🟡⬜🔁]/u.exec(line)?.[0];
-  if (leading === "✅" && /(?:\s🔁\uFE0F?$|[.!?;:]\s+🔁\uFE0F?(?=\s))/u.test(line)) return "reopened";
+  if (leading === "✅" && (/\s🔁\uFE0F?$/u.test(line) || /[.!?;:]\s+🔁\uFE0F?(?=\s)/u.test(line))) return "reopened";
   return leading === "✅" ? "done" : leading === "🟡" ? "partly" : leading === "⬜" ? "open" : leading === "🔁" ? "reopened" : "none";
 }
 
@@ -147,18 +149,19 @@ function reviewOf(details: Item["children"]): { review: Review | null; lines: Se
 const WAITING = /^waiting on (?:the user|you)\b/i;
 
 export function parseWishes(markdown: string): WishesModel {
+  const sourceText = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
   const model = emptyWishes();
-  const blocks = fromMarkdown(markdown).children;
+  const blocks = fromMarkdown(sourceText).children;
   let title = "Chat wishes";
   let headingLine = 0;
   let waitingDepth = 0;
   let source: Source | null = null;
   let section: Section | undefined;
   let documentHeading = false;
-  const rawLines = markdown.split(/\r\n|\r|\n/);
+  const rawLines = sourceText.split(/\r\n|\r|\n/);
 
   function slice(start: number, end: number, indent: number): string {
-    const lines = markdown.slice(start, end).split("\n");
+    const lines = sourceText.slice(start, end).split(/\r?\n/);
     return lines.map((line, index) => index && line.startsWith(" ".repeat(indent)) ? line.slice(indent) : line).join("\n").trim();
   }
 
@@ -169,20 +172,54 @@ export function parseWishes(markdown: string): WishesModel {
     return lines.map((line) => dedent(line, indent).text).join("\n").trim();
   }
 
+  const seenIds = new Set<string>();
+
+  function collectHtmlComments(nodes: Inline[], out: { line: number; endCol: number; value: string }[]): void {
+    for (const node of nodes) {
+      if (node.type === "html" && node.position?.start?.line !== undefined && node.position?.end?.column !== undefined) {
+        out.push({ line: node.position.start.line, endCol: node.position.end.column, value: node.value });
+      } else if ("children" in node) {
+        collectHtmlComments(node.children, out);
+      }
+    }
+  }
+
   function add(paragraph: Paragraph, detailMd: string | null, review: Review | null = null): void {
     const position = paragraph.position;
     if (!position) return;
-    const textMd = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1)
+    const htmlComments: { line: number; endCol: number; value: string }[] = [];
+    collectHtmlComments(paragraph.children, htmlComments);
+    const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
+    const slicedLines = rawSliced.split("\n");
+    let markerId: string | null = null;
+    const stripped = slicedLines.map((lineText, idx) => {
+      const parsed = parseTrailingMarker(lineText);
+      if (!parsed.marker) return lineText;
+      const lineNum = position.start.line + idx;
+      const rawLine = rawLines[lineNum - 1] ?? "";
+      const markerIdx = rawLine.lastIndexOf(parsed.marker.raw);
+      const expectedEndCol = markerIdx >= 0 ? markerIdx + parsed.marker.raw.length + 1 : -1;
+      const matched = htmlComments.some(
+        (span) => span.line === lineNum && span.value === parsed.marker!.raw && span.endCol === expectedEndCol,
+      );
+      if (!matched) return lineText;
+      if (parsed.marker.id && markerId === null) markerId = parsed.marker.id;
+      return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
+    }).join("\n").trim();
+    const textMd = stripped
       .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+\1\s*/u, "")
       .replace(/^[✅🟡⬜🔁\uFE0F\s]+/u, "").replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+/u, "$1");
-    if (!textMd) return;
+    if (!textMd || isPaMarkerComment(textMd)) return;
     if (!section) {
       section = { id: `section-${headingLine}`, title, source, wishes: [], counts: emptyWishes().counts };
       model.sections.push(section);
     }
     const status = wishStatus(paragraph.children);
     const line = position.start.line;
-    section.wishes.push({ id: `wish-${line}`, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: firstSource(paragraph.children) ?? source, line });
+    const candidateId = markerId ?? `wish-${line}`;
+    const id = seenIds.has(candidateId) ? `wish:${line}` : candidateId;
+    seenIds.add(id);
+    section.wishes.push({ id, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: firstSource(paragraph.children) ?? source, line });
     if (status !== "none") {
       section.counts[status]++;
       model.counts[status]++;
