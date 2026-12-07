@@ -8,7 +8,7 @@ import { below, createProjectCatalog, projectSummaries, type CatalogProject } fr
 import { createProjectRegistry, type ProjectRegistry } from "../../core/registry";
 import { type Complete, ProviderError, type ProviderRunner } from "../../core/providers";
 import { defaultClassification, routeDocument, slugify } from "../../core/router";
-import { atomicWrite, PathSafetyError, resolveSafePath } from "../../core/safety";
+import { atomicWrite, PathSafetyError, readText, resolveSafePath } from "../../core/safety";
 import { type SettingsStore } from "../../core/settings";
 import { getKv, notifyInbox, setKv, type Notify } from "../../core/state";
 import { removeAutoProject, scaffoldProject, TriageError } from "../../core/triage";
@@ -128,6 +128,8 @@ export type OwnershipScope = {
   isTodoTarget?: boolean;
 };
 
+const sameRootPath = (a: string, b: string) => (process.platform === "darwin" ? a.toLowerCase() === b.toLowerCase() : a === b);
+
 function matchesProjectOrAlias(
   db: Database,
   storedId: string | null | undefined,
@@ -135,12 +137,14 @@ function matchesProjectOrAlias(
   scope: OwnershipScope,
 ): boolean {
   if (!storedId) return false;
-  if (storedId === scope.projectId && (!storedRoot || storedRoot === scope.projectRoot)) return true;
+  if (storedId === scope.projectId && (!storedRoot || sameRootPath(storedRoot, scope.projectRoot))) return true;
   try {
-    const row = db
+    const rows = db
       .query<{ root: string }, [string, string]>("SELECT root FROM project_alias WHERE id = ? AND project_id = ?")
-      .get(storedId, scope.projectId);
-    if (row) return !storedRoot || storedRoot === row.root || storedRoot === scope.projectRoot;
+      .all(storedId, scope.projectId);
+    if (rows.length > 0) {
+      return !storedRoot || sameRootPath(storedRoot, scope.projectRoot) || rows.some((row) => sameRootPath(storedRoot, row.root));
+    }
   } catch {
     // Minimal test DBs without project_alias fall back to direct comparison.
   }
@@ -607,10 +611,34 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
               liveTriage && chosen === liveTriage.ownership
                 ? (chosen.todosPath ?? join(liveTriage.root, liveTriage.route.todos_path))
                 : chosen.todosPath;
+            const normalized = chosenTodosPath && !chosen.todosPath ? { ...chosen, todosPath: chosenTodosPath } : chosen;
             if (chosenTodosPath && targetTodosPath && chosenTodosPath !== targetTodosPath) {
-              return { ...chosen, todos: [] };
+              return { ...normalized, todos: [] };
             }
-            return chosen;
+            // For pathless legacy KV ownership, withhold destructive tokens if another mapped/default to-do file still holds them.
+            if (!chosenTodosPath && targetTodosPath && chosen.todos.length > 0) {
+              const otherPaths = new Set<string>();
+              for (const entry of effectiveMap?.todos ?? []) {
+                if (entry.absPath && entry.absPath !== targetTodosPath) otherPaths.add(entry.absPath);
+              }
+              if (root) {
+                for (const defRel of [".todos/README.md", ".personal-assistant/todos.md"]) {
+                  const candidate = join(root, defRel);
+                  if (candidate !== targetTodosPath) otherPaths.add(candidate);
+                }
+              }
+              for (const other of otherPaths) {
+                try {
+                  const text = readText(other);
+                  if (text && (text.includes(`pa:n${noteId}`) || text.includes(`n=${noteId} -->`))) {
+                    return { ...normalized, todos: [] };
+                  }
+                } catch {
+                  // Ignore unreadable sibling files.
+                }
+              }
+            }
+            return normalized;
           };
           const storedOwnership = readLiveStoredOwnership();
           return {

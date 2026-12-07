@@ -166,6 +166,7 @@ export type TodoEditAdoptOptions = {
   homeDir?: string;
   ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
   onOwnershipUpdate?: (updates: readonly AdoptionOwnershipUpdate[]) => void;
+  existingIds?: ReadonlySet<string>;
 };
 
 /** Writes one edit to the todos file at `path` (listed as `listed`) if it still has `revision`; a concurrent write makes it stale. */
@@ -197,7 +198,11 @@ export function writeTodoEdit(
     let needsSnapshot = false;
     let ownershipUpdates: AdoptionOwnershipUpdate[] = [];
     if (options?.adopt) {
-      const adopted = adoptTodosText(edited, { ownedTokensForNote: options.adopt.ownedTokensForNote, preEditText: file.text });
+      const adopted = adoptTodosText(edited, {
+        ownedTokensForNote: options.adopt.ownedTokensForNote,
+        preEditText: file.text,
+        existingIds: options.adopt.existingIds,
+      });
       let adoptionApplied = !adopted.changed;
       if (adopted.changed && Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
         next = adopted.content;

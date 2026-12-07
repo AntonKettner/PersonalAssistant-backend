@@ -1832,4 +1832,63 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       expect(applyWishEdit(md, { type: "set", line: 1, textMd: wish.textMd, status: "done" })).toBe("- ✅ Fix.\n");
     }
   });
+
+  test("R17 regressions: multi-move project_alias, removeMeetingFiles uses ownership.todosPath, contiguous wsChars across ** with entities", async () => {
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const { readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
+
+    // 1. Multi-move project_alias matches second historical root (not just first .get() row).
+    const db = new Database(":memory:");
+    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+    db.run("CREATE TABLE note_sync_state (note_id INTEGER PRIMARY KEY, routed_project_id TEXT, routed_root TEXT)");
+    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
+    db.run("CREATE TABLE project_alias (id TEXT NOT NULL, project_id TEXT NOT NULL, root TEXT NOT NULL)");
+    db.run("INSERT INTO project_alias (id, project_id, root) VALUES ('alpha', 'alpha', '/tmp/r1')");
+    db.run("INSERT INTO project_alias (id, project_id, root) VALUES ('alpha', 'alpha', '/tmp/r2')");
+    db.run("INSERT INTO note_sync_state (note_id, routed_project_id, routed_root) VALUES (1, 'alpha', '/tmp/r2')");
+    db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, 1)", [
+      "openwhispr_ownership:1",
+      JSON.stringify({ raw: "r", note: "n", todos: ["tokR2"], todosPath: "/tmp/r3/todos.md", timeline: null }),
+    ]);
+    expect(readNoteOwnedTodoTokens(db, 1, { projectId: "alpha", projectRoot: "/tmp/r3", absPath: "/tmp/r3/todos.md", isTodoTarget: true })).toEqual(["tokR2"]);
+    db.close();
+
+    // 2. removeMeetingFiles cleans up ownership.todosPath even when route.todos_path points at a different file.
+    const root = tempDir("pa-c2-r17-");
+    const projectRoot = join(root, "proj");
+    mkdirSync(projectRoot, { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const oldPath = join(projectRoot, "old.md");
+    const newPath = join(projectRoot, "new.md");
+    const ownedLine = "- [ ] Cleanup me <!-- pa id=cln11111 n=5 -->\n";
+    writeFileSync(oldPath, `${ownedLine}- [ ] Keep human\n`);
+    writeFileSync(newPath, "- [ ] Other file\n");
+    const route = ProjectRouteSchema.parse({
+      id: "proj",
+      name: "Proj",
+      root_path: projectRoot,
+      todos_path: "new.md",
+      timeline_path: "timeline.md",
+      notes_dir: ".personal-assistant/notes",
+      raw_transcripts_dir: ".personal-assistant/raw",
+    });
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    removeMeetingFiles({
+      noteId: 5,
+      route,
+      root: projectRoot,
+      config,
+      ownership: { raw: "r", note: "n", todos: [`id:cln11111:${todoOwnershipHash(ownedLine)}`], todosPath: oldPath, timeline: null },
+      homeDir: root,
+      keepPaths: [],
+      isFileAllowed: () => true,
+    });
+    expect(readFileSync(oldPath, "utf8")).toBe("- [ ] Keep human\n");
+    expect(readFileSync(newPath, "utf8")).toBe("- [ ] Other file\n");
+
+    // 3. Contiguous wsChars across emphasis boundaries preserves ** when HTML entities supply whitespace.
+    expect(applyWishEdit("- ✅ Fix. **Text&#32;** 🔁\n", { type: "set", line: 1, textMd: "Fix. **Text&#32;** 🔁", status: "done" })).toBe("- ✅ Fix. **Text&#32;**\n");
+    expect(applyWishEdit("- ✅ Fix. **&nbsp;🔁 still**\n", { type: "set", line: 1, textMd: "Fix. **&nbsp;🔁 still**", status: "done" })).toBe("- ✅ Fix. **still**\n");
+    expect(applyWishEdit("- ✅ Fix. **&nbsp;🔁**\n", { type: "set", line: 1, textMd: "Fix. **&nbsp;🔁**", status: "done" })).toBe("- ✅ Fix.\n");
+  });
 });

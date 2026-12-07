@@ -14,6 +14,7 @@ import { TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSch
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
+import { parseTodoLines } from "../todos/parser";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
@@ -584,12 +585,26 @@ export function createApi(deps: ApiDeps) {
       };
       const resolved = checkWritable();
       if (resolved === null) return json({ error: "unsupported" }, 422);
+      const siblingIds = new Set<string>();
+      for (const entry of project.effectiveMap?.todos ?? []) {
+        if (!entry.valid || !entry.absPath || entry.absPath === resolved.path) continue;
+        try {
+          const sib = readTodos(entry.absPath);
+          if (!sib?.editable) continue;
+          for (const task of parseTodoLines(sib.text).tasks) {
+            if (task.marker?.id) siblingIds.add(task.marker.id);
+          }
+        } catch {
+          // Ignore oversized or unreadable sibling files when collecting IDs.
+        }
+      }
       const adoptOptions = {
         projectRoot: project.root,
         projectId: project.projectId,
         allowedRoots: resolved.roots,
         relPath: resolved.relPath,
         homeDir,
+        existingIds: siblingIds,
         ownedTokensForNote: (noteId: number) =>
           readNoteOwnedTodoTokens(db, noteId, { projectId: project.projectId, projectRoot: project.root, absPath: resolved.path, isTodoTarget: true }),
         onOwnershipUpdate: (updates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[]) =>

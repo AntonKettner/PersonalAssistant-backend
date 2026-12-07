@@ -642,9 +642,15 @@ export function removeMeetingFiles(options: {
     if (canonicalRoot !== root) return createdBackups;
     const filename = `openwhispr-${noteId}.md`;
     // Validate each historical output independently against live child ownership and per-file policy.
+    // Prefer preserved ownership.todosPath when confined under canonicalRoot; fall back to route.todos_path.
+    let todosRelPath = route.todos_path;
+    if (ownership.todosPath) {
+      const rel = relative(canonicalRoot, ownership.todosPath);
+      if (rel && !rel.startsWith("..") && !rel.startsWith("/")) todosRelPath = rel;
+    }
     const rawDirEntry = validateMapEntry("raw_transcripts", route.raw_transcripts_dir, canonicalRoot, allowedRoots, childProjects, homeDir);
     const noteDirEntry = validateMapEntry("meetings", route.notes_dir, canonicalRoot, allowedRoots, childProjects, homeDir);
-    const todosEntry = validateMapEntry("todo_target", route.todos_path, canonicalRoot, allowedRoots, childProjects, homeDir);
+    const todosEntry = validateMapEntry("todo_target", todosRelPath, canonicalRoot, allowedRoots, childProjects, homeDir);
     const timelineEntry = validateMapEntry("timeline", route.timeline_path, canonicalRoot, allowedRoots, childProjects, homeDir);
     const todosDecision = classifyListWrite(todosEntry, isAllowed);
     const timelineDecision = classifyListWrite(timelineEntry, isAllowed);
@@ -652,7 +658,7 @@ export function removeMeetingFiles(options: {
     const targets: { key: "raw" | "note" | "todos" | "timeline"; candidate: string; enabled: boolean; requireIgnored: boolean }[] = [
       { key: "raw", candidate: join(canonicalRoot, route.raw_transcripts_dir, filename), enabled: rawDirEntry.valid, requireIgnored: isInsidePaDir(route.raw_transcripts_dir) },
       { key: "note", candidate: join(canonicalRoot, route.notes_dir, filename), enabled: noteDirEntry.valid, requireIgnored: isInsidePaDir(route.notes_dir) },
-      { key: "todos", candidate: join(canonicalRoot, route.todos_path), enabled: todosDecision.writable, requireIgnored: todosDecision.writable && todosDecision.policy === "pa_folder" },
+      { key: "todos", candidate: join(canonicalRoot, todosRelPath), enabled: todosDecision.writable, requireIgnored: todosDecision.writable && todosDecision.policy === "pa_folder" },
       { key: "timeline", candidate: join(canonicalRoot, route.timeline_path), enabled: timelineDecision.writable, requireIgnored: timelineDecision.writable && timelineDecision.policy === "pa_folder" },
     ];
     for (const { key, candidate, enabled, requireIgnored } of targets) {
@@ -916,6 +922,7 @@ export async function synthesizeMeeting(options: {
       if (!decision.writable || adoptedPaths.has(decision.absPath)) continue;
       adoptedPaths.add(decision.absPath);
       const siblingScope = { projectId: route.id, projectRoot: resolved.routeRoot, absPath: decision.absPath, isTodoTarget: false };
+      const ownsThisSibling = options.ownership?.todosPath === decision.absPath;
       try {
         const res = adoptTodoFile({
           projectRoot: resolved.routeRoot,
@@ -927,11 +934,11 @@ export async function synthesizeMeeting(options: {
           homeDir,
           hasOpenEditSession: options.hasOpenTodoSession,
           existingIds: inventory.existingIdsFor(decision.absPath),
-          // Never expose or mutate the current meeting's target ownership from a sibling list.
-          ownedTokensForNote: (id) => (id === note.id ? undefined : options.ownedTokensForNote?.(id, siblingScope)),
+          // Allow note.id ownership on a sibling only when that sibling is this meeting's preserved todosPath.
+          ownedTokensForNote: (id) => (id === note.id && !ownsThisSibling ? undefined : options.ownedTokensForNote?.(id, siblingScope)),
           onOwnershipUpdate: (updates) => {
-            const others = updates.filter((u) => u.noteId !== note.id);
-            if (others.length > 0) options.onOwnershipUpdate?.(others, siblingScope);
+            const allowed = ownsThisSibling ? updates : updates.filter((u) => u.noteId !== note.id);
+            if (allowed.length > 0) options.onOwnershipUpdate?.(allowed, siblingScope);
           },
           validate: () => {
             if (!classifyListWrite(entry, isAllowed).writable) {
@@ -1183,7 +1190,7 @@ export async function synthesizeMeeting(options: {
     options.ownership?.todosPath && live.todosDecision.absPath && options.ownership.todosPath !== live.todosDecision.absPath,
   );
   const preservedTodos = switchedAway
-    ? (options.loadOwnershipTodos?.(options.ownership!.todosPath) ?? options.ownership!.todos)
+    ? (resolveEffectiveTodos(readTodosBounded(options.ownership!.todosPath), options.ownership!.todosPath) ?? options.ownership!.todos)
     : effectiveOwnershipTodos;
   const ownership: MeetingOwnership = {
     raw: contentHash(rendered.markdown),
