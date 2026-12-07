@@ -740,6 +740,29 @@ describe("C1b: Folder and file map", () => {
     const alphaStatus = routesRes.pathStatus.find((p) => p.routeId === "alpha")!;
     expect(alphaStatus.rawGitSafe).toBe(false);
     expect(alphaStatus.message).toContain("invalid YAML");
+    const brokenTodosRes = await (await api(new Request("http://localhost/api/todos"), srv)).json() as { projects: { root: string; editable: boolean }[] };
+    expect(brokenTodosRes.projects.find((p) => p.root === h.alphaRoot)?.editable).toBe(false);
+
+    // Unquoted blank YAML `todo_target:` (parsed as null) skips per-entry instead of becoming configError.
+    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), "id: alpha\nmap:\n  todo_target:\n");
+    const blankTarget = h.registry.effectiveMap("alpha", true)!;
+    expect(blankTarget.configError).toBeNull();
+    expect(blankTarget.todo_target.valid).toBe(false);
+
+    // User-created file under .personal-assistant/history/batch-* is NEVER deleted by removeAutoProject.
+    const userHistProj = join(h.privat, "user-hist-scaf");
+    mkdirSync(join(userHistProj, PA_DIR, "history", "batch-my-notes"), { recursive: true });
+    writeFileSync(join(userHistProj, "README.md"), "# User Hist Scaf\n");
+    writeFileSync(join(userHistProj, ".gitignore"), "/.personal-assistant/\n");
+    writeFileSync(join(userHistProj, PA_CONFIG_FILE), stringify({ id: "user-hist-scaf" }));
+    writeFileSync(join(userHistProj, PA_DIR, "history", "batch-my-notes", "draft.md"), "my draft");
+    await h.settings.updateRoutes((validate) => {
+      const { routes } = h.settings.get();
+      return validate({ ...routes, routes: [...routes.routes, { id: "user-hist-scaf", name: "User Hist Scaf", root_path: userHistProj }] });
+    });
+    const histRoute = h.settings.get().routes.routes.find((r) => r.id === "user-hist-scaf")!;
+    await removeAutoProject(h.settings, h.registry, { route: histRoute, root: userHistProj }, h.root, "privat");
+    expect(readFileSync(join(userHistProj, PA_DIR, "history", "batch-my-notes", "draft.md"), "utf8")).toBe("my draft");
 
     writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: ".personal-assistant/todos.md" } }));
     writeFileSync(join(h.alphaRoot, PA_DIR, "todos.md"), "- [ ] Item A\n");

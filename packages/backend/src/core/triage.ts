@@ -45,8 +45,10 @@ function isAllowedScaffoldFile(subpath: string, content: string | undefined, fil
   return optionalEmptyPaFiles.has(subpath) && content === "";
 }
 
-function removeScaffold(root: string, name: string): boolean {
+function removeScaffold(root: string, name: string, ownedBackups: readonly string[] = []): boolean {
   const files = new Map(Object.entries(scaffoldFiles(name)));
+  const owned = new Set(ownedBackups);
+  const ownedBatchDirs = new Set(ownedBackups.map((rel) => rel.split("/").slice(0, 3).join("/")));
   const found: string[] = [];
   const historyDirs: string[] = [];
   for (const dir of scaffoldDirs) {
@@ -57,17 +59,19 @@ function removeScaffold(root: string, name: string): boolean {
     for (const entry of readdirSync(path, { withFileTypes: true })) {
       const subpath = dir ? `${dir}/${entry.name}` : entry.name;
       if (entry.isDirectory() && scaffoldDirs.includes(subpath)) continue;
-      if (subpath === `${PA_DIR}/history` && entry.isDirectory()) {
+      // Only remove history files explicitly created by PA during this cleanup; never delete arbitrary user files.
+      if (subpath === `${PA_DIR}/history` && entry.isDirectory() && owned.size > 0) {
         const histPath = join(root, subpath);
         if (resolveSafePath(histPath, root, [root]) !== histPath) return false;
         for (const batch of readdirSync(histPath, { withFileTypes: true })) {
-          if (!batch.isDirectory() || !batch.name.startsWith("batch-")) return false;
           const batchSub = `${subpath}/${batch.name}`;
+          if (!batch.isDirectory() || !ownedBatchDirs.has(batchSub)) return false;
           const batchPath = join(root, batchSub);
           if (resolveSafePath(batchPath, root, [root]) !== batchPath) return false;
           for (const item of readdirSync(batchPath, { withFileTypes: true })) {
-            if (!item.isFile()) return false;
-            found.push(`${batchSub}/${item.name}`);
+            const itemSub = `${batchSub}/${item.name}`;
+            if (!item.isFile() || !owned.has(itemSub)) return false;
+            found.push(itemSub);
           }
           historyDirs.push(batchSub);
         }
@@ -80,8 +84,7 @@ function removeScaffold(root: string, name: string): boolean {
   }
   for (const subpath of found) {
     const path = join(root, subpath);
-    const isHistory = subpath.startsWith(`${PA_DIR}/history/batch-`);
-    if (resolveSafePath(path, root, [root]) !== path || (!isHistory && !isAllowedScaffoldFile(subpath, readText(path), files))) return false;
+    if (resolveSafePath(path, root, [root]) !== path || (!owned.has(subpath) && !isAllowedScaffoldFile(subpath, readText(path), files))) return false;
     unlinkSync(path);
   }
   for (const dir of [...historyDirs, ...[...scaffoldDirs].reverse()]) {
@@ -182,7 +185,7 @@ export async function scaffoldProject(options: {
 }
 
 export async function removeAutoProject(settings: SettingsStore, registry: ProjectRegistry, project: { route: ProjectRoute; root: string },
-  homeDir?: string, parentRoot: "privat" | "projects" = "privat") {
+  homeDir?: string, parentRoot: "privat" | "projects" = "privat", ownedBackups: readonly string[] = []) {
   let removed = false;
   await settings.updateRoutes((validate) => {
     const current = settings.get();
@@ -201,7 +204,7 @@ export async function removeAutoProject(settings: SettingsStore, registry: Proje
     if (otherRoots.some((path) => same(path, root) || same(path, route.root_path))) return current;
     const next = validate({ ...current.routes, routes: current.routes.routes.filter(({ id }) => id !== route.id) });
     try {
-      removed = removeScaffold(root, route.name ?? route.id);
+      removed = removeScaffold(root, route.name ?? route.id, ownedBackups);
       return removed ? next : current;
     } catch {
       return current;

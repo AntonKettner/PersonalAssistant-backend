@@ -396,10 +396,10 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         if (merge) {
           const original = merge.filed;
           const childProjects = registry.list(true).filter((entry) => entry.id !== original.route.id && below(entry.root, original.root));
-          removeMeetingFiles({ noteId, route: original.route, root: original.root, config: settings().config,
+          const createdBackups = removeMeetingFiles({ noteId, route: original.route, root: original.root, config: settings().config,
             ownership: original.ownership, homeDir, keepPaths: [paths.raw, paths.note, paths.todos, paths.timeline],
             childProjects, isFileAllowed: (rel) => registry.isFileWriteAllowed(original.route.id, rel), backupDir });
-          await removeAutoProject(store, registry, original, homeDir).catch(() => options.log?.("openwhispr.worker"));
+          await removeAutoProject(store, registry, original, homeDir, "privat", createdBackups).catch(() => options.log?.("openwhispr.worker"));
         }
         return "done";
       } catch (error) {

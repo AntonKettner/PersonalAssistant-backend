@@ -330,14 +330,15 @@ export function removeMeetingFiles(options: {
   noteId: number; route: ProjectRoute; root: string; config: AppConfig; ownership: MeetingOwnership; homeDir?: string;
   keepPaths: readonly string[]; childProjects?: readonly { id: string; root: string }[];
   isFileAllowed?: (relPath: string) => boolean; backupDir?: string;
-}) {
+}): string[] {
   const { noteId, route, root, config, ownership, homeDir, keepPaths, childProjects = [], backupDir } = options;
   const isAllowed = options.isFileAllowed ?? (() => false);
+  const createdBackups: string[] = [];
   try {
     const routeRoot = expandHome(route.root_path, homeDir);
     const allowedRoots = getConfiguredRoots(config).map((item) => expandHome(item, homeDir));
     const canonicalRoot = resolveSafePath(routeRoot, routeRoot, allowedRoots, homeDir);
-    if (canonicalRoot !== root) return;
+    if (canonicalRoot !== root) return createdBackups;
     const filename = `openwhispr-${noteId}.md`;
     // Validate each historical output independently against live child ownership and per-file policy.
     const rawDirEntry = validateMapEntry("raw_transcripts", route.raw_transcripts_dir, canonicalRoot, allowedRoots, childProjects, homeDir);
@@ -392,7 +393,7 @@ export function removeMeetingFiles(options: {
         }
         const next = lines.join("");
         if (next !== source) {
-          if (requireIgnored) backupToPaHistory(canonicalRoot, route.id, allowedRoots, [candidate], homeDir);
+          if (requireIgnored) createdBackups.push(...backupToPaHistory(canonicalRoot, route.id, allowedRoots, [candidate], homeDir));
           else if (backupDir) backupFiles([candidate], backupDir, canonicalRoot, allowedRoots);
           atomicWrite(path, next, { expected: source, validate: stillSafe, beforeWrite: requireIgnored ? assertGitIgnored : undefined });
         }
@@ -403,6 +404,7 @@ export function removeMeetingFiles(options: {
   } catch {
     // The source may have been moved or removed after the review item was created.
   }
+  return createdBackups;
 }
 
 export async function synthesizeMeeting(options: {
@@ -489,9 +491,11 @@ export async function synthesizeMeeting(options: {
     { key: "note", content: noteMarkdown, current: readText(live.paths.note), requireIgnored: true },
   ];
   const changed = writes.filter(({ content, current }) => content !== current);
-  const backupTargets = writes.map(({ key }) => live.candidates[key]);
-  if (touchesPa) backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, backupTargets, homeDir);
-  else backupFiles(backupTargets, backupDir, live.routeRoot, live.allowedRoots);
+  const backupTargets = changed.map(({ key }) => live.candidates[key]);
+  if (backupTargets.length > 0) {
+    if (touchesPa) backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, backupTargets, homeDir);
+    else backupFiles(backupTargets, backupDir, live.routeRoot, live.allowedRoots);
+  }
 
   for (const { key, content, current, requireIgnored } of changed) {
     const path = live.paths[key];

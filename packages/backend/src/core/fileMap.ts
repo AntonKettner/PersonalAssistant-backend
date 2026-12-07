@@ -31,14 +31,16 @@ export const PA_DEFAULTS = {
   inbox: `${PA_DIR}/inbox`,
 } as const;
 
+const mapPath = z.preprocess((value) => (value === null ? "" : value), z.string());
+
 export const ProjectMapOverridesSchema = z.object({
-  wishes: z.string().optional(),
-  todos: z.array(z.string()).optional(),
-  todo_target: z.string().optional(),
-  timeline: z.string().optional(),
-  meetings: z.string().optional(),
-  raw_transcripts: z.string().optional(),
-  inbox: z.string().optional(),
+  wishes: mapPath.optional(),
+  todos: z.array(mapPath).optional(),
+  todo_target: mapPath.optional(),
+  timeline: mapPath.optional(),
+  meetings: mapPath.optional(),
+  raw_transcripts: mapPath.optional(),
+  inbox: mapPath.optional(),
 }).strict();
 
 export const ProjectConfigSchema = z.object({
@@ -223,7 +225,7 @@ export function computeEffectiveMap(
   const generatedTodos = entry.fileMap.filter((item) => item.kind === "todos").map((item) => item.path);
 
   const meetingsPath = overrides?.meetings ?? firstOf("meetings") ?? PA_DEFAULTS.meetings;
-  const rawPath = overrides?.raw_transcripts ?? (overrides?.meetings ? `${meetingsPath}/raw` : firstOf("raw_transcripts")) ?? `${meetingsPath}/raw`;
+  const rawPath = overrides?.raw_transcripts ?? (overrides?.meetings !== undefined ? `${meetingsPath}/raw` : firstOf("raw_transcripts")) ?? `${meetingsPath}/raw`;
   const generatedReadme = generatedTodos
     .filter((path) => path === "README.md" || path.endsWith("/README.md"))
     .sort((a, b) => a.split("/").length - b.split("/").length || a.localeCompare(b))[0];
@@ -353,7 +355,7 @@ export function backupToPaHistory(
   allowedRoots: readonly string[],
   sourcePaths: readonly string[],
   homeDir?: string,
-): void {
+): string[] {
   try {
     const canonicalRoot = canonicalizePath(projectRoot, homeDir);
     const paDir = ensurePersonalAssistantDir(canonicalRoot, projectId, allowedRoots, homeDir);
@@ -373,18 +375,20 @@ export function backupToPaHistory(
       const content = readRegularFile(safeSource);
       return content === undefined ? [] : [{ index, name: basename(safeSource), content }];
     });
-    if (entries.length === 0) return;
+    if (entries.length === 0) return [];
 
     const batchName = `batch-${Date.now()}-${randomUUID()}`;
     const batchDir = join(historyDir, batchName);
     const tempName = atomicTempName();
     ensureDirGitIgnored(join(batchDir, "0-probe"), tempName, paDir);
+    const created: string[] = [];
     for (const { index, name, content } of entries) {
       const destRel = `${historyRel}/${batchName}/${index}-${name}`;
       const dest = resolveSafePath(join(canonicalRoot, destRel), canonicalRoot, allowedRoots, homeDir);
       if (dest !== join(canonicalRoot, destRel)) throw new PathSafetyError("Backup destination is redirected");
       atomicWrite(dest, content, {
         tempName,
+        expected: null,
         beforeWrite: assertGitIgnored,
         validate: () => {
           if (inspectPathSegments(canonicalRoot, destRel) !== "ok") {
@@ -393,7 +397,9 @@ export function backupToPaHistory(
           assertGitIgnored(dest);
         },
       });
+      created.push(destRel);
     }
+    return created;
   } catch (error) {
     if (error instanceof PathSafetyError) throw error;
     throw new PathSafetyError("Could not write backup to .personal-assistant/history");
