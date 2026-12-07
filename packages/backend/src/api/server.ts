@@ -158,29 +158,29 @@ export function createApi(deps: ApiDeps) {
       let confined = false;
       let rawGitSafe = false;
       let message: string | null = null;
+      const notes: string[] = [];
+      let effectiveInvalid: { kind: string; path: string; reason: string }[] = [];
       try {
         resolveSafePath(root, root, roots, homeDir);
         confined = true;
         const effective = watcher.registry.effectiveMap(route.id, true);
+        effectiveInvalid = effective?.invalid ?? [];
         if (effective?.configError) {
-          message = effective.configError;
+          notes.push(effective.configError);
         } else if (effective && (!effective.raw_transcripts.valid || !effective.raw_transcripts.absPath)) {
-          message = effective.raw_transcripts.reason ?? "Invalid raw transcripts path";
+          if (effectiveInvalid.length === 0) notes.push(effective.raw_transcripts.reason ?? "Invalid raw transcripts path");
         } else {
           const probeDir = effective?.raw_transcripts.absPath ?? join(root, route.raw_transcripts_dir);
           rawGitSafe = (await inspectRawPathGitAsync(join(probeDir, "openwhispr-0.md"), deps.signal)).kind === "safe";
-          const notes: string[] = [];
           if (!rawGitSafe) notes.push("Raw transcripts directory is not yet ignored by Git");
-          if (effective && effective.invalid.length > 0) {
-            for (const entry of effective.invalid) {
-              notes.push(`Invalid ${entry.kind} "${entry.path}": ${entry.reason}`);
-            }
-          }
-          if (notes.length > 0) message = notes.join("; ");
         }
       } catch (error) {
-        message = error instanceof Error ? error.message : "Path check failed";
+        notes.push(error instanceof Error ? error.message : "Path check failed");
       }
+      for (const entry of effectiveInvalid) {
+        notes.push(`Invalid ${entry.kind} "${entry.path}": ${entry.reason}`);
+      }
+      if (notes.length > 0) message = notes.join("; ");
       return { routeId: route.id, exists: isDirectory(root), confined, rawGitSafe, message: watcher.registry.routeIssue(route) ?? message };
     }));
     if (deps.signal?.aborted) throw new HttpError(500, "INTERNAL_ERROR", "Shutting down");

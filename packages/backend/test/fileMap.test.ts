@@ -737,11 +737,13 @@ describe("C1b: Folder and file map", () => {
     // Broken config.yaml on alpha -> GET /api/routes shows error & rawGitSafe: false; GET /api/todos flips existing file to editable: false.
     mkdirSync(join(h.alphaRoot, ".todos"), { recursive: true });
     writeFileSync(join(h.alphaRoot, ".todos", "README.md"), "- [ ] Seeded task\n");
-    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todos: ["tasks.txt"] } }));
+    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), stringify({ id: "alpha", map: { raw_transcripts: "../outside", todos: ["tasks.txt"], timeline: "timeline.txt" } }));
     const invalidMapRes = await (await api(new Request("http://localhost/api/routes"), srv)).json() as { pathStatus: { routeId: string; rawGitSafe: boolean; message: string | null }[] };
     const invalidStatus = invalidMapRes.pathStatus.find((p) => p.routeId === "alpha")!;
-    expect(invalidStatus.rawGitSafe).toBe(true);
+    expect(invalidStatus.rawGitSafe).toBe(false);
+    expect(invalidStatus.message).toContain('Invalid raw_transcripts "../outside"');
     expect(invalidStatus.message).toContain('Invalid todos "tasks.txt"');
+    expect(invalidStatus.message).toContain('Invalid timeline "timeline.txt"');
 
     writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), "map: [broken");
     const routesRes = await (await api(new Request("http://localhost/api/routes"), srv)).json() as { pathStatus: { routeId: string; rawGitSafe: boolean; message: string | null }[] };
@@ -871,5 +873,25 @@ describe("C1b: Folder and file map", () => {
     await removeAutoProject(h.settings, h.registry, { route: trackedRoute, root: trackedScaf }, h.root, "privat");
     expect(existsSync(join(trackedScaf, PA_DIR, "todos.md"))).toBe(true);
     expect(existsSync(join(trackedScaf, "README.md"))).toBe(true);
+
+    // Tracked hash-matching history backup inside an enclosing Git repo preserves the ENTIRE scaffold (including README.md).
+    const trackedHistScaf = join(trackedParent, "tracked-hist-scaf");
+    const histBatch = `${PA_DIR}/history/batch-1-test`;
+    mkdirSync(join(trackedHistScaf, histBatch), { recursive: true });
+    writeFileSync(join(trackedHistScaf, "README.md"), "# Tracked Hist Scaf\n");
+    writeFileSync(join(trackedHistScaf, ".gitignore"), "/.personal-assistant/\n");
+    writeFileSync(join(trackedHistScaf, PA_CONFIG_FILE), stringify({ id: "tracked-hist-scaf" }));
+    const backupRel = `${histBatch}/0-todos.md`;
+    writeFileSync(join(trackedHistScaf, backupRel), "backup bytes");
+    const backupSha = Bun.CryptoHasher.hash("sha256", "backup bytes", "hex");
+    runGit(trackedParent, "add", "-f", `tracked-hist-scaf/${backupRel}`);
+    await h.settings.updateRoutes((validate) => {
+      const { routes } = h.settings.get();
+      return validate({ ...routes, routes: [...routes.routes, { id: "tracked-hist-scaf", name: "Tracked Hist Scaf", root_path: trackedHistScaf }] });
+    });
+    const trackedHistRoute = h.settings.get().routes.routes.find((r) => r.id === "tracked-hist-scaf")!;
+    await removeAutoProject(h.settings, h.registry, { route: trackedHistRoute, root: trackedHistScaf }, h.root, "privat", [{ path: backupRel, sha256: backupSha }]);
+    expect(existsSync(join(trackedHistScaf, backupRel))).toBe(true);
+    expect(existsSync(join(trackedHistScaf, "README.md"))).toBe(true);
   });
 });
