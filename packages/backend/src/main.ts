@@ -7,6 +7,7 @@ import { createEventHub } from "./api/events";
 import { createChatWishes, type ManualProjects, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "./automations/chatWishes";
 import { PA_DIR } from "./core/fileMap";
 import { createApi, serveApi, VERSION } from "./api/server";
+import { createParentSuggestions } from "./core/parentSuggestions";
 import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
 import { createProjectRegistry, type ProjectRegistry, wishesEligible } from "./core/registry";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
@@ -173,6 +174,16 @@ async function main() {
     });
     scheduleProviderRunPruning(state, shutdown.signal);
     const registry = createProjectRegistry({ db: state, settings: settings.get, homeDir: dirs.homeDir });
+    const parentSuggestions = createParentSuggestions({
+      db: state,
+      registry,
+      settings: settings.get,
+      complete: providers.complete,
+      homeDir: dirs.homeDir,
+      signal: shutdown.signal,
+      log: (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`),
+    });
+    registry.onInserted((ids) => parentSuggestions.enqueue(ids));
     const projects = () => registry.catalog();
     const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => projects().map(({ route }) => route), homeDir: dirs.homeDir, log });
     const todoSessions = createTodoSessions();
@@ -242,7 +253,7 @@ async function main() {
     if (socketStat) unlinkSync(dirs.socketPath);
     server = serveApi(dirs.socketPath, createApi({
       db: state, settings, watcher, dispatcher, secrets, events, homeDir: dirs.homeDir, resolveCli: cli, paBin, signal: shutdown.signal,
-      threads, usageLimits, usageHistory, featureUsage, chatWishes, todoSessions,
+      threads, usageLimits, usageHistory, featureUsage, chatWishes, parentSuggestions, todoSessions,
       log: (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`),
     }));
     process.stdout.write(`${JSON.stringify({ socket: dirs.socketPath, pid: process.pid })}\n`);

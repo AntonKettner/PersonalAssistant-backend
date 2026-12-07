@@ -449,10 +449,24 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         return;
       case "delete":
         db.run("UPDATE project_registry SET parent_override = NULL WHERE parent_override = ?", [op.id]);
+        db.run("DELETE FROM project_parent_suggestions WHERE project_id = ? OR suggested_parent_id = ?", [op.id, op.id]);
         db.run("DELETE FROM file_write_allowances WHERE project_id = ?", [op.id]);
         db.run("DELETE FROM project_alias WHERE project_id = ?", [op.id]);
         db.run("DELETE FROM project_registry WHERE id = ?", [op.id]);
         return;
+    }
+  }
+
+  const insertedListeners = new Set<(ids: readonly string[]) => void>();
+  function notifyInserted(ops: readonly Op[]): void {
+    const ids = [...new Set(ops.filter((op): op is Extract<Op, { op: "insert" }> => op.op === "insert").map(({ id }) => id))];
+    if (ids.length === 0) return;
+    for (const listener of insertedListeners) {
+      try {
+        listener(ids);
+      } catch {
+        // Listener errors never break registry mutations.
+      }
     }
   }
 
@@ -475,6 +489,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
   function commit(ops: readonly Op[], settings = options.settings()): void {
     write(() => ops.forEach((op) => execute(op, settings)));
     mapUnmapped(settings);
+    notifyInserted(ops);
   }
 
   // Meeting filings name (id, root) pairs, newest first.
@@ -606,8 +621,10 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
   function sync(settings: Settings): void {
     const t3 = discoverT3Projects(settings, homeDir);
     lastT3Readable = t3.ok;
+    const wasSeeded = getKv(db, SEEDED_KEY) !== null;
+    const postSeedOps: Op[] = [];
     write(() => {
-      if (!getKv(db, SEEDED_KEY)) {
+      if (!wasSeeded) {
         const seeded = seed(settings, t3, state(settings, t3.ok));
         seeded.ops.forEach((op) => execute(op, settings));
         setKv(db, SEEDED_KEY, String(now()), now());
@@ -615,13 +632,17 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       const pendingRaw = getKv(db, PENDING_ROUTES_KEY);
       if (pendingRaw !== null) {
         const pending = parseJson(PendingRoutesSchema, pendingRaw);
-        if (pending && pending.routesHash === routesHash(settings.routes)) pending.ops.forEach((op) => execute(op, settings));
+        if (pending && pending.routesHash === routesHash(settings.routes)) {
+          pending.ops.forEach((op) => execute(op, settings));
+          if (wasSeeded) postSeedOps.push(...pending.ops);
+        }
         deletePendingRoutes();
       }
       if (t3.ok && !getKv(db, T3_SEEN_KEY)) setKv(db, T3_SEEN_KEY, String(now()), now());
       if (t3.ok) bind(t3.rows);
       const synced = computeSync(settings, t3, state(settings, t3.ok));
       synced.ops.forEach((op) => execute(op, settings));
+      if (wasSeeded) postSeedOps.push(...synced.ops);
       if (t3.ok) bind(t3.rows);
       if (!getKv(db, ALLOWANCES_SEEDED_KEY)) {
         const time = now();
@@ -639,6 +660,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       }
     });
     mapUnmapped(settings, t3.ok);
+    notifyInserted(postSeedOps);
   }
 
   // Read-only scan of a live-confined root: explicit route paths only for route-origin entries, plus disk-only .todos, .chat-wishes, and .meetings.
@@ -957,6 +979,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
           deletePendingRoutes();
         });
         settleAndMap();
+        notifyInserted(pending.ops);
         return;
       }
       list();
@@ -967,6 +990,11 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         deletePendingRoutes();
       });
       settleAndMap();
+      notifyInserted(plan.ops);
+    },
+    onInserted(listener: (ids: readonly string[]) => void): () => void {
+      insertedListeners.add(listener);
+      return () => insertedListeners.delete(listener);
     },
     setParent: (id: string, parent: string | null) => apply({ kind: "parent", id, parent }).ok,
     setParentResult: (id: string, parent: string | null) => apply({ kind: "parent", id, parent }),

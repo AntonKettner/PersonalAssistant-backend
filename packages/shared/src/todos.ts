@@ -51,8 +51,41 @@ export const ProjectParentResponseSchema = z.object({
   parentOverride: z.string().nullable(),
 });
 
+export const ParentSuggestionSchema = z.object({
+  projectId: z.string().min(1),
+  projectName: z.string().min(1),
+  suggestedParentId: z.string().min(1),
+  suggestedParentName: z.string().min(1),
+  reason: z.string().min(1),
+  confidence: z.number().min(0).max(1),
+  createdAt: z.string(),
+});
+
+export const ParentSuggestionsResponseSchema = z.object({
+  version: z.literal(1),
+  suggestions: z.array(ParentSuggestionSchema),
+});
+
+export const ParentSuggestionActionRequestSchema = z.object({
+  projectId: z.string().min(1),
+  action: z.enum(["accept", "dismiss"]),
+  suggestedParentId: z.string().min(1).optional(),
+});
+
+export const ParentSuggestionActionResponseSchema = z.object({
+  ok: z.literal(true),
+  projectId: z.string().min(1),
+  action: z.enum(["accept", "dismiss"]),
+  parentId: z.string().nullable(),
+  parentOverride: z.string().nullable(),
+});
+
 export type TodoItem = z.infer<typeof TodoItemSchema>;
 export type TodosProject = z.infer<typeof TodosProjectSchema>;
 export type TodosResponse = z.infer<typeof TodosResponseSchema>;
 export type ProjectParentRequest = z.infer<typeof ProjectParentRequestSchema>;
 export type ProjectParentResponse = z.infer<typeof ProjectParentResponseSchema>;
+export type ParentSuggestion = z.infer<typeof ParentSuggestionSchema>;
+export type ParentSuggestionsResponse = z.infer<typeof ParentSuggestionsResponseSchema>;
+export type ParentSuggestionActionRequest = z.infer<typeof ParentSuggestionActionRequestSchema>;
+export type ParentSuggestionActionResponse = z.infer<typeof ParentSuggestionActionResponseSchema>;
