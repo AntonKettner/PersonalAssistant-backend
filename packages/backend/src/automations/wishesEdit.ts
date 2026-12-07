@@ -32,6 +32,23 @@ const bodyOf = (line: string) => line.replace(/\r?\n$/, "");
 
 type StatusChar = { ch: string; rawStart: number; rawEnd: number };
 
+const ASCII_PUNCT = /^[!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~]$/;
+const HTML_ENTITY = /^&(?:#\d+|#[xX][0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);/;
+const entityCache = new Map<string, string>();
+
+function decodeHtmlEntity(raw: string): string {
+  const cached = entityCache.get(raw);
+  if (cached !== undefined) return cached;
+  const tree = fromMarkdown(raw);
+  const para = tree.children[0];
+  let out = raw;
+  if (para?.type === "paragraph") {
+    out = para.children.map((c) => ("value" in c && typeof c.value === "string" ? c.value : "")).join("");
+  }
+  entityCache.set(raw, out);
+  return out;
+}
+
 // Aligns a decoded Markdown text node's first line to exact 0-based UTF-16 ranges in `rawLine`.
 function mapTextNodeChars(decoded: string, rawLine: string, startCol: number, endCol: number): StatusChar[] {
   const rawStart0 = startCol - 1;
@@ -47,30 +64,34 @@ function mapTextNodeChars(decoded: string, rawLine: string, startCol: number, en
   let r = 0;
   let d = 0;
   while (d < decoded.length) {
-    if (r < rawSlice.length && rawSlice[r] === decoded[d]) {
-      out.push({ ch: decoded[d]!, rawStart: rawStart0 + r, rawEnd: rawStart0 + r + 1 });
-      r++;
-      d++;
-      continue;
-    }
-    // Backslash escape in CommonMark (e.g. `\.` -> `.`).
-    if (r + 1 < rawSlice.length && rawSlice[r] === "\\" && rawSlice[r + 1] === decoded[d]) {
+    // 1. CommonMark ASCII-punctuation backslash escape (e.g. `\\` -> `\`, `\.` -> `.`) before literal equality.
+    if (r + 1 < rawSlice.length && rawSlice[r] === "\\" && ASCII_PUNCT.test(rawSlice[r + 1]!) && rawSlice[r + 1] === decoded[d]) {
       out.push({ ch: decoded[d]!, rawStart: rawStart0 + r, rawEnd: rawStart0 + r + 2 });
       r += 2;
       d++;
       continue;
     }
-    // Numeric or named HTML character reference (e.g. `&#128257;` -> `🔁`).
-    const entity = /^&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);/.exec(rawSlice.slice(r));
-    if (entity) {
-      const len = entity[0].length;
-      const cp = decoded.codePointAt(d)!;
-      const step = cp > 0xffff ? 2 : 1;
-      for (let k = 0; k < step; k++) {
-        out.push({ ch: decoded[d + k]!, rawStart: rawStart0 + r, rawEnd: rawStart0 + r + len });
+    // 2. Numeric or named HTML character reference (including `#X` and multi-codepoint HTML5 entities) before literal equality.
+    if (rawSlice[r] === "&") {
+      const entity = HTML_ENTITY.exec(rawSlice.slice(r));
+      if (entity) {
+        const rawEnt = entity[0];
+        const decodedEnt = decodeHtmlEntity(rawEnt);
+        if (decodedEnt !== rawEnt && decoded.startsWith(decodedEnt, d)) {
+          for (let k = 0; k < decodedEnt.length; k++) {
+            out.push({ ch: decoded[d + k]!, rawStart: rawStart0 + r, rawEnd: rawStart0 + r + rawEnt.length });
+          }
+          r += rawEnt.length;
+          d += decodedEnt.length;
+          continue;
+        }
       }
-      r += len;
-      d += step;
+    }
+    // 3. Literal character match.
+    if (r < rawSlice.length && rawSlice[r] === decoded[d]) {
+      out.push({ ch: decoded[d]!, rawStart: rawStart0 + r, rawEnd: rawStart0 + r + 1 });
+      r++;
+      d++;
       continue;
     }
     out.push({ ch: decoded[d]!, rawStart: -1, rawEnd: -1 });
@@ -140,7 +161,7 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
 }
 
 // Removes reopened `🔁` marks from `bodyBeforeMarker` using the exact AST `statusText` grammar from wishesMarkdown.ts.
-function stripReopenedByStatusChars(
+function stripReopenedOnce(
   bodyBeforeMarker: string,
   restStartIdx: number,
   statusChars: readonly StatusChar[],
@@ -157,11 +178,14 @@ function stripReopenedByStatusChars(
     const markChars = trimmed.slice(index + wsLen, index + wsLen + markLen).filter((c) => c.rawStart >= 0);
     if (markChars.length === 0) return;
     let delStart = Math.min(...markChars.map((c) => c.rawStart));
-    const delEnd = Math.max(...markChars.map((c) => c.rawEnd));
-    // Also remove the preceding whitespace when it sits immediately before the mark in raw source.
+    let delEnd = Math.max(...markChars.map((c) => c.rawEnd));
+    // Remove adjacent whitespace inside the same formatting span so emphasis delimiters stay valid CommonMark.
     const wsChars = trimmed.slice(index, index + wsLen).filter((c) => c.rawStart >= 0);
     if (wsChars.length > 0 && Math.max(...wsChars.map((c) => c.rawEnd)) === delStart) {
       delStart = Math.min(...wsChars.map((c) => c.rawStart));
+    } else if (delEnd - restStartIdx < bodyBeforeMarker.length && bodyBeforeMarker[delEnd - restStartIdx] === " ") {
+      // Mark sits right after an emphasis opener (e.g. `**🔁 still broken**`): remove the space after it instead.
+      delEnd++;
     }
     const relStart = delStart - restStartIdx;
     const relEnd = delEnd - restStartIdx;
@@ -180,9 +204,40 @@ function stripReopenedByStatusChars(
   spansToDelete.sort((a, b) => b[0] - a[0]);
   let result = bodyBeforeMarker;
   for (const [start, end] of spansToDelete) {
-    result = `${result.slice(0, start)}${result.slice(end)}`;
+    let loIdx = start;
+    let hiIdx = end;
+    // If removing the mark empties a surrounding emphasis/strong pair (e.g. `**🔁**`), remove the empty delimiters too.
+    for (const delim of ["**", "__", "*", "_"]) {
+      const n = delim.length;
+      if (result.slice(loIdx - n, loIdx) === delim && result.slice(hiIdx, hiIdx + n) === delim) {
+        loIdx -= n;
+        hiIdx += n;
+        while (loIdx > 0 && result[loIdx - 1] === " ") loIdx--;
+        break;
+      }
+    }
+    result = `${result.slice(0, loIdx)}${result.slice(hiIdx)}`;
   }
   return result;
+}
+
+function stripReopenedByStatusChars(
+  bodyBeforeMarker: string,
+  restStartIdx: number,
+  initialStatusChars: readonly StatusChar[],
+  statusPrefixForReprobe: string,
+): string {
+  let current = stripReopenedOnce(bodyBeforeMarker, restStartIdx, initialStatusChars);
+  if (current === bodyBeforeMarker) return current;
+  // Iterate up to 10 times so repeated adjacent `🔁 🔁` marks are all cleared cleanly.
+  for (let pass = 0; pass < 10; pass++) {
+    const probeLine = `- ${statusPrefixForReprobe}${current}`;
+    const nextChars = itemMeta(`${probeLine}\n`, 1, probeLine)?.statusChars ?? [];
+    const next = stripReopenedOnce(current, 2 + statusPrefixForReprobe.length, nextChars);
+    if (next === current) break;
+    current = next;
+  }
+  return current;
 }
 
 function findWish(markdown: string, line: number, textMd: string) {
@@ -259,15 +314,15 @@ function applyOne(markdown: string, edit: WishEdit): string {
   if (edit.text !== undefined && parsed.text !== edit.textMd.trim()) throw new WishEditError("unsupported");
   const status = edit.status ?? wish.status;
   const restStartIdx = rawLineBody.length - rest.length;
+  const statusPrefix = status === "none" ? "" : `${MARKERS[status]} `;
   let body: string;
   if (edit.text === undefined) {
-    body = edit.status ? stripReopenedByStatusChars(parsed.bodyBeforeMarker, restStartIdx, statusChars) : parsed.bodyBeforeMarker;
+    body = edit.status ? stripReopenedByStatusChars(parsed.bodyBeforeMarker, restStartIdx, statusChars, statusPrefix) : parsed.bodyBeforeMarker;
   } else {
     const nextOneLine = oneLine(edit.text);
-    const statusPrefix = status === "none" ? "" : `${MARKERS[status]} `;
     const probeLine = `- ${statusPrefix}${nextOneLine}`;
     const nextChars = itemMeta(`${probeLine}\n`, 1, probeLine)?.statusChars ?? [];
-    body = stripReopenedByStatusChars(nextOneLine, 2 + statusPrefix.length, nextChars);
+    body = stripReopenedByStatusChars(nextOneLine, 2 + statusPrefix.length, nextChars, statusPrefix);
   }
   const ending = endingOf(original);
   const nextLineBody = status === "none" ? `${prefix}${body}${marker}` : `${prefix}${MARKERS[status]} ${body}${marker}`;

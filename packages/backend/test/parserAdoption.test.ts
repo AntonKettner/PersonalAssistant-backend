@@ -1355,15 +1355,20 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       candidate_project_ids: ["proj"],
     };
     let seenPrompt = "";
-    const storedReplay: { output?: SynthesisOutput; pendingTodos?: string[] } = {};
+    const storedReplay: { output?: SynthesisOutput; pendingTodos?: string[]; pendingTodosSha?: string } = {};
     const replay = {
       load: () => storedReplay.output,
-      loadPendingTodos: () => storedReplay.pendingTodos,
+      loadPendingTodos: () => (storedReplay.pendingTodos ? { todos: storedReplay.pendingTodos, sha: storedReplay.pendingTodosSha } : undefined),
       save: (output: SynthesisOutput) => {
         storedReplay.output = output;
       },
-      savePendingTodos: (todos: readonly string[]) => {
+      savePendingTodos: (todos: readonly string[], sha: string) => {
         storedReplay.pendingTodos = [...new Set([...(storedReplay.pendingTodos ?? []), ...todos])];
+        storedReplay.pendingTodosSha = sha;
+      },
+      restorePendingTodos: (prev: { todos: readonly string[]; sha?: string } | undefined) => {
+        storedReplay.pendingTodos = prev ? [...prev.todos] : undefined;
+        storedReplay.pendingTodosSha = prev?.sha;
       },
     };
     const first = await synthesizeMeeting({
@@ -1402,5 +1407,75 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       replay,
     });
     expect(retried!.ownership.todos).toEqual(first!.ownership.todos);
+  }, 15_000);
+
+  test("R12 regressions: legacy hash revocation/promotion, rejected write recovery guard, wish escape/entity/emphasis/repeat parity, prompt-time abort", async () => {
+    // 1. Adopting two identical legacy rows backed by the same legacy hash revokes that legacy hash permanently.
+    const legacyRow = "- [ ] Ship <!-- pa:n1 -->\n";
+    const legacyHash = Bun.CryptoHasher.hash("sha256", legacyRow, "hex");
+    const dupLegacy = adoptTodosText(`${legacyRow}${legacyRow}`, {
+      ownedTokensForNote: (id) => (id === 1 ? [legacyHash] : undefined),
+    });
+    expect(dupLegacy.ownershipUpdates).toEqual([{ noteId: 1, revoke: [legacyHash], replace: [] }]);
+    // Unique legacy row promotes its legacy hash to an ID-scoped token.
+    const uniqueLegacy = adoptTodosText(legacyRow, {
+      ownedTokensForNote: (id) => (id === 1 ? [legacyHash] : undefined),
+    });
+    expect(uniqueLegacy.ownershipUpdates).toHaveLength(1);
+    expect(uniqueLegacy.ownershipUpdates[0]?.revoke).toEqual([]);
+    expect(uniqueLegacy.ownershipUpdates[0]?.replace[0]?.from).toBe(legacyHash);
+    expect(uniqueLegacy.ownershipUpdates[0]?.replace[0]?.to).toMatch(/^id:[0-9a-f]{8}:/);
+
+    // 2. Wish mapTextNodeChars & stripReopenedByStatusChars: escaped backslashes, &amp;, #X hex, bold opener, repeated 🔁.
+    expect(applyWishEdit("- ✅ Path \\\\ 🔁\n", { type: "set", line: 1, textMd: "Path \\\\ 🔁", status: "done" })).toBe("- ✅ Path \\\\\n");
+    expect(applyWishEdit("- ✅ Path \\\\\\\\ 🔁\n", { type: "set", line: 1, textMd: "Path \\\\\\\\ 🔁", status: "done" })).toBe("- ✅ Path \\\\\\\\\n");
+    expect(applyWishEdit("- ✅ A &amp; B 🔁\n", { type: "set", line: 1, textMd: "A &amp; B 🔁", status: "done" })).toBe("- ✅ A &amp; B\n");
+    expect(applyWishEdit("- ✅ &amp; 🔁x amp; foo 🔁\n", { type: "set", line: 1, textMd: "&amp; 🔁x amp; foo 🔁", status: "done" })).toBe("- ✅ &amp; 🔁x amp; foo\n");
+    expect(applyWishEdit("- ✅ Fix. &#X1F501; later\n", { type: "set", line: 1, textMd: "Fix. &#X1F501; later", status: "done" })).toBe("- ✅ Fix. later\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁 still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁 still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+    expect(applyWishEdit("- ✅ Done 🔁 🔁\n", { type: "set", line: 1, textMd: "Done 🔁 🔁", status: "done" })).toBe("- ✅ Done\n");
+
+    // 3. Prompt-time adoption does not mutate disk when stillCurrent() is false.
+    const root = tempDir("pa-c2-r12-");
+    const projectRoot = join(root, "proj");
+    mkdirSync(projectRoot, { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const todosPath = join(projectRoot, "todos.md");
+    writeFileSync(todosPath, "- [ ] Untouched human\n");
+    const route = ProjectRouteSchema.parse({
+      id: "proj",
+      name: "Proj",
+      root_path: projectRoot,
+      todos_path: "todos.md",
+      timeline_path: "timeline.md",
+      notes_dir: ".personal-assistant/notes",
+      raw_transcripts_dir: ".personal-assistant/raw",
+    });
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const classification: MeetingClassification = {
+      project_id: "proj",
+      confidence: 0.99,
+      slug: "proj",
+      reason: "test",
+      one_line_summary: "Sync",
+      participants: ["Anton"],
+      suggested_new_folder_slug: "proj",
+      candidate_project_ids: ["proj"],
+    };
+    const aborted = await synthesizeMeeting({
+      note: sampleNote(92, "Abort"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "x", todo_adds: [], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      isFileAllowed: () => true,
+      stillCurrent: () => false,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(aborted).toBeNull();
+    expect(readFileSync(todosPath, "utf8")).toBe("- [ ] Untouched human\n");
+    expect(existsSync(join(projectRoot, PA_DIR))).toBe(false);
   }, 15_000);
 });

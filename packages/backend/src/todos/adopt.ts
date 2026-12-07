@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { validateRelativeSubpath } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { ensurePersonalAssistantDir, inspectPathSegments, writePreAdoptionSnapshot } from "../core/fileMap";
-import { formatPaMarker, generateItemId, matchesTodoOwnershipHash } from "../core/markers";
+import { formatPaMarker, generateItemId, matchesTodoOwnershipHash, todoOwnershipToken } from "../core/markers";
 import {
   atomicTempName,
   atomicWrite,
@@ -17,12 +17,19 @@ import {
 import { isSafeMarkerStamp, parseTodoLines } from "./parser";
 import { editableText, MAX_BYTES, readTodos, TodosTooLargeError, type TodosFile } from "./todos";
 
+export type AdoptionOwnershipUpdate = {
+  noteId: number;
+  revoke: string[];
+  replace: { from: string; to: string }[];
+};
+
 export type AdoptTodosTextResult = {
   content: string;
   changed: boolean;
   stamped: number;
   upgraded: number;
   deduplicated: number;
+  ownershipUpdates: AdoptionOwnershipUpdate[];
 };
 
 function visualColumns(whitespace: string): number {
@@ -53,12 +60,14 @@ export function adoptTodosText(
   },
 ): AdoptTodosTextResult {
   if (!source || !editableText(source)) {
-    return { content: source, changed: false, stamped: 0, upgraded: 0, deduplicated: 0 };
+    return { content: source, changed: false, stamped: 0, upgraded: 0, deduplicated: 0, ownershipUpdates: [] };
   }
   const { lines, tasks } = parseTodoLines(source);
   const allIds = new Set<string>();
   const byId = new Map<string, typeof tasks>();
+  const noteIds = new Set<number>();
   for (const task of tasks) {
+    if (task.marker?.noteId !== null && task.marker?.noteId !== undefined) noteIds.add(task.marker.noteId);
     if (task.marker?.id) {
       allIds.add(task.marker.id);
       const group = byId.get(task.marker.id) ?? [];
@@ -66,11 +75,33 @@ export function adoptTodosText(
       byId.set(task.marker.id, group);
     }
   }
-  // Reserve duplicate IDs for a uniquely verified owner; defer rekeying when multiple rows match the same owned token.
+  // Reserve duplicate IDs for a uniquely verified owner; mark ambiguous multi-match groups so every copy is rekeyed.
   const reservedOwnerById = new Map<string, number>();
   const ambiguousIds = new Set<string>();
+  const revokedByNote = new Map<number, Set<string>>();
+  const markRevoked = (noteId: number, token: string) => {
+    const set = revokedByNote.get(noteId) ?? new Set<string>();
+    set.add(token);
+    revokedByNote.set(noteId, set);
+  };
+  const scanAmbiguousTokens = (docLines: readonly string[], docTasks: typeof tasks) => {
+    const docNotes = new Set<number>();
+    for (const task of docTasks) {
+      if (task.marker?.noteId !== null && task.marker?.noteId !== undefined) docNotes.add(task.marker.noteId);
+    }
+    for (const noteId of docNotes) {
+      const tokens = options?.ownedTokensForNote?.(noteId);
+      if (!tokens || tokens.length === 0) continue;
+      const noteTasks = docTasks.filter((t) => t.marker?.noteId === noteId);
+      for (const token of tokens) {
+        const hits = noteTasks.filter((t) => matchesTodoOwnershipHash(docLines[t.index] ?? "", noteId, [token]));
+        if (hits.length > 1) markRevoked(noteId, token);
+      }
+    }
+  };
   if (options?.preEditText && options.ownedTokensForNote) {
     const pre = parseTodoLines(options.preEditText);
+    scanAmbiguousTokens(pre.lines, pre.tasks);
     const preById = new Map<string, typeof pre.tasks>();
     for (const task of pre.tasks) {
       if (!task.marker?.id) continue;
@@ -89,6 +120,7 @@ export function adoptTodosText(
       if (matches.length > 1) ambiguousIds.add(id);
     }
   }
+  if (options?.ownedTokensForNote) scanAmbiguousTokens(lines, tasks);
   for (const [id, group] of byId) {
     if (group.length < 2 || ambiguousIds.has(id)) continue;
     const matches = group.filter((task) => {
@@ -99,6 +131,25 @@ export function adoptTodosText(
     });
     if (matches.length === 1) reservedOwnerById.set(id, matches[0]!.index);
     else if (matches.length > 1) ambiguousIds.add(id);
+  }
+  // Track uniquely verified legacy tokens before upgrading lines so they can be promoted to ID-scoped tokens.
+  const uniqueLegacyOwners = new Map<number, { noteId: number; tokens: string[] }>();
+  if (options?.ownedTokensForNote) {
+    for (const noteId of noteIds) {
+      const tokens = options.ownedTokensForNote(noteId);
+      if (!tokens || tokens.length === 0) continue;
+      const revoked = revokedByNote.get(noteId);
+      const noteTasks = tasks.filter((t) => t.marker?.noteId === noteId);
+      for (const token of tokens) {
+        if (token.startsWith("id:") || revoked?.has(token)) continue;
+        const hits = noteTasks.filter((t) => matchesTodoOwnershipHash(lines[t.index] ?? "", noteId, [token]));
+        if (hits.length === 1 && hits[0]!.marker?.legacy) {
+          const entry = uniqueLegacyOwners.get(hits[0]!.index) ?? { noteId, tokens: [] };
+          entry.tokens.push(token);
+          uniqueLegacyOwners.set(hits[0]!.index, entry);
+        }
+      }
+    }
   }
   const seenIds = new Set<string>();
   const alloc = options?.nextId ?? generateItemId;
@@ -165,8 +216,22 @@ export function adoptTodosText(
     seenIds.add(task.marker.id);
   }
 
+  const replaceByNote = new Map<number, { from: string; to: string }[]>();
+  for (const [idx, info] of uniqueLegacyOwners) {
+    const newLine = lines[idx] ?? "";
+    const newTok = todoOwnershipToken(newLine);
+    const list = replaceByNote.get(info.noteId) ?? [];
+    for (const from of info.tokens) list.push({ from, to: newTok });
+    replaceByNote.set(info.noteId, list);
+  }
+  const updateNotes = new Set<number>([...revokedByNote.keys(), ...replaceByNote.keys()]);
+  const ownershipUpdates: AdoptionOwnershipUpdate[] = [...updateNotes].map((noteId) => ({
+    noteId,
+    revoke: [...(revokedByNote.get(noteId) ?? [])],
+    replace: replaceByNote.get(noteId) ?? [],
+  }));
   const changed = stamped > 0 || upgraded > 0 || deduplicated > 0;
-  return { content: changed ? lines.join("") : source, changed, stamped, upgraded, deduplicated };
+  return { content: changed ? lines.join("") : source, changed, stamped, upgraded, deduplicated, ownershipUpdates };
 }
 
 export function rollbackPreAdoptionSnapshot(
@@ -208,6 +273,7 @@ export function adoptTodoFile(options: {
   validate?: () => void;
   nextId?: (used: ReadonlySet<string>) => string;
   ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
+  onOwnershipUpdate?: (updates: readonly AdoptionOwnershipUpdate[]) => void;
 }): AdoptTodoFileResult {
   if (options.hasOpenEditSession?.()) {
     return { status: "skipped", reason: "open_edit_session" };
@@ -241,7 +307,10 @@ export function adoptTodoFile(options: {
     nextId: options.nextId,
     ownedTokensForNote: options.ownedTokensForNote,
   });
-  if (!result.changed) return { status: "unchanged", content: file.text };
+  if (!result.changed) {
+    if (result.ownershipUpdates.length > 0) options.onOwnershipUpdate?.(result.ownershipUpdates);
+    return { status: "unchanged", content: file.text };
+  }
   if (Buffer.byteLength(result.content) > MAX_BYTES || !editableText(result.content)) {
     return { status: "skipped", reason: "too_large", content: file.text };
   }
@@ -278,6 +347,7 @@ export function adoptTodoFile(options: {
     }
     throw error;
   }
+  if (result.ownershipUpdates.length > 0) options.onOwnershipUpdate?.(result.ownershipUpdates);
   return {
     status: "adopted",
     content: result.content,

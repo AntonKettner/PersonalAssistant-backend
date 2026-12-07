@@ -116,6 +116,7 @@ const ReplayEntry = z.object({
   routeId: z.string(),
   output: SynthesisOutputSchema,
   pendingTodos: z.array(z.string()).optional(),
+  pendingTodosSha: z.string().optional(),
 });
 
 export class DryRunError extends Error {}
@@ -166,21 +167,45 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     };
     return {
       load: () => readEntry()?.output,
-      loadPendingTodos: () => readEntryByRoute()?.pendingTodos,
+      loadPendingTodos: () => {
+        const entry = readEntryByRoute();
+        return entry?.pendingTodos ? { todos: entry.pendingTodos, sha: entry.pendingTodosSha } : undefined;
+      },
       save: (output: z.infer<typeof SynthesisOutputSchema>) => {
         const existing = readEntryByRoute();
         setKv(
           db,
           key,
-          JSON.stringify({ sha, routeId, output, ...(existing?.pendingTodos ? { pendingTodos: existing.pendingTodos } : {}) }),
+          JSON.stringify({
+            sha,
+            routeId,
+            output,
+            ...(existing?.pendingTodos ? { pendingTodos: existing.pendingTodos } : {}),
+            ...(existing?.pendingTodosSha ? { pendingTodosSha: existing.pendingTodosSha } : {}),
+          }),
           now(),
         );
       },
-      savePendingTodos: (pendingTodos: readonly string[]) => {
+      savePendingTodos: (pendingTodos: readonly string[], pendingTodosSha: string) => {
         const current = readEntry() ?? readEntryByRoute();
         if (!current) return;
         const merged = [...new Set([...(current.pendingTodos ?? []), ...pendingTodos])];
-        setKv(db, key, JSON.stringify({ ...current, pendingTodos: merged }), now());
+        setKv(db, key, JSON.stringify({ ...current, pendingTodos: merged, pendingTodosSha }), now());
+      },
+      restorePendingTodos: (prev: { todos: readonly string[]; sha?: string } | undefined) => {
+        const current = readEntry() ?? readEntryByRoute();
+        if (!current) return;
+        const { pendingTodos: _pt, pendingTodosSha: _ps, ...base } = current;
+        setKv(
+          db,
+          key,
+          JSON.stringify({
+            ...base,
+            ...(prev?.todos ? { pendingTodos: [...prev.todos] } : {}),
+            ...(prev?.sha ? { pendingTodosSha: prev.sha } : {}),
+          }),
+          now(),
+        );
       },
       clear: () => db.run("DELETE FROM kv_state WHERE key = ?", [key]),
     };
@@ -369,6 +394,33 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
                 const pending = parseStored(ReplayEntry, getKv(db, `openwhispr_synthesis:${id}`))?.pendingTodos;
                 if (owned === undefined && pending === undefined) return undefined;
                 return [...new Set([...(owned ?? []), ...(pending ?? [])])];
+              },
+              onOwnershipUpdate: (updates) => {
+                const patchKey = (key: string, field: "todos" | "pendingTodos", revoke: ReadonlySet<string>, replace: ReadonlyMap<string, string>) => {
+                  const raw = getKv(db, key);
+                  if (!raw) return;
+                  try {
+                    const obj = JSON.parse(raw) as Record<string, unknown>;
+                    const list = obj[field];
+                    if (!Array.isArray(list)) return;
+                    const next = [...new Set(
+                      list
+                        .filter((t): t is string => typeof t === "string" && !revoke.has(t))
+                        .map((t) => replace.get(t) ?? t),
+                    )];
+                    if (JSON.stringify(next) === JSON.stringify(list)) return;
+                    obj[field] = next;
+                    setKv(db, key, JSON.stringify(obj), now());
+                  } catch {
+                    // Ignore malformed kv_state entries.
+                  }
+                };
+                for (const u of updates) {
+                  const revoke = new Set(u.revoke);
+                  const replace = new Map(u.replace.map((r) => [r.from, r.to]));
+                  patchKey(ownershipKey(u.noteId), "todos", revoke, replace);
+                  patchKey(`openwhispr_synthesis:${u.noteId}`, "pendingTodos", revoke, replace);
+                }
               },
               validateRoute, ownership: storedOwnership,
             }),

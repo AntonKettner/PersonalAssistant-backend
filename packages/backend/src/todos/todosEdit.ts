@@ -1,7 +1,7 @@
 import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
-import { adoptTodosText, rollbackPreAdoptionSnapshot } from "./adopt";
+import { adoptTodosText, rollbackPreAdoptionSnapshot, type AdoptionOwnershipUpdate } from "./adopt";
 import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
 import { editableText, MAX_BYTES, readTodos, todosRevision, type TodosFile } from "./todos";
 
@@ -165,6 +165,7 @@ export type TodoEditAdoptOptions = {
   relPath: string;
   homeDir?: string;
   ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
+  onOwnershipUpdate?: (updates: readonly AdoptionOwnershipUpdate[]) => void;
 };
 
 /** Writes one edit to the todos file at `path` (listed as `listed`) if it still has `revision`; a concurrent write makes it stale. */
@@ -194,8 +195,10 @@ export function writeTodoEdit(
     if (!listsAsEdited(file.text, edited, edit)) return "unsupported";
     let next = edited;
     let needsSnapshot = false;
+    let ownershipUpdates: AdoptionOwnershipUpdate[] = [];
     if (options?.adopt) {
       const adopted = adoptTodosText(edited, { ownedTokensForNote: options.adopt.ownedTokensForNote, preEditText: file.text });
+      ownershipUpdates = adopted.ownershipUpdates;
       if (adopted.changed) {
         if (Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
           next = adopted.content;
@@ -224,6 +227,7 @@ export function writeTodoEdit(
       }
     }
     atomicWrite(path, next, { expected: file.text, validate, beforeWrite: options?.beforeWrite });
+    if (ownershipUpdates.length > 0) options?.adopt?.onOwnershipUpdate?.(ownershipUpdates);
     return "ok";
   } catch (error) {
     if (createdSnapshot) {
