@@ -95,9 +95,9 @@ function wouldCycle(entries: readonly RegistryEntry[], projectId: string, parent
   return cycleNodes(trial).has(projectId);
 }
 
-function buildContextCard(entry: RegistryEntry, allowed: readonly string[], homeDir?: string) {
+function buildContextCard(entry: RegistryEntry, allowed: readonly string[], includeIntro: boolean, homeDir?: string) {
   const relPath = relativeRoot(entry.root, allowed);
-  const intro = projectIntro(entry.root, allowed, homeDir);
+  const intro = includeIntro ? projectIntro(entry.root, allowed, homeDir) : "";
   return {
     id: entry.id,
     name: toSingleLine(entry.name, 80),
@@ -147,15 +147,16 @@ export function createParentSuggestions(deps: ParentSuggestionsDeps) {
     if (validCandidates.length === 0) return;
 
     const allowed = allowedRoots();
-    const targetCard = buildContextCard(project, allowed, deps.homeDir);
+    const targetCard = buildContextCard(project, allowed, true, deps.homeDir);
     const targetTokens = tokens(`${targetCard.id} ${targetCard.name} ${targetCard.path} ${targetCard.description ?? ""}`);
     const ranked = validCandidates
       .map((entry) => {
-        const card = buildContextCard(entry, allowed, deps.homeDir);
-        return { id: entry.id, card, score: candidateScore(targetCard.path, targetTokens, card) };
+        const metaCard = buildContextCard(entry, allowed, false, deps.homeDir);
+        return { entry, score: candidateScore(targetCard.path, targetTokens, metaCard) };
       })
-      .sort((a, b) => b.score - a.score || a.id.localeCompare(b.id))
-      .slice(0, MAX_CANDIDATES);
+      .sort((a, b) => b.score - a.score || a.entry.id.localeCompare(b.entry.id))
+      .slice(0, MAX_CANDIDATES)
+      .map(({ entry }) => ({ id: entry.id, card: buildContextCard(entry, allowed, true, deps.homeDir) }));
 
     const prompt = [
       "A new project was just added to the user's workspace. Decide whether it clearly belongs as a sub-project under one of the existing projects.",
@@ -207,6 +208,8 @@ export function createParentSuggestions(deps: ParentSuggestionsDeps) {
   function drain(): Promise<void> {
     if (draining) return draining;
     draining = (async () => {
+      // Defer past the caller's synchronous registry sync/commit so cache updates complete first.
+      await Promise.resolve();
       try {
         while (queued.length > 0 && !deps.signal?.aborted) {
           const nextId = queued.shift()!;

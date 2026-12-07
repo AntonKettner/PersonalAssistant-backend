@@ -31,10 +31,10 @@ function makeEnv(prefix: string, complete: Complete) {
   const configDir = join(root, "config");
   const stateDir = join(root, "state");
   const privat = join(root, "Privat");
-  const umbrellaDir = join(privat, "Habermas");
+  const umbrellaDir = join(privat, "Atlas");
   const otherDir = join(privat, "Notes");
   for (const d of [configDir, stateDir, umbrellaDir, otherDir]) mkdirSync(d, { recursive: true });
-  writeFileSync(join(umbrellaDir, "README.md"), "# Habermas\n\nUmbrella project for the Habermas platform.\n");
+  writeFileSync(join(umbrellaDir, "README.md"), "# Atlas\n\nUmbrella project for the Atlas platform.\n");
   writeFileSync(
     join(configDir, "config.yaml"),
     `version: 1\nroots:\n  privat: ${privat}\n  projects: ${join(root, "Projects")}\nrouter:\n  discovery:\n    t3: false\n`,
@@ -44,8 +44,8 @@ function makeEnv(prefix: string, complete: Complete) {
     [
       "version: 1",
       "routes:",
-      "  - id: habermas",
-      "    name: Habermas",
+      "  - id: atlas",
+      "    name: Atlas",
       `    root_path: ${umbrellaDir}`,
       "  - id: notes",
       "    name: Notes",
@@ -143,9 +143,9 @@ describe("AI parent suggestions", () => {
       calls.push(prompt);
       return {
         data: schema.parse({
-          parent_id: "habermas",
+          parent_id: "atlas",
           confidence: 0.92,
-          reason: "Frontend companion repo for Habermas.",
+          reason: "Frontend companion repo for Atlas.",
         }),
         providerId: "anthropic",
         model: "test-model",
@@ -158,23 +158,23 @@ describe("AI parent suggestions", () => {
     await env.parentSuggestions.flush();
     expect(calls.length).toBe(0);
 
-    const newDir = join(env.privat, "habermas-frontend");
+    const newDir = join(env.privat, "atlas-frontend");
     mkdirSync(newDir, { recursive: true });
-    writeFileSync(join(newDir, "README.md"), "# Habermas Frontend\n\nWeb UI for the Habermas platform.\n");
+    writeFileSync(join(newDir, "README.md"), "# Atlas Frontend\n\nWeb UI for the Atlas platform.\n");
 
     const addRes = await env.handler(
       new Request("http://localhost/api/chat-wishes/projects", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ name: "Habermas Frontend", root: newDir }),
+        body: JSON.stringify({ name: "Atlas Frontend", root: newDir }),
       }),
       serverLike,
     );
     expect(addRes.status).toBe(201);
     await env.parentSuggestions.flush();
     expect(calls.length).toBe(1);
-    expect(calls[0]).toContain("habermas");
-    expect(calls[0]).toContain("Habermas Frontend");
+    expect(calls[0]).toContain("atlas");
+    expect(calls[0]).toContain("Atlas Frontend");
 
     const listRes = await env.handler(new Request("http://localhost/api/projects/parent-suggestions"), serverLike);
     expect(listRes.status).toBe(200);
@@ -192,10 +192,10 @@ describe("AI parent suggestions", () => {
     expect(listed.version).toBe(1);
     expect(listed.suggestions).toHaveLength(1);
     const suggestion = listed.suggestions[0]!;
-    expect(suggestion.projectName).toBe("Habermas Frontend");
-    expect(suggestion.suggestedParentId).toBe("habermas");
-    expect(suggestion.suggestedParentName).toBe("Habermas");
-    expect(suggestion.reason).toBe("Frontend companion repo for Habermas.");
+    expect(suggestion.projectName).toBe("Atlas Frontend");
+    expect(suggestion.suggestedParentId).toBe("atlas");
+    expect(suggestion.suggestedParentName).toBe("Atlas");
+    expect(suggestion.reason).toBe("Frontend companion repo for Atlas.");
 
     // Mismatched expected parent returns 409 conflict.
     const conflictRes = await env.handler(
@@ -216,7 +216,7 @@ describe("AI parent suggestions", () => {
         body: JSON.stringify({
           projectId: suggestion.projectId,
           action: "accept",
-          suggestedParentId: "habermas",
+          suggestedParentId: "atlas",
         }),
       }),
       serverLike,
@@ -224,8 +224,8 @@ describe("AI parent suggestions", () => {
     expect(acceptRes.status).toBe(200);
     const accepted = await acceptRes.json() as { ok: boolean; parentId: string | null; parentOverride: string | null };
     expect(accepted.ok).toBe(true);
-    expect(accepted.parentId).toBe("habermas");
-    expect(accepted.parentOverride).toBe("habermas");
+    expect(accepted.parentId).toBe("atlas");
+    expect(accepted.parentOverride).toBe("atlas");
 
     const afterList = await (await env.handler(new Request("http://localhost/api/projects/parent-suggestions"), serverLike)).json() as {
       suggestions: unknown[];
@@ -238,7 +238,7 @@ describe("AI parent suggestions", () => {
     const complete: Complete = async (_task, _prompt, schema) => {
       calls++;
       return {
-        data: schema.parse({ parent_id: "habermas", confidence: 0.85, reason: "Related name." }),
+        data: schema.parse({ parent_id: "atlas", confidence: 0.85, reason: "Related name." }),
         providerId: "anthropic",
         model: "test-model",
       };
@@ -246,9 +246,9 @@ describe("AI parent suggestions", () => {
     const env = makeEnv("pa-parent-dismiss-", complete);
     env.registry.list();
 
-    const dir = join(env.privat, "habermas-sandbox");
+    const dir = join(env.privat, "atlas-sandbox");
     mkdirSync(dir, { recursive: true });
-    expect(env.registry.addToWishes("Habermas Sandbox", dir)).toBe("ok");
+    expect(env.registry.addToWishes("Atlas Sandbox", dir)).toBe("ok");
     await env.parentSuggestions.flush();
     expect(calls).toBe(1);
 
@@ -288,7 +288,7 @@ describe("AI parent suggestions", () => {
         };
       }
       return {
-        data: schema.parse({ parent_id: "habermas", confidence: 0.4, reason: "Weak overlap." }),
+        data: schema.parse({ parent_id: "atlas", confidence: 0.4, reason: "Weak overlap." }),
         providerId: "anthropic",
         model: "test-model",
       };
@@ -296,7 +296,7 @@ describe("AI parent suggestions", () => {
     const env = makeEnv("pa-parent-skip-", complete);
     env.registry.list();
 
-    // Child nested on disk under Habermas already has parent = "habermas", so AI is skipped.
+    // Child nested on disk under Atlas already has parent = "atlas", so AI is skipped.
     const nestedDir = join(env.umbrellaDir, "nested-sub");
     mkdirSync(nestedDir, { recursive: true });
     expect(env.registry.addToWishes("Nested Sub", nestedDir)).toBe("ok");
@@ -332,7 +332,7 @@ describe("AI parent suggestions", () => {
 
   test("manual parent change reconciles pending suggestion, and cycle/delete invalidates it", async () => {
     const complete: Complete = async (_task, _prompt, schema) => ({
-      data: schema.parse({ parent_id: "habermas", confidence: 0.9, reason: "Related." }),
+      data: schema.parse({ parent_id: "atlas", confidence: 0.9, reason: "Related." }),
       providerId: "anthropic",
       model: "test-model",
     });
@@ -364,7 +364,7 @@ describe("AI parent suggestions", () => {
     expect(env.registry.addToWishes("Companion Two", dir2)).toBe("ok");
     await env.parentSuggestions.flush();
     const id2 = env.parentSuggestions.listPending()[0]!.projectId;
-    expect(env.registry.setParent( "habermas", id2)).toBe(true);
+    expect(env.registry.setParent("atlas", id2)).toBe(true);
     expect(env.parentSuggestions.listPending()).toHaveLength(0);
 
     const cycleRes = await env.handler(
