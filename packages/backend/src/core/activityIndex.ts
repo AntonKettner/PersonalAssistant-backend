@@ -259,13 +259,35 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
 
   if (event.type === "undone") {
     const existing = getIndexedItem(db, projectId, event.itemId);
-    db.run(
-      `UPDATE item_index SET deleted = 1, updated_at = ? WHERE project_id = ? AND item_id = ?`,
-      [nowMs, projectId, event.itemId],
-    );
-    const tombSourceKind = existing?.sourceKind ?? sourceKind;
-    const tombSourceId = existing?.sourceId ?? sourceId;
-    const tombKind = event.itemKind ?? existing?.kind ?? "todo";
+    const kind = event.itemKind;
+    const isCreationUndo =
+      !kind ||
+      kind === "todo" ||
+      kind === "wish" ||
+      kind === "progress" ||
+      kind === "todo.add" ||
+      kind === "wish.add" ||
+      kind === "progress.add";
+    if (isCreationUndo) {
+      db.run(
+        `UPDATE item_index SET deleted = 1, updated_at = ? WHERE project_id = ? AND item_id = ?`,
+        [nowMs, projectId, event.itemId],
+      );
+    } else if (kind === "todo.done") {
+      db.run(
+        `UPDATE item_index SET status = 'open', updated_at = ? WHERE project_id = ? AND item_id = ?`,
+        [nowMs, projectId, event.itemId],
+      );
+    } else if (kind === "wish.status" && event.restoredStatus) {
+      db.run(
+        `UPDATE item_index SET status = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
+        [event.restoredStatus, nowMs, projectId, event.itemId],
+      );
+    }
+    const useEventSource = sourceKind !== "app" && sourceKind !== "file";
+    const tombSourceKind = useEventSource ? sourceKind : (existing?.sourceKind ?? sourceKind);
+    const tombSourceId = useEventSource ? sourceId : (existing?.sourceId ?? sourceId);
+    const tombKind = kind ?? existing?.kind ?? "todo";
     db.run(
       `INSERT OR REPLACE INTO item_tombstones (project_id, item_id, source_kind, source_id, item_kind, normalized_quote, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,

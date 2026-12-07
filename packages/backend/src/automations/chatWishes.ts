@@ -6,7 +6,7 @@ import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
 import { indexLogEvents, syncProjectLogToIndex } from "../core/activityIndex";
-import { appendLogEvents, type ActivityEvent } from "../core/activityLog";
+import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
 import {
@@ -49,7 +49,7 @@ import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, Pat
 import { getKv, setKv } from "../core/state";
 import { createProjectWriter, type ProjectWriter } from "../core/writer";
 import { applyWishEdit, type WishEdit, WishEditError } from "./wishesEdit";
-import { emptyWishes, parseWishes, type WishesModel } from "./wishesMarkdown";
+import { emptyWishes, parseWishes, type Source, type WishesModel } from "./wishesMarkdown";
 
 export const WISHES_DIR = ".chat-wishes";
 export const WISHES_FILE = "wishes.md";
@@ -753,6 +753,70 @@ export function createChatWishes(options: {
     }
   }
 
+  // Merges applied meeting/thread activity sources into parsed wishes without mutating the cached list.
+  function enrichWishSources(projectId: string, list: WishList): WishList {
+    const rows = db
+      .query<{ item_id: string; payload_json: string }, [string]>(
+        `SELECT item_id, payload_json FROM activity_events
+         WHERE project_id = ? AND type = 'applied'
+           AND item_kind IN ('wish.add', 'wish.status', 'wish.detail')
+           AND source_kind IN ('meeting', 'thread')
+         ORDER BY ts ASC, rowid ASC`,
+      )
+      .all(projectId);
+    if (rows.length === 0) return list;
+    const byItem = new Map<string, Source[]>();
+    for (const row of rows) {
+      try {
+        const parsed = AppliedEventSchema.safeParse(JSON.parse(row.payload_json));
+        if (!parsed.success) continue;
+        const src = parsed.data.source;
+        const entry: Source | null =
+          src.kind === "meeting"
+            ? { threadId: `meeting:${src.noteId}`, title: src.title ?? null, link: `pa-meeting://${src.noteId}` }
+            : src.kind === "thread"
+              ? { threadId: src.threadId, title: src.title ?? null, link: src.link ?? null }
+              : null;
+        if (!entry) continue;
+        const arr = byItem.get(row.item_id) ?? [];
+        const key = entry.link ?? entry.threadId;
+        if (!arr.some((s) => (s.link ?? s.threadId) === key)) {
+          arr.push(entry);
+          byItem.set(row.item_id, arr);
+        }
+      } catch {
+        // Ignore malformed activity payloads.
+      }
+    }
+    if (byItem.size === 0) return list;
+    let changed = false;
+    const sections = list.sections.map((section) => {
+      let secChanged = false;
+      const wishes = section.wishes.map((wish) => {
+        const extra = byItem.get(wish.id);
+        if (!extra || extra.length === 0) return wish;
+        const existing = wish.sources ?? (wish.source ? [wish.source] : []);
+        const merged = [...existing];
+        const keys = new Set(merged.map((s) => s.link ?? s.threadId));
+        let added = false;
+        for (const src of extra) {
+          const key = src.link ?? src.threadId;
+          if (!keys.has(key)) {
+            keys.add(key);
+            merged.push(src);
+            added = true;
+          }
+        }
+        if (!added) return wish;
+        secChanged = true;
+        changed = true;
+        return { ...wish, source: wish.source ?? merged[0] ?? null, sources: merged };
+      });
+      return secChanged ? { ...section, wishes } : section;
+    });
+    return changed ? { ...list, sections } : list;
+  }
+
   function inspectProject(project: WishesProject, config: WishesConfig, observed: number, added: boolean): ChatWishesProject | undefined {
     const { root } = project;
     if (!isAbsolute(root)) return;
@@ -770,9 +834,10 @@ export function createChatWishes(options: {
     const ctx = resolveProject(root, project.name);
     if (!ctx) return;
     const wishesAbs = ctx.map.wishes.valid ? ctx.map.wishes.absPath : null;
-    const list: WishList = wishesAbs
+    const rawList: WishList = wishesAbs
       ? readList(wishesAbs)
       : { state: "unreadable", updatedAt: null, revision: null, ...emptyWishes() };
+    const list = rawList.state === "ready" ? enrichWishSources(ctx.projectId, rawList) : rawList;
 
     const canonicalRoot = canonicalizePath(root, homeDir);
     const pending = readPendingInboxEntries(db, ctx.projectId, ctx.map.inbox, canonicalRoot, ctx.allowed, homeDir);

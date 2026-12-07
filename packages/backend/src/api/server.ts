@@ -16,6 +16,12 @@ import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
 import { getProjectKnownIds, indexLogEvents } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
+import {
+  ActivityResponseSchema,
+  ActivityUndoRequestSchema,
+  ActivityUndoResponseSchema,
+  createActivityApi,
+} from "../core/activityApi";
 import { parseTodoLines } from "../todos/parser";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createRevisionSnapshots, createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
@@ -256,6 +262,16 @@ export function createApi(deps: ApiDeps) {
     checks.push({ id: "pa_cli", label: "pa CLI", ok: pa, detail: pa ? "Found" : "Not found (needed for Terminal launches)" });
     return DoctorResponseSchema.parse({ checks });
   }
+
+  const activityApi = createActivityApi({
+    db,
+    registry: watcher.registry,
+    locks: watcher.locks,
+    allowedRoots,
+    homeDir,
+    hasOpenEditor: (projectRoot) => Boolean(todoSessions.hasActive() || deps.chatWishes?.isEditing(projectRoot)),
+    meetingTitle: (noteId) => meetingById.get(noteId)?.title ?? null,
+  });
 
   const threadsService = () => {
     if (!deps.threads) throw new HttpError(503, "UNAVAILABLE", "Threads are not available");
@@ -752,6 +768,22 @@ export function createApi(deps: ApiDeps) {
     ["POST", /^\/api\/chat-wishes\/projects\/remove$/, async (request) => {
       const { root } = z.object({ root: z.string() }).parse(await readJson(request));
       return chatWishesDeps().removeProject(root) ? json({ ok: true }) : json({ error: "unknown_root" }, 404);
+    }],
+    ["GET", /^\/api\/activity$/, (request) => {
+      const params = new URL(request.url).searchParams;
+      const projectId = params.get("projectId") || undefined;
+      const rawLimit = params.get("limit");
+      const limit = rawLimit !== null ? Number(rawLimit) : undefined;
+      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 200)) {
+        throw new HttpError(400, "VALIDATION_ERROR", "Invalid activity limit");
+      }
+      return json(ActivityResponseSchema.parse(activityApi.listActivity({ projectId, limit })));
+    }],
+    ["POST", /^\/api\/activity\/undo$/, async (request) => {
+      const body = ActivityUndoRequestSchema.parse(await readJson(request));
+      const result = ActivityUndoResponseSchema.parse(await activityApi.undoActivity(body));
+      const status = !result.ok && result.error === "not_found" ? 404 : 200;
+      return json(result, status);
     }],
     ["GET", /^\/api\/automations\/settings$/, () => json(AutomationSettingsSchema.parse(automationSettings()))],
     ["PUT", /^\/api\/automations\/settings$/, async (request) => {
