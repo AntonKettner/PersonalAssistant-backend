@@ -50,7 +50,7 @@ const mapItemRow = (row: ItemIndexRow): IndexedItem => ({
   deleted: row.deleted === 1,
 });
 
-function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent, nowMs: number): void {
+function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent, nowMs: number, preserveTrimmed = false): void {
   const sourceKind = event.source.kind;
   const sourceId = sourceIdOf(event.source);
   const migrated = "migrated" in event && event.migrated ? 1 : 0;
@@ -94,10 +94,19 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
 
   if (event.type === "stored") {
     if (event.source.kind === "thread" && event.source.inboxEntryId) {
-      db.run(
-        `INSERT OR IGNORE INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at) VALUES (?, ?, ?, NULL)`,
-        [projectId, event.source.inboxEntryId, nowMs],
-      );
+      if (preserveTrimmed) {
+        db.run(
+          `INSERT OR IGNORE INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at) VALUES (?, ?, ?, NULL)`,
+          [projectId, event.source.inboxEntryId, nowMs],
+        );
+      } else {
+        // Live/incremental stored events reset trimmed_at = NULL so a repeated byte-identical entry is protected before ackInboxEntries.
+        db.run(
+          `INSERT INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at) VALUES (?, ?, ?, NULL)
+           ON CONFLICT(project_id, entry_id) DO UPDATE SET acked_at = excluded.acked_at, trimmed_at = NULL`,
+          [projectId, event.source.inboxEntryId, nowMs],
+        );
+      }
     }
     for (const item of event.items) {
       if (item.kind === "todo.add") {
@@ -290,7 +299,7 @@ export function rebuildProjectIndex(
     db.run("DELETE FROM item_index WHERE project_id = ?", [projectId]);
     db.run("DELETE FROM item_tombstones WHERE project_id = ?", [projectId]);
     db.run("DELETE FROM project_log_cursor WHERE project_id = ?", [projectId]);
-    for (const { event } of entries) applyEventToIndex(db, projectId, event, nowMs);
+    for (const { event } of entries) applyEventToIndex(db, projectId, event, nowMs, true);
   })();
   return { eventCount: entries.length };
 }

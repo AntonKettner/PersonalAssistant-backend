@@ -413,6 +413,7 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         entry_id TEXT NOT NULL,
         acked_at INTEGER NOT NULL,
         trimmed_at INTEGER,
+        pre_trim_count INTEGER,
         PRIMARY KEY (project_id, entry_id)
       );
     `,

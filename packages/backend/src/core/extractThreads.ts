@@ -107,10 +107,20 @@ export function validateAndConvertThreadExtraction(params: {
   nextId?: (used: ReadonlySet<string>) => string;
 }): ThreadExtractionValidation {
   const { db, projectId, entries, extraction, lookup, knownIds, nextId = generateItemId } = params;
-  const entryById = new Map(entries.map((e) => [e.entryId, e]));
-  const entryOrder = new Map(entries.map((e, idx) => [e.entryId, idx]));
+  // Sort entries chronologically by occurredAt (file order breaks ties) so out-of-order legacy caches chain refs/status cleanly.
+  const chronologicalEntries = entries
+    .map((entry, fileIdx) => ({ entry, fileIdx, ts: Date.parse(entry.occurredAt) }))
+    .sort((a, b) => {
+      const aFin = Number.isFinite(a.ts);
+      const bFin = Number.isFinite(b.ts);
+      if (aFin && bFin && a.ts !== b.ts) return a.ts - b.ts;
+      return a.fileIdx - b.fileIdx;
+    })
+    .map((x) => x.entry);
+  const entryById = new Map(chronologicalEntries.map((e) => [e.entryId, e]));
+  const entryOrder = new Map(chronologicalEntries.map((e, idx) => [e.entryId, idx]));
   // Quote evidence is checked strictly against entry body text, never thread titles.
-  const normalizedEntryBody = new Map(entries.map((e) => [e.entryId, normalizeQuote(e.text)]));
+  const normalizedEntryBody = new Map(chronologicalEntries.map((e) => [e.entryId, normalizeQuote(e.text)]));
 
   const localRefMap = new Map<string, { id: string; kind: "wish" | "todo"; file: string }>();
   const effectiveWishStatus = new Map<string, WishStatusValue>(lookup.wishStatusById);
@@ -333,9 +343,9 @@ export function validateAndConvertThreadExtraction(params: {
     }
   }
 
-  // Emit batches in original chronological entry order.
+  // Emit batches in chronological entry order.
   const batches: ValidatedSourceBatch[] = [];
-  for (const entry of entries) {
+  for (const entry of chronologicalEntries) {
     const items = itemsByEntryId.get(entry.entryId);
     if (!items || items.length === 0) continue;
     batches.push({

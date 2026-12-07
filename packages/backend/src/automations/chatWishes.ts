@@ -27,11 +27,13 @@ import {
 import {
   ackInboxEntries,
   appendInboxDirEntries,
+  cacheBaseHashCounts,
   ENTRY_MARK,
   formatCacheEntry,
   getAckedEntryIds,
   isInboxFileMode,
   markInboxEntriesTrimmed,
+  parseCacheEntries,
   readPendingInboxEntries,
   selectInboxBatch,
   trimAckedCachePrefix,
@@ -640,8 +642,22 @@ export function createChatWishes(options: {
 
         // Step 7: acknowledge processed inbox entries immediately after storing (so a trim conflict or crash never re-extracts them).
         const batchIds = batch.map((e) => e.entryId);
-        ackInboxEntries(db, ctx.projectId, batchIds, now());
+        let preTrimCounts: Map<string, number> | undefined;
+        let canTrimFileInbox = false;
         if (pending.isFile) {
+          const isExternalFile = !isInsidePaDir(liveCtx.map.inbox.path) && !liveCtx.map.inbox.path.startsWith(`${WISHES_DIR}/`);
+          const isAllowed = (rel: string) => (registry ? registry.isFileWriteAllowed(ctx.projectId, rel) : true);
+          canTrimFileInbox = !isExternalFile || classifyListWrite(liveCtx.map.inbox, isAllowed).writable;
+          if (canTrimFileInbox) {
+            const liveCacheText = readText(liveCtx.map.inbox.absPath) ?? "";
+            const baseCounts = cacheBaseHashCounts(parseCacheEntries(liveCacheText));
+            preTrimCounts = new Map(
+              batchIds.map((id) => [id, baseCounts.get(id.replace(/_\d+$/, "")) ?? 1]),
+            );
+          }
+        }
+        ackInboxEntries(db, ctx.projectId, batchIds, now(), preTrimCounts);
+        if (pending.isFile && canTrimFileInbox) {
           const nextAcked = getAckedEntryIds(db, ctx.projectId, true);
           const trimRes = trimAckedCachePrefix(liveCtx.map.inbox.absPath, nextAcked, batch, {
             beforeWrite: isInsidePaDir(liveCtx.map.inbox.path) ? assertGitIgnored : undefined,
@@ -949,6 +965,15 @@ export function createChatWishes(options: {
     const dir = ownDir(dirname(path));
     mkdirSync(dir, { recursive: true });
     if (decision.relPath === `${WISHES_DIR}/${WISHES_FILE}`) excludeFromGit(root, WISHES_DIR);
+    // Back up custom referenced wishes files into .personal-assistant/history/ BEFORE atomicWrite mutates disk.
+    if (existing !== null && !lease.snapshotted && decision.relPath !== `${WISHES_DIR}/${WISHES_FILE}`) {
+      try {
+        backupToPaHistory(canonicalRoot, ctx.projectId, ctx.allowed, [path], homeDir);
+        lease.snapshotted = true;
+      } catch {
+        log("chat_wishes.history");
+      }
+    }
     try {
       atomicWrite(path, content, { tempName, expected: existing });
     } catch (error) {
@@ -956,14 +981,10 @@ export function createChatWishes(options: {
       throw error;
     }
     try {
-      if (existing !== null && !lease.snapshotted) {
-        if (decision.relPath === `${WISHES_DIR}/${WISHES_FILE}`) {
-          keepLegacyHistory(dir, existing);
-        } else {
-          backupToPaHistory(canonicalRoot, ctx.projectId, ctx.allowed, [path], homeDir);
-        }
+      if (existing !== null && !lease.snapshotted && decision.relPath === `${WISHES_DIR}/${WISHES_FILE}`) {
+        keepLegacyHistory(dir, existing);
+        lease.snapshotted = true;
       }
-      lease.snapshotted = true;
     } catch {
       log("chat_wishes.history");
     }

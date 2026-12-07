@@ -6,8 +6,8 @@ import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { CACHE_FILE, createChatWishes, WISHES_DIR, WISHES_FILE } from "../src/automations/chatWishes";
 import { adoptWishesText, adoptWishFile } from "../src/automations/wishesAdopt";
 import { parseWishes } from "../src/automations/wishesMarkdown";
-import { getIndexedItem } from "../src/core/activityIndex";
-import { readProjectLog } from "../src/core/activityLog";
+import { getIndexedItem, syncProjectLogToIndex } from "../src/core/activityIndex";
+import { appendLogEvents, readProjectLog } from "../src/core/activityLog";
 import { buildProjectDigest } from "../src/core/digest";
 import {
   buildThreadExtractionPrompt,
@@ -19,11 +19,15 @@ import { PA_DIR } from "../src/core/fileMap";
 import {
   ackInboxEntries,
   appendInboxDirEntries,
+  cacheBaseHashCounts,
   ENTRY_MARK,
   formatCacheEntry,
+  getAckedEntryIds,
+  markInboxEntriesTrimmed,
   parseCacheEntries,
   readPendingInboxEntries,
   selectInboxBatch,
+  trimAckedCachePrefix,
   type InboxEntry,
 } from "../src/core/inbox";
 import { type Complete } from "../src/core/providers";
@@ -756,5 +760,133 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     meetingActive = false;
     await cw.fold();
     expect(providerCalls).toBe(0); // blocked by dailyCap: 0
+  }, 20_000);
+
+  test("R2 regressions: crash between cache trim and trimmed_at on byte-identical entries, out-of-order legacy cache n1 chaining, pre-edit backup of custom wishes, and tracked inbox protection", async () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "r2-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, "docs", "history"), { recursive: true });
+    writeFileSync(join(root, "docs", "wishes.md"), "# Wishes\n\n## Core\n- ⬜ Keep me\n- ⬜ Delete me\n");
+    writeFileSync(join(root, "docs", "history", "wishes-roadmap.md"), "user maintained roadmap\n");
+    const trackedInbox = join(root, "docs", "inbox.md");
+    const dupSlice = formatCacheEntry({
+      kind: "user", threadId: "t_dup", title: "Dup", link: null,
+      occurredAt: "2026-12-07T12:00:00.000Z", text: "Byte identical request",
+    });
+    writeFileSync(trackedInbox, `preamble\n${dupSlice}${dupSlice}`);
+    Bun.spawnSync(["git", "-C", root, "add", "docs/inbox.md"], { stdout: "ignore", stderr: "ignore" });
+    Bun.spawnSync(["git", "-C", root, "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "track inbox"], { stdout: "ignore", stderr: "ignore" });
+
+    // Point config.yaml at custom docs/wishes.md and tracked docs/inbox.md
+    mkdirSync(join(root, PA_DIR), { recursive: true });
+    writeFileSync(join(root, PA_DIR, "config.yaml"), "map:\n  wishes: docs/wishes.md\n  inbox: docs/inbox.md\n");
+    expect(ws.registry.addToWishes("R2", root)).toBe("ok");
+    const regEntry = ws.registry.list().find((e) => e.root === root)!;
+    const effMap = ws.registry.effectiveMap(regEntry.id, true)!;
+
+    // 1. Pre-edit backup of custom docs/wishes.md must capture PRE-edit content (still containing "Delete me") and never touch docs/history/wishes-roadmap.md.
+    const cw = createChatWishes({
+      db: ws.db,
+      registry: ws.registry,
+      writer: ws.writer,
+      allowedRoots: ws.allowedRoots,
+      homeDir: ws.base,
+      now: () => Date.parse("2026-12-07T14:00:00.000Z"),
+      providers: {
+        untrustedReadyAt: () => 0,
+        complete: async (_t, p, s) => {
+          const eid = /^### Entry (\S+)/m.exec(p)?.[1] ?? "missing";
+          return { data: s.parse({ items: [item({ kind: "wish.add", entryId: eid, text: "From tracked inbox", requester: "user", status: "open", quote: "Byte identical request" })] }), providerId: "anthropic", model: "m" };
+        },
+      },
+      t3: { listThreads: async () => [], showThread: async () => ({ thread: {}, messages: [] }) },
+      discover: () => ({ ok: true, projects: [{ projectId: "p1", name: "R2", root }] }),
+      manual: { list: () => [], add: () => "exists", remove: () => false, admits: () => true },
+      config: () => ({ enabled: true, fold_interval_min: 30, exclude_roots: [] }),
+    });
+    const rev = cw.snapshot().projects[0]!.list.revision;
+    expect(cw.beginEdit(root, "s1")).toBe("ok");
+    expect(cw.editWish(root, "s1", rev, { type: "delete", line: 5, textMd: "Delete me" })).toBe("ok");
+    expect(cw.endEdit(root, "s1")).toBe("ok");
+    expect(readFileSync(join(root, "docs", "wishes.md"), "utf8")).not.toContain("Delete me");
+    expect(readFileSync(join(root, "docs", "history", "wishes-roadmap.md"), "utf8")).toBe("user maintained roadmap\n");
+    const paHistDir = join(root, PA_DIR, "history");
+    const batches = readdirSync(paHistDir).filter((f) => f.startsWith("batch-"));
+    expect(batches.length).toBeGreaterThan(0);
+    const histFiles = readdirSync(join(paHistDir, batches[0]!)).filter((f) => f.endsWith(".md"));
+    expect(histFiles.length).toBeGreaterThan(0);
+    expect(readFileSync(join(paHistDir, batches[0]!, histFiles[0]!), "utf8")).toContain("Delete me");
+
+    // 2. Folding against a Git-tracked external inbox must NOT truncate/modify docs/inbox.md on disk!
+    const beforeTracked = readFileSync(trackedInbox, "utf8");
+    await cw.fold();
+    expect(readFileSync(trackedInbox, "utf8")).toBe(beforeTracked);
+
+    // 3. Crash between trimAckedCachePrefix and markInboxEntriesTrimmed on two byte-identical entries must NOT hide the surviving copy.
+    const localCache = join(root, WISHES_DIR, CACHE_FILE);
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    writeFileSync(localCache, `preamble\n${dupSlice}${dupSlice}`);
+    const parsedTwo = parseCacheEntries(readFileSync(localCache, "utf8"));
+    expect(parsedTwo).toHaveLength(2);
+    const firstOnly = [parsedTwo[0]!];
+    const baseCounts = cacheBaseHashCounts(parsedTwo);
+    const preCounts = new Map(firstOnly.map((e) => [e.entryId, baseCounts.get(e.entryId.replace(/_\d+$/, "")) ?? 1]));
+    ackInboxEntries(ws.db, "proj-crash", [firstOnly[0]!.entryId], Date.now(), preCounts);
+    const trimRes = trimAckedCachePrefix(localCache, getAckedEntryIds(ws.db, "proj-crash", true), firstOnly);
+    expect(trimRes.ok).toBe(true);
+    // Simulate crash BEFORE markInboxEntriesTrimmed: file has 1 copy left, preamble intact, and surviving copy is still pending!
+    expect(readFileSync(localCache, "utf8")).toBe(`preamble\n${dupSlice}`);
+    const afterCrash = readPendingInboxEntries(
+      ws.db,
+      "proj-crash",
+      { kind: "inbox", path: `${WISHES_DIR}/${CACHE_FILE}`, absPath: localCache, valid: true, readOnly: false, reason: null },
+      root,
+      ws.allowedRoots(),
+      ws.base,
+    );
+    expect(afterCrash.entries).toHaveLength(1);
+
+    // 4. Live/incremental sync of a repeated stored event resets trimmed_at = NULL so a crash before ackInboxEntries does not re-extract.
+    markInboxEntriesTrimmed(ws.db, regEntry.id, [firstOnly[0]!.entryId], Date.now());
+    appendLogEvents(root, regEntry.id, ws.allowedRoots(), [{
+      v: 1,
+      eventId: "ev-repeat-1",
+      type: "stored",
+      ts: "2026-12-07T15:00:00.000Z",
+      source: { kind: "thread", threadId: "t_dup", inboxEntryId: firstOnly[0]!.entryId, occurredAt: "2026-12-07T15:00:00.000Z" },
+      items: [],
+    }], ws.base);
+    syncProjectLogToIndex(ws.db, regEntry.id, root, ws.allowedRoots(), ws.base, Date.now());
+    expect(getAckedEntryIds(ws.db, regEntry.id, true).has(firstOnly[0]!.entryId)).toBe(true);
+
+    // 5. Out-of-order legacy cache (11:00 completion placed above 10:00 creation) chains n1 cleanly.
+    const digest = buildProjectDigest({ projectId: regEntry.id, projectName: "R2", effectiveMap: effMap, registry: ws.registry });
+    const laterFirst: InboxEntry = {
+      v: 1, entryId: "e_later", kind: "final", threadId: "t_c", title: "Done", link: null,
+      occurredAt: "2026-12-07T11:00:00.000Z", text: "Finished the new export widget.",
+    };
+    const earlierSecond: InboxEntry = {
+      v: 1, entryId: "e_early", kind: "user", threadId: "t_c", title: "Ask", link: null,
+      occurredAt: "2026-12-07T10:00:00.000Z", text: "Please build the new export widget.",
+    };
+    const chained = validateAndConvertThreadExtraction({
+      db: ws.db,
+      projectId: regEntry.id,
+      entries: [laterFirst, earlierSecond],
+      lookup: digest.lookup,
+      knownIds: new Set(),
+      extraction: ThreadExtractionSchema.parse({
+        items: [
+          item({ kind: "wish.status", entryId: "e_later", id: "n1", status: "done", quote: "Finished the new export widget" }),
+          item({ kind: "wish.add", entryId: "e_early", ref: "n1", text: "Build the new export widget", requester: "user", status: "open", quote: "build the new export widget" }),
+        ],
+      }),
+    });
+    expect(chained.rejected).toHaveLength(0);
+    expect(chained.batches).toHaveLength(2);
+    expect(chained.batches[0]!.entry.entryId).toBe("e_early");
+    expect(chained.batches[1]!.entry.entryId).toBe("e_later");
+    expect(chained.batches[1]!.items[0]).toMatchObject({ kind: "wish.status", from: "open", status: "done" });
   }, 20_000);
 });

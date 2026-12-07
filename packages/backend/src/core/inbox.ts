@@ -198,20 +198,37 @@ export function getAckedEntryIds(db: Database, projectId: string, untrimmedOnly 
   return new Set(rows.map((r) => r.entry_id));
 }
 
-export function ackInboxEntries(db: Database, projectId: string, entryIds: readonly string[], nowMs = Date.now()): void {
+export function ackInboxEntries(
+  db: Database,
+  projectId: string,
+  entryIds: readonly string[],
+  nowMs = Date.now(),
+  preTrimCounts?: ReadonlyMap<string, number>,
+): void {
   if (entryIds.length === 0) return;
   db.transaction(() => {
     const stmt = db.query(
-      "INSERT INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at) VALUES (?, ?, ?, NULL) ON CONFLICT(project_id, entry_id) DO UPDATE SET acked_at = excluded.acked_at, trimmed_at = NULL",
+      `INSERT INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at, pre_trim_count) VALUES (?, ?, ?, NULL, ?)
+       ON CONFLICT(project_id, entry_id) DO UPDATE SET acked_at = excluded.acked_at, trimmed_at = NULL, pre_trim_count = excluded.pre_trim_count`,
     );
-    for (const entryId of entryIds) stmt.run(projectId, entryId, nowMs);
+    for (const entryId of entryIds) stmt.run(projectId, entryId, nowMs, preTrimCounts?.get(entryId) ?? null);
   })();
+}
+
+// Counts total occurrences of each base cache entry hash in a parsed cache file (for crash-safe trim reconciliation).
+export function cacheBaseHashCounts(entries: readonly InboxEntry[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const e of entries) {
+    const base = e.entryId.replace(/_\d+$/, "");
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  return counts;
 }
 
 export function markInboxEntriesTrimmed(db: Database, projectId: string, entryIds: readonly string[], nowMs = Date.now()): void {
   if (entryIds.length === 0) return;
   db.transaction(() => {
-    const stmt = db.query("UPDATE inbox_ack SET trimmed_at = ? WHERE project_id = ? AND entry_id = ?");
+    const stmt = db.query("UPDATE inbox_ack SET trimmed_at = ?, pre_trim_count = NULL WHERE project_id = ? AND entry_id = ?");
     for (const entryId of entryIds) stmt.run(nowMs, projectId, entryId);
   })();
 }
@@ -242,11 +259,29 @@ export function readPendingInboxEntries(
     return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: isInboxFileMode(inbox), hasData: false, unreadable: false };
   }
   if (stat.isFile()) {
-    const acked = getAckedEntryIds(db, projectId, true);
     try {
       const content = readText(inbox.absPath);
       if (!content) return { entries: [], oldestAt: Infinity, mtimeMs: stat.mtimeMs, isFile: true, hasData: false, unreadable: false };
       const parsed = parseCacheEntries(content);
+      const liveCounts = cacheBaseHashCounts(parsed);
+      const ackRows = db
+        .query<{ entry_id: string; pre_trim_count: number | null }, [string]>(
+          "SELECT entry_id, pre_trim_count FROM inbox_ack WHERE project_id = ? AND trimmed_at IS NULL",
+        )
+        .all(projectId);
+      const acked = new Set<string>();
+      const autoTrimmed: string[] = [];
+      for (const row of ackRows) {
+        const base = row.entry_id.replace(/_\d+$/, "");
+        const liveCount = liveCounts.get(base) ?? 0;
+        // If liveCount dropped below pre_trim_count, the file trim already committed before a crash; mark trimmed so surviving copies are never hidden.
+        if (row.pre_trim_count !== null && liveCount < row.pre_trim_count) {
+          autoTrimmed.push(row.entry_id);
+        } else {
+          acked.add(row.entry_id);
+        }
+      }
+      if (autoTrimmed.length > 0) markInboxEntriesTrimmed(db, projectId, autoTrimmed);
       const pending = parsed.filter((e) => !acked.has(e.entryId));
       let oldest = Infinity;
       for (const e of pending) {
