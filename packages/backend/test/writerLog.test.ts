@@ -383,7 +383,37 @@ describe("C3: One writer, activity log, app edits through it", () => {
     const appEvents = readProjectLog(h.alpha, h.allowedRoots(), h.root);
     expect(appEvents.some((e) => e.event.type === "applied" && e.event.source.kind === "app" && e.event.kind === "todo.delete" && e.event.text === "Unmarked task")).toBe(true);
 
-    // 6. Sol B3 / Opus B4: migrator adopts pre-adoption `<!-- pa:n<id> -->` lines and migrates unique legacy hash to an item ID.
+    // 6. R2 fixes: app-edited meeting task transfers ownership to 'app' so reroute never deletes it.
+    expect((await h.send("POST", "/api/todos/edit/end", { session: sess })).status).toBe(200);
+    await h.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "meeting", noteId: 101, occurredAt: ts },
+      items: [{ id: "mted1111", kind: "todo.add", file: ".todos/README.md", text: "Meeting owned task" }],
+    });
+    const listBeforeApp = (await (await h.call("/api/todos")).json()) as {
+      projects: { root: string; revision: string; items: { id: string; line: number; text: string }[] }[];
+    };
+    const mtItem = listBeforeApp.projects[0]!.items.find((i) => i.id === "mted1111")!;
+    const sess2 = "app-edit-mt-1";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: sess2 })).status).toBe(200);
+    const editMt = await h.send("POST", "/api/todos/items", {
+      root: listBeforeApp.projects[0]!.root,
+      session: sess2,
+      revision: listBeforeApp.projects[0]!.revision,
+      edit: { type: "set", line: mtItem.line, current: mtItem.text, text: "User edited in app" },
+    });
+    expect(editMt.status).toBe(200);
+    expect(getIndexedItem(h.db, "alpha", "mted1111")?.sourceKind).toBe("app");
+    const remAfterApp = await h.writer.removeSourceTodoItems({
+      projectId: "alpha",
+      projectRoot: h.alpha,
+      sourceKind: "meeting",
+      sourceId: "101",
+    });
+    expect(remAfterApp.removedIds).toEqual([]);
+    expect(readFileSync(todosPath, "utf8")).toContain("User edited in app");
+
+    // 7. Sol B3 / Opus B4: migrator adopts pre-adoption `<!-- pa:n<id> -->` lines and migrates unique legacy hash to an item ID.
     const migRoot = tempDir("pa-c3-r1-mig-");
     const migConfigDir = join(migRoot, "config");
     const migStateDir = join(migRoot, "state");

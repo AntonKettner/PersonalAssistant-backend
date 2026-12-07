@@ -983,7 +983,7 @@ export async function synthesizeMeeting(options: {
     if (key === "note") return contentHash(current) === options.ownership.note;
     if (key === "timeline") return options.ownership.timeline !== null && contentHash(current) === options.ownership.timeline;
     const parsed = parseTodoLines(current, "Todos file");
-    const tasks = parsed.tasks.map((t) => ({ index: t.index, id: t.marker?.id ?? null, text: t.text, owned: t.marker?.noteId === note.id }));
+    const tasks = parsed.tasks.map((t) => ({ index: t.index, id: t.marker?.id ?? null, text: t.text, open: !t.done, owned: t.marker?.noteId === note.id }));
     const verified = resolveIndexedOwnedIndexes(tasks, targetOwnedItems ?? []);
     return parsed.lines.every((line, idx) => !line || verified.has(idx));
   };

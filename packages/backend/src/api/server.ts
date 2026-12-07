@@ -671,6 +671,23 @@ export function createApi(deps: ApiDeps) {
               indexLogEvents(db, project.projectId, [storedEvent]);
               pendingStoredEventId = storedEventId;
             },
+            onWriteAborted: (info) => {
+              if (!pendingStoredEventId) return;
+              const skippedEvent: ActivityEvent = {
+                v: 1,
+                eventId: crypto.randomUUID(),
+                type: "skipped",
+                ts,
+                storedEventId: pendingStoredEventId,
+                source,
+                itemId: info.itemId,
+                kind: info.kind,
+                file: resolved.relPath,
+                reason: "write_aborted",
+              };
+              appendLogEvents(project.root, project.projectId, resolved.roots, [skippedEvent], homeDir);
+              indexLogEvents(db, project.projectId, [skippedEvent]);
+            },
             onApplied: (info) => {
               const appliedEvent: ActivityEvent = {
                 v: 1,

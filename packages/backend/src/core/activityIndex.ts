@@ -151,10 +151,13 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
     } else if (event.kind === "todo.set") {
       const existing = getIndexedItem(db, projectId, event.itemId);
       if (existing) {
+        // An app edit turns a meeting/thread-owned item into a human-edited survivor so reroute/resync never deletes it.
+        const nextSourceKind = sourceKind === "app" ? "app" : existing.sourceKind;
+        const nextSourceId = sourceKind === "app" ? sourceId : existing.sourceId;
         db.run(
-          `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), last_status_ts = CASE WHEN ? IS NOT NULL THEN ? ELSE last_status_ts END, updated_at = ?
+          `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), source_kind = ?, source_id = ?, last_status_ts = CASE WHEN ? IS NOT NULL THEN ? ELSE last_status_ts END, updated_at = ?
            WHERE project_id = ? AND item_id = ?`,
-          [event.text ?? null, event.status ?? null, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
+          [event.text ?? null, event.status ?? null, nextSourceKind, nextSourceId, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
         );
       } else if (event.text !== undefined) {
         db.run(
@@ -169,10 +172,13 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
         [nowMs, projectId, event.itemId],
       );
     } else if (event.kind === "wish.status" || event.kind === "wish.set") {
+      const existing = getIndexedItem(db, projectId, event.itemId);
+      const nextSourceKind = sourceKind === "app" ? "app" : (existing?.sourceKind ?? sourceKind);
+      const nextSourceId = sourceKind === "app" ? sourceId : (existing?.sourceId ?? sourceId);
       db.run(
-        `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), last_status_ts = CASE WHEN ? IS NOT NULL THEN ? ELSE last_status_ts END, updated_at = ?
+        `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), source_kind = ?, source_id = ?, last_status_ts = CASE WHEN ? IS NOT NULL THEN ? ELSE last_status_ts END, updated_at = ?
          WHERE project_id = ? AND item_id = ?`,
-        [event.text ?? null, event.status ?? null, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
+        [event.text ?? null, event.status ?? null, nextSourceKind, nextSourceId, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
       );
     }
     return;

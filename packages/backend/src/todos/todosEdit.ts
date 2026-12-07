@@ -217,6 +217,7 @@ export function writeTodoEdit(
     adopt?: TodoEditAdoptOptions;
     snapshots?: RevisionSnapshots;
     beforeWriteLog?: (planned: TodoEditAppliedInfo) => void;
+    onWriteAborted?: (planned: TodoEditAppliedInfo) => void;
     onApplied?: (info: TodoEditAppliedInfo) => void;
   },
 ): "ok" | "stale" | "unsupported" {
@@ -268,6 +269,7 @@ export function writeTodoEdit(
 
   if (!file.editable) return "unsupported";
   let createdSnapshot: { absPath: string; canonicalRoot: string; allowedRoots: readonly string[]; homeDir?: string } | null = null;
+  let loggedPlanned: TodoEditAppliedInfo | null = null;
   try {
     const beforeTasks = parseTodoLines(file.text, "Todos file").tasks;
     const targetBefore = effectiveEdit.type === "add" ? undefined : beforeTasks.find((t) => t.line === effectiveEdit.line);
@@ -337,12 +339,21 @@ export function writeTodoEdit(
     }
     // Rule 3: write durable `stored` activity event BEFORE mutating the Markdown file.
     options?.beforeWriteLog?.(plannedInfo);
+    loggedPlanned = plannedInfo;
     atomicWrite(path, next, { expected: file.text, validate, beforeWrite: options?.beforeWrite });
+    loggedPlanned = null;
     createdSnapshot = null;
     options?.snapshots?.record(listed, todosRevision(listed, next), next);
     options?.onApplied?.(plannedInfo);
     return "ok";
   } catch (error) {
+    if (loggedPlanned) {
+      try {
+        options?.onWriteAborted?.(loggedPlanned);
+      } catch {
+        // Best-effort settlement of an aborted app write.
+      }
+    }
     if (createdSnapshot) {
       rollbackPreAdoptionSnapshot(
         createdSnapshot.absPath,
