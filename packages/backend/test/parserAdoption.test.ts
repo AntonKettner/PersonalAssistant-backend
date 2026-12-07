@@ -13,8 +13,8 @@ import { type OpenWhisprNote } from "../src/ingest/openwhispr/db";
 import { applySynthesis, removeMeetingFiles, synthesizeMeeting } from "../src/ingest/openwhispr/executor";
 import { adoptTodoFile, adoptTodosText } from "../src/todos/adopt";
 import { parseTodoLines } from "../src/todos/parser";
-import { listTodos, parseTodos, readTodos } from "../src/todos/todos";
-import { applyTodoEdit, createTodoSessions } from "../src/todos/todosEdit";
+import { listTodos, parseTodos, readTodos, todosRevision } from "../src/todos/todos";
+import { applyTodoEdit, createTodoSessions, writeTodoEdit } from "../src/todos/todosEdit";
 
 const dirs: string[] = [];
 const tempDir = (prefix: string) => {
@@ -687,7 +687,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(res).not.toBeNull();
     expect(readFileSync(todosPath).equals(invalidBytes)).toBe(true);
 
-    // 6. Resync after user copies a meeting task keeps ownership 1:1 so reroute removes only the original.
+    // 6. Resync after user copies a meeting task identically is ambiguous (keeps ownership token and never deletes either copy).
     writeFileSync(todosPath, "");
     const filed = await synthesizeMeeting({
       note: sampleNote(21, "Copy test"),
@@ -724,7 +724,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       homeDir: root,
       keepPaths: [],
     });
-    expect(parseTodos(readFileSync(todosPath, "utf8"), () => null).map((t) => t.text)).toEqual(["Follow up"]);
+    expect(parseTodos(readFileSync(todosPath, "utf8"), () => null).map((t) => t.text)).toEqual(["Follow up", "Follow up"]);
   }, 15_000);
 
   test("R3 regressions: AST fences, safe marker insertion, backslash rename, HTML block append, parent-child guard, ID-scoped reroute & skipped ownership", async () => {
@@ -1027,7 +1027,9 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     // 5. Duplicate ID with renamed copy pasted ABOVE the verified original keeps the original ID on the original row.
     const origOwned = "- [ ] Original <!-- pa id=orig1111 n=1 -->\n";
     const renamedAbove = "- [ ] Renamed copy <!-- pa id=orig1111 n=1 -->\n";
-    const adoptedDup = adoptTodosText(`${renamedAbove}${origOwned}`, { ownedTokens: [todoOwnershipToken(origOwned)] });
+    const adoptedDup = adoptTodosText(`${renamedAbove}${origOwned}`, {
+      ownedTokensForNote: (id) => (id === 1 ? [todoOwnershipToken(origOwned)] : undefined),
+    });
     const dupTasks = parseTodoLines(adoptedDup.content).tasks;
     expect(dupTasks[0]?.marker?.id).not.toBe("orig1111");
     expect(dupTasks[1]?.marker?.id).toBe("orig1111");
@@ -1111,5 +1113,59 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const crossTasks = parseTodoLines(adoptedCross.content).tasks;
     expect(crossTasks[0]?.marker?.id).not.toBe("m1111111");
     expect(crossTasks[1]?.marker?.id).toBe("m1111111");
+  });
+
+  test("R8 structural fixes: ambiguity never touches, note-scoped only, shared AST invariant, AST text-span wish toggle", () => {
+    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
+
+    // 1. Identical copy of a marked task pasted above its original is ambiguous: neither rekeyed by adopt nor deleted by replay.
+    const dupLine = "- [ ] Same task <!-- pa id=same1111 n=1 -->\n";
+    const dupDoc = `## My checklist\n\n${dupLine}\n## Original\n\n${dupLine}`;
+    const tok = todoOwnershipToken(dupLine);
+    const adoptedAmb = adoptTodosText(dupDoc, {
+      ownedTokensForNote: (id) => (id === 1 ? [tok] : undefined),
+    });
+    expect(adoptedAmb.content).toBe(dupDoc);
+    const replayedAmb = applySynthesis(dupDoc, "", 1, {
+      summary_md: "Drop",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    }, { ownershipTodos: [tok] });
+    expect(replayedAmb.todos).toBe(dupDoc);
+
+    // 2. Retiring a task with a surviving human note preserves it; once the note is gone, ownership still allows retiring it.
+    const withNote = "- [ ] Old task <!-- pa id=old11111 n=1 -->\n  - human note\n";
+    const oldTok = todoOwnershipToken("- [ ] Old task <!-- pa id=old11111 n=1 -->\n");
+    const retired = applySynthesis(withNote, "", 1, {
+      summary_md: "Drop",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    }, { ownershipTodos: [oldTok] });
+    expect(retired.todos).toBe(withNote);
+    expect(retired.ownedTodos).toEqual([oldTok]);
+
+    // 3. writeTodoEdit delete refuses structural damage (Setext heading creation or reparenting a human sub-bullet).
+    const editRoot = tempDir("pa-c2-r8-edit-");
+    const setextPath = join(editRoot, "setext.md");
+    const setextDoc = "Intro\n- [ ] Delete me\n---\n";
+    writeFileSync(setextPath, setextDoc);
+    expect(writeTodoEdit(setextPath, setextPath, todosRevision(setextPath, setextDoc), { type: "delete", line: 2, current: "Delete me" }, () => {})).toBe("unsupported");
+    expect(readFileSync(setextPath, "utf8")).toBe(setextDoc);
+
+    const subBulletPath = join(editRoot, "sub.md");
+    const subBulletDoc = "- [ ] Prev\n- [ ] Delete me\n  - keep with me\n";
+    writeFileSync(subBulletPath, subBulletDoc);
+    expect(writeTodoEdit(subBulletPath, subBulletPath, todosRevision(subBulletPath, subBulletDoc), { type: "delete", line: 2, current: "Delete me" }, () => {})).toBe("unsupported");
+    expect(readFileSync(subBulletPath, "utf8")).toBe(subBulletDoc);
+
+    // 4. applyWishEdit preserves 🔁 inside inline code AND strips 🔁 on unmarked reopened wishes containing inline code.
+    const codeWithReopen = "- ✅ Run `step. 🔁 now` <!-- pa id=wcode111 -->\n";
+    const doneWithCode = applyWishEdit(codeWithReopen, { type: "set", line: 1, textMd: "Run `step. 🔁 now`", status: "done" });
+    expect(doneWithCode).toBe("- ✅ Run `step. 🔁 now` <!-- pa id=wcode111 -->\n");
+    const unmarkedWithCode = "- ✅ Run `step` 🔁\n";
+    const doneUnmarked = applyWishEdit(unmarkedWithCode, { type: "set", line: 1, textMd: "Run `step` 🔁", status: "done" });
+    expect(doneUnmarked).toBe("- ✅ Run `step`\n");
   });
 });

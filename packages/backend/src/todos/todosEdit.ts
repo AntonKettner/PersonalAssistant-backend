@@ -2,7 +2,7 @@ import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { adoptTodosText, rollbackPreAdoptionSnapshot } from "./adopt";
-import { lineEnding, parseTodoLines, type ParsedTask } from "./parser";
+import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
 import { editableText, MAX_BYTES, readTodos, todosRevision, type TodosFile } from "./todos";
 
 export type TodoEdit =
@@ -123,7 +123,15 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit): bo
   } catch {
     return false;
   }
-  if (!Bun.deepEquals(oldParsed.codeBlockSignatures, nextParsed.codeBlockSignatures)) return false;
+  if (
+    !Bun.deepEquals(oldParsed.codeBlockSignatures, nextParsed.codeBlockSignatures) ||
+    !Bun.deepEquals(oldParsed.headingSignatures, nextParsed.headingSignatures)
+  ) {
+    return false;
+  }
+  if (edit.type === "delete") {
+    if (survivingBlockStructure(before, new Set([edit.line])) !== survivingBlockStructure(after)) return false;
+  }
   const mapRows = (parsed: ReturnType<typeof parseTodoLines>) =>
     parsed.tasks.map((task) => ({
       line: task.line,

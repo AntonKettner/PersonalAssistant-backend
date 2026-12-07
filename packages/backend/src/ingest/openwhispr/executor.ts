@@ -36,7 +36,7 @@ import {
   resolveSafePath,
 } from "../../core/safety";
 import { adoptTodoFile } from "../../todos/adopt";
-import { fencedLines, lineEnding, parseTodoLines, splitLinesPreservingEndings } from "../../todos/parser";
+import { fencedLines, lineEnding, parseTodoLines, splitLinesPreservingEndings, survivingBlockStructure } from "../../todos/parser";
 import { MAX_BYTES, readTodos, TodosTooLargeError } from "../../todos/todos";
 import { type OpenWhisprNote } from "./db";
 import { meetingSummaryLine, renderTranscript } from "./render";
@@ -69,7 +69,7 @@ function meetingTodoIndexes(lines: readonly string[], noteId: number): number[] 
     .map((task) => task.index);
 }
 
-// Single ownership resolver shared by replay, cleanup, and ownership carry-forward (unambiguous for legacy hashes).
+// Single ownership resolver shared by replay and cleanup: any token (id-scoped or legacy) matches only when unique.
 function resolveOwnedTodoIndexes(
   lines: readonly string[],
   noteId: number,
@@ -77,22 +77,26 @@ function resolveOwnedTodoIndexes(
   candidateIndexes?: readonly number[],
 ): Set<number> {
   const indexes = candidateIndexes ?? meetingTodoIndexes(lines, noteId);
-  const idTokens = ownershipTodos.filter((entry) => entry.startsWith("id:"));
-  const legacyTokens = ownershipTodos.filter((entry) => !entry.startsWith("id:"));
   const matched = new Set<number>();
-  for (const index of indexes) {
-    const line = lines[index] ?? "";
-    const idIdx = idTokens.findIndex((token) => matchesTodoOwnershipHash(line, noteId, [token]));
-    if (idIdx >= 0) {
-      idTokens.splice(idIdx, 1);
-      matched.add(index);
-    }
-  }
-  for (const token of legacyTokens) {
+  for (const token of ownershipTodos) {
     const hits = indexes.filter((index) => !matched.has(index) && matchesTodoOwnershipHash(lines[index] ?? "", noteId, [token]));
     if (hits.length === 1) matched.add(hits[0]!);
   }
   return matched;
+}
+
+function ambiguousOwnershipTokens(
+  lines: readonly string[],
+  noteId: number,
+  ownershipTodos: readonly string[],
+  candidateIndexes: readonly number[],
+): string[] {
+  const preserved: string[] = [];
+  for (const token of ownershipTodos) {
+    const hits = candidateIndexes.filter((index) => matchesTodoOwnershipHash(lines[index] ?? "", noteId, [token]));
+    if (hits.length > 1) preserved.push(token);
+  }
+  return preserved;
 }
 
 const taskSignature = (task: { text: string; indent: string; bullet: string; done: boolean; marker: { id: string | null; noteId: number | null } | null }) =>
@@ -112,16 +116,21 @@ function safeRemoveTodoLines(lines: string[], removeIndexes: readonly number[], 
   if (removeIndexes.length === 0) return;
   const sortedDesc = [...new Set(removeIndexes)].sort((a, b) => b - a);
   const removeSet = new Set(sortedDesc);
-  const before = parseTodoLines(lines.join(""), "Todos file");
+  const beforeText = lines.join("");
+  const before = parseTodoLines(beforeText, "Todos file");
   const byIndex = new Map(before.tasks.map((t) => [t.index, t]));
   const intact = (
+    beforeDoc: string,
+    afterDoc: string,
     after: ReturnType<typeof parseTodoLines>,
     ref: ReturnType<typeof parseTodoLines>,
+    excludedLineNums: ReadonlySet<number>,
     expectedSigs: string[],
   ) =>
     Bun.deepEquals(after.codeBlockSignatures, ref.codeBlockSignatures) &&
     Bun.deepEquals(after.headingSignatures, ref.headingSignatures) &&
-    Bun.deepEquals(after.tasks.map(taskSignature), expectedSigs);
+    Bun.deepEquals(after.tasks.map(taskSignature), expectedSigs) &&
+    survivingBlockStructure(beforeDoc, excludedLineNums) === survivingBlockStructure(afterDoc);
 
   const canBatch = sortedDesc.every((index) => {
     const task = byIndex.get(index);
@@ -129,10 +138,12 @@ function safeRemoveTodoLines(lines: string[], removeIndexes: readonly number[], 
   });
   if (canBatch) {
     const expectedSigs = before.tasks.filter((t) => !removeSet.has(t.index)).map(taskSignature);
+    const excludedLineNums = new Set(sortedDesc.map((i) => i + 1));
     const saved = sortedDesc.map((index) => [index, lines[index] ?? ""] as const);
     for (const [index] of saved) lines[index] = "";
     try {
-      if (intact(parseTodoLines(lines.join(""), "Todos file"), before, expectedSigs)) return;
+      const afterDoc = lines.join("");
+      if (intact(beforeText, afterDoc, parseTodoLines(afterDoc, "Todos file"), before, excludedLineNums, expectedSigs)) return;
     } catch {
       // Fall through to bottom-to-top per-line validation.
     }
@@ -140,14 +151,17 @@ function safeRemoveTodoLines(lines: string[], removeIndexes: readonly number[], 
   }
   for (const index of sortedDesc) {
     const original = lines[index] ?? "";
-    const current = parseTodoLines(lines.join(""), "Todos file");
+    const currentDoc = lines.join("");
+    const current = parseTodoLines(currentDoc, "Todos file");
     const task = current.tasks.find((t) => t.index === index);
     if (task && hasSurvivingChildren(current.lines, task, new Set([index]))) continue;
     const keepSigs = current.tasks.filter((t) => t.index !== index).map(taskSignature);
+    const excludedLineNums = new Set([index + 1]);
     lines[index] = "";
     let ok = false;
     try {
-      ok = intact(parseTodoLines(lines.join(""), "Todos file"), current, keepSigs);
+      const afterDoc = lines.join("");
+      ok = intact(currentDoc, afterDoc, parseTodoLines(afterDoc, "Todos file"), current, excludedLineNums, keepSigs);
     } catch {
       ok = false;
     }
@@ -155,7 +169,8 @@ function safeRemoveTodoLines(lines: string[], removeIndexes: readonly number[], 
       // If removing the line merges adjacent blocks (e.g. paragraph + `---` -> Setext heading), try a blank separator.
       lines[index] = newline;
       try {
-        ok = intact(parseTodoLines(lines.join(""), "Todos file"), current, keepSigs);
+        const afterDoc = lines.join("");
+        ok = intact(currentDoc, afterDoc, parseTodoLines(afterDoc, "Todos file"), current, excludedLineNums, keepSigs);
       } catch {
         ok = false;
       }
@@ -212,8 +227,10 @@ function applyTodos(
   // Track exact pre-append owned row indexes separately from newly appended IDs so copies can never be claimed.
   const ownedExistingIndexes = new Set<number>();
   const ownedAppendedIds = new Set<string>();
+  const preservedAmbiguousTokens: string[] = [];
   let replaced: typeof openOwned;
   if (options?.ownershipTodos !== undefined) {
+    const allOpenOwnedIndexes = tasks.filter((t) => t.owned && t.open).map((t) => t.index);
     const verified = resolveOwnedTodoIndexes(lines, noteId, options.ownershipTodos, openOwned.map((t) => t.index));
     const verifiedAmbiguous = resolveOwnedTodoIndexes(
       lines,
@@ -222,6 +239,7 @@ function applyTodos(
       tasks.filter((t) => t.owned && t.open && ambiguous.has(t.index)).map((t) => t.index),
     );
     for (const idx of verifiedAmbiguous) ownedExistingIndexes.add(idx);
+    preservedAmbiguousTokens.push(...ambiguousOwnershipTokens(lines, noteId, options.ownershipTodos, allOpenOwnedIndexes));
     replaced = openOwned.filter((task) => verified.has(task.index));
     const replacedKeys = new Set(replaced.map((task) => normalizeTodo(task.text)));
     // Unowned open rows satisfy matching adds only when no verified owned row holds that key (so verified rows can still retire).
@@ -362,6 +380,9 @@ function applyTodos(
     if (ownedFinalIndexes.has(task.index) || (task.marker.id !== null && ownedAppendedIds.has(task.marker.id))) {
       ownedTodos.push(todoOwnershipToken(finalLines[task.index] ?? ""));
     }
+  }
+  for (const token of preservedAmbiguousTokens) {
+    if (!ownedTodos.includes(token)) ownedTodos.push(token);
   }
   return { content, audit, ownedTodos };
 }
@@ -717,8 +738,7 @@ export async function synthesizeMeeting(options: {
       policy: live.todosDecision.policy,
       homeDir,
       hasOpenEditSession: options.hasOpenTodoSession,
-      ownedTokens: options.ownership?.todos,
-      ownedTokensForNote: (id) => (id === note.id ? options.ownership?.todos : undefined) ?? options.ownedTokensForNote?.(id),
+      ownedTokensForNote: (id) => (id === note.id ? options.ownership?.todos : options.ownedTokensForNote?.(id)),
       validate: () => {
         const recheck = preflight();
         if (recheck.paths.todos !== live.todosDecision.absPath || !recheck.todosDecision.writable) {

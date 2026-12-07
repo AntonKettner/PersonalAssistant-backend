@@ -197,6 +197,39 @@ function blockShape(markdown: string, ignoreHtml?: string): { shape: string; saw
   return { shape: JSON.stringify(out), sawIgnored };
 }
 
+// Serializes the surviving Markdown block structure, omitting listItems starting on `excludedLines` (1-based).
+export function survivingBlockStructure(source: string, excludedLines?: ReadonlySet<number>): string {
+  const normalized = source.startsWith("\uFEFF") ? source.slice(1) : source;
+  const tree = fromMarkdown(normalized) as unknown as MdNode;
+  const serialize = (node: MdNode): unknown => {
+    const startLine = node.position?.start?.line;
+    if (node.type === "listItem" && startLine !== undefined && excludedLines?.has(startLine)) {
+      return null;
+    }
+    if (node.type === "list") {
+      const items = (node.children ?? []).map(serialize).filter((c) => c !== null);
+      return items.length > 0 ? { type: "list", children: items } : null;
+    }
+    if (node.type === "listItem") {
+      // Keep non-first-paragraph children (nested lists, continuations, code blocks) to detect reparenting.
+      const children = (node.children ?? []).map(serialize).filter((c) => c !== null);
+      return { type: "listItem", children };
+    }
+    if (node.type === "code" || node.type === "html" || node.type === "thematicBreak") {
+      return { type: node.type, ...(node.value !== undefined ? { value: node.value } : {}) };
+    }
+    if (node.type === "heading" && node.position?.start?.offset !== undefined && node.position?.end?.offset !== undefined) {
+      return { type: "heading", raw: normalized.slice(node.position.start.offset, node.position.end.offset) };
+    }
+    if (node.children) {
+      const children = node.children.map(serialize).filter((c) => c !== null);
+      return { type: node.type, ...(children.length > 0 ? { children } : {}) };
+    }
+    return { type: node.type, ...(node.value !== undefined ? { value: node.value } : {}) };
+  };
+  return JSON.stringify(serialize(tree));
+}
+
 // Verifies that stamping `markerRaw` into a list item produces an AST HTML marker without changing Markdown structure.
 export function isSafeMarkerStamp(beforeItem: string, afterItem: string, markerRaw: string): boolean {
   const before = blockShape(beforeItem);

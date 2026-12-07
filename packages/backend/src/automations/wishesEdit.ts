@@ -29,30 +29,64 @@ function oneLine(text: string): string {
 const endingOf = (line: string) => /\r?\n$/.exec(line)?.[0] ?? "";
 const bodyOf = (line: string) => line.replace(/\r?\n$/, "");
 
-// Line range [start, end) and line-level HTML comment end columns for the list item whose bullet is on `line`.
-function itemMeta(markdown: string, line: number): { range: [number, number]; htmlEndCols: { endCol: number; value: string }[] } | null {
+// Line range [start, end), HTML comment spans, and plain text spans for the list item whose bullet is on `line`.
+function itemMeta(markdown: string, line: number): {
+  range: [number, number];
+  htmlEndCols: { endCol: number; value: string }[];
+  textSpans: { startCol: number; endCol: number }[];
+} | null {
   const sourceText = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
   for (const block of fromMarkdown(sourceText).children) {
     if (block.type !== "list") continue;
     for (const item of block.children) {
       if (item.position?.start.line !== line) continue;
       const htmlEndCols: { endCol: number; value: string }[] = [];
+      const textSpans: { startCol: number; endCol: number }[] = [];
       const first = item.children[0];
-      const collect = (nodes: unknown[]) => {
+      const collect = (nodes: unknown[], inTextContainer: boolean) => {
         for (const raw of nodes) {
-          const node = raw as { type?: string; value?: string; position?: { start?: { line?: number }; end?: { column?: number } }; children?: unknown[] };
+          const node = raw as {
+            type?: string;
+            value?: string;
+            position?: { start?: { line?: number; column?: number }; end?: { line?: number; column?: number } };
+            children?: unknown[];
+          };
           if (node.type === "html" && node.value && node.position?.start?.line === line && node.position?.end?.column !== undefined) {
             htmlEndCols.push({ endCol: node.position.end.column, value: node.value });
+          } else if (
+            inTextContainer &&
+            node.type === "text" &&
+            node.position?.start?.line === line &&
+            node.position?.end?.line === line &&
+            node.position.start.column !== undefined &&
+            node.position.end.column !== undefined
+          ) {
+            textSpans.push({ startCol: node.position.start.column, endCol: node.position.end.column });
+          } else if (node.children && (node.type === "emphasis" || node.type === "strong")) {
+            collect(node.children, inTextContainer);
           } else if (node.children) {
-            collect(node.children);
+            collect(node.children, false);
           }
         }
       };
-      if (first?.type === "paragraph") collect(first.children);
-      return { range: [line - 1, item.position.end.line], htmlEndCols };
+      if (first?.type === "paragraph") collect(first.children, true);
+      return { range: [line - 1, item.position.end.line], htmlEndCols, textSpans };
     }
   }
   return null;
+}
+
+// Removes reopened `🔁` marks only where they fall inside AST `text` nodes (never inside inline code).
+function stripReopenedInTextSpans(
+  bodyBeforeMarker: string,
+  restStartCol: number,
+  textSpans: readonly { startCol: number; endCol: number }[],
+): string {
+  return bodyBeforeMarker.replace(REOPENED_MARKS, (match, offset: number) => {
+    const emojiOffset = match.indexOf("🔁");
+    const col = restStartCol + offset + (emojiOffset >= 0 ? emojiOffset : 0);
+    return textSpans.some((span) => col >= span.startCol && col < span.endCol) ? "" : match;
+  });
 }
 
 function findWish(markdown: string, line: number, textMd: string) {
@@ -107,7 +141,7 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const rawLineBody = bodyOf(lineBom ? original.slice(1) : original);
   const match = BULLET.exec(rawLineBody);
   if (!meta || !match) throw new WishEditError("unsupported");
-  const { range, htmlEndCols } = meta;
+  const { range, htmlEndCols, textSpans } = meta;
   if (edit.type === "delete") {
     lines.splice(range[0], range[1] - range[0]);
     return restoreBom(lines.join(""));
@@ -128,8 +162,9 @@ function applyOne(markdown: string, edit: WishEdit): string {
   // The text field shows the wish's first paragraph, so only a one-line paragraph is rewritten.
   if (edit.text !== undefined && parsed.text !== edit.textMd.trim()) throw new WishEditError("unsupported");
   const status = edit.status ?? wish.status;
+  const restStartCol = rawLineBody.length - rest.length + 1;
   const body = edit.text === undefined
-    ? (edit.status && (parsed.marker !== null || !rawLineBody.includes("`")) ? parsed.bodyBeforeMarker.replace(REOPENED_MARKS, "") : parsed.bodyBeforeMarker)
+    ? (edit.status ? stripReopenedInTextSpans(parsed.bodyBeforeMarker, restStartCol, textSpans) : parsed.bodyBeforeMarker)
     : oneLine(edit.text).replace(REOPENED_MARKS, "");
   const ending = endingOf(original);
   lines[edit.line - 1] = status === "none" ? `${lineBom}${prefix}${body}${marker}${ending}` : `${lineBom}${prefix}${MARKERS[status]} ${body}${marker}${ending}`;

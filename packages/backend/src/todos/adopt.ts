@@ -48,7 +48,6 @@ export function adoptTodosText(
   source: string,
   options?: {
     nextId?: (used: ReadonlySet<string>) => string;
-    ownedTokens?: readonly string[];
     ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
   },
 ): AdoptTodosTextResult {
@@ -66,17 +65,19 @@ export function adoptTodosText(
       byId.set(task.marker.id, group);
     }
   }
-  // For duplicate IDs, reserve the existing ID for the unique row verified by note-scoped ownership evidence.
+  // Reserve duplicate IDs for a uniquely verified owner; defer rekeying when multiple rows match the same owned token.
   const reservedOwnerById = new Map<string, number>();
+  const ambiguousIds = new Set<string>();
   for (const [id, group] of byId) {
     if (group.length < 2) continue;
     const matches = group.filter((task) => {
       const noteId = task.marker?.noteId;
       if (noteId === null || noteId === undefined) return false;
-      const tokens = options?.ownedTokensForNote?.(noteId) ?? options?.ownedTokens;
+      const tokens = options?.ownedTokensForNote?.(noteId);
       return tokens !== undefined && tokens.length > 0 && matchesTodoOwnershipHash(lines[task.index] ?? "", noteId, tokens);
     });
     if (matches.length === 1) reservedOwnerById.set(id, matches[0]!.index);
+    else if (matches.length > 1) ambiguousIds.add(id);
   }
   const seenIds = new Set<string>();
   const alloc = options?.nextId ?? generateItemId;
@@ -130,6 +131,7 @@ export function adoptTodosText(
       upgraded++;
       continue;
     }
+    if (ambiguousIds.has(task.marker.id)) continue;
     const reservedFor = reservedOwnerById.get(task.marker.id);
     if (seenIds.has(task.marker.id) || (reservedFor !== undefined && reservedFor !== task.index)) {
       const id = alloc(allIds);
@@ -184,7 +186,6 @@ export function adoptTodoFile(options: {
   hasOpenEditSession?: () => boolean;
   validate?: () => void;
   nextId?: (used: ReadonlySet<string>) => string;
-  ownedTokens?: readonly string[];
   ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
 }): AdoptTodoFileResult {
   if (options.hasOpenEditSession?.()) {
@@ -217,7 +218,6 @@ export function adoptTodoFile(options: {
   if (!file.editable) return { status: "skipped", reason: "uneditable", content: file.text };
   const result = adoptTodosText(file.text, {
     nextId: options.nextId,
-    ownedTokens: options.ownedTokens,
     ownedTokensForNote: options.ownedTokensForNote,
   });
   if (!result.changed) return { status: "unchanged", content: file.text };
