@@ -1,0 +1,356 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { stringify } from "yaml";
+import { parseWishes } from "../src/automations/wishesMarkdown";
+import { createActivityApi } from "../src/core/activityApi";
+import { getIndexedItem, isItemTombstoned } from "../src/core/activityIndex";
+import { type SourceRef } from "../src/core/activityLog";
+import { createProjectLocks } from "../src/core/projectLock";
+import { createProjectRegistry } from "../src/core/registry";
+import { loadSettings } from "../src/core/settings";
+import { openState } from "../src/core/state";
+import { createProjectWriter } from "../src/core/writer";
+
+const dirs: string[] = [];
+const tempDir = (prefix: string) => {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return realpathSync(dir);
+};
+afterAll(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
+function runGit(cwd: string, ...args: string[]) {
+  const proc = Bun.spawnSync({ cmd: ["git", ...args], cwd, stdout: "pipe", stderr: "pipe" });
+  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
+}
+
+function makeEnv(prefix = "pa-c6-") {
+  const root = tempDir(prefix);
+  const configDir = join(root, "config");
+  const stateDir = join(root, "state");
+  const privat = join(root, "Privat");
+  const projects = join(root, "Projects");
+  const alpha = join(privat, "alpha");
+  mkdirSync(configDir, { recursive: true });
+  mkdirSync(stateDir, { recursive: true });
+  mkdirSync(projects, { recursive: true });
+  mkdirSync(join(alpha, ".todos"), { recursive: true });
+  mkdirSync(join(alpha, ".chat-wishes"), { recursive: true });
+  mkdirSync(join(alpha, ".meetings"), { recursive: true });
+  runGit(alpha, "init", "-q");
+  writeFileSync(join(configDir, "config.yaml"), stringify({ version: 1, roots: { privat, projects } }));
+  writeFileSync(
+    join(configDir, "routes.yaml"),
+    stringify({
+      version: 1,
+      routes: [
+        {
+          id: "alpha",
+          name: "Alpha",
+          root_path: alpha,
+          notes_dir: ".meetings",
+          raw_transcripts_dir: ".meetings/raw",
+          todos_path: ".todos/README.md",
+          timeline_path: ".meetings/timeline.md",
+        },
+      ],
+    }),
+  );
+  writeFileSync(join(alpha, ".todos/README.md"), "# Todos\n\n- [ ] Existing task <!-- pa id=t-existing -->\n");
+  writeFileSync(
+    join(alpha, ".chat-wishes/wishes.md"),
+    "# Wishes\n\n## Core\n\n- ⬜ Sorting works ([Thread A](<https://app.t3.codes/threads/p/t1>)) <!-- pa id=w-existing -->\n",
+  );
+  writeFileSync(join(alpha, ".meetings/timeline.md"), "# Timeline\n\n");
+
+  const db = openState(stateDir);
+  const settings = loadSettings({ configDir, stateDir, homeDir: root });
+  const registry = createProjectRegistry({
+    db,
+    settings: () => settings.get(),
+    homeDir: root,
+  });
+  registry.list(true);
+  const locks = createProjectLocks();
+  let editorOpen = false;
+  const writer = createProjectWriter({
+    db,
+    registry,
+    locks,
+    allowedRoots: () => [privat, projects],
+    backupDir: join(stateDir, "backups"),
+    homeDir: root,
+  });
+  const api = createActivityApi({
+    db,
+    registry,
+    locks,
+    allowedRoots: () => [privat, projects],
+    homeDir: root,
+    hasOpenEditor: () => editorOpen,
+    meetingTitle: (id) => (id === 55 ? "Habermas Besprechung" : null),
+  });
+  return {
+    root,
+    alpha,
+    db,
+    registry,
+    writer,
+    api,
+    setEditorOpen: (open: boolean) => {
+      editorOpen = open;
+    },
+  };
+}
+
+describe("C6: Activity API, undo, refusal reasons, and multi-source wishes", () => {
+  test("lists activity with quotes and links, and undoes all item kinds cleanly", async () => {
+    const env = makeEnv("pa-c6-undo-");
+    const meetingSource: SourceRef = {
+      kind: "meeting",
+      noteId: 55,
+      title: "Habermas Besprechung",
+      occurredAt: "2026-12-01T10:00:00.000Z",
+    };
+
+    const { storedEventId } = await env.writer.storeAndApply({
+      projectId: "alpha",
+      source: meetingSource,
+      items: [
+        {
+          id: "t-new",
+          kind: "todo.add",
+          file: ".todos/README.md",
+          text: "Send benchmark results",
+          quote: "Please send the benchmark results by Friday.",
+        },
+        {
+          id: "t-existing",
+          kind: "todo.done",
+          file: ".todos/README.md",
+          text: "Existing task",
+          from: false,
+          quote: "We already finished the existing task.",
+        },
+        {
+          id: "w-new",
+          kind: "wish.add",
+          file: ".chat-wishes/wishes.md",
+          heading: "Core",
+          text: "Export PDF reports",
+          status: "open",
+          quote: "I wish we could export PDF reports.",
+        },
+        {
+          id: "w-existing",
+          kind: "wish.status",
+          file: ".chat-wishes/wishes.md",
+          from: "open",
+          status: "done",
+          quote: "Sorting works great now.",
+        },
+        {
+          id: "w-existing",
+          kind: "wish.detail",
+          file: ".chat-wishes/wishes.md",
+          text: "Verified with 10k rows",
+          quote: "We verified sorting with 10k rows.",
+        },
+        {
+          id: "p-1",
+          kind: "progress.add",
+          file: ".meetings/timeline.md",
+          date: "2026-12-01",
+          event: "Shipped v2 sorting",
+          quote: "We shipped v2 sorting today.",
+        },
+      ],
+    });
+
+    const listed = env.api.listActivity({ projectId: "alpha" });
+    expect(listed.groups.length).toBe(1);
+    const group = listed.groups[0]!;
+    expect(group.source.kind).toBe("meeting");
+    expect(group.source.noteId).toBe(55);
+    expect(group.source.link).toBe("pa-meeting://55");
+    expect(group.source.title).toBe("Habermas Besprechung");
+    expect(group.items.length).toBe(6);
+    expect(group.items.every((i) => i.outcome === "applied" && i.canUndo && Boolean(i.quote))).toBe(true);
+
+    // Undo whole source (all 6 items).
+    const undoAll = await env.api.undoActivity({ projectId: "alpha", storedEventId });
+    expect(undoAll.ok).toBe(true);
+    expect(undoAll.refused).toEqual([]);
+    expect(undoAll.undone.length).toBe(6);
+
+    // Verify files on disk reverted cleanly.
+    const todosAfter = readFileSync(join(env.alpha, ".todos/README.md"), "utf8");
+    expect(todosAfter).not.toContain("Send benchmark results");
+    expect(todosAfter).toContain("- [ ] Existing task");
+
+    const wishesAfter = readFileSync(join(env.alpha, ".chat-wishes/wishes.md"), "utf8");
+    expect(wishesAfter).not.toContain("Export PDF reports");
+    expect(wishesAfter).toContain("- ⬜ Sorting works");
+    expect(wishesAfter).not.toContain("Verified with 10k rows");
+
+    const timelineAfter = readFileSync(join(env.alpha, ".meetings/timeline.md"), "utf8");
+    expect(timelineAfter).not.toContain("Shipped v2 sorting");
+    expect(timelineAfter).not.toContain("pa:note:55");
+
+    // Non-creation undos (todo.done, wish.status) must NOT mark the underlying items deleted in item_index.
+    expect(getIndexedItem(env.db, "alpha", "t-existing")?.deleted).toBe(false);
+    expect(getIndexedItem(env.db, "alpha", "t-existing")?.status).toBe("open");
+    expect(getIndexedItem(env.db, "alpha", "w-existing")?.deleted).toBe(false);
+    expect(getIndexedItem(env.db, "alpha", "w-existing")?.status).toBe("open");
+
+    // Tombstone created for undone creation so replay won't bring it back.
+    expect(isItemTombstoned(env.db, "alpha", "meeting", "55", "todo.add", "t-new", "Please send the benchmark results by Friday.")).toBe(true);
+
+    // Second undo is refused with already_undone.
+    const again = await env.api.undoActivity({ projectId: "alpha", storedEventId, itemId: "t-new" });
+    expect(again.ok).toBe(false);
+    expect(again.error).toBe("already_undone");
+  }, 15_000);
+
+  test("refuses undo when a person or a later entry changed the item since, or when editor is open", async () => {
+    const env = makeEnv("pa-c6-refuse-");
+    const m1: SourceRef = { kind: "meeting", noteId: 10, title: "Meeting 1", occurredAt: "2026-12-01T10:00:00.000Z" };
+    const m2: SourceRef = { kind: "meeting", noteId: 11, title: "Meeting 2", occurredAt: "2026-12-02T10:00:00.000Z" };
+
+    const { storedEventId: ev1Id } = await env.writer.storeAndApply({
+      projectId: "alpha",
+      source: m1,
+      items: [
+        { id: "todo-1", kind: "todo.add", file: ".todos/README.md", text: "Item one", quote: "Do item one" },
+        { id: "todo-2", kind: "todo.add", file: ".todos/README.md", text: "Item two", quote: "Do item two" },
+      ],
+    });
+
+    // Later meeting completes todo-1.
+    await env.writer.storeAndApply({
+      projectId: "alpha",
+      source: m2,
+      items: [{ id: "todo-1", kind: "todo.done", file: ".todos/README.md", text: "Item one", from: false, quote: "Item one is done" }],
+    });
+
+    // Human edits todo-2 directly on disk.
+    const todoFile = join(env.alpha, ".todos/README.md");
+    writeFileSync(todoFile, readFileSync(todoFile, "utf8").replace("Item two", "Item two (edited by user)"));
+
+    const listed = env.api.listActivity({ projectId: "alpha" });
+    const g1 = listed.groups.find((g) => g.id === ev1Id)!;
+    const e1 = g1.items.find((i) => i.itemId === "todo-1")!;
+    const e2 = g1.items.find((i) => i.itemId === "todo-2")!;
+    expect(e1.canUndo).toBe(false);
+    expect(e1.undoRefusalReason).toBe("changed_by_later_entry");
+    expect(e2.canUndo).toBe(false);
+    expect(e2.undoRefusalReason).toBe("changed_by_user");
+
+    // Whole-source undo refuses both with exact reasons.
+    const res = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev1Id });
+    expect(res.ok).toBe(false);
+    expect(res.refused).toContainEqual({ itemId: "todo-1", kind: "todo.add", reason: "changed_by_later_entry" });
+    expect(res.refused).toContainEqual({ itemId: "todo-2", kind: "todo.add", reason: "changed_by_user" });
+
+    // Open editor refuses undo.
+    env.setEditorOpen(true);
+    const editorRes = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev1Id, itemId: "todo-1" });
+    expect(editorRes.ok).toBe(false);
+    expect(editorRes.error).toBe("editor_open");
+  });
+
+  test("parseWishes collects multiple thread and meeting sources per wish", () => {
+    const md = [
+      "# Wishes",
+      "",
+      "## Core",
+      "",
+      "- ⬜ Unified search ([Thread A](<https://app.t3.codes/threads/p/t1>)) <!-- pa id=w1 -->",
+      "  - Also requested in [Weekly Sync](<pa-meeting://42>)",
+      "- ⬜ Meeting only ([Kickoff](<pa-meeting://7>)) <!-- pa id=w2 -->",
+    ].join("\n");
+    const parsed = parseWishes(md);
+    const wishes = parsed.sections[0]!.wishes;
+    expect(wishes[0]!.sources).toEqual([
+      { threadId: "t1", title: "Thread A", link: "https://app.t3.codes/threads/p/t1" },
+      { threadId: "meeting:42", title: "Weekly Sync", link: "pa-meeting://42" },
+    ]);
+    expect(wishes[1]!.sources).toEqual([
+      { threadId: "meeting:7", title: "Kickoff", link: "pa-meeting://7" },
+    ]);
+  });
+
+  test("R1 regressions: duplicate wish markers, timeline block scoping, multi-op same itemId, and unblocking after later undo", async () => {
+    const env = makeEnv("pa-c6-r1-");
+    const m1: SourceRef = { kind: "meeting", noteId: 20, title: "M1", occurredAt: "2026-12-01T10:00:00.000Z" };
+    const m2: SourceRef = { kind: "meeting", noteId: 21, title: "M2", occurredAt: "2026-12-02T10:00:00.000Z" };
+
+    // 1. Multi-op same itemId in one stored event (wish.status + wish.detail) undo independently.
+    const { storedEventId: ev1 } = await env.writer.storeAndApply({
+      projectId: "alpha",
+      source: m1,
+      items: [
+        { id: "todo-a", kind: "todo.add", file: ".todos/README.md", text: "Task A", quote: "Do task A" },
+        { id: "w-existing", kind: "wish.status", file: ".chat-wishes/wishes.md", from: "open", status: "done", quote: "Sorting is done" },
+        { id: "w-existing", kind: "wish.detail", file: ".chat-wishes/wishes.md", text: "Benchmarked 10k rows", quote: "We benchmarked 10k rows" },
+        { id: "prog-a", kind: "progress.add", file: ".meetings/timeline.md", date: "2026-12-01", event: "Shipped A", quote: "Shipped A" },
+      ],
+    });
+
+    // Undo ONLY wish.detail -> wish.status stays applied and undoable.
+    const undoDetail = await env.api.undoActivity({
+      projectId: "alpha",
+      storedEventId: ev1,
+      itemId: "w-existing",
+      itemKind: "wish.detail",
+      itemText: "Benchmarked 10k rows",
+    });
+    expect(undoDetail.ok).toBe(true);
+    const afterDetail = env.api.listActivity({ projectId: "alpha" }).groups.find((g) => g.id === ev1)!;
+    expect(afterDetail.items.find((i) => i.kind === "wish.detail")?.outcome).toBe("undone");
+    expect(afterDetail.items.find((i) => i.kind === "wish.status")?.outcome).toBe("applied");
+    expect(afterDetail.items.find((i) => i.kind === "wish.status")?.canUndo).toBe(true);
+
+    // 2. Duplicate pa id= markers in wishes.md -> refused with ambiguous_id (never edits first line).
+    const wishesPath = join(env.alpha, ".chat-wishes/wishes.md");
+    writeFileSync(wishesPath, readFileSync(wishesPath, "utf8") + "- ✅ Duplicate line <!-- pa id=w-existing -->\n");
+    const dupRes = await env.api.undoActivity({
+      projectId: "alpha",
+      storedEventId: ev1,
+      itemId: "w-existing",
+      itemKind: "wish.status",
+    });
+    expect(dupRes.ok).toBe(false);
+    expect(dupRes.error).toBe("ambiguous_id");
+
+    // 3. Timeline undo scoped strictly to source's pa:note block (human line outside block is never deleted).
+    const timelinePath = join(env.alpha, ".meetings/timeline.md");
+    writeFileSync(timelinePath, "# Timeline\n\n- 2026-12-01 — Shipped A\n\n");
+    const tlRes = await env.api.undoActivity({
+      projectId: "alpha",
+      storedEventId: ev1,
+      itemId: "prog-a",
+      itemKind: "progress.add",
+    });
+    expect(tlRes.ok).toBe(false);
+    expect(tlRes.error).toBe("changed_by_user");
+    expect(readFileSync(timelinePath, "utf8")).toContain("- 2026-12-01 — Shipped A");
+
+    // 4. Undoing a later entry (M2 todo.done) unblocks undoing the earlier entry (M1 todo.add).
+    const { storedEventId: ev2 } = await env.writer.storeAndApply({
+      projectId: "alpha",
+      source: m2,
+      items: [{ id: "todo-a", kind: "todo.done", file: ".todos/README.md", text: "Task A", from: false, quote: "Task A done" }],
+    });
+    const blocked = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev1, itemId: "todo-a", itemKind: "todo.add" });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toBe("changed_by_later_entry");
+
+    const undoM2 = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev2, itemId: "todo-a", itemKind: "todo.done" });
+    expect(undoM2.ok).toBe(true);
+    const unblocked = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev1, itemId: "todo-a", itemKind: "todo.add" });
+    expect(unblocked.ok).toBe(true);
+  }, 15_000);
+});

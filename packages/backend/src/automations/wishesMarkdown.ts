@@ -8,11 +8,21 @@ type Link = Extract<Inline, { type: "link" }>;
 
 export type WishStatus = "open" | "partly" | "done" | "reopened" | "none";
 type Counts = Record<WishStatus, number>;
-type Source = { threadId: string; title: string | null; link: string | null };
+export type Source = { threadId: string; title: string | null; link: string | null };
 type Change = "app" | "backend" | "both";
 type Council = { members: string[]; rounds: { round: number; scores: (number | null)[] }[]; note: string | null };
 export type Review = { change: Change | null; council: Council | "none" | null };
-type Wish = { id: string; status: WishStatus; waitingOnUser: boolean; textMd: string; detailMd: string | null; review: Review | null; source: Source | null; line: number };
+type Wish = {
+  id: string;
+  status: WishStatus;
+  waitingOnUser: boolean;
+  textMd: string;
+  detailMd: string | null;
+  review: Review | null;
+  source: Source | null;
+  sources: Source[];
+  line: number;
+};
 type Section = { id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };
 export type WishesModel = { sections: Section[]; counts: Counts };
 
@@ -61,12 +71,33 @@ function threadSource(node: Link, explicit: boolean): Source | null {
   return { threadId, title: title || null, link };
 }
 
-function firstSource(nodes: Inline[], explicit = false): Source | null {
+function collectSources(nodes: Inline[], explicit: boolean, out: Source[], seen: Set<string>): void {
   for (const node of nodes) {
-    const source = node.type === "link" ? threadSource(node, explicit) : "children" in node ? firstSource(node.children, explicit) : null;
-    if (source) return source;
+    if (node.type === "link") {
+      const source = threadSource(node, explicit);
+      if (source) {
+        const key = source.link ?? `${source.threadId}\0${source.title ?? ""}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(source);
+        }
+      }
+    } else if ("children" in node) {
+      collectSources(node.children, explicit, out, seen);
+    }
   }
-  return null;
+}
+
+function collectBlockSources(blocks: Block[], out: Source[], seen: Set<string>): void {
+  for (const block of blocks) {
+    if (block.type === "paragraph") {
+      collectSources(block.children, false, out, seen);
+    } else if (block.type === "list") {
+      for (const item of block.children) collectBlockSources(item.children, out, seen);
+    } else if (block.type === "blockquote") {
+      collectBlockSources(block.children, out, seen);
+    }
+  }
 }
 
 function sourceLine(nodes: Inline[]): Source | null {
@@ -190,7 +221,7 @@ export function parseWishes(markdown: string): WishesModel {
     }
   }
 
-  function add(paragraph: Paragraph, detailMd: string | null, review: Review | null = null): void {
+  function add(paragraph: Paragraph, detailMd: string | null, review: Review | null = null, details: Item["children"] = []): void {
     const position = paragraph.position;
     if (!position) return;
     const htmlComments: { line: number; endCol: number; value: string }[] = [];
@@ -225,7 +256,18 @@ export function parseWishes(markdown: string): WishesModel {
     const candidateId = markerId ?? `wish-${line}`;
     const id = seenIds.has(candidateId) ? `wish:${line}` : candidateId;
     seenIds.add(id);
-    section.wishes.push({ id, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: firstSource(paragraph.children) ?? source, line });
+    const paraSources: Source[] = [];
+    const seenSources = new Set<string>();
+    collectSources(paragraph.children, false, paraSources, seenSources);
+    const primarySource = paraSources[0] ?? source;
+    const allWishSources: Source[] = [...paraSources];
+    if (allWishSources.length === 0 && source) {
+      const key = source.link ?? `${source.threadId}\0${source.title ?? ""}`;
+      seenSources.add(key);
+      allWishSources.push(source);
+    }
+    if (details.length > 0) collectBlockSources(details, allWishSources, seenSources);
+    section.wishes.push({ id, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: primarySource, sources: allWishSources, line });
     if (status !== "none") {
       section.counts[status]++;
       model.counts[status]++;
@@ -263,7 +305,7 @@ export function parseWishes(markdown: string): WishesModel {
           if (blank(runStart - 1) && blank(runEnd + 1)) lines.add(runEnd + 1);
         }
         const detail = start && end !== undefined ? detailText(start.line, end, lines) : "";
-        add(first, detail || null, review);
+        add(first, detail || null, review, details);
       }
     }
   }

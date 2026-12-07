@@ -170,6 +170,8 @@ export const UndoneEventSchema = z.object({
   source: SourceRefSchema,
   itemId: z.string().min(1),
   itemKind: z.string().optional(),
+  restoredStatus: z.string().optional(),
+  text: z.string().optional(),
   file: z.string().optional(),
   reason: z.string().optional(),
   normalizedQuote: z.string().optional(),
