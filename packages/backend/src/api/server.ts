@@ -58,6 +58,7 @@ export type ApiDeps = {
   paBin: () => string | null;
   threads?: ThreadService;
   chatWishes?: ChatWishes;
+  todoSessions?: ReturnType<typeof createTodoSessions>;
   usageLimits?: UsageLimits;
   usageHistory?: UsageHistory;
   featureUsage?: FeatureUsage;
@@ -305,7 +306,7 @@ export function createApi(deps: ApiDeps) {
     ]),
   });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
-  const todoSessions = createTodoSessions();
+  const todoSessions = deps.todoSessions ?? createTodoSessions();
   // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
   function todoTarget(project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap }, roots: string[]) {
     if (project.effectiveMap) {

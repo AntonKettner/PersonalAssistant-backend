@@ -1,0 +1,428 @@
+import { afterAll, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConfigSchema, ProjectRouteSchema, type MeetingClassification, type SynthesisOutput } from "@pa/shared";
+import { applyWishEdit, WishEditError } from "../src/automations/wishesEdit";
+import { parseWishes } from "../src/automations/wishesMarkdown";
+import { PA_DIR } from "../src/core/fileMap";
+import { formatPaMarker, matchesTodoOwnershipHash, parseTrailingMarker, stripPaMarkerFromLine, todoOwnershipHash } from "../src/core/markers";
+import { type Complete } from "../src/core/providers";
+import { type OpenWhisprNote } from "../src/ingest/openwhispr/db";
+import { applySynthesis, removeMeetingFiles, synthesizeMeeting } from "../src/ingest/openwhispr/executor";
+import { adoptTodoFile, adoptTodosText } from "../src/todos/adopt";
+import { parseTodoLines } from "../src/todos/parser";
+import { listTodos, parseTodos, readTodos } from "../src/todos/todos";
+import { applyTodoEdit, createTodoSessions } from "../src/todos/todosEdit";
+
+const dirs: string[] = [];
+const tempDir = (prefix: string) => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
+  dirs.push(dir);
+  return dir;
+};
+afterAll(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
+
+const runGit = (cwd: string, ...args: string[]) =>
+  execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+
+const sampleNote = (id: number, title: string): OpenWhisprNote => ({
+  id,
+  space_id: 1,
+  account_id: "a1",
+  folder_id: 1,
+  folder_name: "Meetings",
+  title,
+  content: "",
+  transcript: JSON.stringify([{ text: "Let us follow up on the release checklist.", source: "mic", timestamp: 1_700_000_000_000 }]),
+  created_at: "2026-12-07 10:00:00",
+  speakers: new Map(),
+  session: { finalized: true, publishedRev: 1 },
+});
+
+const classification: MeetingClassification = {
+  project_id: "alpha",
+  slug: "alpha",
+  confidence: 0.95,
+  reason: "Matched alpha",
+  candidate_project_ids: ["alpha"],
+  suggested_new_folder_slug: "alpha",
+  one_line_summary: "Weekly sync",
+  participants: [],
+};
+
+const fakeComplete = (output: SynthesisOutput): Complete => async (_task, _prompt, schema) => ({
+  data: schema.parse(output),
+  providerId: "anthropic",
+  model: "test",
+});
+
+describe("C2: shared parser, marker grammar, and silent adoption", () => {
+  test("marker grammar parses new and legacy forms, strips cleanly, and matches old and new ownership hashes", () => {
+    const newWithNote = parseTrailingMarker("Deploy release <!-- pa id=abcd1234 n=52 -->");
+    expect(newWithNote.text).toBe("Deploy release");
+    expect(newWithNote.marker).toEqual({ id: "abcd1234", noteId: 52, legacy: false, raw: "<!-- pa id=abcd1234 n=52 -->" });
+
+    const newOnlyId = parseTrailingMarker("Human task <!-- pa id=deadbeef -->  ");
+    expect(newOnlyId.text).toBe("Human task");
+    expect(newOnlyId.marker).toEqual({ id: "deadbeef", noteId: null, legacy: false, raw: "<!-- pa id=deadbeef -->" });
+
+    const legacy = parseTrailingMarker("Legacy task <!-- pa:n7 -->");
+    expect(legacy.text).toBe("Legacy task");
+    expect(legacy.marker).toEqual({ id: null, noteId: 7, legacy: true, raw: "<!-- pa:n7 -->" });
+
+    const legacyLine = "- [ ] Legacy task <!-- pa:n7 -->\n";
+    const adoptedLine = `- [ ] Legacy task ${formatPaMarker("abcd1234", 7)}\n`;
+    expect(stripPaMarkerFromLine(legacyLine)).toBe("- [ ] Legacy task\n");
+    expect(stripPaMarkerFromLine(adoptedLine)).toBe("- [ ] Legacy task\n");
+    expect(todoOwnershipHash(legacyLine)).toBe(todoOwnershipHash(adoptedLine));
+
+    const legacyWholeLineHash = Bun.CryptoHasher.hash("sha256", legacyLine, "hex");
+    expect(matchesTodoOwnershipHash(legacyLine, 7, [legacyWholeLineHash])).toBe(true);
+    expect(matchesTodoOwnershipHash(adoptedLine, 7, [legacyWholeLineHash])).toBe(true);
+    expect(matchesTodoOwnershipHash(`- [ ] Edited task ${formatPaMarker("abcd1234", 7)}\n`, 7, [legacyWholeLineHash])).toBe(false);
+  });
+
+  test("Proof 1: round-trip on a 66 top-level + 37 nested tasks file keeps untouched bytes identical and parsed meaning unchanged", () => {
+    const lines: string[] = [
+      "# Project Todos",
+      "",
+      "Context paragraph with `inline` code and [a link](https://example.test).",
+      "",
+      "```md",
+      "- [ ] Fenced top-level task must be ignored",
+      "  - [ ] Fenced nested task must be ignored",
+      "```",
+      "",
+      "- Non-task bullet",
+      "- [ ]   ",
+      "",
+    ];
+    let topCount = 0;
+    let nestedCount = 0;
+    for (let i = 1; i <= 66; i++) {
+      topCount++;
+      const bullet = i % 15 === 0 ? "*" : "-";
+      const box = i % 4 === 0 ? "x" : i % 11 === 0 ? "X" : " ";
+      const suffix = i === 5
+        ? " <!-- pa:n52 -->"
+        : i === 10
+          ? " <!-- pa id=keep0001 -->"
+          : i === 11
+            ? " <!-- pa id=dup00001 -->"
+            : i === 12
+              ? " <!-- pa id=dup00001 n=9 -->"
+              : "";
+      lines.push(`${bullet} [${box}] Top-level task ${i}${suffix}`);
+      if (nestedCount < 37) {
+        nestedCount++;
+        const indent = i % 3 === 0 ? "\t" : i % 2 === 0 ? "    " : "  ";
+        const subBox = nestedCount % 3 === 0 ? "x" : " ";
+        lines.push(`${indent}- [${subBox}] Nested task ${nestedCount} under ${i}`);
+      }
+    }
+    expect([topCount, nestedCount]).toEqual([66, 37]);
+    const original = `${lines.join("\n")}\n`;
+
+    const before = parseTodoLines(original);
+    expect(before.tasks).toHaveLength(103);
+    expect(before.tasks.filter((t) => t.indent === "")).toHaveLength(66);
+    expect(before.tasks.filter((t) => t.indent !== "")).toHaveLength(37);
+
+    const adopted = adoptTodosText(original);
+    expect(adopted.changed).toBe(true);
+    expect(adopted.stamped).toBe(99);
+    expect(adopted.upgraded).toBe(1);
+    expect(adopted.deduplicated).toBe(1);
+
+    const after = parseTodoLines(adopted.content);
+    expect(after.tasks).toHaveLength(103);
+
+    // Every parsed task preserves its exact line, indent, bullet, box, done, text, and noteId.
+    const meaning = (parsed: ReturnType<typeof parseTodoLines>) =>
+      parsed.tasks.map(({ line, indent, bullet, box, done, text, marker }) => ({
+        line, indent, bullet, box, done, text, noteId: marker?.noteId ?? null,
+      }));
+    expect(meaning(after)).toEqual(meaning(before));
+
+    // All 103 tasks now have unique non-null IDs; the already-unique ID survived untouched.
+    const ids = after.tasks.map((t) => t.marker?.id);
+    expect(ids.every((id) => typeof id === "string" && id.length >= 8)).toBe(true);
+    expect(new Set(ids).size).toBe(103);
+    expect(after.tasks.find((t) => t.text === "Top-level task 10")?.marker?.id).toBe("keep0001");
+    expect(after.tasks.find((t) => t.text === "Top-level task 11")?.marker?.id).toBe("dup00001");
+    expect(after.tasks.find((t) => t.text === "Top-level task 12")?.marker?.id).not.toBe("dup00001");
+    expect(after.tasks.find((t) => t.text === "Top-level task 12")?.marker?.noteId).toBe(9);
+    expect(after.tasks.find((t) => t.text === "Top-level task 5")?.marker?.noteId).toBe(52);
+
+    // Untouched lines (prose, fences, empty checkboxes, already-marked line) are byte-for-byte identical.
+    const beforeRaw = original.split(/(?<=\n)/);
+    const afterRaw = adopted.content.split(/(?<=\n)/);
+    expect(afterRaw.length).toBe(beforeRaw.length);
+    const taskIndexes = new Set(before.tasks.map((t) => t.index));
+    const untouchedTaskIndex = before.tasks.find((t) => t.text === "Top-level task 10")!.index;
+    for (let i = 0; i < beforeRaw.length; i++) {
+      if (!taskIndexes.has(i) || i === untouchedTaskIndex) {
+        expect(afterRaw[i]).toBe(beforeRaw[i]);
+      }
+    }
+
+    // Second adoption is a complete no-op.
+    const second = adoptTodosText(adopted.content);
+    expect(second.changed).toBe(false);
+    expect(second.content).toBe(adopted.content);
+  });
+
+  test("Proof 2: meeting resync after adoption changes no ids, adds nothing, and preserves the permanent pre-adoption snapshot", async () => {
+    const root = tempDir("pa-c2-resync-");
+    const projectRoot = join(root, "alpha");
+    mkdirSync(join(projectRoot, ".todos"), { recursive: true });
+    mkdirSync(join(projectRoot, ".meetings", "raw"), { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const todosPath = join(projectRoot, ".todos", "README.md");
+    const originalTodos = [
+      "# Alpha Todos",
+      "",
+      "- [ ] Existing human task",
+      "  - [ ] Nested human subtask",
+      "- [ ] Existing meeting task <!-- pa:n1 -->",
+      "",
+    ].join("\n");
+    writeFileSync(todosPath, originalTodos);
+
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const route = ProjectRouteSchema.parse({
+      id: "alpha",
+      root_path: projectRoot,
+      notes_dir: ".meetings",
+      raw_transcripts_dir: ".meetings/raw",
+      todos_path: ".todos/README.md",
+      timeline_path: ".meetings/timeline.md",
+    });
+    const output: SynthesisOutput = {
+      summary_md: "## Summary\n\nSynced.",
+      todo_adds: ["Existing meeting task", "New follow-up"],
+      todo_completes: ["Nested human subtask"],
+      timeline_entries: [{ date: "2026-12-07", event: "Weekly sync" }],
+    };
+
+    // Views never adopt or touch disk.
+    const viewed = listTodos([{ projectId: "alpha", name: "Alpha", root: projectRoot, todosPath: ".todos/README.md" }], {
+      target: () => ({ path: todosPath, redirected: false }),
+      read: readTodos,
+      meeting: () => null,
+    });
+    expect(viewed[0]?.items).toHaveLength(3);
+    expect(readFileSync(todosPath, "utf8")).toBe(originalTodos);
+    expect(existsSync(join(projectRoot, PA_DIR))).toBe(false);
+
+    // First synthesis adopts, writes permanent pre-adoption snapshot, completes nested task, and adds new meeting task.
+    const first = await synthesizeMeeting({
+      note: sampleNote(1, "Weekly"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete(output),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(first).not.toBeNull();
+    const afterFirst = readFileSync(todosPath, "utf8");
+    const parsedFirst = parseTodoLines(afterFirst);
+    expect(parsedFirst.tasks).toHaveLength(4);
+    expect(parsedFirst.tasks.every((t) => t.marker?.id !== null)).toBe(true);
+    expect(parsedFirst.tasks.find((t) => t.text === "Nested human subtask")?.done).toBe(true);
+    expect(parsedFirst.tasks.find((t) => t.text === "Nested human subtask")?.indent).toBe("  ");
+    expect(parsedFirst.tasks.find((t) => t.text === "New follow-up")?.marker?.noteId).toBe(1);
+
+    // Pre-adoption snapshot holds the exact original bytes before adoption.
+    const key = Bun.CryptoHasher.hash("sha256", ".todos/README.md", "hex").slice(0, 12);
+    const snapshotPath = join(projectRoot, PA_DIR, "history", "pre-adoption", `${key}-README.md`);
+    expect(existsSync(snapshotPath)).toBe(true);
+    expect(readFileSync(snapshotPath, "utf8")).toBe(originalTodos);
+
+    // Second synthesis (resync) changes NO ids, adds NOTHING, and keeps the file byte-identical.
+    const second = await synthesizeMeeting({
+      note: sampleNote(1, "Weekly"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete(output),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      ownership: first!.ownership,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(second).not.toBeNull();
+    expect(readFileSync(todosPath, "utf8")).toBe(afterFirst);
+
+    // Appending a new unmarked task later and adopting again NEVER overwrites the permanent pre-adoption snapshot.
+    writeFileSync(todosPath, `${afterFirst}- [ ] Added later\n`);
+    const reAdopted = adoptTodoFile({
+      projectRoot,
+      projectId: "alpha",
+      allowedRoots: [root],
+      relPath: ".todos/README.md",
+      absPath: todosPath,
+      policy: "referenced",
+      homeDir: root,
+    });
+    expect(reAdopted.status).toBe("adopted");
+    if (reAdopted.status === "adopted") expect(reAdopted.snapshotCreated).toBe(false);
+    expect(readFileSync(snapshotPath, "utf8")).toBe(originalTodos);
+  });
+
+  test("Proof 3: an old meeting's reroute still removes its lines before and after adoption, while preserving human edits", () => {
+    const root = tempDir("pa-c2-reroute-");
+    const projectRoot = join(root, "old-proj");
+    mkdirSync(join(projectRoot, ".todos"), { recursive: true });
+    mkdirSync(join(projectRoot, ".meetings", "raw"), { recursive: true });
+    const todosPath = join(projectRoot, ".todos", "README.md");
+    const legacyLine1 = "- [ ] Old meeting task 1 <!-- pa:n42 -->\n";
+    const legacyLine2 = "- [ ] Old meeting task 2 <!-- pa:n42 -->\n";
+    const humanLine = "- [ ] Keep human task\n";
+    writeFileSync(todosPath, `${humanLine}${legacyLine1}${legacyLine2}`);
+
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const route = ProjectRouteSchema.parse({
+      id: "old-proj",
+      root_path: projectRoot,
+      notes_dir: ".meetings",
+      raw_transcripts_dir: ".meetings/raw",
+      todos_path: ".todos/README.md",
+      timeline_path: ".meetings/timeline.md",
+    });
+
+    // Legacy ownership stored whole-line hashes including `<!-- pa:n42 -->`.
+    const legacyOwnership = {
+      raw: "unused",
+      note: "unused",
+      todos: [
+        Bun.CryptoHasher.hash("sha256", legacyLine1, "hex"),
+        Bun.CryptoHasher.hash("sha256", legacyLine2, "hex"),
+      ],
+      timeline: null,
+    };
+
+    // Adopt the file (upgrades `<!-- pa:n42 -->` to `<!-- pa id=<id> n=42 -->`).
+    const adopted = adoptTodoFile({
+      projectRoot,
+      projectId: "old-proj",
+      allowedRoots: [root],
+      relPath: ".todos/README.md",
+      absPath: todosPath,
+      policy: "referenced",
+      homeDir: root,
+    });
+    expect(adopted.status).toBe("adopted");
+
+    // Human edits task 2's text after adoption (keeping its marker).
+    const afterAdopt = readFileSync(todosPath, "utf8");
+    const edited = afterAdopt.replace("Old meeting task 2", "Human-edited task 2");
+    writeFileSync(todosPath, edited);
+
+    // Reroute cleanup with the OLD pre-C2 ownership removes task 1 and preserves task 2 + humanLine.
+    removeMeetingFiles({
+      noteId: 42,
+      route,
+      root: projectRoot,
+      config,
+      ownership: legacyOwnership,
+      homeDir: root,
+      keepPaths: [],
+    });
+
+    const remaining = parseTodos(readFileSync(todosPath, "utf8"), () => null);
+    expect(remaining.map((item) => item.text)).toEqual(["Keep human task", "Human-edited task 2"]);
+  });
+
+  test("silent adoption skips when an editor session is open and rejects symlinked pre-adoption dirs", () => {
+    const root = tempDir("pa-c2-session-");
+    const projectRoot = join(root, "alpha");
+    mkdirSync(join(projectRoot, ".todos"), { recursive: true });
+    const todosPath = join(projectRoot, ".todos", "README.md");
+    const initial = "- [ ] Open task\n";
+    writeFileSync(todosPath, initial);
+
+    const sessions = createTodoSessions();
+    expect(sessions.hasActive()).toBe(false);
+    expect(sessions.begin("sess-1234")).toBe("ok");
+    expect(sessions.hasActive()).toBe(true);
+
+    const skipped = adoptTodoFile({
+      projectRoot,
+      projectId: "alpha",
+      allowedRoots: [root],
+      relPath: ".todos/README.md",
+      absPath: todosPath,
+      policy: "referenced",
+      homeDir: root,
+      hasOpenEditSession: () => sessions.hasActive(),
+    });
+    expect(skipped).toEqual({ status: "skipped", reason: "open_edit_session" });
+    expect(readFileSync(todosPath, "utf8")).toBe(initial);
+
+    sessions.end("sess-1234");
+    expect(sessions.hasActive()).toBe(false);
+
+    // Symlinked .personal-assistant/history/pre-adoption is rejected.
+    const outside = tempDir("pa-c2-outside-");
+    mkdirSync(join(projectRoot, PA_DIR, "history"), { recursive: true });
+    symlinkSync(outside, join(projectRoot, PA_DIR, "history", "pre-adoption"));
+    expect(() => adoptTodoFile({
+      projectRoot,
+      projectId: "alpha",
+      allowedRoots: [root],
+      relPath: ".todos/README.md",
+      absPath: todosPath,
+      policy: "referenced",
+      homeDir: root,
+    })).toThrow();
+    expect(readFileSync(todosPath, "utf8")).toBe(initial);
+  });
+
+  test("markers never change wish status reading, never show in views, and survive every edit", () => {
+    const md = [
+      "## Feature",
+      "",
+      "- ✅ Shipped and reopened 🔁 <!-- pa id=w1234567 -->",
+      "- ⬜ Plain wish <!-- pa id=w2345678 n=12 -->",
+      "- 🟡 Partly done <!-- pa:n9 -->",
+      "",
+    ].join("\n");
+    const model = parseWishes(md);
+    expect(model.sections[0]?.wishes).toMatchObject([
+      { id: "w1234567", status: "reopened", textMd: "Shipped and reopened 🔁" },
+      { id: "w2345678", status: "open", textMd: "Plain wish" },
+      { status: "partly", textMd: "Partly done" },
+    ]);
+
+    const markedDone = applyWishEdit(md, { type: "set", line: 3, textMd: "Shipped and reopened 🔁", status: "done" });
+    expect(markedDone.split("\n")[2]).toBe("- ✅ Shipped and reopened <!-- pa id=w1234567 -->");
+
+    const renamed = applyWishEdit(md, { type: "set", line: 4, textMd: "Plain wish", text: "Renamed wish" });
+    expect(renamed.split("\n")[3]).toBe("- ⬜ Renamed wish <!-- pa id=w2345678 n=12 -->");
+
+    expect(() => applyWishEdit(md, { type: "set", line: 4, textMd: "Plain wish", text: "Bad <!-- pa id=fake -->" })).toThrow(WishEditError);
+
+    // Nested todo edit preserves indent, bullet, and new PA marker.
+    const nested = "- [ ] Parent <!-- pa id=p1111111 -->\n  * [ ] Child <!-- pa id=c2222222 n=5 -->\n";
+    const tickedChild = applyTodoEdit(nested, { type: "set", line: 2, current: "Child", done: true });
+    expect(tickedChild).toBe("- [ ] Parent <!-- pa id=p1111111 -->\n  * [x] Child <!-- pa id=c2222222 n=5 -->\n");
+    const renamedChild = applyTodoEdit(tickedChild, { type: "set", line: 2, current: "Child", text: "Child v2" });
+    expect(renamedChild).toBe("- [ ] Parent <!-- pa id=p1111111 -->\n  * [x] Child v2 <!-- pa id=c2222222 n=5 -->\n");
+
+    // Executor completes nested tasks while keeping indent, bullet, and marker.
+    const synth = applySynthesis(nested, "", 5, {
+      summary_md: "Done",
+      todo_adds: ["Child"],
+      todo_completes: ["Child"],
+      timeline_entries: [],
+    });
+    expect(synth.todos).toContain("  * [x] Child <!-- pa id=c2222222 n=5 -->");
+  });
+});

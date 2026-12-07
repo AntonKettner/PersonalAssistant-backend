@@ -16,6 +16,7 @@ import {
   type OwnedBackup,
   type ValidatedMapEntry,
 } from "../../core/fileMap";
+import { formatPaMarker, generateItemId, matchesTodoOwnershipHash, todoOwnershipHash } from "../../core/markers";
 import { type Complete } from "../../core/providers";
 import { untrustedBlock } from "../../core/router";
 import {
@@ -34,8 +35,12 @@ import {
   readText,
   resolveSafePath,
 } from "../../core/safety";
+import { adoptTodoFile } from "../../todos/adopt";
+import { fencedLines, lineEnding, parseTaskLine, parseTodoLines, splitLinesPreservingEndings } from "../../todos/parser";
 import { type OpenWhisprNote } from "./db";
 import { meetingSummaryLine, renderTranscript } from "./render";
+
+export { fencedLines };
 
 export class RouteChangedError extends Error {}
 
@@ -53,57 +58,43 @@ export class SynthesisQueue {
   }
 }
 
-function lineEnding(line: string): string {
-  return line.match(/\r?\n$/)?.[0] ?? "";
-}
-
 const normalizeTodo = (text: string) => text.trim().replace(/\s+/g, " ").toLowerCase();
-
-export function fencedLines(lines: readonly string[], name: string): Set<number> {
-  const fenced = new Set<number>();
-  let fence: string | null = null;
-  lines.forEach((raw, index) => {
-    // A file's leading BOM is not text, so a fence on its first line still opens.
-    const line = index === 0 ? raw.replace(/^\uFEFF/, "") : raw;
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (fence === null && marker) {
-      fence = marker;
-      fenced.add(index);
-    } else if (fence !== null) {
-      fenced.add(index);
-      if (marker && marker[0] === fence[0] && marker.length >= fence.length && !line.trim().slice(marker.length)) fence = null;
-    }
-  });
-  if (fence !== null) throw new PathSafetyError(`${name} has an unclosed code fence`);
-  return fenced;
-}
 
 type AuditRow = [operation: string, text: string, status: string];
 
 function meetingTodoIndexes(lines: readonly string[], noteId: number): number[] {
   const fenced = fencedLines(lines, "Todos file");
-  const marker = ` <!-- pa:n${noteId} -->`;
-  return lines.flatMap((line, index) =>
-    !fenced.has(index) && /^- \[([ xX])\] /.test(line) && line.trimEnd().endsWith(marker) ? [index] : []);
+  return lines.flatMap((line, index) => {
+    if (fenced.has(index)) return [];
+    const task = parseTaskLine(line, index);
+    return task?.marker?.noteId === noteId ? [index] : [];
+  });
 }
 
 function meetingTodoLines(lines: readonly string[], noteId: number): string[] {
   return meetingTodoIndexes(lines, noteId).map((index) => lines[index] ?? "");
 }
 
-function applyTodos(source: string, noteId: number, output: SynthesisOutput) {
-  const marker = `<!-- pa:n${noteId} -->`;
-  const lines = source ? source.split(/(?<=\n)/) : [];
+function applyTodos(
+  source: string,
+  noteId: number,
+  output: SynthesisOutput,
+  options?: { nextId?: (used: ReadonlySet<string>) => string },
+) {
+  const { lines, tasks: parsed } = parseTodoLines(source, "Todos file");
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
-  const fenced = fencedLines(lines, "Todos file");
-  const tasks = lines.flatMap((line, index) => {
-    if (fenced.has(index)) return [];
-    const match = /^- \[([ xX])\] (.+?)(?:\r?\n)?$/.exec(line);
-    if (!match?.[2]) return [];
-    const tag = match[2].match(/\s+(<!-- pa:n\d+ -->)\s*$/);
-    return [{ index, text: (tag ? match[2].slice(0, tag.index) : match[2]).trim(),
-      owned: tag?.[1] === marker, open: match[1] === " " }];
-  });
+  const usedIds = new Set(parsed.flatMap((task) => (task.marker?.id ? [task.marker.id] : [])));
+  const allocId = () => {
+    const id = (options?.nextId ?? generateItemId)(usedIds);
+    usedIds.add(id);
+    return id;
+  };
+  const tasks = parsed.map((task) => ({
+    index: task.index,
+    text: task.text,
+    owned: task.marker?.noteId === noteId,
+    open: !task.done,
+  }));
   const audit: AuditRow[] = [];
   const ambiguous = new Set<number>();
   const completedRequests = new Set(output.todo_completes.map(normalizeTodo));
@@ -113,7 +104,7 @@ function applyTodos(source: string, noteId: number, output: SynthesisOutput) {
     const only = matches.length === 1 ? matches[0] : undefined;
     let result = matches.length > 0 && matches.every((task) => !task.open) ? "already_done" : "unapplied";
     if (only?.open) {
-      lines[only.index] = lines[only.index]?.replace(/^- \[ \]/, "- [x]") ?? "";
+      lines[only.index] = lines[only.index]?.replace(/^([ \t]*[-*+] )\[ \]/, "$1[x]") ?? "";
       only.open = false;
       result = "applied";
     }
@@ -141,7 +132,7 @@ function applyTodos(source: string, noteId: number, output: SynthesisOutput) {
 
   const additions = [...desired].map(([key, text]) => {
     const existing = replaced.find((task) => normalizeTodo(task.text) === key);
-    return existing ? (lines[existing.index] ?? "").trimEnd() : `- [ ] ${text} ${marker}`;
+    return existing ? (lines[existing.index] ?? "").trimEnd() : `- [ ] ${text} ${formatPaMarker(allocId(), noteId)}`;
   });
   for (const task of replaced) {
     const original = lines[task.index] ?? "";
@@ -384,10 +375,10 @@ export function removeMeetingFiles(options: {
           continue;
         }
         if (requireIgnored && !isGitIgnored(path)) continue;
-        const lines = source.split(/(?<=\n)/);
+        const lines = splitLinesPreservingEndings(source);
         if (key === "todos") {
           for (const index of meetingTodoIndexes(lines, noteId)) {
-            if (ownership.todos.includes(contentHash(lines[index] ?? ""))) lines[index] = "";
+            if (matchesTodoOwnershipHash(lines[index] ?? "", noteId, ownership.todos)) lines[index] = "";
           }
         } else {
           const range = timelineBlock(lines, noteId);
@@ -430,6 +421,7 @@ export async function synthesizeMeeting(options: {
   discovered?: boolean;
   effectiveMap?: EffectiveMap;
   isFileAllowed?: (relPath: string) => boolean;
+  hasOpenTodoSession?: () => boolean;
   ownership?: MeetingOwnership;
   replay: { load: () => SynthesisOutput | undefined; save: (output: SynthesisOutput) => void };
 }) {
@@ -483,7 +475,35 @@ export async function synthesizeMeeting(options: {
   }
 
   const currentRaw = readText(live.paths.raw);
-  const currentTodos = live.todosDecision.readable && live.todosDecision.absPath ? readText(live.todosDecision.absPath) : undefined;
+  let adoptedTodos: string | undefined;
+  let didAdoptTodos = false;
+  if (live.todosDecision.writable) {
+    const adopted = adoptTodoFile({
+      projectRoot: live.routeRoot,
+      projectId: route.id,
+      allowedRoots: live.allowedRoots,
+      relPath: live.todosDecision.relPath,
+      absPath: live.todosDecision.absPath,
+      policy: live.todosDecision.policy,
+      homeDir,
+      hasOpenEditSession: options.hasOpenTodoSession,
+      validate: () => {
+        const recheck = preflight();
+        if (recheck.paths.todos !== live.todosDecision.absPath || !recheck.todosDecision.writable) {
+          throw new PathSafetyError("Todos path changed during adoption");
+        }
+      },
+    });
+    if (adopted.status === "adopted") {
+      adoptedTodos = adopted.content;
+      didAdoptTodos = true;
+    }
+  }
+  const currentTodos = didAdoptTodos
+    ? adoptedTodos
+    : live.todosDecision.readable && live.todosDecision.absPath
+      ? readText(live.todosDecision.absPath)
+      : undefined;
   const currentTimeline = live.timelineDecision.readable && live.timelineDecision.absPath ? readText(live.timelineDecision.absPath) : undefined;
   const applied = applySynthesis(currentTodos ?? "", currentTimeline ?? "", note.id, output, {
     todos: live.todosDecision.writable ? undefined : live.todosDecision.reason,
@@ -506,9 +526,9 @@ export async function synthesizeMeeting(options: {
     if (key === "raw") return contentHash(current) === options.ownership.raw;
     if (key === "note") return contentHash(current) === options.ownership.note;
     if (key === "timeline") return options.ownership.timeline !== null && contentHash(current) === options.ownership.timeline;
-    const todoLines = current.split(/(?<=\n)/);
+    const todoLines = splitLinesPreservingEndings(current);
     const ownedIdx = new Set(meetingTodoIndexes(todoLines, note.id));
-    return todoLines.every((line, idx) => !line || (ownedIdx.has(idx) && options.ownership!.todos.includes(contentHash(line))));
+    return todoLines.every((line, idx) => !line || (ownedIdx.has(idx) && matchesTodoOwnershipHash(line, note.id, options.ownership!.todos)));
   };
   const createdBackups: OwnedBackup[] = [];
   if (changed.length > 0) {
@@ -540,15 +560,16 @@ export async function synthesizeMeeting(options: {
       expected: current ?? null,
     });
   }
-  const lines = applied.timeline.split(/(?<=\n)/);
+  const lines = splitLinesPreservingEndings(applied.timeline);
   const block = live.timelineDecision.writable ? timelineBlock(lines, note.id) : undefined;
-  const oldTodos = new Set(live.todosDecision.writable ? meetingTodoLines((currentTodos ?? "").split(/(?<=\n)/), note.id) : []);
+  const oldTodoHashes = new Set(live.todosDecision.writable ? meetingTodoLines(splitLinesPreservingEndings(currentTodos ?? ""), note.id).map(todoOwnershipHash) : []);
   const ownership: MeetingOwnership = {
     raw: contentHash(rendered.markdown),
     note: contentHash(noteMarkdown),
     todos: live.todosDecision.writable
-      ? meetingTodoLines(applied.todos.split(/(?<=\n)/), note.id)
-        .filter((line) => !oldTodos.has(line) || options.ownership?.todos.includes(contentHash(line))).map(contentHash)
+      ? meetingTodoLines(splitLinesPreservingEndings(applied.todos), note.id)
+        .filter((line) => !oldTodoHashes.has(todoOwnershipHash(line)) || matchesTodoOwnershipHash(line, note.id, options.ownership?.todos ?? []))
+        .map(todoOwnershipHash)
       : [],
     timeline: block ? contentHash(lines.slice(block.from, block.to + 1).join("")) : null,
     backups: [

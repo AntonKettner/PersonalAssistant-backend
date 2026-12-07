@@ -191,9 +191,11 @@ describe("todo edits", () => {
               const kept = edit.type === "delete" ? after : after.filter((_, i) => i !== index);
               expect(kept).toEqual(before.filter((_, i) => i !== index));
               if (edit.type === "set" && edit.text === undefined) {
-                expect(after[index]!.slice(5)).toBe(before[index]!.slice(5));
+                const boxEnd = before[index]!.indexOf("]") + 1;
+                expect(after[index]!.slice(boxEnd)).toBe(before[index]!.slice(boxEnd));
+                expect(after[index]!.slice(0, boxEnd - 2)).toBe(before[index]!.slice(0, boxEnd - 2));
               }
-              if (edit.type === "set") expect(/<!-- pa:n\d+ -->/.exec(after[index]!)?.[0]).toBe(/<!-- pa:n\d+ -->/.exec(before[index]!)?.[0]);
+              if (edit.type === "set") expect(/<!-- pa(?::n\d+| id=[A-Za-z0-9_-]+(?: n=\d+)?) -->/.exec(after[index]!)?.[0]).toBe(/<!-- pa(?::n\d+| id=[A-Za-z0-9_-]+(?: n=\d+)?) -->/.exec(before[index]!)?.[0]);
             }
           }
         }

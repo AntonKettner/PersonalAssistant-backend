@@ -17,6 +17,7 @@ import {
   readRegularFile,
   readText,
   resolveSafePath,
+  WriteConflictError,
 } from "./safety";
 
 export const PA_DIR = ".personal-assistant";
@@ -408,5 +409,64 @@ export function backupToPaHistory(
   } catch (error) {
     if (error instanceof PathSafetyError) throw error;
     throw new PathSafetyError("Could not write backup to .personal-assistant/history");
+  }
+}
+
+// Writes the permanent pre-adoption snapshot for a file once; never overwrites an existing snapshot.
+export function writePreAdoptionSnapshot(
+  projectRoot: string,
+  projectId: string,
+  allowedRoots: readonly string[],
+  relPath: string,
+  originalContent: string,
+  homeDir?: string,
+): { created: boolean; path: string } {
+  try {
+    const canonicalRoot = canonicalizePath(projectRoot, homeDir);
+    const paDir = ensurePersonalAssistantDir(canonicalRoot, projectId, allowedRoots, homeDir);
+    const preAdoptRel = `${PA_DIR}/history/pre-adoption`;
+    if (inspectPathSegments(canonicalRoot, `${PA_DIR}/history`) !== "ok" || inspectPathSegments(canonicalRoot, preAdoptRel) !== "ok") {
+      throw new PathSafetyError(".personal-assistant/history/pre-adoption is a symlink or invalid");
+    }
+    const key = Bun.CryptoHasher.hash("sha256", relPath, "hex").slice(0, 12);
+    const safeName = basename(relPath).replace(/[^A-Za-z0-9._-]/g, "_") || "file.md";
+    const destRel = `${preAdoptRel}/${key}-${safeName}`;
+    if (inspectPathSegments(canonicalRoot, destRel) !== "ok") {
+      throw new PathSafetyError("Pre-adoption snapshot path is a symlink or invalid");
+    }
+    const dest = resolveSafePath(join(canonicalRoot, destRel), canonicalRoot, allowedRoots, homeDir);
+    if (dest !== join(canonicalRoot, destRel)) {
+      throw new PathSafetyError("Pre-adoption snapshot destination is redirected");
+    }
+    const existing = lstatSync(dest, { throwIfNoEntry: false });
+    if (existing) {
+      if (!existing.isFile()) throw new PathSafetyError("Pre-adoption snapshot path is not a regular file");
+      return { created: false, path: destRel };
+    }
+    const tempName = atomicTempName();
+    ensureDirGitIgnored(dest, tempName, paDir);
+    try {
+      atomicWrite(dest, originalContent, {
+        tempName,
+        expected: null,
+        beforeWrite: assertGitIgnored,
+        validate: () => {
+          if (inspectPathSegments(canonicalRoot, destRel) !== "ok") {
+            throw new PathSafetyError("Pre-adoption snapshot path is a symlink or invalid");
+          }
+          assertGitIgnored(dest);
+        },
+      });
+      return { created: true, path: destRel };
+    } catch (error) {
+      if (error instanceof WriteConflictError) {
+        const raced = lstatSync(dest, { throwIfNoEntry: false });
+        if (raced?.isFile()) return { created: false, path: destRel };
+      }
+      throw error;
+    }
+  } catch (error) {
+    if (error instanceof PathSafetyError) throw error;
+    throw new PathSafetyError("Could not write pre-adoption snapshot");
   }
 }

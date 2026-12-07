@@ -1,6 +1,6 @@
-import { fencedLines } from "../ingest/openwhispr/executor";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
-import { editableText, MAX_BYTES, parseTodos, readTodos, taskLine, todosRevision, type TodosFile } from "./todos";
+import { fencedLines, lineEnding, parseTaskLine, parseTodoLines, splitLinesPreservingEndings } from "./parser";
+import { editableText, MAX_BYTES, readTodos, todosRevision, type TodosFile } from "./todos";
 
 export type TodoEdit =
   | { type: "set"; line: number; current: string; done?: boolean; text?: string }
@@ -13,7 +13,7 @@ export class TodoEditError extends Error {
   }
 }
 
-// A to-do is one task line; the meeting marker is the pipeline's, so typed text can never start one.
+// A to-do is one task line; PA markers belong to the pipeline, so typed text can never start a comment.
 function oneLine(text: string): string {
   const value = text.replace(/\s+/g, " ").trim();
   if (!value || value.includes("<!--")) throw new TodoEditError("unsupported");
@@ -23,9 +23,8 @@ function oneLine(text: string): string {
 /** Applies one edit to a todos file; the task it names must still be on its line with the same text. */
 export function applyTodoEdit(source: string, edit: TodoEdit): string {
   // Each line keeps its own terminator, so every line the edit doesn't touch stays byte for byte.
-  const lines = source ? source.split(/(?<=\n)/) : [];
+  const lines = splitLinesPreservingEndings(source);
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
-  const ending = (line: string) => /\r?\n$/.exec(line)?.[0] ?? "";
   let fenced: Set<number>;
   try {
     fenced = fencedLines(lines, "Todos file");
@@ -33,7 +32,7 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
     if (error instanceof PathSafetyError) throw new TodoEditError("unsupported");
     throw error;
   }
-  const task = (index: number) => (fenced.has(index) ? null : taskLine(lines[index] ?? ""));
+  const task = (index: number) => (fenced.has(index) ? null : parseTaskLine(lines[index] ?? "", index));
   if (edit.type === "add") {
     const line = `- [ ] ${oneLine(edit.text)}`;
     const last = lines.findLastIndex((_, index) => task(index) !== null);
@@ -43,7 +42,7 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
       return `${source}${gap}${line}${newline}`;
     }
     // After a final line without a terminator, the new line becomes the final one instead.
-    if (ending(lines[last] ?? "")) lines.splice(last + 1, 0, line + newline);
+    if (lineEnding(lines[last] ?? "")) lines.splice(last + 1, 0, line + newline);
     else lines.splice(last, 1, `${lines[last]}${newline}`, line);
     return lines.join("");
   }
@@ -51,19 +50,18 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
   const original = lines[index] ?? "";
   const found = task(index);
   if (!found || found.text !== edit.current) throw new TodoEditError("stale");
-  const { box: current, tag } = found;
   if (edit.type === "delete") {
     lines.splice(index, 1);
     return lines.join("");
   }
-  const box = edit.done === undefined ? current : edit.done ? "x" : " ";
-  // A tick changes only the box, so the rest of the line stays byte for byte.
+  const box = edit.done === undefined ? found.box : edit.done ? "x" : " ";
+  // A tick changes only the box, so indent, bullet, text, marker, and trailing spaces stay byte for byte.
   if (edit.text === undefined) {
-    lines[index] = original.replace(/^- \[[ xX]\]/, `- [${box}]`);
+    lines[index] = original.replace(/^([ \t]*[-*+] )\[[ xX]\]/, `$1[${box}]`);
     return lines.join("");
   }
-  const marker = tag ? tag[0].trimEnd() : "";
-  lines[index] = `- [${box}] ${oneLine(edit.text)}${marker}${ending(original)}`;
+  const marker = found.marker ? found.markerSuffix.trimEnd() : "";
+  lines[index] = `${found.indent}${found.bullet} [${box}] ${oneLine(edit.text)}${marker}${found.ending}`;
   return lines.join("");
 }
 
@@ -93,11 +91,26 @@ export function createTodoSessions(now: () => number = Date.now) {
     end(session: string) {
       leases.delete(session);
     },
+    /** True while any To-dos editor lease is live; silent adoption skips while editing. */
+    hasActive(): boolean {
+      prune();
+      return leases.size > 0;
+    },
   };
 }
 
 const rows = (text: string) =>
-  parseTodos(text, () => null).map(({ line, done, source, text: item }) => ({ line, row: { done, noteId: source?.noteId ?? null, text: item } }));
+  parseTodoLines(text, "Todos file").tasks.map((task) => ({
+    line: task.line,
+    row: {
+      done: task.done,
+      indent: task.indent,
+      bullet: task.bullet,
+      itemId: task.marker?.id ?? null,
+      noteId: task.marker?.noteId ?? null,
+      text: task.text,
+    },
+  }));
 const typed = (text: string) => text.replace(/\s+/g, " ").trim();
 
 /** The list the new text shows is the old list with exactly this edit, so no edit changes what another line means. */
@@ -110,8 +123,9 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit): bo
     return false;
   }
   const expected = old.map(({ row }) => row);
-  if (edit.type === "add") expected.push({ done: false, noteId: null, text: typed(edit.text) });
-  else {
+  if (edit.type === "add") {
+    expected.push({ done: false, indent: "", bullet: "-", itemId: null, noteId: null, text: typed(edit.text) });
+  } else {
     const at = old.findIndex(({ line }) => line === edit.line);
     const row = expected[at];
     if (!row) return false;

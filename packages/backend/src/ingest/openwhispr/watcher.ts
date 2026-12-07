@@ -47,6 +47,7 @@ type WatcherOptions = {
   stateDir: string;
   homeDir?: string;
   registry?: ProjectRegistry;
+  hasOpenTodoSession?: () => boolean;
   micInUse?: () => Promise<readonly string[] | null>;
   heartbeat?: () => RecordingHeartbeat | null;
   notify?: Notify;
@@ -335,6 +336,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             paths: await synthesizeMeeting({
               note, route, classification, config: settings().config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
               discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
+              hasOpenTodoSession: options.hasOpenTodoSession,
               validateRoute, ownership: merge ? undefined : filed?.ownership,
             }),
           };

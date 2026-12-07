@@ -17,6 +17,7 @@ import { createOpenWhisprWatcher } from "./ingest/openwhispr/watcher";
 import { defaultStateDb, readT3Projects } from "./threads/binding";
 import { createThreadService } from "./threads/service";
 import { createT3Cli } from "./threads/t3";
+import { createTodoSessions } from "./todos/todosEdit";
 import { createUsageHistory, usageSources } from "./usage/history";
 import { createUsageLimits } from "./usage/limits";
 import { createFeatureUsage } from "./usage/features";
@@ -168,7 +169,11 @@ async function main() {
     const registry = createProjectRegistry({ db: state, settings: settings.get, homeDir: dirs.homeDir });
     const projects = () => registry.catalog();
     const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => projects().map(({ route }) => route), homeDir: dirs.homeDir, log });
-    const watcher = createOpenWhisprWatcher({ db: state, settings, read, providers, ...dirs, registry, signal: shutdown.signal, log, notify: events.notify });
+    const todoSessions = createTodoSessions();
+    const watcher = createOpenWhisprWatcher({
+      db: state, settings, read, providers, ...dirs, registry, hasOpenTodoSession: () => todoSessions.hasActive(),
+      signal: shutdown.signal, log, notify: events.notify,
+    });
     const osascriptBin = process.env.PA_TEST_MODE === "1" ? process.env.PA_TEST_OSASCRIPT : undefined;
     const paBin = () => resolvePaBin(baseEnv.PATH);
     const t3Path = () => cli(threadsConfig()?.t3_cli ?? "t3");
@@ -221,7 +226,7 @@ async function main() {
     if (socketStat) unlinkSync(dirs.socketPath);
     server = serveApi(dirs.socketPath, createApi({
       db: state, settings, watcher, dispatcher, secrets, events, homeDir: dirs.homeDir, resolveCli: cli, paBin, signal: shutdown.signal,
-      threads, usageLimits, usageHistory, featureUsage, chatWishes,
+      threads, usageLimits, usageHistory, featureUsage, chatWishes, todoSessions,
       log: (entry) => process.stderr.write(`${JSON.stringify(entry)}\n`),
     }));
     process.stdout.write(`${JSON.stringify({ socket: dirs.socketPath, pid: process.pid })}\n`);

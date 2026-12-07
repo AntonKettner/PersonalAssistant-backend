@@ -1,4 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { parseTrailingMarker } from "../core/markers";
 import { parseWishes, type WishStatus } from "./wishesMarkdown";
 
 export type EditStatus = Exclude<WishStatus, "none">;
@@ -21,7 +22,7 @@ const REOPENED_MARKS = /\s+🔁️?$|(?<=[.!?;:])\s+🔁️?(?=\s)/gu;
 
 function oneLine(text: string): string {
   const value = text.replace(/\s+/g, " ").trim();
-  if (!value) throw new WishEditError("unsupported");
+  if (!value || value.includes("<!--")) throw new WishEditError("unsupported");
   return value;
 }
 
@@ -80,11 +81,15 @@ function applyOne(markdown: string, edit: WishEdit): string {
   }
   const [, prefix = "- ", rest = ""] = match;
   if (/^(\*{1,2}|_{1,2})[✅🟡⬜🔁]/u.test(rest)) throw new WishEditError("unsupported");
+  const parsed = parseTrailingMarker(rest);
+  const marker = parsed.marker ? parsed.markerSuffix.trimEnd() : "";
   // The text field shows the wish's first paragraph, so only a one-line paragraph is rewritten.
-  if (edit.text !== undefined && rest.trim() !== edit.textMd.trim()) throw new WishEditError("unsupported");
+  if (edit.text !== undefined && parsed.bodyBeforeMarker.trim() !== edit.textMd.trim()) throw new WishEditError("unsupported");
   const status = edit.status ?? wish.status;
-  const body = edit.text === undefined ? (edit.status ? rest.replace(REOPENED_MARKS, "") : rest) : oneLine(edit.text).replace(REOPENED_MARKS, "");
-  lines[edit.line - 1] = status === "none" ? `${prefix}${body}` : `${prefix}${MARKERS[status]} ${body}`;
+  const body = edit.text === undefined
+    ? (edit.status ? parsed.bodyBeforeMarker.replace(REOPENED_MARKS, "") : parsed.bodyBeforeMarker)
+    : oneLine(edit.text).replace(REOPENED_MARKS, "");
+  lines[edit.line - 1] = status === "none" ? `${prefix}${body}${marker}` : `${prefix}${MARKERS[status]} ${body}${marker}`;
   return lines.join("\n");
 }
 

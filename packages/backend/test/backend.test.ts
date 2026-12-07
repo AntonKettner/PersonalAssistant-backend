@@ -857,7 +857,9 @@ test("re-sync replaces open tagged lines, preserves [x] and untagged lines, seco
     todo_completes: ["Close this", "Already done", "Unknown task"] };
   const first = applySynthesis(todos, timeline, 1, update);
   const second = applySynthesis(first.todos, first.timeline, 1, update);
-  expect(first.todos).toBe(todos.replace("Old task", "New task").replace("- [ ] Close this", "- [x] Close this"));
+  const newTaskMatch = /- \[ \] New task (<!-- pa id=[0-9a-f]{8} n=1 -->)/.exec(first.todos);
+  expect(newTaskMatch).not.toBeNull();
+  expect(first.todos).toBe(todos.replace("Old task <!-- pa:n1 -->", `New task ${newTaskMatch![1]}`).replace("- [ ] Close this", "- [x] Close this"));
   expect(first.note).toContain("| Complete | Already done | already_done |");
   expect(first.note).toContain("| Complete | Unknown task | unapplied |");
   expect(first.note).toContain("| Complete | Close this | applied |");

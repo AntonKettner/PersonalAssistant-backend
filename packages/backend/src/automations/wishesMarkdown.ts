@@ -1,4 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
+import { isPaMarkerComment, parseTrailingMarker } from "../core/markers";
 
 type Block = ReturnType<typeof fromMarkdown>["children"][number];
 type Paragraph = Extract<Block, { type: "paragraph" }>;
@@ -27,6 +28,7 @@ function plain(nodes: Inline[]): string {
 function statusText(nodes: Inline[]): string {
   return nodes.map((node) => {
     if (node.type === "text") return node.value;
+    if (node.type === "html" && isPaMarkerComment(node.value)) return "";
     if (node.type === "emphasis" || node.type === "strong") return statusText(node.children);
     if (node.type === "break") return "\n";
     return node.position && node.position.start.line !== node.position.end.line ? "\uFFFC\n" : "\uFFFC";
@@ -169,20 +171,33 @@ export function parseWishes(markdown: string): WishesModel {
     return lines.map((line) => dedent(line, indent).text).join("\n").trim();
   }
 
+  const seenIds = new Set<string>();
+
   function add(paragraph: Paragraph, detailMd: string | null, review: Review | null = null): void {
     const position = paragraph.position;
     if (!position) return;
-    const textMd = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1)
+    const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
+    const slicedLines = rawSliced.split("\n");
+    let markerId: string | null = null;
+    const stripped = slicedLines.map((lineText, index) => {
+      if (index !== 0 && index !== slicedLines.length - 1) return lineText;
+      const parsed = parseTrailingMarker(lineText);
+      if (parsed.marker?.id && markerId === null) markerId = parsed.marker.id;
+      return parsed.bodyBeforeMarker;
+    }).join("\n").trim();
+    const textMd = stripped
       .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+\1\s*/u, "")
       .replace(/^[✅🟡⬜🔁\uFE0F\s]+/u, "").replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+/u, "$1");
-    if (!textMd) return;
+    if (!textMd || isPaMarkerComment(textMd)) return;
     if (!section) {
       section = { id: `section-${headingLine}`, title, source, wishes: [], counts: emptyWishes().counts };
       model.sections.push(section);
     }
     const status = wishStatus(paragraph.children);
     const line = position.start.line;
-    section.wishes.push({ id: `wish-${line}`, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: firstSource(paragraph.children) ?? source, line });
+    const id = markerId && !seenIds.has(markerId) ? markerId : `wish-${line}`;
+    if (markerId) seenIds.add(markerId);
+    section.wishes.push({ id, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: firstSource(paragraph.children) ?? source, line });
     if (status !== "none") {
       section.counts[status]++;
       model.counts[status]++;
