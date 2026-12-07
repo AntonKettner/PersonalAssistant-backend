@@ -242,6 +242,20 @@ export type PendingInboxResult = {
   unreadable: boolean;
 };
 
+// Strict weak-order chronological sort: valid occurredAt timestamps ascending first, invalid timestamps last, file order breaks ties.
+export function sortEntriesChronologically(entries: readonly InboxEntry[]): InboxEntry[] {
+  return entries
+    .map((entry, idx) => ({ entry, idx, ts: Date.parse(entry.occurredAt) }))
+    .sort((a, b) => {
+      const aFin = Number.isFinite(a.ts);
+      const bFin = Number.isFinite(b.ts);
+      if (aFin !== bFin) return aFin ? -1 : 1;
+      if (aFin && bFin && a.ts !== b.ts) return a.ts - b.ts;
+      return a.idx - b.idx;
+    })
+    .map((x) => x.entry);
+}
+
 // Reads unacknowledged inbox entries from either a legacy file inbox (cache.md) or a directory inbox (.personal-assistant/inbox/).
 export function readPendingInboxEntries(
   db: Database,
@@ -260,8 +274,7 @@ export function readPendingInboxEntries(
   }
   if (stat.isFile()) {
     try {
-      const content = readText(inbox.absPath);
-      if (!content) return { entries: [], oldestAt: Infinity, mtimeMs: stat.mtimeMs, isFile: true, hasData: false, unreadable: false };
+      const content = readText(inbox.absPath) ?? "";
       const parsed = parseCacheEntries(content);
       const liveCounts = cacheBaseHashCounts(parsed);
       const ackRows = db
@@ -274,7 +287,7 @@ export function readPendingInboxEntries(
       for (const row of ackRows) {
         const base = row.entry_id.replace(/_\d+$/, "");
         const liveCount = liveCounts.get(base) ?? 0;
-        // If liveCount dropped below pre_trim_count, the file trim already committed before a crash; mark trimmed so surviving copies are never hidden.
+        // If liveCount dropped below pre_trim_count (including to 0 on an emptied cache), the trim already committed before a crash.
         if (row.pre_trim_count !== null && liveCount < row.pre_trim_count) {
           autoTrimmed.push(row.entry_id);
         } else {
@@ -282,7 +295,8 @@ export function readPendingInboxEntries(
         }
       }
       if (autoTrimmed.length > 0) markInboxEntriesTrimmed(db, projectId, autoTrimmed);
-      const pending = parsed.filter((e) => !acked.has(e.entryId));
+      if (!content) return { entries: [], oldestAt: Infinity, mtimeMs: stat.mtimeMs, isFile: true, hasData: false, unreadable: false };
+      const pending = sortEntriesChronologically(parsed.filter((e) => !acked.has(e.entryId)));
       let oldest = Infinity;
       for (const e of pending) {
         const t = Date.parse(e.occurredAt);
@@ -326,18 +340,13 @@ export function readPendingInboxEntries(
         }
       }
     }
-    pending.sort((a, b) => {
-      const ta = Date.parse(a.occurredAt);
-      const tb = Date.parse(b.occurredAt);
-      if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
-      return 0;
-    });
+    const sortedPending = sortEntriesChronologically(pending);
     let oldest = Infinity;
-    for (const e of pending) {
+    for (const e of sortedPending) {
       const t = Date.parse(e.occurredAt);
       if (Number.isFinite(t)) oldest = Math.min(oldest, t);
     }
-    return { entries: pending, oldestAt: oldest, mtimeMs: latestMtime, isFile: false, hasData: pending.length > 0, unreadable: false };
+    return { entries: sortedPending, oldestAt: oldest, mtimeMs: latestMtime, isFile: false, hasData: sortedPending.length > 0, unreadable: false };
   } catch {
     return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: false, hasData: false, unreadable: true };
   }
@@ -361,7 +370,7 @@ export function selectInboxBatch(
   return batch;
 }
 
-// Verifies that the exact batch entries still lead the unacknowledged entries in cache.md (preserving any leading preamble).
+// Verifies that every entry in the selected batch still sits at its exact pre-call offset in cache.md (rejecting rewritten prefixes).
 export function verifyPendingCacheBatch(
   cacheContent: string,
   alreadyAckedIds: ReadonlySet<string>,
@@ -369,25 +378,28 @@ export function verifyPendingCacheBatch(
 ): boolean {
   if (batch.length === 0) return true;
   const parsed = parseCacheEntries(cacheContent);
-  const pending = parsed.filter((e) => !alreadyAckedIds.has(e.entryId));
-  if (pending.length < batch.length) return false;
-  for (let i = 0; i < batch.length; i++) {
-    const expected = batch[i]!;
-    const actual = pending[i]!;
-    if (actual.entryId !== expected.entryId) return false;
-    if (expected.rawSlice && !actual.rawSlice?.startsWith(expected.rawSlice)) return false;
+  const pendingByOffset = new Map(
+    parsed.filter((e) => !alreadyAckedIds.has(e.entryId) && e.startOffset !== undefined).map((e) => [e.startOffset!, e]),
+  );
+  for (const expected of batch) {
+    if (expected.startOffset === undefined || !expected.rawSlice) return false;
+    const actual = pendingByOffset.get(expected.startOffset);
+    if (!actual || !actual.rawSlice?.startsWith(expected.rawSlice)) return false;
   }
   return true;
 }
 
-// Trims acknowledged leading entries from a legacy `cache.md` file while preserving any leading preamble and newly appended suffixes.
+// Trims contiguous leading acknowledged entries from a legacy `cache.md` file while preserving any leading preamble and appended suffixes.
 export function trimAckedCachePrefix(
   cachePath: string,
   ackedIds: ReadonlySet<string>,
   batch: readonly InboxEntry[],
   options?: { beforeWrite?: (tempPath: string) => void; validate?: () => void },
 ): { ok: boolean; trimmedIds: string[] } {
-  const expectedBatchSlices = batch.map((e) => ({ entryId: e.entryId, rawSlice: e.rawSlice ?? "" }));
+  const batchById = new Map(batch.map((e) => [e.entryId, e]));
+  const batchByOffset = new Map(
+    batch.filter((e) => e.startOffset !== undefined).map((e) => [e.startOffset!, e]),
+  );
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = readText(cachePath);
     if (current === undefined) return { ok: true, trimmedIds: [] };
@@ -395,28 +407,38 @@ export function trimAckedCachePrefix(
     const preambleEnd = entries[0]?.startOffset ?? current.length;
     const preamble = current.slice(0, preambleEnd);
 
-    // Collect contiguous leading entries that are acknowledged or match the current batch's exact rawSlice prefix.
-    const trimmedIds: string[] = [];
-    let cutAt = preambleEnd;
-    let matchedBatch = 0;
-    for (const entry of entries) {
-      if (entry.startOffset === undefined || entry.endOffset === undefined) break;
-      const expected = expectedBatchSlices[matchedBatch];
-      if (expected && expected.rawSlice && current.startsWith(expected.rawSlice, entry.startOffset)) {
-        cutAt = entry.startOffset + expected.rawSlice.length;
-        trimmedIds.push(expected.entryId);
-        matchedBatch++;
-        // If trailing non-marker bytes were appended onto this entry's slice, stop trimming right after expected.rawSlice.
-        if (cutAt < entry.endOffset) break;
-      } else if (ackedIds.has(entry.entryId)) {
-        cutAt = entry.endOffset;
-        trimmedIds.push(entry.entryId);
-      } else {
-        break;
+    // First verify that any batch entries at the start of the file were not overwritten by a different prefix.
+    for (const b of batch) {
+      if (b.startOffset !== undefined && b.rawSlice && !current.startsWith(b.rawSlice, b.startOffset)) {
+        return { ok: false, trimmedIds: [] };
       }
     }
-    if (expectedBatchSlices.length > 0 && matchedBatch < expectedBatchSlices.length) {
-      return { ok: false, trimmedIds: [] };
+
+    // Trim only contiguous leading entries that are acknowledged (using actual entry.entryId first, never misattributing an earlier acked copy).
+    const trimmedIds: string[] = [];
+    let cutAt = preambleEnd;
+    for (const entry of entries) {
+      if (entry.startOffset === undefined || entry.endOffset === undefined) break;
+      if (ackedIds.has(entry.entryId)) {
+        const b = batchById.get(entry.entryId);
+        if (b?.rawSlice && current.startsWith(b.rawSlice, entry.startOffset)) {
+          cutAt = entry.startOffset + b.rawSlice.length;
+          trimmedIds.push(entry.entryId);
+          if (cutAt < entry.endOffset) break;
+        } else {
+          cutAt = entry.endOffset;
+          trimmedIds.push(entry.entryId);
+        }
+        continue;
+      }
+      // Handle the case where arbitrary non-marker text was appended onto the last batch entry, changing its parsed entryId.
+      const extended = batchByOffset.get(entry.startOffset);
+      if (extended?.rawSlice && ackedIds.has(extended.entryId) && current.startsWith(extended.rawSlice, entry.startOffset)) {
+        cutAt = entry.startOffset + extended.rawSlice.length;
+        trimmedIds.push(extended.entryId);
+        break;
+      }
+      break;
     }
     if (trimmedIds.length === 0) return { ok: true, trimmedIds: [] };
     const next = `${preamble}${current.slice(cutAt)}`;

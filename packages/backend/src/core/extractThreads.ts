@@ -3,7 +3,7 @@ import { z } from "zod";
 import { getIndexedItem } from "./activityIndex";
 import { normalizeQuote, type LogItem, type SourceRef, type WishStatusValue, WishStatusValueSchema } from "./activityLog";
 import { type DigestLookup } from "./digest";
-import { type InboxEntry } from "./inbox";
+import { sortEntriesChronologically, type InboxEntry } from "./inbox";
 import { generateItemId } from "./markers";
 
 // Flat, nullable schema compatible with Anthropic, Codex, and Google structured-output JSON schemas.
@@ -107,16 +107,8 @@ export function validateAndConvertThreadExtraction(params: {
   nextId?: (used: ReadonlySet<string>) => string;
 }): ThreadExtractionValidation {
   const { db, projectId, entries, extraction, lookup, knownIds, nextId = generateItemId } = params;
-  // Sort entries chronologically by occurredAt (file order breaks ties) so out-of-order legacy caches chain refs/status cleanly.
-  const chronologicalEntries = entries
-    .map((entry, fileIdx) => ({ entry, fileIdx, ts: Date.parse(entry.occurredAt) }))
-    .sort((a, b) => {
-      const aFin = Number.isFinite(a.ts);
-      const bFin = Number.isFinite(b.ts);
-      if (aFin && bFin && a.ts !== b.ts) return a.ts - b.ts;
-      return a.fileIdx - b.fileIdx;
-    })
-    .map((x) => x.entry);
+  // Sort entries chronologically (strict weak order: valid timestamps ascending, invalid last, file order breaks ties).
+  const chronologicalEntries = sortEntriesChronologically(entries);
   const entryById = new Map(chronologicalEntries.map((e) => [e.entryId, e]));
   const entryOrder = new Map(chronologicalEntries.map((e, idx) => [e.entryId, idx]));
   // Quote evidence is checked strictly against entry body text, never thread titles.

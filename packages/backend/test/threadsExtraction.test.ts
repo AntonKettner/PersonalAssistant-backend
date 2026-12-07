@@ -889,4 +889,100 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     expect(chained.batches[1]!.entry.entryId).toBe("e_later");
     expect(chained.batches[1]!.items[0]).toMatchObject({ kind: "wish.status", from: "open", status: "done" });
   }, 20_000);
+
+  test("R3 regressions: 3 byte-identical copies after crash never misattribute trimmed IDs, invalid timestamp comparator is transitive, and chronological sort runs before 20-entry batch cap", () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "r3-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    const cachePath = join(root, WISHES_DIR, CACHE_FILE);
+    const dupSlice = formatCacheEntry({
+      kind: "user", threadId: "t_dup", title: "Dup", link: null,
+      occurredAt: "2026-12-07T12:00:00.000Z", text: "Three identical copies",
+    });
+    writeFileSync(cachePath, `${dupSlice}${dupSlice}${dupSlice}`);
+    const parsedThree = parseCacheEntries(readFileSync(cachePath, "utf8"));
+    expect(parsedThree.map((e) => e.entryId)).toHaveLength(3);
+    const [first, second, third] = parsedThree;
+
+    // Simulate crash after 1st copy was acked (untrimmed), then retry processes 2nd copy and trims leading acked prefix.
+    const counts = cacheBaseHashCounts(parsedThree);
+    const base = first!.entryId.replace(/_\d+$/, "");
+    ackInboxEntries(ws.db, "proj-r3", [first!.entryId], Date.now(), new Map([[first!.entryId, counts.get(base)!]]));
+    ackInboxEntries(ws.db, "proj-r3", [second!.entryId], Date.now(), new Map([[second!.entryId, counts.get(base)!]]));
+    const trimRes = trimAckedCachePrefix(cachePath, getAckedEntryIds(ws.db, "proj-r3", true), [second!]);
+    expect(trimRes.ok).toBe(true);
+    expect(trimRes.trimmedIds).toEqual([first!.entryId, second!.entryId]);
+    markInboxEntriesTrimmed(ws.db, "proj-r3", trimRes.trimmedIds, Date.now());
+
+    // Third copy survives in cache.md and is visible as pending!
+    const remaining = readPendingInboxEntries(
+      ws.db,
+      "proj-r3",
+      { kind: "inbox", path: `${WISHES_DIR}/${CACHE_FILE}`, absPath: cachePath, valid: true, readOnly: false, reason: null },
+      root,
+      ws.allowedRoots(),
+      ws.base,
+    );
+    expect(remaining.entries).toHaveLength(1);
+    expect(remaining.entries[0]!.rawSlice).toBe(third!.rawSlice);
+
+    // Invalid timestamp between 11:00 completion and 10:00 creation sorts strictly (10:00, 11:00, invalid) and chains n1.
+    const eLater: InboxEntry = { v: 1, entryId: "e_11", kind: "final", threadId: "t", title: "T", link: null, occurredAt: "2026-12-07T11:00:00.000Z", text: "Completed widget." };
+    const eInvalid: InboxEntry = { v: 1, entryId: "e_bad", kind: "user", threadId: "t", title: "T", link: null, occurredAt: "not-a-date", text: "Misc note." };
+    const eEarly: InboxEntry = { v: 1, entryId: "e_10", kind: "user", threadId: "t", title: "T", link: null, occurredAt: "2026-12-07T10:00:00.000Z", text: "Create widget." };
+    const lookup = {
+      wishesRelPath: `${WISHES_DIR}/${WISHES_FILE}`,
+      wishesWritable: true,
+      todoTargetRelPath: ".todos/README.md",
+      todoTargetWritable: true,
+      writableTodoFiles: new Set([".todos/README.md"]),
+      wishStatusById: new Map(),
+      todoDoneById: new Map(),
+      fileById: new Map(),
+    };
+    const res = validateAndConvertThreadExtraction({
+      db: ws.db,
+      projectId: "proj-r3",
+      entries: [eLater, eInvalid, eEarly],
+      lookup,
+      knownIds: new Set(),
+      extraction: ThreadExtractionSchema.parse({
+        items: [
+          item({ kind: "wish.status", entryId: "e_11", id: "n1", status: "done", quote: "Completed widget" }),
+          item({ kind: "wish.add", entryId: "e_10", ref: "n1", text: "Widget", requester: "user", status: "open", quote: "Create widget" }),
+        ],
+      }),
+    });
+    expect(res.rejected).toHaveLength(0);
+    expect(res.batches.map((b) => b.entry.entryId)).toEqual(["e_10", "e_11"]);
+
+    // Position 21 with earliest timestamp is included in the first 20-entry batch!
+    const twentyOne = [
+      ...Array.from({ length: 20 }, (_, i) =>
+        formatCacheEntry({
+          kind: "user", threadId: `t_${i}`, title: `T${i}`, link: null,
+          occurredAt: new Date(Date.parse("2026-12-07T11:00:00.000Z") + i * 60_000).toISOString(),
+          text: `Later entry ${i}`,
+        }),
+      ),
+      formatCacheEntry({
+        kind: "user", threadId: "t_earliest", title: "Earliest", link: null,
+        occurredAt: "2026-12-07T09:00:00.000Z",
+        text: "Earliest entry at position 21",
+      }),
+    ].join("");
+    writeFileSync(cachePath, twentyOne);
+    const pending21 = readPendingInboxEntries(
+      ws.db,
+      "proj-r3-21",
+      { kind: "inbox", path: `${WISHES_DIR}/${CACHE_FILE}`, absPath: cachePath, valid: true, readOnly: false, reason: null },
+      root,
+      ws.allowedRoots(),
+      ws.base,
+    );
+    const batch20 = selectInboxBatch(pending21.entries, 40_000, 20);
+    expect(batch20).toHaveLength(20);
+    expect(batch20[0]!.threadId).toBe("t_earliest");
+  });
 });
