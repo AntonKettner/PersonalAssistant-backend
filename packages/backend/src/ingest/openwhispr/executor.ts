@@ -112,18 +112,29 @@ function hasSurvivingChildren(lines: readonly string[], task: { line: number; en
 function resolveIndexedOwnedIndexes(
   tasks: readonly { index: number; id: string | null; text: string; open?: boolean; owned: boolean }[],
   ownedItems: readonly OwnedTodoRecord[],
+  requireUniqueIdInFile = true,
 ): Set<number> {
   const matched = new Set<number>();
   for (const item of ownedItems) {
-    // Require unique ID in the entire file BEFORE checking text and status (never delete on ambiguous IDs).
-    const idHits = tasks.filter((t) => t.id === item.itemId);
-    const only = idHits.length === 1 ? idHits[0] : undefined;
-    if (
-      only &&
-      only.text === item.text &&
-      (item.status === undefined || item.status === null || only.open === undefined || (only.open ? "open" : "done") === item.status)
-    ) {
-      matched.add(only.index);
+    if (requireUniqueIdInFile) {
+      // Require unique ID in the entire file BEFORE checking text and status (never delete on ambiguous IDs).
+      const idHits = tasks.filter((t) => t.id === item.itemId);
+      const only = idHits.length === 1 ? idHits[0] : undefined;
+      if (
+        only &&
+        only.text === item.text &&
+        (item.status === undefined || item.status === null || only.open === undefined || (only.open ? "open" : "done") === item.status)
+      ) {
+        matched.add(only.index);
+      }
+    } else {
+      const hits = tasks.filter(
+        (t) =>
+          t.id === item.itemId &&
+          t.text === item.text &&
+          (item.status === undefined || item.status === null || t.open === undefined || (t.open ? "open" : "done") === item.status),
+      );
+      if (hits.length === 1) matched.add(hits[0]!.index);
     }
   }
   return matched;
@@ -166,7 +177,7 @@ function applyTodos(
   const completedRequests = new Set(output.todo_completes.map(normalizeTodo));
   const completedIds: { id: string; text: string }[] = [];
   const preCompleteVerified =
-    options?.ownedItems !== undefined ? resolveIndexedOwnedIndexes(tasks, options.ownedItems) : undefined;
+    options?.ownedItems !== undefined ? resolveIndexedOwnedIndexes(tasks, options.ownedItems, false) : undefined;
 
   for (const text of new Set(output.todo_completes)) {
     const matches = tasks.filter((task) => task.text === text);

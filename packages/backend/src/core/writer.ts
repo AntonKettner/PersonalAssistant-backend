@@ -334,8 +334,12 @@ export function applyItemsToTodoFile(
         continue;
       }
       const lineText = `- [ ] ${cleanText} ${formatPaMarker(item.id, noteId)}`;
-      // Extracted to-dos with heading === null land under `## New` (§3); app-created to-dos keep undefined (append).
-      const targetHeading = item.heading !== undefined ? (item.heading ?? (options?.source?.kind !== "app" ? "New" : null)) : null;
+      // Extracted to-dos with heading === null land under `## New` when the file already has headings (§3); empty/headingless files append directly.
+      const hasHeadings = parseTodoLines(content, "Todos file").headingSignatures.length > 0;
+      const targetHeading =
+        item.heading !== undefined
+          ? (item.heading ?? (options?.source?.kind !== "app" && hasHeadings ? "New" : null))
+          : null;
       const next = appendTodoLineSafely(content, lineText, item.id, cleanText, targetHeading);
       if (next === null || Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsafe_append" });
