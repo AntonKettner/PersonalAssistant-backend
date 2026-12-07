@@ -633,15 +633,15 @@ describe("C1b: Folder and file map", () => {
     const childOwn = join(parentOwn, "child");
     mkdirSync(join(childOwn, ".todos"), { recursive: true });
     const childTodos = join(childOwn, ".todos", "README.md");
-    const line = "- [ ] Child task <!-- pa:n62 -->\n";
+    const line = "- [ ] Child task <!-- pa id=chld1111 n=62 -->\n";
     writeFileSync(childTodos, line);
-    const hash = Bun.CryptoHasher.hash("sha256", line, "hex");
     removeMeetingFiles({
       noteId: 62,
       route: { ...legacyRoute, id: "parent-own", root_path: parentOwn, todos_path: "child/.todos/README.md" },
       root: parentOwn,
       config: h.settings.get().config,
-      ownership: { raw: "", note: "", todos: [hash], timeline: null },
+      ownership: { raw: "", note: "", timeline: null },
+      ownedTodoItems: [{ itemId: "chld1111", text: "Child task", fileRel: "child/.todos/README.md" }],
       homeDir: h.root,
       keepPaths: [],
       childProjects: [{ id: "child", root: childOwn }],
@@ -691,7 +691,6 @@ describe("C1b: Folder and file map", () => {
       ownership: {
         raw: Bun.CryptoHasher.hash("sha256", "raw content", "hex"),
         note: Bun.CryptoHasher.hash("sha256", "note content", "hex"),
-        todos: [],
         timeline: null,
       },
       homeDir: h.root,

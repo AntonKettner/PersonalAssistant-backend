@@ -1,0 +1,1394 @@
+import { type Database } from "bun:sqlite";
+import { randomUUID } from "node:crypto";
+import { join } from "node:path";
+import { canonicalizePath } from "@pa/shared/paths";
+import { applyWishEdit, WishEditError } from "../automations/wishesEdit";
+import { parseWishes } from "../automations/wishesMarkdown";
+import { adoptTodoFile, type IndexedOwnerMatch } from "../todos/adopt";
+import { fencedLines, lineEnding, parseTodoLines, splitLinesPreservingEndings, survivingBlockStructure } from "../todos/parser";
+import { editableText, MAX_BYTES, readTodos, TodosTooLargeError } from "../todos/todos";
+import { applyTodoEdit, TodoEditError } from "../todos/todosEdit";
+import {
+  getIndexedItem,
+  getProjectKnownIds,
+  indexLogEvents,
+  isItemTombstoned,
+  listOwnedItemsForSource,
+  listPendingAppStoredEvents,
+  listPendingStoredEvents,
+  syncProjectLogToIndex,
+  type IndexedItem,
+} from "./activityIndex";
+import {
+  appendLogEvents,
+  sourceIdOf,
+  type ActivityEvent,
+  type LogItem,
+  type SourceRef,
+  type StoredEvent,
+} from "./activityLog";
+import {
+  backupToPaHistory,
+  classifyListWrite,
+  ensurePersonalAssistantDir,
+  inspectPathSegments,
+  type EffectiveMap,
+  type ListWriteDecision,
+  type OwnedBackup,
+} from "./fileMap";
+import { formatPaMarker } from "./markers";
+import { createProjectLocks, type ProjectLocks } from "./projectLock";
+import { type ProjectRegistry } from "./registry";
+import {
+  assertGitIgnored,
+  atomicTempName,
+  atomicWrite,
+  backupFiles,
+  ensureDirGitIgnored,
+  PathSafetyError,
+  readText,
+  resolveSafePath,
+} from "./safety";
+
+export type WriteItemResult = {
+  itemId: string;
+  kind: LogItem["kind"];
+  file: string;
+  status: "applied" | "skipped" | "deferred";
+  reason?: string;
+  text?: string;
+  itemStatus?: string;
+};
+
+export type PureWriteResult = {
+  content: string;
+  changed: boolean;
+  results: WriteItemResult[];
+  removedIds?: string[];
+  skippedRemoveIds?: string[];
+};
+
+const taskSignature = (task: {
+  text: string;
+  indent: string;
+  bullet: string;
+  done: boolean;
+  marker: { id: string | null; noteId: number | null } | null;
+}) => `${task.indent}\0${task.bullet}\0${task.done ? 1 : 0}\0${task.marker?.id ?? ""}\0${task.marker?.noteId ?? ""}\0${task.text}`;
+
+// True when a task item has surviving non-blank sub-bullets or continuation lines not also being removed.
+function hasSurvivingChildren(lines: readonly string[], task: { line: number; endLine: number }, removeSet: ReadonlySet<number>): boolean {
+  for (let lineNum = task.line + 1; lineNum <= task.endLine; lineNum++) {
+    const idx = lineNum - 1;
+    if (!removeSet.has(idx) && (lines[idx] ?? "").trim().length > 0) return true;
+  }
+  return false;
+}
+
+// Removes line indexes in one AST check when surviving tasks, parentage, headings, and code blocks stay intact; falls back bottom-to-top.
+export function safeRemoveTodoLines(lines: string[], removeIndexes: readonly number[], newline: string): Set<number> {
+  const removed = new Set<number>();
+  if (removeIndexes.length === 0) return removed;
+  const sortedDesc = [...new Set(removeIndexes)].sort((a, b) => b - a);
+  const removeSet = new Set(sortedDesc);
+  const beforeText = lines.join("");
+  const before = parseTodoLines(beforeText, "Todos file");
+  const byIndex = new Map(before.tasks.map((t) => [t.index, t]));
+  const intact = (
+    beforeDoc: string,
+    afterDoc: string,
+    after: ReturnType<typeof parseTodoLines>,
+    ref: ReturnType<typeof parseTodoLines>,
+    excludedLineNums: ReadonlySet<number>,
+    expectedSigs: string[],
+  ) =>
+    Bun.deepEquals(after.codeBlockSignatures, ref.codeBlockSignatures) &&
+    Bun.deepEquals(after.headingSignatures, ref.headingSignatures) &&
+    Bun.deepEquals(after.tasks.map(taskSignature), expectedSigs) &&
+    survivingBlockStructure(beforeDoc, excludedLineNums) === survivingBlockStructure(afterDoc);
+
+  const canBatch = sortedDesc.every((index) => {
+    const task = byIndex.get(index);
+    return !task || !hasSurvivingChildren(lines, task, removeSet);
+  });
+  if (canBatch) {
+    const expectedSigs = before.tasks.filter((t) => !removeSet.has(t.index)).map(taskSignature);
+    const excludedLineNums = new Set(sortedDesc.map((i) => i + 1));
+    const saved = sortedDesc.map((index) => [index, lines[index] ?? ""] as const);
+    for (const [index] of saved) lines[index] = "";
+    try {
+      const afterDoc = lines.join("");
+      if (intact(beforeText, afterDoc, parseTodoLines(afterDoc, "Todos file"), before, excludedLineNums, expectedSigs)) {
+        for (const index of sortedDesc) removed.add(index);
+        return removed;
+      }
+    } catch {
+      // Fall through to bottom-to-top per-line validation.
+    }
+    for (const [index, original] of saved) lines[index] = original;
+  }
+  for (const index of sortedDesc) {
+    const original = lines[index] ?? "";
+    const currentDoc = lines.join("");
+    const current = parseTodoLines(currentDoc, "Todos file");
+    const task = current.tasks.find((t) => t.index === index);
+    if (task && hasSurvivingChildren(current.lines, task, new Set([index]))) continue;
+    const keepSigs = current.tasks.filter((t) => t.index !== index).map(taskSignature);
+    const excludedLineNums = new Set([index + 1]);
+    lines[index] = "";
+    let ok = false;
+    try {
+      const afterDoc = lines.join("");
+      ok = intact(currentDoc, afterDoc, parseTodoLines(afterDoc, "Todos file"), current, excludedLineNums, keepSigs);
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      lines[index] = newline;
+      try {
+        const afterDoc = lines.join("");
+        ok = intact(currentDoc, afterDoc, parseTodoLines(afterDoc, "Todos file"), current, excludedLineNums, keepSigs);
+      } catch {
+        ok = false;
+      }
+      if (!ok) lines[index] = original;
+    }
+    if (ok) removed.add(index);
+  }
+  return removed;
+}
+
+const normalizeHeading = (h: string) => h.replace(/^#{1,6}\s+/, "").trim().toLowerCase();
+
+function findHeadingInsertIndex(lines: readonly string[], heading: string): number {
+  const target = normalizeHeading(heading);
+  const fenced = fencedLines(lines, "Markdown file");
+  for (let i = 0; i < lines.length; i++) {
+    if (fenced.has(i)) continue;
+    const raw = (lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
+    const match = /^(#{1,6})\s+(.+?)\s*#*$/.exec(raw);
+    if (!match) continue;
+    if (normalizeHeading(match[2]!) !== target) continue;
+    const level = match[1]!.length;
+    let end = i + 1;
+    while (end < lines.length) {
+      if (!fenced.has(end)) {
+        const nextRaw = (lines[end] ?? "").replace(/\r?\n$/, "");
+        const nextHeading = /^(#{1,6})\s+/.exec(nextRaw);
+        if (nextHeading && nextHeading[1]!.length <= level) break;
+      }
+      end++;
+    }
+    while (end > i + 1 && (lines[end - 1] ?? "").trim() === "") end--;
+    return end;
+  }
+  return -1;
+}
+
+function appendTodoLineSafely(base: string, lineText: string, id: string, expectedText: string, heading?: string | null): string | null {
+  const newline = base.includes("\r\n") ? "\r\n" : "\n";
+  const beforeBase = parseTodoLines(base, "Todos file");
+  const expectedCount = beforeBase.tasks.length + 1;
+  const parsesCleanly = (candidate: string) => {
+    try {
+      const parsedAfter = parseTodoLines(candidate, "Todos file");
+      return (
+        parsedAfter.tasks.length === expectedCount &&
+        Bun.deepEquals(parsedAfter.codeBlockSignatures, beforeBase.codeBlockSignatures) &&
+        parsedAfter.tasks.some((t) => t.marker?.id === id && t.text === expectedText)
+      );
+    } catch {
+      return false;
+    }
+  };
+  if (heading) {
+    const lines = splitLinesPreservingEndings(base);
+    const insertAt = findHeadingInsertIndex(lines, heading);
+    if (insertAt >= 0) {
+      const copy = [...lines];
+      if (insertAt > 0 && !lineEnding(copy[insertAt - 1] ?? "")) {
+        copy[insertAt - 1] = `${copy[insertAt - 1]}${newline}`;
+      }
+      copy.splice(insertAt, 0, `${lineText}${newline}`);
+      const placed = copy.join("");
+      if (parsesCleanly(placed)) return placed;
+    }
+    // Create `## New` when the requested heading is missing.
+    const newAt = findHeadingInsertIndex(lines, "New");
+    if (newAt >= 0) {
+      const copy = [...lines];
+      if (newAt > 0 && !lineEnding(copy[newAt - 1] ?? "")) {
+        copy[newAt - 1] = `${copy[newAt - 1]}${newline}`;
+      }
+      copy.splice(newAt, 0, `${lineText}${newline}`);
+      const placed = copy.join("");
+      if (parsesCleanly(placed)) return placed;
+    }
+    const gap = !base || /(?:^|\n)\r?\n$/.test(base) ? "" : base.endsWith("\n") ? newline : newline + newline;
+    const withNew = `${base}${gap}## New${newline}${newline}${lineText}${newline}`;
+    if (parsesCleanly(withNew)) return withNew;
+  }
+  const tight = `${base}${base && !base.endsWith("\n") ? newline : ""}${lineText}${newline}`;
+  if (parsesCleanly(tight)) return tight;
+  const gapped = `${base}${!base || /(?:^|\n)\r?\n$/.test(base) ? "" : base.endsWith("\n") ? newline : newline + newline}${lineText}${newline}`;
+  return parsesCleanly(gapped) ? gapped : null;
+}
+
+// Pure writer for a to-do file: takes file text + items and returns new text + per-item results without side effects.
+export function applyItemsToTodoFile(
+  source: string,
+  items: readonly LogItem[],
+  options?: {
+    source?: SourceRef;
+    deferredItemIds?: ReadonlySet<string>;
+    deferAll?: boolean;
+    removeIds?: readonly { itemId: string; expectedText: string; expectedStatus?: string | null }[];
+  },
+): PureWriteResult {
+  const results: WriteItemResult[] = [];
+  const removedIds: string[] = [];
+  const skippedRemoveIds: string[] = [];
+  if (source && !editableText(source)) {
+    for (const item of items) {
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "uneditable" });
+    }
+    for (const rem of options?.removeIds ?? []) skippedRemoveIds.push(rem.itemId);
+    return { content: source, changed: false, results, removedIds, skippedRemoveIds };
+  }
+  let content = source;
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const hasBom = source.startsWith("\uFEFF");
+  const noteId = options?.source?.kind === "meeting" ? options.source.noteId : null;
+
+  try {
+    parseTodoLines(content, "Todos file");
+  } catch {
+    for (const item of items) {
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unparseable" });
+    }
+    for (const rem of options?.removeIds ?? []) skippedRemoveIds.push(rem.itemId);
+    return { content: source, changed: false, results, removedIds, skippedRemoveIds };
+  }
+
+  // First process any requested removals (only removing lines whose marker ID, text, and checkbox status match logged values).
+  if (options?.removeIds && options.removeIds.length > 0) {
+    const parsed = parseTodoLines(content, "Todos file");
+    const lines = [...parsed.lines];
+    const removeIndexes: number[] = [];
+    const indexToRemId = new Map<number, string>();
+    for (const rem of options.removeIds) {
+      if (options.deferAll || options.deferredItemIds?.has(rem.itemId)) continue;
+      const matches = parsed.tasks.filter(
+        (t) =>
+          t.marker?.id === rem.itemId &&
+          t.text === rem.expectedText &&
+          (rem.expectedStatus === undefined || rem.expectedStatus === null || (t.done ? "done" : "open") === rem.expectedStatus),
+      );
+      if (matches.length === 1) {
+        removeIndexes.push(matches[0]!.index);
+        indexToRemId.set(matches[0]!.index, rem.itemId);
+      } else {
+        skippedRemoveIds.push(rem.itemId);
+      }
+    }
+    if (removeIndexes.length > 0) {
+      const actuallyRemoved = safeRemoveTodoLines(lines, removeIndexes, newline);
+      for (const [idx, remId] of indexToRemId) {
+        if (actuallyRemoved.has(idx)) removedIds.push(remId);
+        else skippedRemoveIds.push(remId);
+      }
+      content = lines.join("");
+      if (hasBom && content && !content.startsWith("\uFEFF")) content = `\uFEFF${content}`;
+    }
+  }
+
+  for (const item of items) {
+    if (options?.deferAll || options?.deferredItemIds?.has(item.id)) {
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "deferred", reason: "open_editor" });
+      continue;
+    }
+
+    if (item.kind === "todo.add") {
+      const parsed = parseTodoLines(content, "Todos file");
+      const existing = parsed.tasks.find((t) => t.marker?.id === item.id);
+      if (existing) {
+        // Concept §2: an add is applied when its id is already in the file (crash replay is harmless).
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "applied",
+          text: existing.text,
+          itemStatus: existing.done ? "done" : "open",
+        });
+        continue;
+      }
+      const cleanText = item.text.replace(/\s+/g, " ").trim();
+      if (!cleanText || cleanText.includes("<!--")) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "invalid_text" });
+        continue;
+      }
+      const lineText = `- [ ] ${cleanText} ${formatPaMarker(item.id, noteId)}`;
+      const next = appendTodoLineSafely(content, lineText, item.id, cleanText, item.heading);
+      if (next === null || Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsafe_append" });
+        continue;
+      }
+      content = hasBom && next && !next.startsWith("\uFEFF") ? `\uFEFF${next}` : next;
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: cleanText, itemStatus: "open" });
+      continue;
+    }
+
+    if (item.kind === "todo.done") {
+      const parsed = parseTodoLines(content, "Todos file");
+      let matches = parsed.tasks.filter((t) => t.marker?.id === item.id);
+      if (matches.length === 0 && item.id.startsWith("text:") && item.text) {
+        // Fallback only for deferred completions of tasks that were unmarked while an editor session was open.
+        matches = parsed.tasks.filter((t) => t.text === item.text);
+      }
+      if (matches.length !== 1) {
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "skipped",
+          reason: matches.length === 0 ? "item_not_found" : "duplicate_id",
+        });
+        continue;
+      }
+      const target = matches[0]!;
+      if (target.done) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.text, itemStatus: "done" });
+        continue;
+      }
+      if (item.from !== undefined && target.done !== item.from) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "changed_since_digest" });
+        continue;
+      }
+      try {
+        content = applyTodoEdit(content, { type: "set", line: target.line, current: target.text, done: true });
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.text, itemStatus: "done" });
+      } catch {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "edit_failed" });
+      }
+      continue;
+    }
+
+    if (item.kind === "todo.set") {
+      const parsed = parseTodoLines(content, "Todos file");
+      const matches = parsed.tasks.filter((t) => t.marker?.id === item.id);
+      if (matches.length !== 1) {
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "skipped",
+          reason: matches.length === 0 ? "item_not_found" : "duplicate_id",
+        });
+        continue;
+      }
+      const target = matches[0]!;
+      try {
+        const next = applyTodoEdit(content, {
+          type: "set",
+          line: target.line,
+          current: target.text,
+          done: item.done,
+          text: item.text,
+        });
+        if (Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) {
+          results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "too_large" });
+          continue;
+        }
+        content = next;
+        const nextText = item.text !== undefined ? item.text.replace(/\s+/g, " ").trim() : target.text;
+        const nextDone = item.done !== undefined ? item.done : target.done;
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "applied",
+          text: nextText,
+          itemStatus: nextDone ? "done" : "open",
+        });
+      } catch (error) {
+        const reason = error instanceof TodoEditError ? error.code : "edit_failed";
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason });
+      }
+      continue;
+    }
+
+    if (item.kind === "todo.delete") {
+      const parsed = parseTodoLines(content, "Todos file");
+      const matches = parsed.tasks.filter((t) => t.marker?.id === item.id);
+      if (matches.length !== 1) {
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "skipped",
+          reason: matches.length === 0 ? "item_not_found" : "duplicate_id",
+        });
+        continue;
+      }
+      const target = matches[0]!;
+      if (item.text !== undefined && target.text !== item.text) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "changed_since_stored" });
+        continue;
+      }
+      const lines = [...parsed.lines];
+      const removed = safeRemoveTodoLines(lines, [target.index], newline);
+      if (!removed.has(target.index)) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "structural_guard" });
+        continue;
+      }
+      content = lines.join("");
+      if (hasBom && content && !content.startsWith("\uFEFF")) content = `\uFEFF${content}`;
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.text });
+      continue;
+    }
+
+    results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsupported_kind" });
+  }
+
+  return { content, changed: content !== source, results, removedIds, skippedRemoveIds };
+}
+
+// Pure writer for a wishes file: handles wish.add, wish.status, wish.detail, wish.set, wish.delete.
+export function applyItemsToWishFile(
+  source: string,
+  items: readonly LogItem[],
+  options?: {
+    source?: SourceRef;
+    deferredItemIds?: ReadonlySet<string>;
+    deferAll?: boolean;
+  },
+): PureWriteResult {
+  const results: WriteItemResult[] = [];
+  let content = source;
+  const noteId = options?.source?.kind === "meeting" ? options.source.noteId : null;
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+
+  const findWishById = (md: string, id: string) => {
+    const lines = splitLinesPreservingEndings(md);
+    const parsed = parseWishes(md);
+    const matches: { line: number; textMd: string; status: string }[] = [];
+    for (const section of parsed.sections) {
+      for (const wish of section.wishes) {
+        const rawLine = lines[wish.line - 1] ?? "";
+        if (rawLine.includes(`<!-- pa id=${id} `) || rawLine.includes(`<!-- pa id=${id} -->`)) {
+          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status });
+        }
+      }
+    }
+    return matches;
+  };
+
+  for (const item of items) {
+    if (options?.deferAll || options?.deferredItemIds?.has(item.id)) {
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "deferred", reason: "open_editor" });
+      continue;
+    }
+
+    if (item.kind === "wish.add") {
+      const existing = findWishById(content, item.id);
+      if (existing.length > 0) {
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "applied",
+          text: existing[0]!.textMd,
+          itemStatus: existing[0]!.status,
+        });
+        continue;
+      }
+      const status = item.status ?? "open";
+      const cleanText = item.text.replace(/\s+/g, " ").trim();
+      if (!cleanText || cleanText.includes("<!--")) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "invalid_text" });
+        continue;
+      }
+      const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : status === "reopened" ? "🔁" : "⬜";
+      const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, noteId)}`;
+      const lines = splitLinesPreservingEndings(content);
+      const heading = item.heading ?? "New";
+      let insertAt = findHeadingInsertIndex(lines, heading);
+      if (insertAt < 0 && heading !== "New") insertAt = findHeadingInsertIndex(lines, "New");
+      if (insertAt >= 0) {
+        if (insertAt > 0 && !lineEnding(lines[insertAt - 1] ?? "")) lines[insertAt - 1] = `${lines[insertAt - 1]}${newline}`;
+        lines.splice(insertAt, 0, `${lineText}${newline}`);
+        content = lines.join("");
+      } else {
+        const gap = !content || /(?:^|\n)\r?\n$/.test(content) ? "" : content.endsWith("\n") ? newline : newline + newline;
+        content = `${content}${gap}## New${newline}${newline}${lineText}${newline}`;
+      }
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: cleanText, itemStatus: status });
+      continue;
+    }
+
+    if (item.kind === "wish.status" || item.kind === "wish.set") {
+      const matches = findWishById(content, item.id);
+      if (matches.length !== 1) {
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "skipped",
+          reason: matches.length === 0 ? "item_not_found" : "duplicate_id",
+        });
+        continue;
+      }
+      const target = matches[0]!;
+      if (item.kind === "wish.status") {
+        if (target.status === item.status) {
+          results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.textMd, itemStatus: item.status });
+          continue;
+        }
+        if (item.from && target.status !== item.from) {
+          results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "changed_since_digest" });
+          continue;
+        }
+      }
+      try {
+        content = applyWishEdit(content, {
+          type: "set",
+          line: target.line,
+          textMd: target.textMd,
+          status: item.status,
+          text: item.kind === "wish.set" ? item.text : undefined,
+        });
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "applied",
+          text: item.kind === "wish.set" && item.text !== undefined ? item.text.replace(/\s+/g, " ").trim() : target.textMd,
+          itemStatus: item.status ?? target.status,
+        });
+      } catch (error) {
+        const reason = error instanceof WishEditError ? error.code : "edit_failed";
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason });
+      }
+      continue;
+    }
+
+    if (item.kind === "wish.detail") {
+      const matches = findWishById(content, item.id);
+      if (matches.length !== 1) {
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "skipped",
+          reason: matches.length === 0 ? "item_not_found" : "duplicate_id",
+        });
+        continue;
+      }
+      const detailLine = `  - ${item.text.replace(/\s+/g, " ").trim()}`;
+      const lines = splitLinesPreservingEndings(content);
+      const startIdx = matches[0]!.line - 1;
+      let endIdx = startIdx + 1;
+      while (endIdx < lines.length && /^(?:[ \t]{2,}|\t)/.test(lines[endIdx] ?? "")) {
+        if ((lines[endIdx] ?? "").replace(/\r?\n$/, "") === detailLine) {
+          results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: item.text });
+          endIdx = -1;
+          break;
+        }
+        endIdx++;
+      }
+      if (endIdx < 0) continue;
+      if (endIdx > 0 && !lineEnding(lines[endIdx - 1] ?? "")) lines[endIdx - 1] = `${lines[endIdx - 1]}${newline}`;
+      lines.splice(endIdx, 0, `${detailLine}${newline}`);
+      content = lines.join("");
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: item.text });
+      continue;
+    }
+
+    if (item.kind === "wish.delete") {
+      const matches = findWishById(content, item.id);
+      if (matches.length !== 1) {
+        results.push({
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          status: "skipped",
+          reason: matches.length === 0 ? "item_not_found" : "duplicate_id",
+        });
+        continue;
+      }
+      try {
+        content = applyWishEdit(content, { type: "delete", line: matches[0]!.line, textMd: matches[0]!.textMd });
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: matches[0]!.textMd });
+      } catch (error) {
+        const reason = error instanceof WishEditError ? error.code : "edit_failed";
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason });
+      }
+      continue;
+    }
+
+    results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsupported_kind" });
+  }
+
+  return { content, changed: content !== source, results };
+}
+
+function timelineBlockRange(lines: readonly string[], blockKey: string) {
+  const start = `<!-- pa:note:${blockKey} -->`;
+  const end = `<!-- /pa:note:${blockKey} -->`;
+  const fenced = fencedLines(lines, "Timeline file");
+  const bare = (index: number) => (lines[index] ?? "").replace(/\r?\n$/, "");
+  const from = lines.findIndex((_, index) => !fenced.has(index) && bare(index) === start);
+  let to = from;
+  while (to >= 0 && ++to < lines.length && !fenced.has(to) && !bare(to).startsWith("<!-- ")) {}
+  if (from >= 0 && to < lines.length && bare(to) === end) return { from, to };
+  return undefined;
+}
+
+// Pure writer for a timeline file: manages `pa:note:<source>` blocks and idempotent progress.add entries.
+export function applyItemsToTimelineFile(
+  source: string,
+  items: readonly LogItem[],
+  options?: { source?: SourceRef },
+): PureWriteResult {
+  const results: WriteItemResult[] = [];
+  const progressItems = items.filter((item): item is Extract<LogItem, { kind: "progress.add" }> => item.kind === "progress.add");
+  if (progressItems.length === 0) {
+    return {
+      content: source,
+      changed: false,
+      results: items.map((item) => ({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsupported_kind" })),
+    };
+  }
+  const blockKey = options?.source ? sourceIdOf(options.source) : "app";
+  const newline = source.includes("\r\n") ? "\r\n" : "\n";
+  const lines = source ? splitLinesPreservingEndings(source) : [];
+  const range = timelineBlockRange(lines, blockKey);
+  const entryLines = progressItems.map((p) => `- ${p.date} — ${p.event}`);
+  const block = [`<!-- pa:note:${blockKey} -->`, ...entryLines, `<!-- /pa:note:${blockKey} -->`].join(newline);
+  let next: string;
+  if (range) {
+    next = [...lines.slice(0, range.from), block + lineEnding(lines[range.to] ?? ""), ...lines.slice(range.to + 1)].join("");
+  } else {
+    next = `${source}${source && !source.endsWith("\n") ? newline : ""}${block}${newline}`;
+  }
+  for (const item of items) {
+    if (item.kind === "progress.add") {
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: `${item.date} — ${item.event}` });
+    } else {
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsupported_kind" });
+    }
+  }
+  return { content: next, changed: next !== source, results };
+}
+
+export type ProjectWriterOptions = {
+  db: Database;
+  registry: ProjectRegistry;
+  allowedRoots: () => readonly string[];
+  backupDir: string;
+  homeDir?: string;
+  locks?: ProjectLocks;
+  hasOpenTodoSession?: () => boolean;
+  now?: () => number;
+};
+
+// Stateful writer coordinating per-project locks, adoption, append-only logging, atomic file writes, undo, and sweeping.
+export function createProjectWriter(options: ProjectWriterOptions) {
+  const { db, registry, backupDir, homeDir, now = Date.now } = options;
+  const locks = options.locks ?? createProjectLocks();
+
+  function ownerMatcherFor(projectId: string, relPath: string): (id: string, text: string) => IndexedOwnerMatch {
+    return (id: string, text: string) => {
+      const indexed = getIndexedItem(db, projectId, id);
+      if (!indexed || indexed.deleted) return "unknown";
+      if (indexed.fileRel !== relPath) return "other_file";
+      return indexed.text === text ? "owner" : "text_mismatch";
+    };
+  }
+
+  function resolveWritableFile(
+    projectId: string,
+    effectiveMap: EffectiveMap,
+    relPath: string,
+  ): { decision: ListWriteDecision; kind: "todo" | "wish" | "timeline" } | null {
+    const isAllowed = (rel: string) => registry.isFileWriteAllowed(projectId, rel);
+    if (effectiveMap.todo_target.path === relPath) {
+      return { decision: classifyListWrite(effectiveMap.todo_target, isAllowed), kind: "todo" };
+    }
+    const todoEntry = effectiveMap.todos.find((e) => e.path === relPath);
+    if (todoEntry) return { decision: classifyListWrite(todoEntry, isAllowed), kind: "todo" };
+    if (effectiveMap.wishes.path === relPath) {
+      return { decision: classifyListWrite(effectiveMap.wishes, isAllowed), kind: "wish" };
+    }
+    if (effectiveMap.timeline.path === relPath) {
+      return { decision: classifyListWrite(effectiveMap.timeline, isAllowed), kind: "timeline" };
+    }
+    return null;
+  }
+
+  // Runs inside the project lock: adopts all writable mapped to-do files for a project using index-based owner matching.
+  function adoptProjectTodosUnlocked(
+    projectId: string,
+    projectRoot: string,
+    effectiveMap: EffectiveMap,
+    allowedRoots: readonly string[],
+  ): Set<string> {
+    const knownIds = getProjectKnownIds(db, projectId);
+    const otherFileIds = new Set<string>();
+    const isAllowed = (rel: string) => registry.isFileWriteAllowed(projectId, rel);
+    const seen = new Set<string>();
+    const entries = [effectiveMap.todo_target, ...effectiveMap.todos];
+    for (const entry of entries) {
+      const decision = classifyListWrite(entry, isAllowed);
+      if (!decision.readable || !decision.absPath || seen.has(decision.absPath)) continue;
+      seen.add(decision.absPath);
+      if (!decision.writable) {
+        try {
+          const ro = readTodos(decision.absPath);
+          if (ro) {
+            for (const task of parseTodoLines(ro.text).tasks) {
+              if (task.marker?.id) {
+                knownIds.add(task.marker.id);
+                otherFileIds.add(task.marker.id);
+              }
+            }
+          }
+        } catch {
+          // Ignore unreadable read-only siblings.
+        }
+        continue;
+      }
+      try {
+        const adopted = adoptTodoFile({
+          projectRoot,
+          projectId,
+          allowedRoots,
+          relPath: decision.relPath,
+          absPath: decision.absPath,
+          policy: decision.policy,
+          homeDir,
+          hasOpenEditSession: options.hasOpenTodoSession,
+          existingIds: knownIds,
+          otherFileIds,
+          isIndexedOwner: ownerMatcherFor(projectId, decision.relPath),
+        });
+        const text = adopted.content;
+        if (text) {
+          for (const task of parseTodoLines(text).tasks) {
+            if (task.marker?.id) {
+              knownIds.add(task.marker.id);
+              otherFileIds.add(task.marker.id);
+            }
+          }
+        }
+      } catch {
+        // An unparseable sibling never blocks other files in the project.
+      }
+    }
+    return knownIds;
+  }
+
+  // Applies a previously stored event (used both immediately after storing and by the sweeper on crash replay / deferral retry).
+  function applyStoredEventUnlocked(
+    projectId: string,
+    projectRoot: string,
+    effectiveMap: EffectiveMap,
+    allowedRoots: readonly string[],
+    stored: StoredEvent,
+    pendingItemIds?: ReadonlySet<string>,
+    pendingRemoveIds?: ReadonlySet<string>,
+  ): WriteItemResult[] {
+    const canonicalRoot = canonicalizePath(projectRoot, homeDir);
+    const itemsToApply = stored.items.filter((item) => !pendingItemIds || pendingItemIds.has(item.id));
+    const removesToApply = (stored.removeIds ?? []).filter((id) => !pendingRemoveIds || pendingRemoveIds.has(id));
+    const results: WriteItemResult[] = [];
+    const ts = new Date(now()).toISOString();
+    const logEvents: ActivityEvent[] = [];
+
+    // Group items and removals by target file.
+    const itemsByFile = new Map<string, LogItem[]>();
+    for (const item of itemsToApply) {
+      const srcId = sourceIdOf(stored.source);
+      if (
+        stored.source.kind !== "app" &&
+        isItemTombstoned(db, projectId, stored.source.kind, srcId, item.kind, item.id, "quote" in item ? item.quote : null)
+      ) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "tombstoned" });
+        logEvents.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: stored.eventId,
+          source: stored.source,
+          itemId: item.id,
+          kind: item.kind,
+          file: item.file,
+          reason: "tombstoned",
+        });
+        continue;
+      }
+      const list = itemsByFile.get(item.file) ?? [];
+      list.push(item);
+      itemsByFile.set(item.file, list);
+    }
+
+    const removesByFile = new Map<string, { itemId: string; expectedText: string; expectedStatus?: string | null }[]>();
+    const storedSourceId = sourceIdOf(stored.source);
+    for (const remId of removesToApply) {
+      const indexed = getIndexedItem(db, projectId, remId);
+      if (!indexed || indexed.deleted) {
+        logEvents.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: stored.eventId,
+          source: stored.source,
+          itemId: remId,
+          reason: "already_removed",
+        });
+        continue;
+      }
+      // Never remove an item whose ownership has transferred (e.g. edited in the app while deferred).
+      if (indexed.sourceKind !== stored.source.kind || indexed.sourceId !== storedSourceId) {
+        logEvents.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: stored.eventId,
+          source: stored.source,
+          itemId: remId,
+          file: indexed.fileRel,
+          reason: "edited_by_user",
+        });
+        continue;
+      }
+      const list = removesByFile.get(indexed.fileRel) ?? [];
+      list.push({ itemId: remId, expectedText: indexed.text, expectedStatus: indexed.status });
+      removesByFile.set(indexed.fileRel, list);
+    }
+
+    const allFiles = new Set<string>([...itemsByFile.keys(), ...removesByFile.keys()]);
+    const openEditor = stored.source.kind !== "app" && Boolean(options.hasOpenTodoSession?.());
+
+    for (const relPath of allFiles) {
+      const fileItems = itemsByFile.get(relPath) ?? [];
+      const fileRemoves = removesByFile.get(relPath) ?? [];
+      const resolved = resolveWritableFile(projectId, effectiveMap, relPath);
+      if (!resolved || !resolved.decision.writable) {
+        const reason = resolved ? (resolved.decision.writable ? "unknown" : resolved.decision.reason) : "unmapped_file";
+        for (const item of fileItems) {
+          results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "skipped", reason });
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: item.id,
+            kind: item.kind,
+            file: relPath,
+            reason,
+          });
+        }
+        for (const rem of fileRemoves) {
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: rem.itemId,
+            file: relPath,
+            reason,
+          });
+        }
+        continue;
+      }
+
+      const { decision, kind } = resolved;
+      if (kind === "todo" && openEditor) {
+        for (const item of fileItems) {
+          results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "deferred", reason: "open_editor" });
+        }
+        continue;
+      }
+
+      const absPath = decision.absPath;
+      if (inspectPathSegments(canonicalRoot, relPath) !== "ok") {
+        for (const item of fileItems) {
+          results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "skipped", reason: "unsafe_path" });
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: item.id,
+            kind: item.kind,
+            file: relPath,
+            reason: "unsafe_path",
+          });
+        }
+        continue;
+      }
+
+      let currentText: string | undefined;
+      if (kind === "todo") {
+        try {
+          const strict = readTodos(absPath);
+          if (strict && !strict.editable) {
+            for (const item of fileItems) {
+              results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "skipped", reason: "uneditable" });
+              logEvents.push({
+                v: 1,
+                eventId: randomUUID(),
+                type: "skipped",
+                ts,
+                storedEventId: stored.eventId,
+                source: stored.source,
+                itemId: item.id,
+                kind: item.kind,
+                file: relPath,
+                reason: "uneditable",
+              });
+            }
+            continue;
+          }
+          currentText = strict?.text;
+        } catch (error) {
+          const reason = error instanceof TodosTooLargeError ? "too_large" : "unreadable";
+          for (const item of fileItems) {
+            results.push({ itemId: item.id, kind: item.kind, file: relPath, status: "skipped", reason });
+            logEvents.push({
+              v: 1,
+              eventId: randomUUID(),
+              type: "skipped",
+              ts,
+              storedEventId: stored.eventId,
+              source: stored.source,
+              itemId: item.id,
+              kind: item.kind,
+              file: relPath,
+              reason,
+            });
+          }
+          continue;
+        }
+      } else {
+        currentText = readText(absPath);
+      }
+
+      const pureResult =
+        kind === "todo"
+          ? applyItemsToTodoFile(currentText ?? "", fileItems, { source: stored.source, removeIds: fileRemoves })
+          : kind === "wish"
+            ? applyItemsToWishFile(currentText ?? "", fileItems, { source: stored.source })
+            : applyItemsToTimelineFile(currentText ?? "", fileItems, { source: stored.source });
+
+      if (pureResult.changed) {
+        const tempName = atomicTempName();
+        const requireIgnored = decision.policy === "pa_folder";
+        if (requireIgnored) {
+          const paDir = ensurePersonalAssistantDir(canonicalRoot, projectId, allowedRoots, homeDir);
+          ensureDirGitIgnored(absPath, tempName, paDir);
+          backupToPaHistory(canonicalRoot, projectId, allowedRoots, [absPath], homeDir);
+        } else if (currentText !== undefined) {
+          backupFiles([absPath], backupDir, canonicalRoot, allowedRoots);
+        }
+        atomicWrite(absPath, pureResult.content, {
+          tempName,
+          expected: currentText ?? null,
+          beforeWrite: requireIgnored ? assertGitIgnored : undefined,
+          validate: () => {
+            if (inspectPathSegments(canonicalRoot, relPath) !== "ok") throw new PathSafetyError("Target path changed");
+            if (resolveSafePath(absPath, canonicalRoot, allowedRoots, homeDir) !== absPath) {
+              throw new PathSafetyError("Target path redirected");
+            }
+            if (requireIgnored) assertGitIgnored(absPath);
+          },
+        });
+      }
+
+      for (const res of pureResult.results) {
+        results.push(res);
+        if (res.status === "applied") {
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "applied",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: res.itemId,
+            kind: res.kind,
+            file: res.file,
+            text: res.text,
+            status: res.itemStatus,
+          });
+        } else if (res.status === "skipped") {
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: res.itemId,
+            kind: res.kind,
+            file: res.file,
+            reason: res.reason ?? "skipped",
+          });
+        }
+      }
+      for (const remId of pureResult.removedIds ?? []) {
+        logEvents.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "undone",
+          ts,
+          targetEventId: stored.eventId,
+          source: stored.source,
+          itemId: remId,
+          file: relPath,
+          reason: "replaced_on_reextract",
+        });
+      }
+      for (const skippedId of pureResult.skippedRemoveIds ?? []) {
+        logEvents.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "skipped",
+          ts,
+          storedEventId: stored.eventId,
+          source: stored.source,
+          itemId: skippedId,
+          file: relPath,
+          reason: "edited_or_guarded",
+        });
+      }
+    }
+
+    if (logEvents.length > 0) {
+      appendLogEvents(canonicalRoot, projectId, allowedRoots, logEvents, homeDir);
+      indexLogEvents(db, projectId, logEvents, now());
+    }
+    return results;
+  }
+
+  // Store-then-apply under the project lock: writes `stored` event BEFORE touching any file (Rule 3).
+  async function storeAndApply(params: {
+    projectId: string;
+    source: SourceRef;
+    items: readonly LogItem[];
+    removeIds?: readonly string[];
+    adopt?: boolean;
+  }): Promise<{ storedEventId: string; results: WriteItemResult[] }> {
+    return locks.withProject(params.projectId, () => {
+      const map = registry.effectiveMap(params.projectId, true);
+      if (!map) throw new PathSafetyError("Unknown project");
+      if (map.configError) throw new PathSafetyError(map.configError);
+      const allowedRoots = options.allowedRoots();
+      const canonicalRoot = canonicalizePath(map.root, homeDir);
+      if (params.adopt !== false) {
+        adoptProjectTodosUnlocked(params.projectId, canonicalRoot, map, allowedRoots);
+      }
+      const ts = new Date(now()).toISOString();
+      const storedEvent: StoredEvent = {
+        v: 1,
+        eventId: randomUUID(),
+        type: "stored",
+        ts,
+        source: params.source,
+        items: [...params.items],
+        ...(params.removeIds && params.removeIds.length > 0 ? { removeIds: [...params.removeIds] } : {}),
+      };
+      appendLogEvents(canonicalRoot, params.projectId, allowedRoots, [storedEvent], homeDir);
+      indexLogEvents(db, params.projectId, [storedEvent], now());
+      const results = applyStoredEventUnlocked(params.projectId, canonicalRoot, map, allowedRoots, storedEvent);
+      return { storedEventId: storedEvent.eventId, results };
+    });
+  }
+
+  // Cross-file removal of a source's unedited items by ID through the SQLite index (Rule 1 & Rule 4).
+  async function removeSourceTodoItems(params: {
+    projectId: string;
+    projectRoot: string;
+    sourceKind: "meeting" | "thread";
+    sourceId: string;
+    keepPaths?: readonly string[];
+    backupDir?: string;
+  }): Promise<{ removedIds: string[]; skippedIds: string[]; createdBackups: OwnedBackup[] }> {
+    return locks.withProject(params.projectId, () => {
+      const owned = listOwnedItemsForSource(db, params.projectId, params.sourceKind, params.sourceId, "todo");
+      const removedIds: string[] = [];
+      const skippedIds: string[] = [];
+      const createdBackups: OwnedBackup[] = [];
+      if (owned.length === 0) return { removedIds, skippedIds, createdBackups };
+      const map = registry.effectiveMap(params.projectId, true);
+      const allowedRoots = options.allowedRoots();
+      const canonicalRoot = canonicalizePath(params.projectRoot, homeDir);
+      const byFile = new Map<string, IndexedItem[]>();
+      for (const item of owned) {
+        const list = byFile.get(item.fileRel) ?? [];
+        list.push(item);
+        byFile.set(item.fileRel, list);
+      }
+      const keepSet = new Set(params.keepPaths ?? []);
+      const ts = new Date(now()).toISOString();
+      const logEvents: ActivityEvent[] = [];
+      for (const [fileRel, items] of byFile) {
+        const candidate = join(canonicalRoot, fileRel);
+        if (keepSet.has(candidate)) continue;
+        const resolved = map ? resolveWritableFile(params.projectId, map, fileRel) : null;
+        if (!resolved || !resolved.decision.writable) {
+          for (const item of items) skippedIds.push(item.itemId);
+          continue;
+        }
+        const absPath = resolved.decision.absPath;
+        if (keepSet.has(absPath)) continue;
+        if (inspectPathSegments(canonicalRoot, fileRel) !== "ok") {
+          for (const item of items) skippedIds.push(item.itemId);
+          continue;
+        }
+        try {
+          const strict = readTodos(absPath);
+          if (!strict || !strict.editable) {
+            for (const item of items) skippedIds.push(item.itemId);
+            continue;
+          }
+          const parsed = parseTodoLines(strict.text, "Todos file");
+          const lines = [...parsed.lines];
+          const newline = strict.text.includes("\r\n") ? "\r\n" : "\n";
+          const removeIndexes: number[] = [];
+          const indexToItem = new Map<number, IndexedItem>();
+          for (const item of items) {
+            // Rule 1: only remove if marker ID is uniquely in the file AND text & checkbox status equal logged values (otherwise edited survivor).
+            const matches = parsed.tasks.filter(
+              (t) =>
+                t.marker?.id === item.itemId &&
+                t.text === item.text &&
+                (item.status === null || (t.done ? "done" : "open") === item.status),
+            );
+            if (matches.length === 1) {
+              removeIndexes.push(matches[0]!.index);
+              indexToItem.set(matches[0]!.index, item);
+            } else {
+              skippedIds.push(item.itemId);
+            }
+          }
+          if (removeIndexes.length === 0) continue;
+          const removedSet = safeRemoveTodoLines(lines, removeIndexes, newline);
+          let next = lines.join("");
+          if (strict.text.startsWith("\uFEFF") && next && !next.startsWith("\uFEFF")) next = `\uFEFF${next}`;
+          if (next === strict.text) {
+            for (const item of items) skippedIds.push(item.itemId);
+            continue;
+          }
+          const requireIgnored = resolved.decision.policy === "pa_folder";
+          if (requireIgnored) {
+            const backed = backupToPaHistory(canonicalRoot, params.projectId, allowedRoots, [absPath], homeDir);
+            const sourceHash = Bun.CryptoHasher.hash("sha256", strict.text, "hex");
+            if (next === "") createdBackups.push(...backed.filter((b) => b.sha256 === sourceHash));
+          } else if (params.backupDir ?? backupDir) {
+            backupFiles([absPath], params.backupDir ?? backupDir, canonicalRoot, allowedRoots);
+          }
+          atomicWrite(absPath, next, {
+            expected: strict.text,
+            beforeWrite: requireIgnored ? assertGitIgnored : undefined,
+            validate: () => {
+              if (inspectPathSegments(canonicalRoot, fileRel) !== "ok") throw new PathSafetyError("Target path changed");
+              if (resolveSafePath(absPath, canonicalRoot, allowedRoots, homeDir) !== absPath) {
+                throw new PathSafetyError("Target path redirected");
+              }
+              if (requireIgnored) assertGitIgnored(absPath);
+            },
+          });
+          for (const [idx, item] of indexToItem) {
+            if (removedSet.has(idx)) {
+              removedIds.push(item.itemId);
+              logEvents.push({
+                v: 1,
+                eventId: randomUUID(),
+                type: "undone",
+                ts,
+                source:
+                  params.sourceKind === "meeting"
+                    ? { kind: "meeting", noteId: Number(params.sourceId), occurredAt: ts }
+                    : { kind: "thread", threadId: params.sourceId, occurredAt: ts },
+                itemId: item.itemId,
+                itemKind: item.kind,
+                file: fileRel,
+                reason: "source_removed",
+              });
+            } else {
+              skippedIds.push(item.itemId);
+            }
+          }
+        } catch {
+          for (const item of items) skippedIds.push(item.itemId);
+        }
+      }
+      if (logEvents.length > 0) {
+        try {
+          appendLogEvents(canonicalRoot, params.projectId, allowedRoots, logEvents, homeDir);
+        } catch {
+          // Best-effort log append if project is being torn down during merge cleanup.
+        }
+        indexLogEvents(db, params.projectId, logEvents, now());
+      }
+      return { removedIds, skippedIds, createdBackups };
+    });
+  }
+
+  // Read-only reconciliation of unsettled `app` stored events (recovers crashes between atomicWrite and `applied` without ever mutating disk).
+  function reconcilePendingAppEventsUnlocked(
+    projectId: string,
+    canonicalRoot: string,
+    effectiveMap: EffectiveMap,
+    allowedRoots: readonly string[],
+  ): number {
+    const pendingApp = listPendingAppStoredEvents(db, projectId);
+    if (pendingApp.length === 0) return 0;
+    const ts = new Date(now()).toISOString();
+    const events: ActivityEvent[] = [];
+    for (const entry of pendingApp) {
+      for (const item of entry.event.items) {
+        if (!entry.pendingItemIds.has(item.id)) continue;
+        const resolved = resolveWritableFile(projectId, effectiveMap, item.file);
+        let committed = false;
+        let observedText: string | undefined;
+        let observedStatus: string | undefined;
+        if (resolved?.decision.readable && resolved.decision.absPath && resolved.kind === "todo") {
+          try {
+            const file = readTodos(resolved.decision.absPath);
+            if (file) {
+              const tasks = parseTodoLines(file.text, "Todos file").tasks;
+              const match = tasks.find((t) => t.marker?.id === item.id);
+              if (item.kind === "todo.add" && match) {
+                committed = true;
+                observedText = match.text;
+                observedStatus = match.done ? "done" : "open";
+              } else if (item.kind === "todo.set" && match) {
+                const textOk = item.text === undefined || match.text === item.text;
+                const doneOk = item.done === undefined || match.done === item.done;
+                if (textOk && doneOk) {
+                  committed = true;
+                  observedText = match.text;
+                  observedStatus = match.done ? "done" : "open";
+                }
+              } else if (item.kind === "todo.delete") {
+                const existed = getIndexedItem(db, projectId, item.id);
+                if (existed && !match) {
+                  committed = true;
+                  observedText = item.text;
+                }
+              }
+            }
+          } catch {
+            committed = false;
+          }
+        }
+        if (committed) {
+          events.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "applied",
+            ts,
+            storedEventId: entry.event.eventId,
+            source: entry.event.source,
+            itemId: item.id,
+            kind: item.kind,
+            file: item.file,
+            text: observedText,
+            ...(observedStatus ? { status: observedStatus } : {}),
+          });
+        } else {
+          events.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: entry.event.eventId,
+            source: entry.event.source,
+            itemId: item.id,
+            kind: item.kind,
+            file: item.file,
+            reason: "aborted_before_commit",
+          });
+        }
+      }
+    }
+    if (events.length > 0) {
+      appendLogEvents(canonicalRoot, projectId, allowedRoots, events, homeDir);
+      indexLogEvents(db, projectId, events, now());
+    }
+    return pendingApp.length;
+  }
+
+  // Sweeper: syncs any unindexed JSONL events into SQLite first, reconciles committed app writes read-only, then replays pending pipeline events.
+  async function sweepProject(projectId: string): Promise<{ processedEvents: number; appliedCount: number; deferredCount: number }> {
+    return locks.withProject(projectId, () => {
+      const map = registry.effectiveMap(projectId, true);
+      if (!map || map.configError) return { processedEvents: 0, appliedCount: 0, deferredCount: 0 };
+      const allowedRoots = options.allowedRoots();
+      const canonicalRoot = canonicalizePath(map.root, homeDir);
+      syncProjectLogToIndex(db, projectId, canonicalRoot, allowedRoots, homeDir, now());
+      const reconciledApp = reconcilePendingAppEventsUnlocked(projectId, canonicalRoot, map, allowedRoots);
+      const pending = listPendingStoredEvents(db, projectId);
+      if (pending.length === 0) return { processedEvents: reconciledApp, appliedCount: 0, deferredCount: 0 };
+      let appliedCount = 0;
+      let deferredCount = 0;
+      for (const entry of pending) {
+        const res = applyStoredEventUnlocked(
+          projectId,
+          canonicalRoot,
+          map,
+          allowedRoots,
+          entry.event,
+          entry.pendingItemIds,
+          entry.pendingRemoveIds,
+        );
+        for (const r of res) {
+          if (r.status === "applied") appliedCount++;
+          else if (r.status === "deferred") deferredCount++;
+        }
+      }
+      return { processedEvents: pending.length + reconciledApp, appliedCount, deferredCount };
+    });
+  }
+
+  async function sweepAll(): Promise<{ projects: number; appliedCount: number; deferredCount: number }> {
+    const entries = registry.list();
+    let appliedCount = 0;
+    let deferredCount = 0;
+    let projects = 0;
+    for (const entry of entries) {
+      const res = await sweepProject(entry.id);
+      if (res.processedEvents > 0) {
+        projects++;
+        appliedCount += res.appliedCount;
+        deferredCount += res.deferredCount;
+      }
+    }
+    return { projects, appliedCount, deferredCount };
+  }
+
+  return {
+    locks,
+    ownerMatcherFor,
+    adoptProjectTodosUnlocked,
+    storeAndApply,
+    removeSourceTodoItems,
+    sweepProject,
+    sweepAll,
+  };
+}
+
+export type ProjectWriter = ReturnType<typeof createProjectWriter>;

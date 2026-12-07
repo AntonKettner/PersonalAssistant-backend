@@ -14,8 +14,11 @@ import { TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSch
 import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
+import { getProjectKnownIds, indexLogEvents } from "../core/activityIndex";
+import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
+import { parseTodoLines } from "../todos/parser";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
-import { createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
+import { createRevisionSnapshots, createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
 import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
 import { ProviderError } from "../core/providers";
@@ -25,7 +28,7 @@ import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
 import { applyTriage, TriageError } from "../core/triage";
-import { applyNoteOwnershipUpdates, DryRunError, readNoteOwnedTodoTokens, type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
+import { DryRunError, type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
 import { ThreadsError, type ThreadService } from "../threads/service";
 import { type FeatureUsage } from "../usage/features";
 import { type UsageHistory } from "../usage/history";
@@ -298,6 +301,7 @@ export function createApi(deps: ApiDeps) {
     root: z.string(),
     session: EditSession,
     revision: z.string().max(64),
+    file: z.string().min(1).optional(),
     edit: z.discriminatedUnion("type", [
       z.object({ type: z.literal("set"), line: z.number().int().positive(), current: z.string().min(1), done: z.boolean().optional(), text: todoText.optional() })
         .refine((edit) => edit.done !== undefined || edit.text !== undefined),
@@ -307,21 +311,30 @@ export function createApi(deps: ApiDeps) {
   });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
   const todoSessions = deps.todoSessions ?? createTodoSessions();
+  const revisionSnapshots = createRevisionSnapshots();
   // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
-  function todoTarget(project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap }, roots: string[]) {
+  function todoTarget(
+    project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap },
+    roots: string[],
+    relPath?: string,
+  ) {
+    const targetRel = relPath ?? project.todosPath;
     if (project.effectiveMap) {
-      const decision = classifyListWrite(project.effectiveMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
+      const entry =
+        targetRel === project.effectiveMap.todo_target.path
+          ? project.effectiveMap.todo_target
+          : project.effectiveMap.todos.find((item) => item.path === targetRel) ?? project.effectiveMap.todo_target;
+      const decision = classifyListWrite(entry, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
       if (decision.writable) return { path: decision.absPath, redirected: Boolean(project.effectiveMap.configError) };
       if (decision.readable && decision.absPath) return { path: decision.absPath, redirected: true };
-      // Preserve read-only viewing only for confined in-root symlinks; all other invalid entries are unreadable.
-      if (project.effectiveMap.todo_target.reason === "Path is a symlink") {
-        const path = resolveSafePath(join(project.root, project.effectiveMap.todo_target.path), project.root, roots, homeDir);
+      if (entry.reason === "Path is a symlink") {
+        const path = resolveSafePath(join(project.root, entry.path), project.root, roots, homeDir);
         return { path, redirected: true };
       }
       throw new PathSafetyError(decision.reason);
     }
-    const path = resolveSafePath(join(project.root, project.todosPath), project.root, roots, homeDir);
-    return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), project.todosPath) };
+    const path = resolveSafePath(join(project.root, targetRel), project.root, roots, homeDir);
+    return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), targetRel) };
   }
   function todoProjects(fresh = false) {
     const seen = new Set<string>();
@@ -329,7 +342,10 @@ export function createApi(deps: ApiDeps) {
       const projectRoot = root ?? expandHome(route.root_path, homeDir);
       if (seen.has(projectRoot)) return [];
       seen.add(projectRoot);
-      return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path, effectiveMap }];
+      const todoFiles = effectiveMap
+        ? [...new Set([effectiveMap.todo_target.path, ...effectiveMap.todos.map((entry) => entry.path)])]
+        : [route.todos_path];
+      return [{ projectId: route.id, name: route.name ?? route.id, root: projectRoot, todosPath: route.todos_path, todoFiles, effectiveMap }];
     });
   }
 
@@ -547,12 +563,14 @@ export function createApi(deps: ApiDeps) {
         version: 1,
         observedAt: new Date().toISOString(),
         projects: listTodos(todoProjects(true), {
-          target: (project) => todoTarget(project, roots),
+          target: (project, relPath) => todoTarget(project, roots, relPath),
           read: readTodos,
           meeting: (noteId) => {
             const row = meetingById.get(noteId);
             return row ? { title: row.title, createdAt: sqliteUtcToIso(row.note_created_at) } : null;
           },
+          onFileRead: (listedPath, revision, text) => revisionSnapshots.record(listedPath, revision, text),
+          onMultiFileRead: (primaryPath, primaryRev, secTexts) => revisionSnapshots.recordSecondaryTexts(primaryPath, primaryRev, secTexts),
         }),
       }));
     }],
@@ -560,63 +578,142 @@ export function createApi(deps: ApiDeps) {
       const { session } = z.object({ session: EditSession }).parse(await readJson(request));
       if (action === "end") {
         todoSessions.end(session);
+        if (!todoSessions.hasActive()) void watcher.writer.sweepAll().catch(() => {});
         return json({ ok: true });
       }
       const result = action === "touch" ? (todoSessions.renew(session) ? "ok" : "not_editing") : todoSessions.begin(session);
       return result === "ok" ? json({ ok: true }) : json({ error: result }, 409);
     }],
     ["POST", /^\/api\/todos\/items$/, async (request) => {
-      const { root, session, revision, edit } = TodoEditSchema.parse(await readJson(request));
+      const { root, session, revision, file: requestedFile, edit } = TodoEditSchema.parse(await readJson(request));
       const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
-      const checkWritable = () => {
-        try {
-          const roots = allowedRoots();
-          const freshMap = watcher.registry.effectiveMap(project.projectId, true);
-          if (!freshMap || freshMap.configError) return null;
-          const decision = classifyListWrite(freshMap.todo_target, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
-          if (!decision.writable) return null;
-          return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, freshMap.todo_target.path), policy: decision.policy, roots };
-        } catch {
-          return null;
-        }
-      };
-      const resolved = checkWritable();
-      if (resolved === null) return json({ error: "unsupported" }, 422);
-      const adoptOptions = {
-        projectRoot: project.root,
-        projectId: project.projectId,
-        allowedRoots: resolved.roots,
-        relPath: resolved.relPath,
-        homeDir,
-        ownedTokensForNote: (noteId: number) =>
-          readNoteOwnedTodoTokens(db, noteId, { projectId: project.projectId, projectRoot: project.root, absPath: resolved.path, isTodoTarget: true }),
-        onOwnershipUpdate: (updates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[]) =>
-          applyNoteOwnershipUpdates(db, updates, Date.now, { projectId: project.projectId, projectRoot: project.root, absPath: resolved.path, isTodoTarget: true }),
-      };
-      const result = writeTodoEdit(
-        resolved.path,
-        resolved.listed,
-        revision,
-        edit,
-        () => {
-          const again = checkWritable();
-          if (!again || again.path !== resolved.path) throw new PathSafetyError("Todos path changed while writing");
-          if (again.policy === "pa_folder") assertGitIgnored(resolved.path);
-        },
-        resolved.policy === "pa_folder"
-          ? {
-            prepare: () => {
-              const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
-              ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
-              backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir);
-            },
-            beforeWrite: assertGitIgnored,
-            adopt: adoptOptions,
+      const result = await watcher.locks.withProject(project.projectId, () => {
+        const checkWritable = () => {
+          try {
+            const roots = allowedRoots();
+            const freshMap = watcher.registry.effectiveMap(project.projectId, true);
+            if (!freshMap || freshMap.configError) return null;
+            const entry = requestedFile
+              ? freshMap.todos.find((item) => item.path === requestedFile) ?? (freshMap.todo_target.path === requestedFile ? freshMap.todo_target : null)
+              : freshMap.todo_target;
+            if (!entry) return null;
+            const decision = classifyListWrite(entry, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
+            if (!decision.writable) return null;
+            return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, entry.path), policy: decision.policy, roots, freshMap };
+          } catch {
+            return null;
           }
-          : { adopt: adoptOptions },
-      );
+        };
+        const resolved = checkWritable();
+        if (resolved === null) return "unsupported" as const;
+        // Guard against legacy desktop clients omitting `file` when any sibling file had (at `revision`) or currently has a matching task text.
+        if (!requestedFile && (edit.type === "set" || edit.type === "delete")) {
+          if (revisionSnapshots.hasSecondaryText(resolved.listed, revision, edit.current)) {
+            return "stale" as const;
+          }
+          if (resolved.freshMap.todos.length > 1) {
+            for (const sibling of resolved.freshMap.todos) {
+              if (sibling.path === resolved.relPath || !sibling.valid || !sibling.absPath) continue;
+              try {
+                const sibFile = readTodos(sibling.absPath);
+                if (!sibFile) continue;
+                const sibTasks = parseTodoLines(sibFile.text, "Todos file").tasks;
+                if (sibTasks.some((t) => t.text === edit.current)) {
+                  return "stale" as const;
+                }
+              } catch {
+                // Ignore unreadable sibling when checking ambiguity.
+              }
+            }
+          }
+        }
+        const adoptOptions = {
+          projectRoot: project.root,
+          projectId: project.projectId,
+          allowedRoots: resolved.roots,
+          relPath: resolved.relPath,
+          homeDir,
+          existingIds: getProjectKnownIds(db, project.projectId),
+          isIndexedOwner: watcher.writer.ownerMatcherFor(project.projectId, resolved.relPath),
+        };
+        let pendingStoredEventId: string | undefined;
+        const ts = new Date().toISOString();
+        const source = { kind: "app" as const, session, occurredAt: ts };
+        return writeTodoEdit(
+          resolved.path,
+          resolved.listed,
+          revision,
+          edit,
+          () => {
+            const again = checkWritable();
+            if (!again || again.path !== resolved.path) throw new PathSafetyError("Todos path changed while writing");
+            if (again.policy === "pa_folder") assertGitIgnored(resolved.path);
+          },
+          {
+            ...(resolved.policy === "pa_folder"
+              ? {
+                prepare: () => {
+                  const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
+                  ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
+                  backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir);
+                },
+                beforeWrite: assertGitIgnored,
+              }
+              : {}),
+            adopt: adoptOptions,
+            snapshots: revisionSnapshots,
+            beforeWriteLog: (info) => {
+              const storedEventId = crypto.randomUUID();
+              const logItem: LogItem =
+                info.kind === "todo.add"
+                  ? { id: info.itemId, kind: "todo.add", file: resolved.relPath, text: info.text }
+                  : info.kind === "todo.delete"
+                    ? { id: info.itemId, kind: "todo.delete", file: resolved.relPath, text: info.text }
+                    : { id: info.itemId, kind: "todo.set", file: resolved.relPath, text: info.text, done: info.done };
+              const storedEvent: ActivityEvent = { v: 1, eventId: storedEventId, type: "stored", ts, source, items: [logItem] };
+              appendLogEvents(project.root, project.projectId, resolved.roots, [storedEvent], homeDir);
+              indexLogEvents(db, project.projectId, [storedEvent]);
+              pendingStoredEventId = storedEventId;
+            },
+            onWriteAborted: (info) => {
+              if (!pendingStoredEventId) return;
+              const skippedEvent: ActivityEvent = {
+                v: 1,
+                eventId: crypto.randomUUID(),
+                type: "skipped",
+                ts,
+                storedEventId: pendingStoredEventId,
+                source,
+                itemId: info.itemId,
+                kind: info.kind,
+                file: resolved.relPath,
+                reason: "write_aborted",
+              };
+              appendLogEvents(project.root, project.projectId, resolved.roots, [skippedEvent], homeDir);
+              indexLogEvents(db, project.projectId, [skippedEvent]);
+            },
+            onApplied: (info) => {
+              const appliedEvent: ActivityEvent = {
+                v: 1,
+                eventId: crypto.randomUUID(),
+                type: "applied",
+                ts,
+                storedEventId: pendingStoredEventId,
+                source,
+                itemId: info.itemId,
+                kind: info.kind,
+                file: resolved.relPath,
+                text: info.text,
+                ...(info.done !== undefined ? { status: info.done ? "done" : "open" } : {}),
+              };
+              appendLogEvents(project.root, project.projectId, resolved.roots, [appliedEvent], homeDir);
+              indexLogEvents(db, project.projectId, [appliedEvent]);
+            },
+          },
+        );
+      });
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],
@@ -763,7 +860,9 @@ export type ApiHandler = ReturnType<typeof createApi>;
 export function serveApi(socketPath: string, handler: ApiHandler) {
   const previous = process.umask(0o177);
   try {
-    return Bun.serve({ unix: socketPath, fetch: handler });
+    // @types/bun types idleTimeout as undefined on UnixServeOptions, but Bun honors idleTimeout: 0
+    // at runtime (otherwise its 10s default kills idle /api/events SSE streams despite server.timeout(req, 0)).
+    return Bun.serve({ unix: socketPath, fetch: handler, idleTimeout: 0 } as unknown as Bun.Serve.Options<undefined, never>);
   } finally {
     process.umask(previous);
   }

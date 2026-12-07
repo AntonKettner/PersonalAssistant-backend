@@ -336,4 +336,72 @@ export const MIGRATIONS: readonly SqlMigration[] = [
       );
     `,
   },
+  {
+    // Rebuildable activity log index, per-item ownership index, tombstones, and log file cursors.
+    version: 11,
+    sql: `
+      CREATE TABLE IF NOT EXISTS activity_events (
+        project_id TEXT NOT NULL,
+        event_id TEXT NOT NULL,
+        ts TEXT NOT NULL,
+        type TEXT NOT NULL CHECK(type IN ('stored', 'applied', 'skipped', 'undone')),
+        stored_event_id TEXT,
+        source_kind TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        item_id TEXT,
+        item_kind TEXT,
+        file_rel TEXT,
+        text TEXT,
+        reason TEXT,
+        payload_json TEXT NOT NULL,
+        migrated INTEGER NOT NULL DEFAULT 0 CHECK(migrated IN (0, 1)),
+        PRIMARY KEY (project_id, event_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_activity_events_source
+        ON activity_events(project_id, source_kind, source_id);
+      CREATE INDEX IF NOT EXISTS idx_activity_events_item
+        ON activity_events(project_id, item_id);
+      CREATE INDEX IF NOT EXISTS idx_activity_events_stored
+        ON activity_events(project_id, stored_event_id);
+
+      CREATE TABLE IF NOT EXISTS item_index (
+        project_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        file_rel TEXT NOT NULL,
+        text TEXT NOT NULL,
+        status TEXT,
+        source_kind TEXT,
+        source_id TEXT,
+        owner_event_id TEXT,
+        last_status_ts TEXT,
+        deleted INTEGER NOT NULL DEFAULT 0 CHECK(deleted IN (0, 1)),
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, item_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_item_index_file
+        ON item_index(project_id, file_rel);
+      CREATE INDEX IF NOT EXISTS idx_item_index_source
+        ON item_index(project_id, source_kind, source_id);
+
+      CREATE TABLE IF NOT EXISTS item_tombstones (
+        project_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        source_kind TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        item_kind TEXT NOT NULL,
+        normalized_quote TEXT,
+        created_at TEXT NOT NULL,
+        PRIMARY KEY (project_id, item_id, source_kind, source_id)
+      );
+
+      CREATE TABLE IF NOT EXISTS project_log_cursor (
+        project_id TEXT NOT NULL,
+        log_file TEXT NOT NULL,
+        byte_offset INTEGER NOT NULL,
+        mtime_ms INTEGER NOT NULL,
+        PRIMARY KEY (project_id, log_file)
+      );
+    `,
+  },
 ];

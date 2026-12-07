@@ -12,6 +12,10 @@ export const TodoItemSchema = z.object({
   text: z.string(),
   done: z.boolean(),
   source: TodoSourceSchema.nullable(),
+  file: z.string().optional(),
+  editable: z.boolean().optional(),
+  itemRevision: z.string().optional(),
+  fileRevision: z.string().optional(),
 });
 
 export const TodosProjectSchema = z.object({

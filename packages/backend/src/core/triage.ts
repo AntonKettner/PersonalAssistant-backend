@@ -23,8 +23,9 @@ function scaffoldFiles(name: string) {
   };
 }
 
-const scaffoldDirs = ["", PA_DIR, `${PA_DIR}/meetings`, `${PA_DIR}/meetings/raw`, ".meetings", ".meetings/raw", ".todos"];
+const scaffoldDirs = ["", PA_DIR, `${PA_DIR}/log`, `${PA_DIR}/meetings`, `${PA_DIR}/meetings/raw`, ".meetings", ".meetings/raw", ".todos"];
 const optionalEmptyPaFiles = new Set<string>([PA_DEFAULTS.todo_target, PA_DEFAULTS.timeline]);
+const PA_LOG_FILE_PATTERN = /^\.personal-assistant\/log\/\d{4}-\d{2}\.jsonl$/;
 
 function isUnmodifiedPaConfig(text: string | undefined, projectId: string): boolean {
   return text !== undefined && text === stringify({ id: projectId });
@@ -36,6 +37,7 @@ function isAllowedScaffoldFile(subpath: string, content: string | undefined, fil
   if (subpath === ".todos/README.md") return content === "# Tasks\n";
   if (subpath === ".meetings/timeline.md") return content === "# Timeline\n";
   if (subpath === PA_CONFIG_FILE) return isUnmodifiedPaConfig(content, projectId);
+  if (PA_LOG_FILE_PATTERN.test(subpath)) return content !== undefined;
   return optionalEmptyPaFiles.has(subpath) && content === "";
 }
 
