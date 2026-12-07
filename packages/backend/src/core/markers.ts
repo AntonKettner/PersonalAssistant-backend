@@ -16,7 +16,7 @@ export type ParsedTrailingMarker = {
   markerSuffix: string;
 };
 
-const TRAILING_MARKER = /([ \t]+)(<!-- pa id=([A-Za-z0-9_-]{4,32})(?: n=(\d{1,15}))? -->|<!-- pa:n(\d{1,15}) -->)([ \t]*|\\)$/;
+const TRAILING_MARKER = /([ \t]+)(<!-- pa id=([A-Za-z0-9_-]{4,32})(?: n=(\d{1,15}))? -->|<!-- pa:n(\d{1,15}) -->)([ \t]*|[ \t]*\\)$/;
 const STANDALONE_MARKER = /^[ \t]*(?:<!-- pa id=[A-Za-z0-9_-]{4,32}(?: n=\d{1,15})? -->|<!-- pa:n\d{1,15} -->)[ \t]*$/;
 
 export const isPaMarkerComment = (value: string): boolean => STANDALONE_MARKER.test(value);
@@ -46,7 +46,7 @@ export function parseTrailingMarker(body: string): ParsedTrailingMarker {
   const legacy = match[5] !== undefined;
   const trailingSpaces = match[6] ?? "";
   const bodyBeforeMarker = body.slice(0, match.index);
-  const text = `${bodyBeforeMarker}${trailingSpaces === "\\" ? "\\" : ""}`.trim();
+  const text = `${bodyBeforeMarker}${trailingSpaces.endsWith("\\") ? trailingSpaces : ""}`.trim();
   return {
     text,
     bodyBeforeMarker,
@@ -59,12 +59,12 @@ export function parseTrailingMarker(body: string): ParsedTrailingMarker {
 
 const sha256 = (value: string) => Bun.CryptoHasher.hash("sha256", value, "hex");
 
-// Removes a trailing PA marker while keeping the line's text and line ending intact.
+// Removes a trailing PA marker while keeping the line's text, meaningful suffix (hard breaks), and line ending intact.
 export function stripPaMarkerFromLine(line: string): string {
   const ending = /\r?\n$/.exec(line)?.[0] ?? "";
   const body = ending ? line.slice(0, -ending.length) : line;
   const parsed = parseTrailingMarker(body);
-  return `${parsed.bodyBeforeMarker}${ending}`;
+  return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}${ending}`;
 }
 
 export const todoOwnershipHash = (line: string): string => sha256(stripPaMarkerFromLine(line));

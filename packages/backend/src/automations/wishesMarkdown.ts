@@ -173,15 +173,25 @@ export function parseWishes(markdown: string): WishesModel {
 
   const seenIds = new Set<string>();
 
+  function collectHtmlComments(nodes: Inline[], out: Set<string>): void {
+    for (const node of nodes) {
+      if (node.type === "html") out.add(node.value);
+      else if ("children" in node) collectHtmlComments(node.children, out);
+    }
+  }
+
   function add(paragraph: Paragraph, detailMd: string | null, review: Review | null = null): void {
     const position = paragraph.position;
     if (!position) return;
+    const htmlComments = new Set<string>();
+    collectHtmlComments(paragraph.children, htmlComments);
     const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
     const slicedLines = rawSliced.split("\n");
     let markerId: string | null = null;
     const stripped = slicedLines.map((lineText) => {
       const parsed = parseTrailingMarker(lineText);
-      if (parsed.marker?.id && markerId === null) markerId = parsed.marker.id;
+      if (!parsed.marker || !htmlComments.has(parsed.marker.raw)) return lineText;
+      if (parsed.marker.id && markerId === null) markerId = parsed.marker.id;
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();
     const textMd = stripped

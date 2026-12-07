@@ -14,7 +14,7 @@ import {
   resolveSafePath,
   WriteConflictError,
 } from "../core/safety";
-import { parseTodoLines } from "./parser";
+import { isSafeMarkerStamp, parseTodoLines } from "./parser";
 import { editableText, MAX_BYTES, readTodos, TodosTooLargeError, type TodosFile } from "./todos";
 
 export type AdoptTodosTextResult = {
@@ -46,17 +46,35 @@ export function adoptTodosText(
 
   for (const task of tasks) {
     if (!task.marker) {
-      // Leave rows whose line ends inside a multiline code span or HTML comment unstamped.
+      // Leave rows whose line ends inside a multiline code span, HTML comment, link, or image unstamped.
       if (task.unsafeMarkerEnd) continue;
       const id = alloc(allIds);
+      const markerRaw = formatPaMarker(id);
+      const body = task.bodyBeforeMarker;
+      let hardBreak = "";
+      let baseBody = body.trimEnd();
+      if (task.hasHardBreak) {
+        const spaceBreak = / {2,}$/.exec(body);
+        const backslashBreak = !spaceBreak && /([ \t]*\\)$/.exec(body);
+        if (spaceBreak) {
+          hardBreak = spaceBreak[0];
+          baseBody = body.slice(0, -hardBreak.length).trimEnd();
+        } else if (backslashBreak) {
+          hardBreak = backslashBreak[1]!;
+          baseBody = body.slice(0, -hardBreak.length).trimEnd();
+        }
+      }
+      const candidateLine = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${baseBody} ${markerRaw}${hardBreak}${task.ending}`;
+      // Verify AST equivalence for multiline items or lines with Markdown punctuation that could swallow a marker.
+      if (task.endLine > task.line || /[`<[\]\\]/.test(body)) {
+        const itemLines = lines.slice(task.index, task.endLine);
+        const beforeItem = itemLines.join("");
+        const afterItem = [candidateLine, ...itemLines.slice(1)].join("");
+        if (!isSafeMarkerStamp(beforeItem, afterItem, markerRaw)) continue;
+      }
       allIds.add(id);
       seenIds.add(id);
-      const body = task.bodyBeforeMarker;
-      const spaceBreak = / {2,}$/.exec(body);
-      const backslashBreak = !spaceBreak && /(?:^|[^\\\s])(?:\\\\)*\\$/.test(body);
-      const hardBreak = spaceBreak ? spaceBreak[0] : backslashBreak ? "\\" : "";
-      const baseBody = spaceBreak ? body.slice(0, -spaceBreak[0].length).trimEnd() : backslashBreak ? body.slice(0, -1).trimEnd() : body.trimEnd();
-      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${baseBody} ${formatPaMarker(id)}${hardBreak}${task.ending}`;
+      lines[task.index] = candidateLine;
       stamped++;
       continue;
     }

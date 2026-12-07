@@ -73,11 +73,35 @@ function meetingTodoLines(lines: readonly string[], noteId: number): string[] {
   return meetingTodoIndexes(lines, noteId).map((index) => lines[index] ?? "");
 }
 
+// Removes a set of line indexes in one AST check when safe, falling back to bottom-to-top per-line checks on conflict.
+function safeRemoveTodoLines(lines: string[], removeIndexes: readonly number[]): void {
+  if (removeIndexes.length === 0) return;
+  const sortedDesc = [...new Set(removeIndexes)].sort((a, b) => b - a);
+  const beforeCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
+  const saved = sortedDesc.map((index) => [index, lines[index] ?? ""] as const);
+  for (const [index] of saved) lines[index] = "";
+  try {
+    if (parseTodoLines(lines.join(""), "Todos file").tasks.length === beforeCount - saved.length) return;
+  } catch {
+    // Fall through to bottom-to-top per-line validation.
+  }
+  for (const [index, original] of saved) lines[index] = original;
+  for (const [index, original] of saved) {
+    const currentCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
+    lines[index] = "";
+    try {
+      if (parseTodoLines(lines.join(""), "Todos file").tasks.length !== currentCount - 1) lines[index] = original;
+    } catch {
+      lines[index] = original;
+    }
+  }
+}
+
 function applyTodos(
   source: string,
   noteId: number,
   output: SynthesisOutput,
-  options?: { nextId?: (used: ReadonlySet<string>) => string },
+  options?: { nextId?: (used: ReadonlySet<string>) => string; ownershipTodos?: readonly string[] },
 ) {
   const { lines, tasks: parsed } = parseTodoLines(source, "Todos file");
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
@@ -90,6 +114,8 @@ function applyTodos(
   const tasks = parsed.map((task) => ({
     index: task.index,
     id: task.marker?.id ?? null,
+    indent: task.indent,
+    bullet: task.bullet,
     text: task.text,
     owned: task.marker?.noteId === noteId,
     open: !task.done,
@@ -116,10 +142,34 @@ function applyTodos(
   const kept = new Map(tasks.filter((task) => task.owned && (!task.open || ambiguous.has(task.index)))
     .map((task) => [normalizeTodo(task.text), task]));
   const openOwned = tasks.filter((task) => task.owned && task.open && !ambiguous.has(task.index));
+  // When prior ownership tokens are available (resync/replay), only verified owned rows may be replaced or deleted.
+  let eligibleOpen = openOwned;
+  if (options?.ownershipTodos) {
+    const idTokens = options.ownershipTodos.filter((entry) => entry.startsWith("id:"));
+    const legacyTokens = options.ownershipTodos.filter((entry) => !entry.startsWith("id:"));
+    const verified = new Set<number>();
+    for (const task of openOwned) {
+      const line = lines[task.index] ?? "";
+      const idIdx = idTokens.findIndex((token) => matchesTodoOwnershipHash(line, noteId, [token]));
+      if (idIdx >= 0) {
+        idTokens.splice(idIdx, 1);
+        verified.add(task.index);
+      }
+    }
+    for (const token of legacyTokens) {
+      const matches = openOwned.filter((task) => !verified.has(task.index) && matchesTodoOwnershipHash(lines[task.index] ?? "", noteId, [token]));
+      if (matches.length === 1) verified.add(matches[0]!.index);
+    }
+    eligibleOpen = openOwned.filter((task) => verified.has(task.index));
+    // Unowned open rows for this noteId stay untouched and satisfy matching adds instead of duplicating.
+    for (const task of openOwned) {
+      if (!verified.has(task.index)) kept.set(normalizeTodo(task.text), task);
+    }
+  }
   // Keep user-copied open rows (distinct IDs matching a kept or earlier open row) untouched on replay.
   const seenOpenKeys = new Set<string>(kept.keys());
   const replaced: typeof openOwned = [];
-  for (const task of openOwned) {
+  for (const task of eligibleOpen) {
     const key = normalizeTodo(task.text);
     if (seenOpenKeys.has(key) && task.id !== null) continue;
     seenOpenKeys.add(key);
@@ -153,23 +203,30 @@ function applyTodos(
   const newAdditions = [...desired]
     .filter(([key]) => !retainedKeys.has(key))
     .map(([, text]) => ({ text, line: `- [ ] ${text} ${formatPaMarker(allocId(), noteId)}` }));
+  const toDelete: number[] = [];
   for (const task of vacatedSlots) {
     const original = lines[task.index] ?? "";
     const next = newAdditions.shift();
     if (next !== undefined) {
-      lines[task.index] = next.line + lineEnding(original);
+      const beforeCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
+      // Preserve the vacated slot's indent and bullet so nested human children are never orphaned.
+      const replacedLine = `${task.indent}${task.bullet} [ ] ${next.text} ${formatPaMarker(allocId(), noteId)}${lineEnding(original)}`;
+      lines[task.index] = replacedLine;
+      let ok = false;
+      try {
+        ok = parseTodoLines(lines.join(""), "Todos file").tasks.length === beforeCount;
+      } catch {
+        ok = false;
+      }
+      if (!ok) {
+        lines[task.index] = original;
+        newAdditions.push(next);
+      }
       continue;
     }
-    // Never remove a parent line if doing so would hide a nested human child task as an indented code block.
-    const beforeCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
-    lines[task.index] = "";
-    try {
-      const afterCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
-      if (afterCount !== beforeCount - 1) lines[task.index] = original;
-    } catch {
-      lines[task.index] = original;
-    }
+    toDelete.push(task.index);
   }
+  safeRemoveTodoLines(lines, toDelete);
 
   let content = lines.join("");
   if (newAdditions.length) {
@@ -232,7 +289,7 @@ export function applySynthesis(
   timeline: string,
   noteId: number,
   modelOutput: SynthesisOutput,
-  skip?: { todos?: string; timeline?: string },
+  skip?: { todos?: string; timeline?: string; ownershipTodos?: readonly string[] },
 ) {
   const output = sanitizeSynthesis(modelOutput);
   const tasks = skip?.todos
@@ -243,7 +300,7 @@ export function applySynthesis(
         ...[...new Set(output.todo_adds)].map((text): AuditRow => ["Add", text, `skipped (${skip.todos})`]),
       ],
     }
-    : applyTodos(todos, noteId, output);
+    : applyTodos(todos, noteId, output, { ownershipTodos: skip?.ownershipTodos });
   const timelineRows: AuditRow[] = output.timeline_entries.map(({ date, event }): AuditRow => [
     "Timeline",
     `${date} — ${event}`,
@@ -456,24 +513,15 @@ export function removeMeetingFiles(options: {
             const matches = indexes.filter((index) => !toRemove.has(index) && matchesTodoOwnershipHash(lines[index] ?? "", noteId, [token]));
             if (matches.length === 1) toRemove.add(matches[0]!);
           }
-          for (const index of toRemove) {
-            const original = lines[index] ?? "";
-            const beforeCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
-            lines[index] = "";
-            try {
-              const afterCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
-              if (afterCount !== beforeCount - 1) lines[index] = original;
-            } catch {
-              lines[index] = original;
-            }
-          }
+          safeRemoveTodoLines(lines, [...toRemove]);
         } else {
           const range = timelineBlock(lines, noteId);
           if (range && ownership.timeline === contentHash(lines.slice(range.from, range.to + 1).join(""))) {
             lines.splice(range.from, range.to - range.from + 1);
           }
         }
-        const next = lines.join("");
+        let next = lines.join("");
+        if (source.startsWith("\uFEFF") && next && !next.startsWith("\uFEFF")) next = `\uFEFF${next}`;
         if (next !== source) {
           if (requireIgnored) {
             const backed = backupToPaHistory(canonicalRoot, route.id, allowedRoots, [candidate], homeDir);
@@ -632,6 +680,7 @@ export async function synthesizeMeeting(options: {
   let applied = applySynthesis(currentTodos ?? "", currentTimeline ?? "", note.id, output, {
     todos: todosSkipReason,
     timeline: live.timelineDecision.writable ? undefined : live.timelineDecision.reason,
+    ownershipTodos: options.ownership?.todos,
   });
   if (todosWritable && Buffer.byteLength(applied.todos) > MAX_BYTES) {
     todosSkipReason = "todos file exceeds size limit";

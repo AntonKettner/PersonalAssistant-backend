@@ -850,4 +850,71 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     });
     expect(readFileSync(todosPath).equals(invalidBytes)).toBe(true);
   }, 15_000);
+
+  test("R4 regressions: renamed copy replay, multiline link & code-span markers, indented replacement, PA parent+child batch removal, wish trailing-backslash rename", () => {
+    // 1. Renamed user copy of a meeting task survives unchanged replay when ownershipTodos is passed.
+    const orig = "- [ ] Ship v1 <!-- pa id=orig1111 n=1 -->\n";
+    const renamedCopy = "- [ ] Ship v2 <!-- pa id=copy2222 n=1 -->\n";
+    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
+    const replayRes = applySynthesis(`${orig}${renamedCopy}`, "", 1, {
+      summary_md: "Replay",
+      todo_adds: ["Ship v1"],
+      todo_completes: [],
+      timeline_entries: [],
+    }, { ownershipTodos: [todoOwnershipToken(orig)] });
+    expect(replayRes.todos).toBe(`${orig}${renamedCopy}`);
+
+    // 2. Multiline link and Setext-heading multiline code span are left unstamped; space+backslash hard break preserves text & break; literal trailing backslash stays literal.
+    const trickyAdopt = [
+      "- [ ] Read [reference](",
+      "  https://example.test)",
+      "- [ ] Open `code",
+      "  span`",
+      "  ---",
+      "- [ ] Review \\",
+      "  continuation",
+      "- [ ] Copy C:\\build\\",
+      "",
+    ].join("\n");
+    const adopted = adoptTodosText(trickyAdopt);
+    expect(adopted.content).toContain("- [ ] Read [reference](\n");
+    expect(adopted.content).toContain("- [ ] Open `code\n");
+    expect(adopted.content).toMatch(/- \[ \] Review <!-- pa id=[0-9a-f]{8} --> \\\n  continuation\n/);
+    expect(parseTodoLines(adopted.content).tasks.find((t) => t.text.startsWith("Review"))?.text).toBe("Review \\");
+    expect(adopted.content).toMatch(/- \[ \] Copy C:\\build\\ <!-- pa id=[0-9a-f]{8} -->\n/);
+
+    // 3. Marker-shaped text inside a multiline code span is NOT treated as meeting ownership (todos) or stripped (wishes).
+    const codeSpanMarker = "- [ ] Keep `example <!-- pa:n1 -->\n  end`\n";
+    expect(parseTodoLines(codeSpanMarker).tasks[0]?.marker).toBeNull();
+    const wishCodeSpan = "## W\n\n- ⬜ Keep `example <!-- pa id=abcd1234 -->\n  end`\n";
+    expect(parseWishes(wishCodeSpan).sections[0]?.wishes[0]?.textMd).toContain("<!-- pa id=abcd1234 -->");
+
+    // 4. Replacing a 4-space indented meeting parent with an 8-space human child preserves indent & child visibility.
+    const nestedParent = "- [ ] Release prep\n    - [ ] Old meeting <!-- pa id=m1111111 n=1 -->\n        - [ ] Human grandchild\n";
+    const replacedNested = applySynthesis(nestedParent, "", 1, {
+      summary_md: "Replace",
+      todo_adds: ["New meeting"],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(parseTodoLines(replacedNested.todos).tasks.map((t) => t.text)).toEqual(["Release prep", "New meeting", "Human grandchild"]);
+
+    // 5. Removing both a PA parent and its 4-space PA child removes both cleanly without stranding the parent.
+    const bothPa = "- [ ] Parent PA <!-- pa id=p1111111 n=1 -->\n    - [ ] Child PA <!-- pa id=c2222222 n=1 -->\n- [ ] Keep\n";
+    const droppedBoth = applySynthesis(bothPa, "", 1, {
+      summary_md: "Drop both",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(parseTodoLines(droppedBoth.todos).tasks.map((t) => t.text)).toEqual(["Keep"]);
+
+    // 6. Single-line marked wish with trailing backslash can be renamed, and editing a meeting task to add `\` invalidates its ownership token.
+    const wishBs = "## W\n\n- ⬜ Review <!-- pa id=w1234567 -->\\\n";
+    const renamedWish = applyWishEdit(wishBs, { type: "set", line: 3, textMd: "Review\\", text: "Updated" });
+    expect(renamedWish).toBe("## W\n\n- ⬜ Updated <!-- pa id=w1234567 -->\n");
+
+    const tok = todoOwnershipToken(orig);
+    expect(matchesTodoOwnershipHash(orig.replace("\n", "\\\n"), 1, [tok])).toBe(false);
+  });
 });
