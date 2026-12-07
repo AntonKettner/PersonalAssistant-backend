@@ -169,11 +169,14 @@ export function createApi(deps: ApiDeps) {
         } else {
           const probeDir = effective?.raw_transcripts.absPath ?? join(root, route.raw_transcripts_dir);
           rawGitSafe = (await inspectRawPathGitAsync(join(probeDir, "openwhispr-0.md"), deps.signal)).kind === "safe";
-          if (!rawGitSafe) message = "Raw transcripts directory is not yet ignored by Git";
-          else if (effective && effective.invalid.length > 0) {
-            const first = effective.invalid[0]!;
-            message = `Invalid map entry "${first.path}": ${first.reason}`;
+          const notes: string[] = [];
+          if (!rawGitSafe) notes.push("Raw transcripts directory is not yet ignored by Git");
+          if (effective && effective.invalid.length > 0) {
+            for (const entry of effective.invalid) {
+              notes.push(`Invalid ${entry.kind} "${entry.path}": ${entry.reason}`);
+            }
           }
+          if (notes.length > 0) message = notes.join("; ");
         }
       } catch (error) {
         message = error instanceof Error ? error.message : "Path check failed";

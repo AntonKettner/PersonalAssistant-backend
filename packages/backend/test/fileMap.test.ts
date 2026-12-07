@@ -737,6 +737,12 @@ describe("C1b: Folder and file map", () => {
     // Broken config.yaml on alpha -> GET /api/routes shows error & rawGitSafe: false; GET /api/todos flips existing file to editable: false.
     mkdirSync(join(h.alphaRoot, ".todos"), { recursive: true });
     writeFileSync(join(h.alphaRoot, ".todos", "README.md"), "- [ ] Seeded task\n");
+    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todos: ["tasks.txt"] } }));
+    const invalidMapRes = await (await api(new Request("http://localhost/api/routes"), srv)).json() as { pathStatus: { routeId: string; rawGitSafe: boolean; message: string | null }[] };
+    const invalidStatus = invalidMapRes.pathStatus.find((p) => p.routeId === "alpha")!;
+    expect(invalidStatus.rawGitSafe).toBe(true);
+    expect(invalidStatus.message).toContain('Invalid todos "tasks.txt"');
+
     writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), "map: [broken");
     const routesRes = await (await api(new Request("http://localhost/api/routes"), srv)).json() as { pathStatus: { routeId: string; rawGitSafe: boolean; message: string | null }[] };
     const alphaStatus = routesRes.pathStatus.find((p) => p.routeId === "alpha")!;
@@ -847,15 +853,16 @@ describe("C1b: Folder and file map", () => {
     await removeAutoProject(h.settings, h.registry, { route: commentRoute, root: commentProj }, h.root, "privat");
     expect(readFileSync(join(commentProj, PA_CONFIG_FILE), "utf8")).toBe("# user comment\nid: comment-cfg\n");
 
-    // Tracked empty .personal-assistant/todos.md is NEVER deleted by removeAutoProject.
-    const trackedScaf = join(h.privat, "tracked-scaf");
+    // Tracked empty .personal-assistant/todos.md inside an enclosing Git repo is NEVER deleted by removeAutoProject.
+    const trackedParent = join(h.privat, "enclosing-repo");
+    const trackedScaf = join(trackedParent, "tracked-scaf");
     mkdirSync(join(trackedScaf, PA_DIR), { recursive: true });
     writeFileSync(join(trackedScaf, "README.md"), "# Tracked Scaf\n");
     writeFileSync(join(trackedScaf, ".gitignore"), "/.personal-assistant/\n");
     writeFileSync(join(trackedScaf, PA_CONFIG_FILE), stringify({ id: "tracked-scaf" }));
     writeFileSync(join(trackedScaf, PA_DIR, "todos.md"), "");
-    runGit(trackedScaf, "init", "-q");
-    runGit(trackedScaf, "add", "-f", `${PA_DIR}/todos.md`);
+    runGit(trackedParent, "init", "-q");
+    runGit(trackedParent, "add", "-f", `tracked-scaf/${PA_DIR}/todos.md`);
     await h.settings.updateRoutes((validate) => {
       const { routes } = h.settings.get();
       return validate({ ...routes, routes: [...routes.routes, { id: "tracked-scaf", name: "Tracked Scaf", root_path: trackedScaf }] });
@@ -863,5 +870,6 @@ describe("C1b: Folder and file map", () => {
     const trackedRoute = h.settings.get().routes.routes.find((r) => r.id === "tracked-scaf")!;
     await removeAutoProject(h.settings, h.registry, { route: trackedRoute, root: trackedScaf }, h.root, "privat");
     expect(existsSync(join(trackedScaf, PA_DIR, "todos.md"))).toBe(true);
+    expect(existsSync(join(trackedScaf, "README.md"))).toBe(true);
   });
 });

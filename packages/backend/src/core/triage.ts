@@ -70,7 +70,8 @@ function removeScaffold(root: string, name: string, projectId: string, ownedBack
           if (resolveSafePath(batchPath, root, [root]) !== batchPath) return false;
           for (const item of readdirSync(batchPath, { withFileTypes: true })) {
             const itemSub = `${batchSub}/${item.name}`;
-            if (!item.isFile() || !matchesOwnedBackup(itemSub, join(root, itemSub))) return false;
+            const itemFull = join(root, itemSub);
+            if (!item.isFile() || isGitTracked(itemFull) || !matchesOwnedBackup(itemSub, itemFull)) return false;
             found.push(itemSub);
           }
           historyDirs.push(batchSub);
