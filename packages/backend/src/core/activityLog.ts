@@ -18,6 +18,7 @@ export const SourceRefSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("thread"),
     threadId: z.string().min(1),
+    inboxEntryId: z.string().min(1).optional(),
     title: z.string().nullable().optional(),
     link: z.string().nullable().optional(),
     occurredAt: z.string(),

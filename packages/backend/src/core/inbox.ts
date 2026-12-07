@@ -34,20 +34,27 @@ export const InboxEntrySchema = z.object({
 
 export type InboxEntry = z.infer<typeof InboxEntrySchema> & {
   rawSlice?: string;
+  startOffset?: number;
+  endOffset?: number;
 };
 
 const shortHash = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex").slice(0, 16);
 
-// Parses legacy `.chat-wishes/cache.md` into structured InboxEntry items with deterministic entry IDs.
+// Parses legacy `.chat-wishes/cache.md` into structured InboxEntry items with exact byte offsets and deterministic IDs.
 export function parseCacheEntries(cache: string): InboxEntry[] {
   if (!cache) return [];
   const parts = cache.split(ENTRY_MARK);
   const out: InboxEntry[] = [];
   const seenHashes = new Map<string, number>();
+  let cursor = parts[0]!.length;
 
   for (let i = 1; i < parts.length; i++) {
     const chunk = parts[i]!;
     const rawSlice = `${ENTRY_MARK}${chunk}`;
+    const startOffset = cursor;
+    const endOffset = cursor + rawSlice.length;
+    cursor = endOffset;
+
     const firstNewline = chunk.indexOf("\n");
     const header = (firstNewline >= 0 ? chunk.slice(0, firstNewline) : chunk).trim();
     const body = (firstNewline >= 0 ? chunk.slice(firstNewline + 1) : "").trim();
@@ -92,6 +99,8 @@ export function parseCacheEntries(cache: string): InboxEntry[] {
       occurredAt: occurredAt || new Date(0).toISOString(),
       text: body,
       rawSlice,
+      startOffset,
+      endOffset,
     });
   }
   return out;
@@ -180,16 +189,30 @@ export function appendInboxDirEntries(
   }
 }
 
-export function getAckedEntryIds(db: Database, projectId: string): Set<string> {
-  const rows = db.query<{ entry_id: string }, [string]>("SELECT entry_id FROM inbox_ack WHERE project_id = ?").all(projectId);
+// For file-mode cache.md, only untrimmed acks suppress entries so trimmed byte-identical entries never hide later copies.
+export function getAckedEntryIds(db: Database, projectId: string, untrimmedOnly = false): Set<string> {
+  const sql = untrimmedOnly
+    ? "SELECT entry_id FROM inbox_ack WHERE project_id = ? AND trimmed_at IS NULL"
+    : "SELECT entry_id FROM inbox_ack WHERE project_id = ?";
+  const rows = db.query<{ entry_id: string }, [string]>(sql).all(projectId);
   return new Set(rows.map((r) => r.entry_id));
 }
 
 export function ackInboxEntries(db: Database, projectId: string, entryIds: readonly string[], nowMs = Date.now()): void {
   if (entryIds.length === 0) return;
   db.transaction(() => {
-    const stmt = db.query("INSERT OR IGNORE INTO inbox_ack (project_id, entry_id, acked_at) VALUES (?, ?, ?)");
+    const stmt = db.query(
+      "INSERT INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at) VALUES (?, ?, ?, NULL) ON CONFLICT(project_id, entry_id) DO UPDATE SET acked_at = excluded.acked_at, trimmed_at = NULL",
+    );
     for (const entryId of entryIds) stmt.run(projectId, entryId, nowMs);
+  })();
+}
+
+export function markInboxEntriesTrimmed(db: Database, projectId: string, entryIds: readonly string[], nowMs = Date.now()): void {
+  if (entryIds.length === 0) return;
+  db.transaction(() => {
+    const stmt = db.query("UPDATE inbox_ack SET trimmed_at = ? WHERE project_id = ? AND entry_id = ?");
+    for (const entryId of entryIds) stmt.run(nowMs, projectId, entryId);
   })();
 }
 
@@ -214,12 +237,12 @@ export function readPendingInboxEntries(
   if (!inbox.valid || !inbox.absPath) {
     return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: false, hasData: false, unreadable: true };
   }
-  const acked = getAckedEntryIds(db, projectId);
   const stat = lstatSync(inbox.absPath, { throwIfNoEntry: false });
   if (!stat) {
     return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: isInboxFileMode(inbox), hasData: false, unreadable: false };
   }
   if (stat.isFile()) {
+    const acked = getAckedEntryIds(db, projectId, true);
     try {
       const content = readText(inbox.absPath);
       if (!content) return { entries: [], oldestAt: Infinity, mtimeMs: stat.mtimeMs, isFile: true, hasData: false, unreadable: false };
@@ -235,6 +258,7 @@ export function readPendingInboxEntries(
       return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: true, hasData: false, unreadable: true };
     }
   }
+  const acked = getAckedEntryIds(db, projectId, false);
   if (!stat.isDirectory()) {
     return { entries: [], oldestAt: Infinity, mtimeMs: -Infinity, isFile: false, hasData: false, unreadable: true };
   }
@@ -302,30 +326,75 @@ export function selectInboxBatch(
   return batch;
 }
 
-// Trims acknowledged leading entries from a legacy `cache.md` file without losing newly appended entries.
-export function trimAckedCachePrefix(cachePath: string, ackedIds: ReadonlySet<string>, expectedPrefix?: string): boolean {
+// Verifies that the exact batch entries still lead the unacknowledged entries in cache.md (preserving any leading preamble).
+export function verifyPendingCacheBatch(
+  cacheContent: string,
+  alreadyAckedIds: ReadonlySet<string>,
+  batch: readonly InboxEntry[],
+): boolean {
+  if (batch.length === 0) return true;
+  const parsed = parseCacheEntries(cacheContent);
+  const pending = parsed.filter((e) => !alreadyAckedIds.has(e.entryId));
+  if (pending.length < batch.length) return false;
+  for (let i = 0; i < batch.length; i++) {
+    const expected = batch[i]!;
+    const actual = pending[i]!;
+    if (actual.entryId !== expected.entryId) return false;
+    if (expected.rawSlice && !actual.rawSlice?.startsWith(expected.rawSlice)) return false;
+  }
+  return true;
+}
+
+// Trims acknowledged leading entries from a legacy `cache.md` file while preserving any leading preamble and newly appended suffixes.
+export function trimAckedCachePrefix(
+  cachePath: string,
+  ackedIds: ReadonlySet<string>,
+  batch: readonly InboxEntry[],
+  options?: { beforeWrite?: (tempPath: string) => void; validate?: () => void },
+): { ok: boolean; trimmedIds: string[] } {
+  const expectedBatchSlices = batch.map((e) => ({ entryId: e.entryId, rawSlice: e.rawSlice ?? "" }));
   for (let attempt = 0; attempt < 3; attempt++) {
     const current = readText(cachePath);
-    if (current === undefined) return true;
-    let trimBytes = 0;
-    if (expectedPrefix) {
-      if (!current.startsWith(expectedPrefix)) return false;
-      trimBytes = expectedPrefix.length;
-    } else {
-      const entries = parseCacheEntries(current);
-      for (const entry of entries) {
-        if (!ackedIds.has(entry.entryId) || !entry.rawSlice) break;
-        trimBytes += entry.rawSlice.length;
+    if (current === undefined) return { ok: true, trimmedIds: [] };
+    const entries = parseCacheEntries(current);
+    const preambleEnd = entries[0]?.startOffset ?? current.length;
+    const preamble = current.slice(0, preambleEnd);
+
+    // Collect contiguous leading entries that are acknowledged or match the current batch's exact rawSlice prefix.
+    const trimmedIds: string[] = [];
+    let cutAt = preambleEnd;
+    let matchedBatch = 0;
+    for (const entry of entries) {
+      if (entry.startOffset === undefined || entry.endOffset === undefined) break;
+      const expected = expectedBatchSlices[matchedBatch];
+      if (expected && expected.rawSlice && current.startsWith(expected.rawSlice, entry.startOffset)) {
+        cutAt = entry.startOffset + expected.rawSlice.length;
+        trimmedIds.push(expected.entryId);
+        matchedBatch++;
+        // If trailing non-marker bytes were appended onto this entry's slice, stop trimming right after expected.rawSlice.
+        if (cutAt < entry.endOffset) break;
+      } else if (ackedIds.has(entry.entryId)) {
+        cutAt = entry.endOffset;
+        trimmedIds.push(entry.entryId);
+      } else {
+        break;
       }
-      if (trimBytes === 0) return true;
     }
-    const next = current.slice(trimBytes);
+    if (expectedBatchSlices.length > 0 && matchedBatch < expectedBatchSlices.length) {
+      return { ok: false, trimmedIds: [] };
+    }
+    if (trimmedIds.length === 0) return { ok: true, trimmedIds: [] };
+    const next = `${preamble}${current.slice(cutAt)}`;
     try {
-      atomicWrite(cachePath, next, { expected: current });
-      return true;
+      atomicWrite(cachePath, next, {
+        expected: current,
+        beforeWrite: options?.beforeWrite,
+        validate: options?.validate,
+      });
+      return { ok: true, trimmedIds };
     } catch (error) {
       if (!(error instanceof WriteConflictError)) throw error;
     }
   }
-  return false;
+  return { ok: false, trimmedIds: [] };
 }

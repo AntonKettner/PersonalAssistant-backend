@@ -209,6 +209,7 @@ async function main() {
       writer: watcher.writer,
       allowedRoots,
       homeDir: dirs.homeDir,
+      yieldForMeeting: () => watcher.hasPendingWork(),
       t3: {
         listThreads: (projectId) => t3.background(() => t3.listThreads(projectId)),
         showThread: (threadId, messages) => t3.background(() => t3.showThread(threadId, messages)),

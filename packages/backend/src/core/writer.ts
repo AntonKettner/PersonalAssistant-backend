@@ -533,14 +533,26 @@ export function applyItemsToWishFile(
       const heading = item.heading ?? "New";
       let insertAt = findHeadingInsertIndex(lines, heading);
       if (insertAt < 0 && heading !== "New") insertAt = findHeadingInsertIndex(lines, "New");
-      if (insertAt >= 0) {
-        if (insertAt > 0 && !lineEnding(lines[insertAt - 1] ?? "")) lines[insertAt - 1] = `${lines[insertAt - 1]}${newline}`;
-        lines.splice(insertAt, 0, `${lineText}${newline}`);
-        content = lines.join("");
-      } else {
+      const tryInsert = (withBlankGap: boolean): string => {
+        if (insertAt >= 0) {
+          const copy = [...lines];
+          if (insertAt > 0 && !lineEnding(copy[insertAt - 1] ?? "")) copy[insertAt - 1] = `${copy[insertAt - 1]}${newline}`;
+          copy.splice(insertAt, 0, ...(withBlankGap ? [newline, `${lineText}${newline}`] : [`${lineText}${newline}`]));
+          return copy.join("");
+        }
         const gap = !content || /(?:^|\n)\r?\n$/.test(content) ? "" : content.endsWith("\n") ? newline : newline + newline;
-        content = `${content}${gap}## New${newline}${newline}${lineText}${newline}`;
+        return `${content}${gap}## New${newline}${newline}${lineText}${newline}`;
+      };
+      // Authenticate that the inserted wish is visible to parseWishes (not absorbed by an open HTML block like <div>).
+      let candidate = tryInsert(false);
+      if (findWishById(candidate, item.id).length !== 1) {
+        candidate = tryInsert(true);
       }
+      if (findWishById(candidate, item.id).length !== 1) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsafe_append" });
+        continue;
+      }
+      content = candidate;
       results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: cleanText, itemStatus: status });
       continue;
     }
@@ -899,6 +911,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
 
     // Group items and removals by target file.
     const itemsByFile = new Map<string, LogItem[]>();
+    const sourceOccurredMs = Date.parse(stored.source.occurredAt);
     for (const item of itemsToApply) {
       const srcId = sourceIdOf(stored.source);
       if (
@@ -919,6 +932,27 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           reason: "tombstoned",
         });
         continue;
+      }
+      // Enforce §3 ordering check on apply and sweeper replay: drop status changes older than the item's last status change.
+      if (stored.source.kind !== "app" && (item.kind === "wish.status" || item.kind === "todo.done")) {
+        const indexed = getIndexedItem(db, projectId, item.id);
+        const lastTs = indexed?.lastStatusTs ? Date.parse(indexed.lastStatusTs) : NaN;
+        if (Number.isFinite(lastTs) && Number.isFinite(sourceOccurredMs) && sourceOccurredMs < lastTs) {
+          results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "older_than_last_status" });
+          logEvents.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: stored.eventId,
+            source: stored.source,
+            itemId: item.id,
+            kind: item.kind,
+            file: item.file,
+            reason: "older_than_last_status",
+          });
+          continue;
+        }
       }
       const list = itemsByFile.get(item.file) ?? [];
       list.push(item);

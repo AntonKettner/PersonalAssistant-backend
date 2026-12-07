@@ -106,8 +106,8 @@ export function buildProjectDigest(params: {
         const rawLine = (rawLines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
         const trailing = parseTrailingMarker(rawLine);
         const hasRealMarkerId = Boolean(trailing.marker?.id && wish.id === trailing.marker.id);
-        // Items of files that cannot be written appear in the digest without an ID so they are not re-added or targeted.
-        const id = wishesDecision.writable && hasRealMarkerId ? wish.id : null;
+        // Items of read-only files or status-less wishes appear without an ID so they are not re-added or targeted.
+        const id = wishesDecision.writable && hasRealMarkerId && wish.status !== "none" ? wish.id : null;
         if (id && wish.status !== "none") {
           lookup.wishStatusById.set(id, wish.status);
           lookup.fileById.set(id, effectiveMap.wishes.path);
@@ -267,6 +267,17 @@ export function buildProjectDigest(params: {
   // Hard cap fallback if even titles exceed maxChars.
   if (text.length > maxChars) {
     text = `${text.slice(0, Math.max(0, maxChars - 24))}\n…(digest truncated)`;
+  }
+
+  // Remove any dropped done item IDs from lookup so the validator never accepts IDs absent from the rendered prompt.
+  if (dropDone > 0) {
+    const allDoneIds = [...doneWishes.map((w) => w.id), ...doneTodos.map((t) => t.id)];
+    for (const droppedId of allDoneIds.slice(0, dropDone)) {
+      if (!droppedId) continue;
+      lookup.wishStatusById.delete(droppedId);
+      lookup.todoDoneById.delete(droppedId);
+      lookup.fileById.delete(droppedId);
+    }
   }
 
   return { text, lookup, truncatedDone: dropDone, shortenedWishes: shortenWishes };

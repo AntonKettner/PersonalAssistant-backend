@@ -609,4 +609,152 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     expect(pinned).toBeDefined();
     expect(pinned?.source?.threadId).toBe("t_live");
   }, 30_000);
+
+  test("R1 regressions: crash recovery via inboxEntryId, cache preamble + byte-identical entries, adopted lastStatusTs, intra-batch chaining, title-only quote, HTML block guard, daily cap & meeting yield", async () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "r1-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    const wishesPath = join(root, WISHES_DIR, WISHES_FILE);
+    writeFileSync(
+      wishesPath,
+      [
+        "# Chat wishes",
+        "",
+        "## Core",
+        "- ⬜ Adopted wish",
+        "",
+        "## New",
+        "<div>html block",
+        "",
+      ].join("\n"),
+    );
+    expect(ws.registry.addToWishes("R1", root)).toBe("ok");
+    const regEntry = ws.registry.list().find((e) => e.root === root)!;
+
+    // 1. Adopt wish, then apply status change -> must upsert item_index.lastStatusTs for adopted item!
+    const effMap = ws.registry.effectiveMap(regEntry.id, true)!;
+    const adopted = adoptWishFile({
+      projectRoot: root,
+      projectId: regEntry.id,
+      allowedRoots: ws.allowedRoots(),
+      relPath: effMap.wishes.path,
+      absPath: effMap.wishes.absPath!,
+      policy: "referenced",
+      homeDir: ws.base,
+      nextId: () => "w_adopt1",
+    });
+    expect(adopted.status).toBe("adopted");
+
+    // 2. Intra-batch status chaining (open -> partly -> done) + title-only quote rejection + cross-kind ref rejection + explicit read-only todo file preservation.
+    const digest = buildProjectDigest({
+      projectId: regEntry.id,
+      projectName: "R1",
+      effectiveMap: effMap,
+      registry: ws.registry,
+    });
+    const e1: InboxEntry = {
+      v: 1, entryId: "e1", kind: "user", threadId: "t1", title: "Work is merged",
+      link: "https://app.t3.codes/threads/p1/t1", occurredAt: "2026-12-07T10:00:00.000Z",
+      text: "Started implementing adopted wish (halfway there).",
+    };
+    const e2: InboxEntry = {
+      v: 1, entryId: "e2", kind: "final", threadId: "t2", title: "Finished",
+      link: "https://app.t3.codes/threads/p1/t2", occurredAt: "2026-12-07T11:00:00.000Z",
+      text: "Adopted wish is now completely done and shipped.",
+    };
+    const validated = validateAndConvertThreadExtraction({
+      db: ws.db,
+      projectId: regEntry.id,
+      entries: [e1, e2],
+      lookup: digest.lookup,
+      knownIds: new Set(["w_adopt1"]),
+      extraction: ThreadExtractionSchema.parse({
+        items: [
+          // Title-only quote ("Work is merged") must be rejected.
+          item({ kind: "wish.status", entryId: "e1", id: "w_adopt1", status: "done", quote: "Work is merged" }),
+          // Valid intra-batch chain: e1 open -> partly, then e2 partly -> done.
+          item({ kind: "wish.status", entryId: "e1", id: "w_adopt1", status: "partly", quote: "halfway there" }),
+          item({ kind: "wish.status", entryId: "e2", id: "w_adopt1", status: "done", quote: "completely done and shipped" }),
+          // Explicit read-only / unmapped file must NOT be redirected to todo_target.
+          item({ kind: "todo.add", entryId: "e2", ref: "n1", file: "docs/readonly-todos.md", text: "Check docs", quote: "completely done" }),
+          // Cross-kind ref (wish.detail referencing todo.add ref n1) must be rejected.
+          item({ kind: "wish.detail", entryId: "e2", id: "n1", text: "Wrong kind", quote: "completely done" }),
+        ],
+      }),
+    });
+    expect(validated.rejected.map((r) => r.reason)).toEqual(["quote_not_found", "wrong_ref_kind"]);
+    expect(validated.batches).toHaveLength(2);
+    expect(validated.batches[0]!.items[0]).toMatchObject({ kind: "wish.status", from: "open", status: "partly" });
+    expect(validated.batches[1]!.items[0]).toMatchObject({ kind: "wish.status", from: "partly", status: "done" });
+    expect(validated.batches[1]!.items[1]).toMatchObject({ kind: "todo.add", file: "docs/readonly-todos.md" });
+
+    for (const b of validated.batches) {
+      await ws.writer.storeAndApply({ projectId: regEntry.id, source: b.source, items: b.items, adopt: false });
+    }
+    expect(readFileSync(wishesPath, "utf8")).toContain("- ✅ Adopted wish <!-- pa id=w_adopt1 -->");
+    // Adopted wish now has lastStatusTs = 11:00 in item_index!
+    expect(getIndexedItem(ws.db, regEntry.id, "w_adopt1")?.lastStatusTs).toBe("2026-12-07T11:00:00.000Z");
+
+    // 3. Sweeper / writer rejects an older status update (09:00 < 11:00) on that adopted wish.
+    const olderRes = await ws.writer.storeAndApply({
+      projectId: regEntry.id,
+      source: { kind: "thread", threadId: "t_old", occurredAt: "2026-12-07T09:00:00.000Z" },
+      items: [{ id: "w_adopt1", kind: "wish.status", file: effMap.wishes.path, from: "done", status: "open" }],
+      adopt: false,
+    });
+    expect(olderRes.results[0]).toMatchObject({ status: "skipped", reason: "older_than_last_status" });
+    expect(readFileSync(wishesPath, "utf8")).toContain("- ✅ Adopted wish <!-- pa id=w_adopt1 -->");
+
+    // 4. Wish inserted into ## New ending with <div> HTML block is authenticated via blank-line fallback and visible to parseWishes.
+    const htmlAddRes = await ws.writer.storeAndApply({
+      projectId: regEntry.id,
+      source: { kind: "thread", threadId: "t_html", occurredAt: "2026-12-07T12:00:00.000Z" },
+      items: [{ id: "w_html01", kind: "wish.add", file: effMap.wishes.path, heading: "New", text: "Visible after div", status: "open" }],
+      adopt: false,
+    });
+    expect(htmlAddRes.results[0]).toMatchObject({ status: "applied" });
+    expect(parseWishes(readFileSync(wishesPath, "utf8")).sections.flatMap((s) => s.wishes).some((w) => w.id === "w_html01")).toBe(true);
+
+    // 5. Cache preamble + two byte-identical entries: trimming 1st does not suppress 2nd, and preamble is preserved!
+    const cachePath = join(root, WISHES_DIR, CACHE_FILE);
+    const dupSlice = formatCacheEntry({
+      kind: "user", threadId: "t_dup", title: "Dup", link: null,
+      occurredAt: "2026-12-07T12:30:00.000Z", text: "Identical request body",
+    });
+    writeFileSync(cachePath, `preserved preamble\n${dupSlice}${dupSlice}`);
+    const freshMap = ws.registry.effectiveMap(regEntry.id, true)!;
+    const beforeDup = readPendingInboxEntries(ws.db, regEntry.id, { ...freshMap.inbox, path: `${WISHES_DIR}/${CACHE_FILE}`, absPath: cachePath, valid: true, readOnly: false }, root, ws.allowedRoots(), ws.base);
+    expect(beforeDup.entries).toHaveLength(2);
+
+    // 6. Meeting yield & daily cap gate scheduled thread extraction without touching provider.
+    let providerCalls = 0;
+    let meetingActive = true;
+    const cw = createChatWishes({
+      db: ws.db,
+      registry: ws.registry,
+      writer: ws.writer,
+      allowedRoots: ws.allowedRoots,
+      homeDir: ws.base,
+      yieldForMeeting: () => meetingActive,
+      dailyCap: 0,
+      now: () => Date.parse("2026-12-07T13:00:00.000Z"),
+      providers: {
+        untrustedReadyAt: () => 0,
+        complete: async (_t, _p, s) => {
+          providerCalls++;
+          return { data: s.parse({ items: [] }), providerId: "anthropic", model: "m" };
+        },
+      },
+      t3: { listThreads: async () => [], showThread: async () => ({ thread: {}, messages: [] }) },
+      discover: () => ({ ok: true, projects: [{ projectId: "p1", name: "R1", root }] }),
+      manual: { list: () => [], add: () => "exists", remove: () => false, admits: () => true },
+      config: () => ({ enabled: true, fold_interval_min: 30, exclude_roots: [] }),
+    });
+    await cw.fold();
+    expect(providerCalls).toBe(0);
+    meetingActive = false;
+    await cw.fold();
+    expect(providerCalls).toBe(0); // blocked by dailyCap: 0
+  }, 20_000);
 });

@@ -1,9 +1,12 @@
 import { type Database } from "bun:sqlite";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
+import { indexLogEvents, syncProjectLogToIndex } from "../core/activityIndex";
+import { appendLogEvents, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
 import {
@@ -28,16 +31,18 @@ import {
   formatCacheEntry,
   getAckedEntryIds,
   isInboxFileMode,
-  parseCacheEntries,
+  markInboxEntriesTrimmed,
   readPendingInboxEntries,
   selectInboxBatch,
   trimAckedCachePrefix,
+  verifyPendingCacheBatch,
   type InboxEntry,
 } from "../core/inbox";
+import { parseTrailingMarker } from "../core/markers";
 import { createProjectLocks } from "../core/projectLock";
 import { type ProviderRunner, ProviderError } from "../core/providers";
 import { type FileMapEntry, type ProjectRegistry } from "../core/registry";
-import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, readText, WriteConflictError } from "../core/safety";
+import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, PathSafetyError, readText, resolveSafePath, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
 import { createProjectWriter, type ProjectWriter } from "../core/writer";
 import { applyWishEdit, type WishEdit, WishEditError } from "./wishesEdit";
@@ -182,6 +187,11 @@ function nextFoldAt(status: Pick<StoredMerge, "lastAttemptAt" | "consecutiveFail
   return Math.max(retryAt, quietAt, providerReadyAt);
 }
 
+// Default global daily provider run cap for scheduled thread extraction (§6: one global daily cap, meetings first).
+const DEFAULT_DAILY_CAP = 200;
+const DAY_MS = 24 * 60 * 60_000;
+const LEGACY_BACKUP_NAME = /^wishes-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.md$/;
+
 export function createChatWishes(options: {
   db: Database;
   t3: WishesT3;
@@ -193,10 +203,24 @@ export function createChatWishes(options: {
   writer?: ProjectWriter;
   allowedRoots?: () => readonly string[];
   homeDir?: string;
+  yieldForMeeting?: () => boolean;
+  dailyCap?: number;
   now?: () => number;
   log?: (error: string) => void;
 }) {
   const { db, t3, providers, registry, homeDir, now = Date.now, log = () => {} } = options;
+  const dailyCap = options.dailyCap ?? DEFAULT_DAILY_CAP;
+
+  const dailyCapReached = (at: number): boolean => {
+    try {
+      const row = db
+        .query<{ n: number }, [number]>("SELECT COUNT(*) AS n FROM provider_runs WHERE occurred_at >= ?")
+        .get(at - DAY_MS);
+      return (row?.n ?? 0) >= dailyCap;
+    } catch {
+      return false;
+    }
+  };
 
   // Fallback lightweight registry adapter when tests construct createChatWishes without a full ProjectRegistry.
   const fallbackMapFor = (root: string, _name: string): { projectId: string; map: EffectiveMap; allowed: string[] } => {
@@ -307,12 +331,39 @@ export function createChatWishes(options: {
     if (entries.length === 0) return false;
     const ctx = resolveProject(root);
     if (!ctx || ctx.map.configError || !ctx.map.inbox.valid || !ctx.map.inbox.absPath || ctx.map.inbox.readOnly) return false;
+    const canonicalRoot = canonicalizePath(root, homeDir);
     if (isInboxFileMode(ctx.map.inbox)) {
-      const parent = ownDir(dirname(ctx.map.inbox.absPath));
-      mkdirSync(parent, { recursive: true });
-      if (ctx.map.inbox.path.startsWith(`${WISHES_DIR}/`)) excludeFromGit(root, WISHES_DIR);
+      if (inspectPathSegments(canonicalRoot, ctx.map.inbox.path) !== "ok") return false;
+      let absPath: string;
+      try {
+        absPath = resolveSafePath(ctx.map.inbox.absPath, canonicalRoot, ctx.allowed, homeDir);
+      } catch {
+        return false;
+      }
+      if (absPath !== ctx.map.inbox.absPath) return false;
+      if (isInsidePaDir(ctx.map.inbox.path)) {
+        const paDir = ensurePersonalAssistantDir(canonicalRoot, ctx.projectId, ctx.allowed, homeDir);
+        const probeTemp = atomicTempName();
+        ensureDirGitIgnored(absPath, probeTemp, paDir);
+        mkdirSync(ownDir(dirname(absPath)), { recursive: true, mode: 0o700 });
+        assertGitIgnored(absPath);
+      } else {
+        const isAllowed = (rel: string) => (registry ? registry.isFileWriteAllowed(ctx.projectId, rel) : true);
+        if (!ctx.map.inbox.path.startsWith(`${WISHES_DIR}/`)) {
+          const decision = classifyListWrite(ctx.map.inbox, isAllowed);
+          if (!decision.writable) return false;
+        }
+        const parent = ownDir(dirname(absPath));
+        mkdirSync(parent, { recursive: true });
+        if (ctx.map.inbox.path.startsWith(`${WISHES_DIR}/`)) excludeFromGit(root, WISHES_DIR);
+      }
       const formatted = entries.map((e) => formatCacheEntry(e)).join("");
-      appendFileSync(ownFile(ctx.map.inbox.absPath), formatted);
+      const fd = openSync(absPath, constants.O_CREAT | constants.O_APPEND | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+      try {
+        writeSync(fd, formatted, undefined, "utf8");
+      } finally {
+        closeSync(fd);
+      }
       return true;
     }
     appendInboxDirEntries(root, ctx.projectId, ctx.map.inbox.path, ctx.allowed, entries, homeDir);
@@ -382,7 +433,8 @@ export function createChatWishes(options: {
   function keepLegacyHistory(dir: string, wishes: string): void {
     const history = ownDir(join(dir, HISTORY_DIR));
     atomicWrite(join(history, `wishes-${new Date(now()).toISOString().replace(/[:.]/g, "-")}.md`), wishes);
-    const files = readdirSync(history).filter((name) => name.startsWith("wishes-")).sort();
+    // Prune only PA-generated ISO-timestamp backups, never user-maintained files.
+    const files = readdirSync(history).filter((name) => LEGACY_BACKUP_NAME.test(name)).sort();
     for (const name of files.slice(0, Math.max(0, files.length - HISTORY_KEEP))) rmSync(join(history, name), { force: true });
   }
 
@@ -430,8 +482,10 @@ export function createChatWishes(options: {
     const manual = requested.delete(root);
     const config = options.config();
     if (!config.enabled || !known(root) || editing(root)) return;
+    // §6: meetings first — yield without acquiring the project lock while a meeting is actively synthesizing.
+    if (!manual && options.yieldForMeeting?.()) return;
     const ctx = resolveProject(root);
-    if (!ctx || ctx.map.configError) return;
+    if (!ctx || ctx.map.configError || ctx.map.inbox.readOnly) return;
     const writer = getWriter(root, ctx);
 
     await writer.locks.withProject(ctx.projectId, async () => {
@@ -451,6 +505,8 @@ export function createChatWishes(options: {
 
       try {
         const canonicalRoot = canonicalizePath(root, homeDir);
+        // Sync any unindexed JSONL events into SQLite (and inbox_ack) first to recover cleanly from mid-fold crashes.
+        syncProjectLogToIndex(db, ctx.projectId, canonicalRoot, ctx.allowed, homeDir, at);
         const pending = readPendingInboxEntries(db, ctx.projectId, ctx.map.inbox, canonicalRoot, ctx.allowed, homeDir);
         if (pending.unreadable) {
           finish(storedMerge(root), "failed", "io");
@@ -465,10 +521,13 @@ export function createChatWishes(options: {
         }
         const times = { mtime: pending.mtimeMs, oldest: pending.oldestAt };
         if (!manual && at < nextFoldAt(status, times, providers.untrustedReadyAt(), config)) return;
+        // §6: one global daily cap (meetings first).
+        if (!manual && dailyCapReached(at)) return;
 
         attempt = status;
         heldBack.delete(root);
         const startedEdits = editStarts.get(root) ?? 0;
+        const preAckedIds = pending.isFile ? getAckedEntryIds(db, ctx.projectId, true) : new Set<string>();
 
         // Step 1: silent adoption of all writable mapped files (to-dos and wishes) under the lock.
         const knownIds = writer.adoptProjectFilesUnlocked(ctx.projectId, canonicalRoot, ctx.map, ctx.allowed);
@@ -507,11 +566,31 @@ export function createChatWishes(options: {
           return;
         }
 
-        // For legacy cache.md file mode, verify the batch prefix was not rewritten while the model ran.
-        const expectedCachePrefix = pending.isFile ? batch.map((e) => e.rawSlice ?? "").join("") : "";
-        if (pending.isFile && ctx.map.inbox.absPath && expectedCachePrefix) {
-          const liveCache = readText(ctx.map.inbox.absPath);
-          if (!liveCache?.startsWith(expectedCachePrefix)) {
+        // Revalidate live map, confinement, and inbox ownership after the provider await.
+        const liveCtx = resolveProject(root);
+        if (
+          !liveCtx ||
+          liveCtx.map.configError ||
+          liveCtx.map.revision !== ctx.map.revision ||
+          !liveCtx.map.inbox.valid ||
+          liveCtx.map.inbox.readOnly ||
+          !liveCtx.map.inbox.absPath
+        ) {
+          finish(status, "conflict", "conflict");
+          return;
+        }
+        const assertInboxSafe = () => {
+          if (inspectPathSegments(canonicalRoot, liveCtx.map.inbox.path) !== "ok") {
+            throw new PathSafetyError("Inbox path is a symlink or invalid");
+          }
+          const safe = resolveSafePath(liveCtx.map.inbox.absPath!, canonicalRoot, liveCtx.allowed, homeDir);
+          if (safe !== liveCtx.map.inbox.absPath) throw new PathSafetyError("Inbox path is redirected");
+          if (isInsidePaDir(liveCtx.map.inbox.path)) assertGitIgnored(safe);
+        };
+        if (pending.isFile) {
+          assertInboxSafe();
+          const liveCache = readText(liveCtx.map.inbox.absPath);
+          if (liveCache === undefined || !verifyPendingCacheBatch(liveCache, preAckedIds, batch)) {
             finish(status, "conflict", "conflict");
             return;
           }
@@ -532,10 +611,10 @@ export function createChatWishes(options: {
           writer.logSkippedEventsUnlocked({
             projectId: ctx.projectId,
             canonicalRoot,
-            allowedRoots: ctx.allowed,
+            allowedRoots: liveCtx.allowed,
             events: validated.rejected.map((r) => ({
               source: r.entry
-                ? { kind: "thread", threadId: r.entry.threadId, title: r.entry.title, link: r.entry.link, occurredAt: r.entry.occurredAt }
+                ? { kind: "thread", threadId: r.entry.threadId, inboxEntryId: r.entry.entryId, title: r.entry.title, link: r.entry.link, occurredAt: r.entry.occurredAt }
                 : { kind: "thread", threadId: "unknown", occurredAt: new Date(now()).toISOString() },
               itemId: r.itemId,
               kind: r.kind,
@@ -550,8 +629,8 @@ export function createChatWishes(options: {
           const applied = writer.storeAndApplyUnlocked({
             projectId: ctx.projectId,
             canonicalRoot,
-            effectiveMap: ctx.map,
-            allowedRoots: ctx.allowed,
+            effectiveMap: liveCtx.map,
+            allowedRoots: liveCtx.allowed,
             source: sourceBatch.source,
             items: sourceBatch.items,
             adopt: false,
@@ -559,16 +638,21 @@ export function createChatWishes(options: {
           if (applied.results.some((r) => r.status === "deferred")) anyDeferred = true;
         }
 
-        // Step 7: acknowledge processed inbox entries and trim legacy cache.md prefix if applicable.
+        // Step 7: acknowledge processed inbox entries immediately after storing (so a trim conflict or crash never re-extracts them).
         const batchIds = batch.map((e) => e.entryId);
-        if (pending.isFile && ctx.map.inbox.absPath) {
-          const nextAcked = new Set([...getAckedEntryIds(db, ctx.projectId), ...batchIds]);
-          if (!trimAckedCachePrefix(ctx.map.inbox.absPath, nextAcked, expectedCachePrefix || undefined)) {
+        ackInboxEntries(db, ctx.projectId, batchIds, now());
+        if (pending.isFile) {
+          const nextAcked = getAckedEntryIds(db, ctx.projectId, true);
+          const trimRes = trimAckedCachePrefix(liveCtx.map.inbox.absPath, nextAcked, batch, {
+            beforeWrite: isInsidePaDir(liveCtx.map.inbox.path) ? assertGitIgnored : undefined,
+            validate: assertInboxSafe,
+          });
+          if (!trimRes.ok) {
             finish(status, "conflict", "conflict");
             return;
           }
+          markInboxEntriesTrimmed(db, ctx.projectId, trimRes.trimmedIds, now());
         }
-        ackInboxEntries(db, ctx.projectId, batchIds, now());
         if (anyDeferred) heldBack.add(root);
         finish(status, "folded", null);
       } catch (error) {
@@ -778,9 +862,22 @@ export function createChatWishes(options: {
     const decision = classifyListWrite(ctx.map.wishes, isAllowed);
     if (!decision.writable) return "unsupported";
     const path = decision.absPath;
-    if (inspectPathSegments(canonicalizePath(root, homeDir), decision.relPath) !== "ok") return "unsupported";
+    const canonicalRoot = canonicalizePath(root, homeDir);
+    if (inspectPathSegments(canonicalRoot, decision.relPath) !== "ok") return "unsupported";
     const existing = readText(ownFile(path)) ?? null;
     if ((existing === null ? null : hash(existing)) !== revision) return "stale";
+
+    // Capture authenticated PA marker ID (if any) before applying edit so human status changes & deletes are logged/tombstoned.
+    let targetMarkerId: string | null = null;
+    if (existing !== null && (edit.type === "set" || edit.type === "delete")) {
+      const rawLine = (existing.split(/\r?\n/)[edit.line - 1] ?? "");
+      const parsedWish = parseWishes(existing).sections.flatMap((s) => s.wishes).find((w) => w.line === edit.line);
+      const trailing = parseTrailingMarker(rawLine);
+      if (parsedWish && trailing.marker?.id && parsedWish.id === trailing.marker.id) {
+        targetMarkerId = trailing.marker.id;
+      }
+    }
+
     let next: string;
     try {
       next = applyWishEdit(existing ?? TEMPLATE, edit);
@@ -790,8 +887,46 @@ export function createChatWishes(options: {
     }
     const content = next.endsWith("\n") ? next : `${next}\n`;
     const tempName = atomicTempName();
+    const recordAppWishEvent = () => {
+      if (!targetMarkerId) return;
+      const ts = new Date(now()).toISOString();
+      const events: ActivityEvent[] = [];
+      if (edit.type === "delete") {
+        events.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "undone",
+          ts,
+          source: { kind: "app", session, occurredAt: ts },
+          itemId: targetMarkerId,
+          itemKind: "wish",
+          file: decision.relPath,
+          reason: "deleted_by_user",
+        });
+      } else if (edit.type === "set" && (edit.status !== undefined || edit.text !== undefined)) {
+        events.push({
+          v: 1,
+          eventId: randomUUID(),
+          type: "applied",
+          ts,
+          source: { kind: "app", session, occurredAt: ts },
+          itemId: targetMarkerId,
+          kind: "wish.set",
+          file: decision.relPath,
+          ...(edit.text !== undefined ? { text: edit.text.replace(/\s+/g, " ").trim() } : {}),
+          ...(edit.status !== undefined ? { status: edit.status } : {}),
+        });
+      }
+      if (events.length === 0) return;
+      try {
+        appendLogEvents(canonicalRoot, ctx.projectId, ctx.allowed, events, homeDir);
+      } catch {
+        // Best-effort JSONL append; SQLite index still records the human status/tombstone immediately.
+      }
+      indexLogEvents(db, ctx.projectId, events, now());
+    };
+
     if (decision.policy === "pa_folder") {
-      const canonicalRoot = canonicalizePath(root, homeDir);
       const paDir = ensurePersonalAssistantDir(canonicalRoot, ctx.projectId, ctx.allowed, homeDir);
       ensureDirGitIgnored(path, tempName, paDir);
       if (existing !== null && !lease.snapshotted) {
@@ -808,11 +943,12 @@ export function createChatWishes(options: {
         if (error instanceof WriteConflictError) return "stale";
         throw error;
       }
+      recordAppWishEvent();
       return "ok";
     }
     const dir = ownDir(dirname(path));
     mkdirSync(dir, { recursive: true });
-    if (decision.relPath.startsWith(`${WISHES_DIR}/`)) excludeFromGit(root, WISHES_DIR);
+    if (decision.relPath === `${WISHES_DIR}/${WISHES_FILE}`) excludeFromGit(root, WISHES_DIR);
     try {
       atomicWrite(path, content, { tempName, expected: existing });
     } catch (error) {
@@ -820,11 +956,18 @@ export function createChatWishes(options: {
       throw error;
     }
     try {
-      if (existing !== null && !lease.snapshotted) keepLegacyHistory(dir, existing);
+      if (existing !== null && !lease.snapshotted) {
+        if (decision.relPath === `${WISHES_DIR}/${WISHES_FILE}`) {
+          keepLegacyHistory(dir, existing);
+        } else {
+          backupToPaHistory(canonicalRoot, ctx.projectId, ctx.allowed, [path], homeDir);
+        }
+      }
       lease.snapshotted = true;
     } catch {
       log("chat_wishes.history");
     }
+    recordAppWishEvent();
     return "ok";
   }
 

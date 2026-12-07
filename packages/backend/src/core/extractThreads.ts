@@ -108,11 +108,14 @@ export function validateAndConvertThreadExtraction(params: {
 }): ThreadExtractionValidation {
   const { db, projectId, entries, extraction, lookup, knownIds, nextId = generateItemId } = params;
   const entryById = new Map(entries.map((e) => [e.entryId, e]));
-  const normalizedEntryText = new Map(
-    entries.map((e) => [e.entryId, normalizeQuote(`${e.title}\n${e.text}`)]),
-  );
+  const entryOrder = new Map(entries.map((e, idx) => [e.entryId, idx]));
+  // Quote evidence is checked strictly against entry body text, never thread titles.
+  const normalizedEntryBody = new Map(entries.map((e) => [e.entryId, normalizeQuote(e.text)]));
 
   const localRefMap = new Map<string, { id: string; kind: "wish" | "todo"; file: string }>();
+  const effectiveWishStatus = new Map<string, WishStatusValue>(lookup.wishStatusById);
+  const effectiveTodoDone = new Map<string, boolean>(lookup.todoDoneById);
+  const effectiveLastStatusTs = new Map<string, number>();
   const itemsByEntryId = new Map<string, LogItem[]>();
   const rejected: RejectedExtractedItem[] = [];
 
@@ -126,16 +129,34 @@ export function validateAndConvertThreadExtraction(params: {
     rejected.push({ entry, kind: item.kind, itemId: itemId ?? item.id ?? undefined, file, reason });
   };
 
-  for (const item of extraction.items) {
+  // Process items in chronological entry order so intra-batch status transitions chain `from` accurately.
+  const orderedItems = extraction.items
+    .map((item, idx) => ({ item, idx, order: entryOrder.get(item.entryId) ?? Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => a.order - b.order || a.idx - b.idx)
+    .map((x) => x.item);
+
+  const lastStatusTsFor = (itemId: string): number => {
+    const cached = effectiveLastStatusTs.get(itemId);
+    if (cached !== undefined) return cached;
+    const indexed = getIndexedItem(db, projectId, itemId);
+    const parsed = indexed?.lastStatusTs ? Date.parse(indexed.lastStatusTs) : NaN;
+    if (Number.isFinite(parsed)) {
+      effectiveLastStatusTs.set(itemId, parsed);
+      return parsed;
+    }
+    return NaN;
+  };
+
+  for (const item of orderedItems) {
     const entry = entryById.get(item.entryId) ?? null;
     if (!entry) {
       reject(null, item, "invalid_entry_id");
       continue;
     }
 
-    // Concept §3: quote must occur in the source after normalizing whitespace and quote characters.
+    // Concept §3: quote must occur in the source body after normalizing whitespace and quote characters.
     const normQuote = normalizeQuote(item.quote);
-    const haystack = normalizedEntryText.get(entry.entryId) ?? "";
+    const haystack = normalizedEntryBody.get(entry.entryId) ?? "";
     if (normQuote.length < 3 || !haystack.includes(normQuote)) {
       reject(entry, item, "quote_not_found");
       continue;
@@ -147,6 +168,8 @@ export function validateAndConvertThreadExtraction(params: {
       itemsByEntryId.set(entry.entryId, bucket);
     };
 
+    const entryTs = Date.parse(entry.occurredAt);
+
     if (item.kind === "wish.add") {
       const text = (item.text ?? "").replace(/\s+/g, " ").trim();
       if (!text || text.includes("<!--")) {
@@ -155,6 +178,9 @@ export function validateAndConvertThreadExtraction(params: {
       }
       const id = nextId(knownIds);
       knownIds.add(id);
+      const initialStatus = item.status ?? "open";
+      effectiveWishStatus.set(id, initialStatus);
+      if (Number.isFinite(entryTs)) effectiveLastStatusTs.set(id, entryTs);
       if (item.ref && LOCAL_REF.test(item.ref)) {
         localRefMap.set(item.ref, { id, kind: "wish", file: lookup.wishesRelPath });
       }
@@ -164,7 +190,7 @@ export function validateAndConvertThreadExtraction(params: {
         file: lookup.wishesRelPath,
         heading: item.heading?.trim() || null,
         text,
-        status: item.status ?? "open",
+        status: initialStatus,
         requester: item.requester?.trim() || "user",
         quote: item.quote.trim(),
       });
@@ -177,9 +203,13 @@ export function validateAndConvertThreadExtraction(params: {
         reject(entry, item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
-      const targetFile = item.file && lookup.writableTodoFiles.has(item.file) ? item.file : lookup.todoTargetRelPath;
+      // Reserve default todo_target for omitted file; preserve explicit file so writer logs read-only targets as skipped.
+      const explicitFile = item.file?.trim() || null;
+      const targetFile = explicitFile ?? lookup.todoTargetRelPath;
       const id = nextId(knownIds);
       knownIds.add(id);
+      effectiveTodoDone.set(id, false);
+      if (Number.isFinite(entryTs)) effectiveLastStatusTs.set(id, entryTs);
       if (item.ref && LOCAL_REF.test(item.ref)) {
         localRefMap.set(item.ref, { id, kind: "todo", file: targetFile });
       }
@@ -210,28 +240,30 @@ export function validateAndConvertThreadExtraction(params: {
         continue;
       }
       const local = localRefMap.get(rawId);
-      const resolvedId = local?.kind === "wish" ? local.id : rawId;
-      const digestStatus: WishStatusValue | undefined = local ? undefined : lookup.wishStatusById.get(resolvedId);
-      if (!local && !digestStatus) {
+      if (local && local.kind !== "wish") {
+        reject(entry, item, "wrong_ref_kind", rawId, lookup.wishesRelPath);
+        continue;
+      }
+      const resolvedId = local ? local.id : rawId;
+      const currentStatus = effectiveWishStatus.get(resolvedId);
+      if (!currentStatus) {
         reject(entry, item, "unknown_id", rawId, lookup.wishesRelPath);
         continue;
       }
       const file = local?.file ?? lookup.fileById.get(resolvedId) ?? lookup.wishesRelPath;
       // Concept §3: a status change from a source older than the item's last status change is dropped.
-      if (!local) {
-        const indexed = getIndexedItem(db, projectId, resolvedId);
-        const lastTs = indexed?.lastStatusTs ? Date.parse(indexed.lastStatusTs) : NaN;
-        const entryTs = Date.parse(entry.occurredAt);
-        if (Number.isFinite(lastTs) && Number.isFinite(entryTs) && entryTs < lastTs) {
-          reject(entry, item, "older_than_last_status", resolvedId, file);
-          continue;
-        }
+      const lastTs = lastStatusTsFor(resolvedId);
+      if (Number.isFinite(lastTs) && Number.isFinite(entryTs) && entryTs < lastTs) {
+        reject(entry, item, "older_than_last_status", resolvedId, file);
+        continue;
       }
+      effectiveWishStatus.set(resolvedId, item.status);
+      if (Number.isFinite(entryTs)) effectiveLastStatusTs.set(resolvedId, entryTs);
       pushItem({
         id: resolvedId,
         kind: "wish.status",
         file,
-        ...(digestStatus ? { from: digestStatus } : {}),
+        from: currentStatus,
         status: item.status,
         quote: item.quote.trim(),
       });
@@ -246,8 +278,12 @@ export function validateAndConvertThreadExtraction(params: {
         continue;
       }
       const local = localRefMap.get(rawId);
-      const resolvedId = local?.kind === "wish" ? local.id : rawId;
-      if (!local && !lookup.wishStatusById.has(resolvedId)) {
+      if (local && local.kind !== "wish") {
+        reject(entry, item, "wrong_ref_kind", rawId, lookup.wishesRelPath);
+        continue;
+      }
+      const resolvedId = local ? local.id : rawId;
+      if (!effectiveWishStatus.has(resolvedId)) {
         reject(entry, item, "unknown_id", rawId, lookup.wishesRelPath);
         continue;
       }
@@ -269,27 +305,29 @@ export function validateAndConvertThreadExtraction(params: {
         continue;
       }
       const local = localRefMap.get(rawId);
-      const resolvedId = local?.kind === "todo" ? local.id : rawId;
-      const digestDone = local ? false : lookup.todoDoneById.get(resolvedId);
-      if (!local && digestDone === undefined) {
+      if (local && local.kind !== "todo") {
+        reject(entry, item, "wrong_ref_kind", rawId, lookup.todoTargetRelPath);
+        continue;
+      }
+      const resolvedId = local ? local.id : rawId;
+      const currentDone = effectiveTodoDone.get(resolvedId);
+      if (currentDone === undefined) {
         reject(entry, item, "unknown_id", rawId, lookup.todoTargetRelPath);
         continue;
       }
       const file = local?.file ?? lookup.fileById.get(resolvedId) ?? lookup.todoTargetRelPath;
-      if (!local) {
-        const indexed = getIndexedItem(db, projectId, resolvedId);
-        const lastTs = indexed?.lastStatusTs ? Date.parse(indexed.lastStatusTs) : NaN;
-        const entryTs = Date.parse(entry.occurredAt);
-        if (Number.isFinite(lastTs) && Number.isFinite(entryTs) && entryTs < lastTs) {
-          reject(entry, item, "older_than_last_status", resolvedId, file);
-          continue;
-        }
+      const lastTs = lastStatusTsFor(resolvedId);
+      if (Number.isFinite(lastTs) && Number.isFinite(entryTs) && entryTs < lastTs) {
+        reject(entry, item, "older_than_last_status", resolvedId, file);
+        continue;
       }
+      effectiveTodoDone.set(resolvedId, true);
+      if (Number.isFinite(entryTs)) effectiveLastStatusTs.set(resolvedId, entryTs);
       pushItem({
         id: resolvedId,
         kind: "todo.done",
         file,
-        from: digestDone,
+        from: currentDone,
         quote: item.quote.trim(),
       });
     }
@@ -305,6 +343,7 @@ export function validateAndConvertThreadExtraction(params: {
       source: {
         kind: "thread",
         threadId: entry.threadId,
+        inboxEntryId: entry.entryId,
         title: entry.title,
         link: entry.link,
         occurredAt: entry.occurredAt,

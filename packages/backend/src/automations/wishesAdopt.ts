@@ -164,6 +164,8 @@ export function adoptWishesText(
   let stamped = 0;
   let deduplicated = 0;
 
+  const pendingStamps: { candidate: Candidate; id: string; prevLine: string }[] = [];
+
   for (const c of candidates) {
     if (!c.markerId) {
       const id = alloc(allIds);
@@ -173,14 +175,7 @@ export function adoptWishesText(
       const nextBody = `${trimmedRight} ${markerRaw}${trailingWs}`;
       const prevLine = lines[c.index]!;
       lines[c.index] = `${c.bom}${nextBody}${c.ending}`;
-      // Verify the stamped marker parses cleanly as an authenticated HTML comment without changing status or text.
-      const checkDoc = lines.join("");
-      const afterModel = parseWishes(checkDoc);
-      const afterWish = afterModel.sections.flatMap((s) => s.wishes).find((w) => w.line === c.line);
-      if (!afterWish || afterWish.id !== id || afterWish.status !== c.status || afterWish.textMd !== c.textMd) {
-        lines[c.index] = prevLine;
-        continue;
-      }
+      pendingStamps.push({ candidate: c, id, prevLine });
       allIds.add(id);
       seenIds.add(id);
       stamped++;
@@ -198,6 +193,25 @@ export function adoptWishesText(
       continue;
     }
     seenIds.add(c.markerId);
+  }
+
+  // Verify all stamped markers in one AST pass; revert only lines whose parsed ID, status, or text drifted.
+  if (pendingStamps.length > 0) {
+    const afterByLine = new Map(
+      parseWishes(lines.join("")).sections.flatMap((s) => s.wishes).map((w) => [w.line, w]),
+    );
+    for (const stamp of pendingStamps) {
+      const afterWish = afterByLine.get(stamp.candidate.line);
+      if (
+        !afterWish ||
+        afterWish.id !== stamp.id ||
+        afterWish.status !== stamp.candidate.status ||
+        afterWish.textMd !== stamp.candidate.textMd
+      ) {
+        lines[stamp.candidate.index] = stamp.prevLine;
+        stamped--;
+      }
+    }
   }
 
   const changed = stamped > 0 || deduplicated > 0;
