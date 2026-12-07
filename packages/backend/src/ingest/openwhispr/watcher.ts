@@ -118,6 +118,7 @@ const ReplayEntry = z.object({
   pendingTodos: z.array(z.string()).optional(),
   pendingTodosSha: z.string().optional(),
   pendingTodosPath: z.string().optional(),
+  pendingAdds: z.record(z.string(), z.string()).optional(),
 });
 
 export type OwnershipScope = {
@@ -127,14 +128,26 @@ export type OwnershipScope = {
   isTodoTarget?: boolean;
 };
 
-function matchesNoteRoute(db: Database, noteId: number, scope: OwnershipScope): boolean {
+function matchesNoteRoute(
+  db: Database,
+  noteId: number,
+  scope: OwnershipScope,
+  ownership?: { projectId?: string; projectRoot?: string },
+): boolean {
+  if (ownership?.projectId || ownership?.projectRoot) {
+    return (
+      (!ownership.projectId || ownership.projectId === scope.projectId) &&
+      (!ownership.projectRoot || ownership.projectRoot === scope.projectRoot)
+    );
+  }
   try {
     const row = db
       .query<{ routed_project_id: string | null; routed_root: string | null }, [number]>(
         "SELECT routed_project_id, routed_root FROM note_sync_state WHERE note_id = ?",
       )
       .get(noteId);
-    if (!row || !row.routed_project_id) return true;
+    if (!row) return true;
+    if (!row.routed_project_id) return false;
     return row.routed_project_id === scope.projectId && (!row.routed_root || row.routed_root === scope.projectRoot);
   } catch {
     return true;
@@ -147,7 +160,7 @@ export function readNoteOwnedTodoTokens(db: Database, noteId: number, scope?: Ow
   const ownedMatches =
     parsedOwned !== undefined &&
     (!scope ||
-      (matchesNoteRoute(db, noteId, scope) &&
+      (matchesNoteRoute(db, noteId, scope, parsedOwned) &&
         (parsedOwned.todosPath ? parsedOwned.todosPath === scope.absPath : scope.isTodoTarget !== false)));
   const owned = ownedMatches ? parsedOwned.todos : undefined;
 
@@ -156,7 +169,7 @@ export function readNoteOwnedTodoTokens(db: Database, noteId: number, scope?: Ow
     parsedReplay?.pendingTodos !== undefined &&
     (!scope ||
       (parsedReplay.routeId === scope.projectId &&
-        (!parsedReplay.pendingTodosPath || parsedReplay.pendingTodosPath === scope.absPath)));
+        (parsedReplay.pendingTodosPath ? parsedReplay.pendingTodosPath === scope.absPath : scope.isTodoTarget !== false)));
   const pending = pendingMatches ? parsedReplay.pendingTodos : undefined;
 
   const triageRow = db
@@ -215,7 +228,7 @@ export function applyNoteOwnershipUpdates(
     if (
       parsedOwned &&
       (!scope ||
-        (matchesNoteRoute(db, u.noteId, scope) &&
+        (matchesNoteRoute(db, u.noteId, scope, parsedOwned) &&
           (parsedOwned.todosPath ? parsedOwned.todosPath === scope.absPath : scope.isTodoTarget !== false)))
     ) {
       patchKv(ownershipKey(u.noteId), "todos", revoke, replace);
@@ -225,7 +238,7 @@ export function applyNoteOwnershipUpdates(
       parsedReplay?.pendingTodos &&
       (!scope ||
         (parsedReplay.routeId === scope.projectId &&
-          (!parsedReplay.pendingTodosPath || parsedReplay.pendingTodosPath === scope.absPath)))
+          (parsedReplay.pendingTodosPath ? parsedReplay.pendingTodosPath === scope.absPath : scope.isTodoTarget !== false)))
     ) {
       patchKv(`openwhispr_synthesis:${u.noteId}`, "pendingTodos", revoke, replace);
     }
@@ -239,14 +252,14 @@ export function applyNoteOwnershipUpdates(
         const parsedTriage = parseStored(FiledProject, row.ownership_json);
         if (
           scope &&
-          parsedTriage &&
-          !(
-            parsedTriage.route.id === scope.projectId &&
-            parsedTriage.root === scope.projectRoot &&
-            (parsedTriage.ownership.todosPath
-              ? parsedTriage.ownership.todosPath === scope.absPath
-              : join(parsedTriage.root, parsedTriage.route.todos_path) === scope.absPath)
-          )
+          (!parsedTriage ||
+            !(
+              parsedTriage.route.id === scope.projectId &&
+              parsedTriage.root === scope.projectRoot &&
+              (parsedTriage.ownership.todosPath
+                ? parsedTriage.ownership.todosPath === scope.absPath
+                : join(parsedTriage.root, parsedTriage.route.todos_path) === scope.absPath)
+            ))
         ) {
           continue;
         }
@@ -312,7 +325,9 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       load: () => readEntry()?.output,
       loadPendingTodos: () => {
         const entry = readEntryByRoute();
-        return entry?.pendingTodos ? { todos: entry.pendingTodos, sha: entry.pendingTodosSha, path: entry.pendingTodosPath } : undefined;
+        return entry?.pendingTodos
+          ? { todos: entry.pendingTodos, sha: entry.pendingTodosSha, path: entry.pendingTodosPath, adds: entry.pendingAdds }
+          : undefined;
       },
       save: (output: z.infer<typeof SynthesisOutputSchema>) => {
         const existing = readEntryByRoute();
@@ -326,20 +341,41 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             ...(existing?.pendingTodos ? { pendingTodos: existing.pendingTodos } : {}),
             ...(existing?.pendingTodosSha ? { pendingTodosSha: existing.pendingTodosSha } : {}),
             ...(existing?.pendingTodosPath ? { pendingTodosPath: existing.pendingTodosPath } : {}),
+            ...(existing?.pendingAdds ? { pendingAdds: existing.pendingAdds } : {}),
           }),
           now(),
         );
       },
-      savePendingTodos: (pendingTodos: readonly string[], pendingTodosSha: string, pendingTodosPath?: string) => {
+      savePendingTodos: (
+        pendingTodos: readonly string[],
+        pendingTodosSha: string,
+        pendingTodosPath?: string,
+        pendingAdds?: Record<string, string>,
+      ) => {
         const current = readEntry() ?? readEntryByRoute();
         if (!current) return;
-        const merged = [...new Set([...(current.pendingTodos ?? []), ...pendingTodos])];
-        setKv(db, key, JSON.stringify({ ...current, pendingTodos: merged, pendingTodosSha, ...(pendingTodosPath ? { pendingTodosPath } : {}) }), now());
+        const samePath = !current.pendingTodosPath || !pendingTodosPath || current.pendingTodosPath === pendingTodosPath;
+        const merged = [...new Set([...(samePath ? (current.pendingTodos ?? []) : []), ...pendingTodos])];
+        const mergedAdds = { ...(samePath ? (current.pendingAdds ?? {}) : {}), ...(pendingAdds ?? {}) };
+        setKv(
+          db,
+          key,
+          JSON.stringify({
+            ...current,
+            pendingTodos: merged,
+            pendingTodosSha,
+            ...(pendingTodosPath ? { pendingTodosPath } : {}),
+            ...(Object.keys(mergedAdds).length > 0 ? { pendingAdds: mergedAdds } : {}),
+          }),
+          now(),
+        );
       },
-      restorePendingTodos: (prev: { todos: readonly string[]; sha?: string; path?: string } | undefined) => {
+      restorePendingTodos: (
+        prev: { todos: readonly string[]; sha?: string; path?: string; adds?: Record<string, string> } | undefined,
+      ) => {
         const current = readEntry() ?? readEntryByRoute();
         if (!current) return;
-        const { pendingTodos: _pt, pendingTodosSha: _ps, pendingTodosPath: _pp, ...base } = current;
+        const { pendingTodos: _pt, pendingTodosSha: _ps, pendingTodosPath: _pp, pendingAdds: _pa, ...base } = current;
         setKv(
           db,
           key,
@@ -348,6 +384,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
             ...(prev?.todos ? { pendingTodos: [...prev.todos] } : {}),
             ...(prev?.sha ? { pendingTodosSha: prev.sha } : {}),
             ...(prev?.path ? { pendingTodosPath: prev.path } : {}),
+            ...(prev?.adds ? { pendingAdds: prev.adds } : {}),
           }),
           now(),
         );
@@ -527,14 +564,34 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           };
           if (!filing && !state.routed_project_id) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
           const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
-          const readLiveStoredOwnership = () => {
+          const sameProject = (storedId: string | null | undefined, storedRoot: string | null | undefined): boolean => {
+            if (!storedId) return false;
+            if (storedId === route.id && (!storedRoot || storedRoot === root)) return true;
+            // Resolve historical project aliases through the registry so renamed projects keep ownership.
+            const resolved = registry.resolve(storedId, storedRoot ?? undefined, false);
+            return Boolean(resolved && resolved.route.id === route.id && resolved.root === root);
+          };
+          const readLiveStoredOwnership = (targetTodosPath?: string) => {
             if (merge) return undefined;
             const liveTriage = parseStored(FiledProject, pendingFor.get(noteId)?.ownership_json);
-            if (liveTriage && liveTriage.route.id === route.id && liveTriage.root === root) return liveTriage.ownership;
-            if (state.routed_project_id && (state.routed_project_id !== route.id || (state.routed_root && state.routed_root !== root))) {
-              return undefined;
+            let chosen: z.infer<typeof MeetingOwnershipSchema> | undefined;
+            if (liveTriage && sameProject(liveTriage.route.id, liveTriage.root)) {
+              chosen = liveTriage.ownership;
+            } else {
+              const kvOwned = parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)));
+              if (kvOwned) {
+                const routeMatches =
+                  kvOwned.projectId || kvOwned.projectRoot
+                    ? sameProject(kvOwned.projectId, kvOwned.projectRoot)
+                    : sameProject(state.routed_project_id, state.routed_root);
+                if (routeMatches) chosen = kvOwned;
+              }
             }
-            return parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)));
+            if (!chosen) return undefined;
+            if (chosen.todosPath && targetTodosPath && chosen.todosPath !== targetTodosPath) {
+              return { ...chosen, todos: [] };
+            }
+            return chosen;
           };
           const storedOwnership = readLiveStoredOwnership();
           return {
@@ -545,7 +602,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
               hasOpenTodoSession: options.hasOpenTodoSession,
               ownedTokensForNote: (id, scope) => readNoteOwnedTodoTokens(db, id, scope),
               onOwnershipUpdate: (updates, scope) => applyNoteOwnershipUpdates(db, updates, now, scope),
-              loadOwnershipTodos: () => readLiveStoredOwnership()?.todos,
+              loadOwnershipTodos: (targetTodosPath) => readLiveStoredOwnership(targetTodosPath)?.todos,
               validateRoute, ownership: storedOwnership,
             }),
           };

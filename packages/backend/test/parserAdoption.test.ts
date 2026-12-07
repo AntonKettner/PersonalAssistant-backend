@@ -1650,10 +1650,15 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       replay: {
         load: () => cachedOut,
         save: () => {},
-        loadPendingTodos: () => ({ todos: [firstTok], sha: Bun.CryptoHasher.hash("sha256", firstPublished, "hex"), path: todosPath }),
+        loadPendingTodos: () => ({
+          todos: [firstTok],
+          sha: Bun.CryptoHasher.hash("sha256", firstPublished, "hex"),
+          path: todosPath,
+          adds: { ship: "e3689895" },
+        }),
       },
     });
-    expect(readFileSync(todosPath, "utf8")).toContain("Ship after QA <!-- pa id=e3689895 n=1 -->");
+    expect(readFileSync(todosPath, "utf8")).toBe(humanEdited);
 
     // 2. Cross-project scoping prevents Project B from reading or revoking Project A's tokens.
     const db = new Database(":memory:");
@@ -1712,5 +1717,72 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(applyWishEdit("- ✅ Fix. **🔁 🔁**\n", { type: "set", line: 1, textMd: "Fix. **🔁 🔁**", status: "done" })).toBe("- ✅ Fix.\n");
     expect(applyWishEdit("- ✅ Fix. ***🔁* still broken**\n", { type: "set", line: 1, textMd: "Fix. ***🔁* still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
     expect(applyWishEdit("- ✅ Fix. **🔁\u00A0still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁\u00A0still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+  }, 15_000);
+
+  test("R15 regressions: target switch todosPath guard, AST emphasis opener-pair safety, sibling legacy pending isolation", async () => {
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const { readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
+
+    // 1. Switching todo_target to new.md with a copied task does not delete the copy in new.md.
+    const root = tempDir("pa-c2-r15-");
+    const projectRoot = join(root, "proj");
+    mkdirSync(projectRoot, { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const oldPath = join(projectRoot, "old.md");
+    const newPath = join(projectRoot, "new.md");
+    const copiedRow = "- [ ] Ship <!-- pa id=cccc3333 n=1 -->\n";
+    writeFileSync(oldPath, copiedRow);
+    writeFileSync(newPath, copiedRow);
+    const oldTok = `id:cccc3333:${todoOwnershipHash(copiedRow)}`;
+    const route = ProjectRouteSchema.parse({
+      id: "proj",
+      name: "Proj",
+      root_path: projectRoot,
+      todos_path: "new.md",
+      timeline_path: "timeline.md",
+      notes_dir: ".personal-assistant/notes",
+      raw_transcripts_dir: ".personal-assistant/raw",
+    });
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const classification: MeetingClassification = {
+      project_id: "proj",
+      confidence: 0.99,
+      slug: "proj",
+      reason: "test",
+      one_line_summary: "Sync",
+      participants: ["Anton"],
+      suggested_new_folder_slug: "proj",
+      candidate_project_ids: ["proj"],
+    };
+    await synthesizeMeeting({
+      note: sampleNote(1, "Switch target"),
+      route,
+      classification,
+      config,
+      ownership: { raw: "r", note: "n", todos: [oldTok], todosPath: oldPath, projectId: "proj", projectRoot, timeline: null },
+      complete: fakeComplete({ summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      isFileAllowed: () => true,
+      stillCurrent: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(readFileSync(newPath, "utf8")).toBe(copiedRow);
+
+    // 2. Legacy ReplayEntry without pendingTodosPath is NOT exposed to sibling adoption (isTodoTarget: false).
+    const db = new Database(":memory:");
+    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
+    db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, 1)", [
+      "openwhispr_synthesis:5",
+      JSON.stringify({ sha: "s", routeId: "proj", output: { summary_md: "s", todo_adds: [], todo_completes: [], timeline_entries: [] }, pendingTodos: ["tok5"] }),
+    ]);
+    expect(readNoteOwnedTodoTokens(db, 5, { projectId: "proj", projectRoot, absPath: join(projectRoot, "sib.md"), isTodoTarget: false })).toBeUndefined();
+    db.close();
+
+    // 3. AST emphasis peeling never pairs two openers (**🔁 *still***, **🔁 *🔁* still broken**).
+    expect(applyWishEdit("- ✅ Fix. **🔁 *still***\n", { type: "set", line: 1, textMd: "Fix. **🔁 *still***", status: "done" })).toBe("- ✅ Fix. ***still***\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁 *🔁* still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁 *🔁* still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+    expect(applyWishEdit("- ✅ Fix. __🔁 _still___\n", { type: "set", line: 1, textMd: "Fix. __🔁 _still___", status: "done" })).toBe("- ✅ Fix. ___still___\n");
   }, 15_000);
 });

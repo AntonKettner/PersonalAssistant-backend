@@ -73,7 +73,7 @@ function sourceLine(nodes: Inline[]): Source | null {
 function wishStatus(nodes: Inline[]): WishStatus {
   const line = statusText(nodes).split("\n", 1)[0]?.trim() ?? "";
   const leading = /^[✅🟡⬜🔁]/u.exec(line)?.[0];
-  if (leading === "✅" && /(?:\s🔁\uFE0F?$|[.!?;:]\s+🔁\uFE0F?(?=\s))/u.test(line)) return "reopened";
+  if (leading === "✅" && (/\s🔁\uFE0F?$/u.test(line) || /[.!?;:]\s+🔁\uFE0F?(?=\s)/u.test(line))) return "reopened";
   return leading === "✅" ? "done" : leading === "🟡" ? "partly" : leading === "⬜" ? "open" : leading === "🔁" ? "reopened" : "none";
 }
 

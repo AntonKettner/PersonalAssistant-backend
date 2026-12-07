@@ -100,11 +100,14 @@ function mapTextNodeChars(decoded: string, rawLine: string, startCol: number, en
   return out;
 }
 
-// Line range [start, end), HTML comment spans, and flattened first-line statusText char map for `line`.
+type EmphasisSpan = { start: number; end: number; delimLen: number };
+
+// Line range [start, end), HTML comment spans, flattened first-line statusText char map, and AST emphasis spans for `line`.
 function itemMeta(markdown: string, line: number, rawLine?: string): {
   range: [number, number];
   htmlEndCols: { endCol: number; value: string }[];
   statusChars: StatusChar[];
+  emphasisSpans: EmphasisSpan[];
 } | null {
   const sourceText = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
   const lineText = rawLine ?? (sourceText.split(/\r?\n/)[line - 1] ?? "");
@@ -114,6 +117,7 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
       if (item.position?.start.line !== line) continue;
       const htmlEndCols: { endCol: number; value: string }[] = [];
       const statusChars: StatusChar[] = [];
+      const emphasisSpans: EmphasisSpan[] = [];
       let stopped = false;
       const first = item.children[0];
       const collect = (nodes: unknown[], inStatus: boolean) => {
@@ -131,6 +135,18 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
               if (node.position.end.line !== line) stopped = true;
             }
           } else if (node.type === "emphasis" || node.type === "strong") {
+            if (
+              node.position?.start?.line === line &&
+              node.position?.end?.line === line &&
+              node.position.start.column !== undefined &&
+              node.position.end.column !== undefined
+            ) {
+              emphasisSpans.push({
+                start: node.position.start.column - 1,
+                end: node.position.end.column - 1,
+                delimLen: node.type === "strong" ? 2 : 1,
+              });
+            }
             if (node.children) collect(node.children, inStatus);
           } else if (node.type === "break") {
             if (inStatus) stopped = true;
@@ -154,7 +170,7 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
         }
       };
       if (first?.type === "paragraph") collect(first.children, true);
-      return { range: [line - 1, item.position.end.line], htmlEndCols, statusChars };
+      return { range: [line - 1, item.position.end.line], htmlEndCols, statusChars, emphasisSpans };
     }
   }
   return null;
@@ -165,6 +181,7 @@ function stripReopenedOnce(
   bodyBeforeMarker: string,
   restStartIdx: number,
   statusChars: readonly StatusChar[],
+  emphasisSpans: readonly EmphasisSpan[],
 ): string {
   // Trim leading/trailing whitespace on statusChars to match `statusText(nodes).split("\n", 1)[0].trim()`.
   let lo = 0;
@@ -212,17 +229,19 @@ function stripReopenedOnce(
     else merged.push([start, end]);
   }
   let result = bodyBeforeMarker;
+  // Track original-coordinate spans of each AST emphasis/strong node so we only peel true matching pairs.
   for (const [start, end] of merged.reverse()) {
     let loIdx = start;
     let hiIdx = end;
     let peeledAny = false;
-    // Peel any surrounding emphasis/strong pairs left empty (including nested `***🔁***` or `__*🔁*__`).
+    // Peel only surrounding emphasis/strong pairs that correspond to an actual AST node (never two openers).
     let peeled = true;
     while (peeled) {
       peeled = false;
-      for (const delim of ["**", "__", "*", "_"]) {
-        const n = delim.length;
-        if (loIdx >= n && result.slice(loIdx - n, loIdx) === delim && result.slice(hiIdx, hiIdx + n) === delim) {
+      for (const n of [2, 1]) {
+        const origLo = loIdx - n + restStartIdx;
+        const origHi = hiIdx + n + restStartIdx;
+        if (loIdx >= n && emphasisSpans.some((s) => s.start === origLo && s.end === origHi && s.delimLen === n)) {
           loIdx -= n;
           hiIdx += n;
           peeled = true;
@@ -248,16 +267,17 @@ function stripReopenedByStatusChars(
   bodyBeforeMarker: string,
   restStartIdx: number,
   initialStatusChars: readonly StatusChar[],
+  initialEmphasisSpans: readonly EmphasisSpan[],
   statusPrefixForReprobe: string,
   continuationLines = "",
 ): string {
-  let current = stripReopenedOnce(bodyBeforeMarker, restStartIdx, initialStatusChars);
+  let current = stripReopenedOnce(bodyBeforeMarker, restStartIdx, initialStatusChars, initialEmphasisSpans);
   if (current === bodyBeforeMarker) return current;
   // Iterate up to 10 times so repeated adjacent `🔁 🔁` marks (including before backslash hard breaks) are cleared.
   for (let pass = 0; pass < 10; pass++) {
     const probeLine = `- ${statusPrefixForReprobe}${current}`;
-    const nextChars = itemMeta(`${probeLine}\n${continuationLines}`, 1, probeLine)?.statusChars ?? [];
-    const next = stripReopenedOnce(current, 2 + statusPrefixForReprobe.length, nextChars);
+    const nextMeta = itemMeta(`${probeLine}\n${continuationLines}`, 1, probeLine);
+    const next = stripReopenedOnce(current, 2 + statusPrefixForReprobe.length, nextMeta?.statusChars ?? [], nextMeta?.emphasisSpans ?? []);
     if (next === current) break;
     current = next;
   }
@@ -316,7 +336,7 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const meta = itemMeta(markdown, edit.line, rawLineBody);
   const match = BULLET.exec(rawLineBody);
   if (!meta || !match) throw new WishEditError("unsupported");
-  const { range, htmlEndCols, statusChars } = meta;
+  const { range, htmlEndCols, statusChars, emphasisSpans } = meta;
   if (edit.type === "delete") {
     lines.splice(range[0], range[1] - range[0]);
     return restoreBom(lines.join(""));
@@ -343,13 +363,13 @@ function applyOne(markdown: string, edit: WishEdit): string {
   let body: string;
   if (edit.text === undefined) {
     body = edit.status
-      ? stripReopenedByStatusChars(parsed.bodyBeforeMarker, restStartIdx, statusChars, statusPrefix, continuationLines)
+      ? stripReopenedByStatusChars(parsed.bodyBeforeMarker, restStartIdx, statusChars, emphasisSpans, statusPrefix, continuationLines)
       : parsed.bodyBeforeMarker;
   } else {
     const nextOneLine = oneLine(edit.text);
     const probeLine = `- ${statusPrefix}${nextOneLine}`;
-    const nextChars = itemMeta(`${probeLine}\n`, 1, probeLine)?.statusChars ?? [];
-    body = stripReopenedByStatusChars(nextOneLine, 2 + statusPrefix.length, nextChars, statusPrefix);
+    const nextMeta = itemMeta(`${probeLine}\n`, 1, probeLine);
+    body = stripReopenedByStatusChars(nextOneLine, 2 + statusPrefix.length, nextMeta?.statusChars ?? [], nextMeta?.emphasisSpans ?? [], statusPrefix);
   }
   const ending = endingOf(original);
   const nextLineBody = status === "none" ? `${prefix}${body}${marker}` : `${prefix}${MARKERS[status]} ${body}${marker}`;
