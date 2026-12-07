@@ -158,6 +158,12 @@ export function loadSettings(dirs: Pick<RuntimeDirs, "configDir" | "stateDir" | 
               } catch {
                 // Rollback cleanup must not mask the beforePublish error.
               }
+            } else {
+              try {
+                commit(written);
+              } catch {
+                // Rollback publish must not mask the beforePublish error.
+              }
             }
             throw error;
           }

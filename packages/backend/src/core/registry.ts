@@ -414,8 +414,14 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     }
   }
 
+  // Defers map scanning during a T3 outage on T3-backed registries so parent maps never swallow undiscovered T3 children.
+  const t3Deferred = (settings: Settings, t3Ok: boolean) =>
+    !t3Ok && settings.config.router.discovery.t3 &&
+    db.query<{ ok: number }, []>("SELECT 1 AS ok FROM project_registry WHERE origin = 't3' OR t3_status != 'missing' LIMIT 1").get() !== null;
+
   // Maps any project whose file_map_json is NULL; best-effort so a map error never rolls back a committed write.
-  function mapUnmapped(settings: Settings): void {
+  function mapUnmapped(settings: Settings, t3Ok = lastT3Readable): void {
+    if (t3Deferred(settings, t3Ok)) return;
     try {
       const unmapped = db.query<{ id: string }, []>("SELECT id FROM project_registry WHERE file_map_json IS NULL").all().map(({ id }) => id);
       if (unmapped.length) buildMaps(unmapped, settings, { seedLinks: true });
@@ -575,7 +581,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       synced.ops.forEach(execute);
       if (t3.ok) bind(t3.rows);
     });
-    mapUnmapped(settings);
+    mapUnmapped(settings, t3.ok);
   }
 
   // Read-only scan of a live-confined root: explicit route paths only for route-origin entries, plus disk-only .todos, .chat-wishes, and .meetings.
@@ -834,9 +840,12 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       const settings = options.settings();
       const root = confineNew(rawRoot, allowed(settings), { homeDir, requireDir: true });
       if (!root) return "invalid_root";
-      const owner = list().find((entry) => sameRoot(entry.root, root));
+      list();
+      const current = state(settings);
+      const owner = current.members.find((entry) => sameRoot(entry.root, root));
       if (owner && !wishesEligible(owner, lastT3Readable)) return "invalid_root";
-      const decision = apply({ kind: "register", origin: "manual", root, name, wishes: true }, settings);
+      const decision = decide(current, { kind: "register", origin: "manual", root, name, wishes: true });
+      if (decision.ok) commit(decision.ops, settings);
       return decision.ok ? "ok" : decision.code === "outside" ? "invalid_root" : "exists";
     },
     // Removes a rolled-back or merged auto-scaffold whose folder was already deleted on disk.

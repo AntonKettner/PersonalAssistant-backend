@@ -715,11 +715,14 @@ test("Round 5 fixes: failed YAML rollback keeps journal, case-only move keeps T3
     chmodSync(configDir, 0o700);
   }
   expect(getKv(rbDb, "project_registry.pending_routes")).not.toBeNull();
+  // Live store reflects on-disk routes.yaml and live registry replays pending_routes without wiping it.
+  expect((await store.reload()).routes.routes.find(({ id }) => id === "alpha")?.root_path).toBe(betaDir);
+  expect(rbReg.list(true).find(({ id }) => id === "alpha")?.root).toBe(betaDir);
+  expect(rbReg.resolve("alpha", alphaDir)).toMatchObject({ root: betaDir, route: { id: "alpha" } });
+  expect(getKv(rbDb, "project_registry.pending_routes")).toBeNull();
   const reopenedSettings = loadSettings({ configDir, stateDir, homeDir: cfgRoot });
   const reopenedReg = createProjectRegistry({ db: rbDb, settings: () => reopenedSettings.get(), homeDir: cfgRoot });
   expect(reopenedReg.list().find(({ id }) => id === "alpha")?.root).toBe(betaDir);
-  expect(reopenedReg.resolve("alpha", alphaDir)).toMatchObject({ root: betaDir, route: { id: "alpha" } });
-  expect(getKv(rbDb, "project_registry.pending_routes")).toBeNull();
 
   // 2. Case-only move preserves t3Status and t3ProjectId both in step() and during a T3 outage.
   const stepState: RegistryState = {
@@ -777,6 +780,30 @@ test("Round 5 fixes: failed YAML rollback keeps journal, case-only move keeps T3
   expect(childEntry).toMatchObject({ origin: "t3", t3Status: "verified", t3ProjectId: "t3:move-child" });
   expect(childEntry?.fileMap).toContainEqual({ kind: "todo_target", path: ".todos/README.md" });
   expect(parentEntry?.fileMap.some(({ path }) => path.includes("MoveChild"))).toBe(false);
+
+  // 3b. Moving a route from OutageParent/OutageChild to OutageParent during a T3 outage defers map scan until T3 recovers.
+  const outParent = join(t.home, "Privat", "OutageParent");
+  const outChild = join(outParent, "OutageChild");
+  mkdirSync(join(outChild, ".todos"), { recursive: true });
+  writeFileSync(join(outChild, ".todos", "README.md"), "- [ ] outage child task\n");
+  t.t3.run("INSERT INTO projection_projects VALUES ('t3:outage-child', ?, NULL, NULL, NULL)", [outChild]);
+  const outChildRoutes = [...t.settings.routes.routes, { ...personal, id: "outage-mover", name: "OutageMover", root_path: outChild }];
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: outChildRoutes } };
+  expect(registry.list(true).find(({ id }) => id === "outage-mover")?.root).toBe(outChild);
+
+  const outParentRoutes = outChildRoutes.map((r) => r.id === "outage-mover" ? { ...r, root_path: outParent } : r);
+  const outOnlineSettings = { ...t.settings, routes: { ...t.settings.routes, routes: outParentRoutes } };
+  const outOfflineSettings = outageFor(outOnlineSettings.routes);
+  t.settings = outOfflineSettings;
+  registry.applyRoutes(outChildRoutes, outParentRoutes, outOfflineSettings);
+  expect(registry.list(true).find(({ id }) => id === "outage-mover")?.fileMap).toEqual([]);
+  t.settings = outOnlineSettings;
+  const recovered = registry.list(true);
+  const recoveredParent = recovered.find(({ id }) => id === "outage-mover");
+  const recoveredChild = recovered.find(({ root }) => root === outChild);
+  expect(recoveredChild).toMatchObject({ origin: "t3", t3Status: "verified", t3ProjectId: "t3:outage-child" });
+  expect(recoveredChild?.fileMap).toContainEqual({ kind: "todo_target", path: ".todos/README.md" });
+  expect(recoveredParent?.fileMap.some(({ path }) => path.includes("OutageChild"))).toBe(false);
 
   // 4. Unified wishesEligible across addToWishes, createManualProjects().list(), and removeRoot.
   expect(wishesEligible({ origin: "route", t3Status: "missing" }, false)).toBe(true);
