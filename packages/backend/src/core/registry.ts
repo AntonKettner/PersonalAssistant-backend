@@ -376,15 +376,23 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     return result;
   }
 
-  // Drops paths now owned by a newly registered or moved child project from any ancestor's stored file map without rescanning disk.
-  function pruneChildFromAncestors(childRoot: string): void {
-    for (const row of db.query<{ id: string; root: string; file_map_json: string }, []>(
-      "SELECT id, root, file_map_json FROM project_registry WHERE file_map_json IS NOT NULL",
+  // Drops scanned paths now owned by a newly registered or moved child project from any ancestor's stored file map, preserving explicit route paths.
+  function pruneChildFromAncestors(childRoot: string, settings: Settings): void {
+    for (const row of db.query<{ id: string; root: string; name: string; origin: ProjectOrigin; file_map_json: string }, []>(
+      "SELECT id, root, name, origin, file_map_json FROM project_registry WHERE file_map_json IS NOT NULL",
     ).all()) {
       if (!below(childRoot, row.root)) continue;
       const entries = parseJson(FileMapSchema, row.file_map_json);
       if (!entries) continue;
-      const kept = entries.filter(({ path }) => {
+      const route = row.origin === "route" ? routeFor(row, settings, homeDir) : null;
+      const explicit = route ? new Set([
+        `todo_target:${route.todos_path}`,
+        `timeline:${route.timeline_path}`,
+        `meetings:${route.notes_dir}`,
+        `raw_transcripts:${route.raw_transcripts_dir}`,
+      ]) : null;
+      const kept = entries.filter(({ kind, path }) => {
+        if (explicit?.has(`${kind}:${path}`)) return true;
         const full = normalizeLexical(join(row.root, path), homeDir);
         return !sameRoot(full, childRoot) && !below(full, childRoot);
       });
@@ -394,13 +402,14 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     }
   }
 
-  function execute(op: Op): void {
+  function execute(op: Op, settings = options.settings()): void {
     switch (op.op) {
-      case "insert":
-        db.run(`INSERT OR IGNORE INTO project_registry (id, root, root_key, name, origin, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
+      case "insert": {
+        const res = db.run(`INSERT OR IGNORE INTO project_registry (id, root, root_key, name, origin, created_at) VALUES (?, ?, ?, ?, ?, ?)`,
           [op.id, op.root, rootKey(op.root), op.name, op.origin, now()]);
-        pruneChildFromAncestors(op.root);
+        if (res.changes > 0) pruneChildFromAncestors(op.root, settings);
         return;
+      }
       case "move":
         if (sameRoot(op.from, op.root)) {
           db.run(`UPDATE project_registry SET root = ?, name = COALESCE(?, name),
@@ -410,7 +419,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
             file_map_json = NULL, map_generated_at = NULL WHERE id = ?`, [op.root, rootKey(op.root), op.name ?? null, op.id]);
           db.run("INSERT OR IGNORE INTO project_alias (id, root, root_key, project_id) VALUES (?, ?, ?, ?)", [op.id, op.from, rootKey(op.from), op.id]);
         }
-        pruneChildFromAncestors(op.root);
+        pruneChildFromAncestors(op.root, settings);
         return;
       case "name":
         db.run("UPDATE project_registry SET name = ? WHERE id = ? AND name != ?", [op.name, op.id, op.name]);
@@ -452,7 +461,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
   }
 
   function commit(ops: readonly Op[], settings = options.settings()): void {
-    write(() => ops.forEach(execute));
+    write(() => ops.forEach((op) => execute(op, settings)));
     mapUnmapped(settings);
   }
 
@@ -588,19 +597,19 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     write(() => {
       if (!getKv(db, SEEDED_KEY)) {
         const seeded = seed(settings, t3, state(settings, t3.ok));
-        seeded.ops.forEach(execute);
+        seeded.ops.forEach((op) => execute(op, settings));
         setKv(db, SEEDED_KEY, String(now()), now());
       }
       const pendingRaw = getKv(db, PENDING_ROUTES_KEY);
       if (pendingRaw !== null) {
         const pending = parseJson(PendingRoutesSchema, pendingRaw);
-        if (pending && pending.routesHash === routesHash(settings.routes)) pending.ops.forEach(execute);
+        if (pending && pending.routesHash === routesHash(settings.routes)) pending.ops.forEach((op) => execute(op, settings));
         deletePendingRoutes();
       }
       if (t3.ok && !getKv(db, T3_SEEN_KEY)) setKv(db, T3_SEEN_KEY, String(now()), now());
       if (t3.ok) bind(t3.rows);
       const synced = computeSync(settings, t3, state(settings, t3.ok));
-      synced.ops.forEach(execute);
+      synced.ops.forEach((op) => execute(op, settings));
       if (t3.ok) bind(t3.rows);
     });
     mapUnmapped(settings, t3.ok);
@@ -690,7 +699,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
           const current = state(settings);
           if (current.members.find((m) => m.id === child)?.parentOverride !== null) continue;
           const decision = decide(current, { kind: "parent", id: child, parent: id });
-          if (decision.ok) decision.ops.forEach(execute);
+          if (decision.ok) decision.ops.forEach((op) => execute(op, settings));
         }
       }
     });
@@ -911,7 +920,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       const pending = readPendingRoutes();
       if (pending && pending.routesHash === routesHash(settings.routes)) {
         write(() => {
-          pending.ops.forEach(execute);
+          pending.ops.forEach((op) => execute(op, settings));
           deletePendingRoutes();
         });
         settleAndMap();
@@ -921,7 +930,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       const plan = planRoutes(state(settings), routeRoots(previous), routeRoots(next));
       if (plan.conflict) throw new RegistryConflictError(plan.conflict);
       write(() => {
-        plan.ops.forEach(execute);
+        plan.ops.forEach((op) => execute(op, settings));
         deletePendingRoutes();
       });
       settleAndMap();

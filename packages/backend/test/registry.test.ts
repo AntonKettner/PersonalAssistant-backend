@@ -858,7 +858,7 @@ test("Round 5 fixes: failed YAML rollback keeps journal, case-only move keeps T3
   const coldDb = openState(join(coldRoot, "state"));
   cleanups.push(() => coldDb.close());
   const coldBase = loadSettings({ configDir: join(coldRoot, "cfg"), stateDir: join(coldRoot, "state"), homeDir: coldRoot }).get();
-  const coldRoute = { ...personal, id: "cold-parent", name: "ColdParent", root_path: coldParent };
+  const coldRoute = { ...personal, id: "cold-parent", name: "ColdParent", root_path: coldParent, todos_path: "ColdChild/.todos/README.md" };
   const coldOnline = {
     ...coldBase,
     config: { ...coldBase.config, roots: { privat: join(coldRoot, "Privat"), projects: join(coldRoot, "Projects"), extra: [] }, threads: { ...coldBase.config.threads, t3_state_db: coldT3Path } },
@@ -866,11 +866,13 @@ test("Round 5 fixes: failed YAML rollback keeps journal, case-only move keeps T3
   };
   let coldSettings = { ...coldOnline, config: { ...coldOnline.config, threads: { ...coldOnline.config.threads, t3_state_db: "/dev/null/state.sqlite" } } };
   const coldReg = createProjectRegistry({ db: coldDb, settings: () => coldSettings, homeDir: coldRoot });
-  expect(coldReg.list().find(({ id }) => id === "cold-parent")?.fileMap.some(({ path }) => path.includes("ColdChild"))).toBe(true);
+  expect(coldReg.list().find(({ id }) => id === "cold-parent")?.fileMap).toContainEqual({ kind: "todos", path: "ColdChild/.todos/README.md" });
   coldSettings = coldOnline;
   const coldRecovered = coldReg.list(true);
   expect(coldRecovered.find(({ root }) => root === coldChild)?.fileMap).toContainEqual({ kind: "todo_target", path: ".todos/README.md" });
-  expect(coldRecovered.find(({ id }) => id === "cold-parent")?.fileMap.some(({ path }) => path.includes("ColdChild"))).toBe(false);
+  const coldParentMap = coldRecovered.find(({ id }) => id === "cold-parent")?.fileMap ?? [];
+  expect(coldParentMap).toContainEqual({ kind: "todo_target", path: "ColdChild/.todos/README.md" });
+  expect(coldParentMap.some(({ kind, path }) => kind === "todos" && path.includes("ColdChild"))).toBe(false);
 
   // 4. Unified wishesEligible across addToWishes, createManualProjects().list(), and removeRoot.
   expect(wishesEligible({ origin: "route", t3Status: "missing" }, false)).toBe(true);
