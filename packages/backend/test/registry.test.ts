@@ -805,6 +805,43 @@ test("Round 5 fixes: failed YAML rollback keeps journal, case-only move keeps T3
   expect(recoveredChild?.fileMap).toContainEqual({ kind: "todo_target", path: ".todos/README.md" });
   expect(recoveredParent?.fileMap.some(({ path }) => path.includes("OutageChild"))).toBe(false);
 
+  // 3c. Moving the sole T3-bound route from Parent/Child to Parent during an outage via stageRoutes+applyRoutes still defers map scan.
+  const soloRoot = realpathSync(mkdtempSync(join(tmpdir(), "pa-r7-solo-")));
+  cleanups.push(() => rmSync(soloRoot, { recursive: true, force: true }));
+  const soloParent = join(soloRoot, "Privat", "SoloParent");
+  const soloChild = join(soloParent, "SoloChild");
+  mkdirSync(join(soloChild, ".todos"), { recursive: true });
+  writeFileSync(join(soloChild, ".todos", "README.md"), "- [ ] solo child task\n");
+  const soloT3Path = join(soloRoot, "t3.sqlite");
+  const soloT3 = new Database(soloT3Path);
+  soloT3.exec("CREATE TABLE projection_projects (project_id TEXT, workspace_root TEXT, title TEXT, archived_at TEXT, deleted_at TEXT)");
+  soloT3.run("INSERT INTO projection_projects VALUES ('t3:solo-child', ?, NULL, NULL, NULL)", [soloChild]);
+  cleanups.push(() => soloT3.close());
+  mkdirSync(join(soloRoot, "state"), { recursive: true });
+  const soloDb = openState(join(soloRoot, "state"));
+  cleanups.push(() => soloDb.close());
+  const soloBase = loadSettings({ configDir: join(soloRoot, "cfg"), stateDir: join(soloRoot, "state"), homeDir: soloRoot }).get();
+  const soloRoute = { ...personal, id: "solo", name: "Solo", root_path: soloChild };
+  let soloSettings = {
+    ...soloBase,
+    config: { ...soloBase.config, roots: { privat: join(soloRoot, "Privat"), projects: join(soloRoot, "Projects"), extra: [] }, threads: { ...soloBase.config.threads, t3_state_db: soloT3Path } },
+    routes: { version: 1 as const, routes: [soloRoute] },
+  };
+  const soloReg = createProjectRegistry({ db: soloDb, settings: () => soloSettings, homeDir: soloRoot });
+  expect(soloReg.list()).toHaveLength(1);
+  expect(soloReg.list()[0]).toMatchObject({ id: "solo", root: soloChild, t3Status: "verified" });
+  const soloMovedRoutes = [{ ...soloRoute, root_path: soloParent }];
+  const soloOnlineMoved = { ...soloSettings, routes: { version: 1 as const, routes: soloMovedRoutes } };
+  const soloOfflineMoved = { ...soloOnlineMoved, config: { ...soloOnlineMoved.config, threads: { ...soloOnlineMoved.config.threads, t3_state_db: "/dev/null/state.sqlite" } } };
+  soloSettings = soloOfflineMoved;
+  soloReg.stageRoutes([soloRoute], soloMovedRoutes, soloOfflineMoved);
+  soloReg.applyRoutes([soloRoute], soloMovedRoutes, soloOfflineMoved);
+  expect(soloReg.list(true).find(({ id }) => id === "solo")?.fileMap).toEqual([]);
+  soloSettings = soloOnlineMoved;
+  const soloRecovered = soloReg.list(true);
+  expect(soloRecovered.find(({ root }) => root === soloChild)?.fileMap).toContainEqual({ kind: "todo_target", path: ".todos/README.md" });
+  expect(soloRecovered.find(({ id }) => id === "solo")?.fileMap.some(({ path }) => path.includes("SoloChild"))).toBe(false);
+
   // 4. Unified wishesEligible across addToWishes, createManualProjects().list(), and removeRoot.
   expect(wishesEligible({ origin: "route", t3Status: "missing" }, false)).toBe(true);
   expect(wishesEligible({ origin: "manual", t3Status: "missing" }, false)).toBe(true);

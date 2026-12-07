@@ -78,6 +78,7 @@ type RouteRoot = { id: string; root: string | null; name?: string };
 const LEGACY_MANUAL_KEY = "automations.chat_wishes.projects";
 const SEEDED_KEY = "project_registry.seeded";
 const PENDING_ROUTES_KEY = "project_registry.pending_routes";
+const T3_SEEN_KEY = "project_registry.t3_seen";
 const CACHE_MS = 60_000;
 const SCAN_DEPTH = 3;
 const SCAN_BUDGET = 2000;
@@ -416,13 +417,13 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
 
   // Defers map scanning during a T3 outage on T3-backed registries so parent maps never swallow undiscovered T3 children.
   const t3Deferred = (settings: Settings, t3Ok: boolean) =>
-    !t3Ok && settings.config.router.discovery.t3 &&
-    db.query<{ ok: number }, []>("SELECT 1 AS ok FROM project_registry WHERE origin = 't3' OR t3_status != 'missing' LIMIT 1").get() !== null;
+    !t3Ok && settings.config.router.discovery.t3 && (getKv(db, T3_SEEN_KEY) !== null ||
+      db.query<{ ok: number }, []>("SELECT 1 AS ok FROM project_registry WHERE origin = 't3' OR t3_status != 'missing' LIMIT 1").get() !== null);
 
   // Maps any project whose file_map_json is NULL; best-effort so a map error never rolls back a committed write.
   function mapUnmapped(settings: Settings, t3Ok = lastT3Readable): void {
-    if (t3Deferred(settings, t3Ok)) return;
     try {
+      if (t3Deferred(settings, t3Ok)) return;
       const unmapped = db.query<{ id: string }, []>("SELECT id FROM project_registry WHERE file_map_json IS NULL").all().map(({ id }) => id);
       if (unmapped.length) buildMaps(unmapped, settings, { seedLinks: true });
     } catch {
@@ -576,6 +577,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         if (pending && pending.routesHash === routesHash(settings.routes)) pending.ops.forEach(execute);
         deletePendingRoutes();
       }
+      if (t3.ok && !getKv(db, T3_SEEN_KEY)) setKv(db, T3_SEEN_KEY, String(now()), now());
       if (t3.ok) bind(t3.rows);
       const synced = computeSync(settings, t3, state(settings, t3.ok));
       synced.ops.forEach(execute);
