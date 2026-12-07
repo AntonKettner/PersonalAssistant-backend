@@ -29,12 +29,27 @@ function oneLine(text: string): string {
 const endingOf = (line: string) => /\r?\n$/.exec(line)?.[0] ?? "";
 const bodyOf = (line: string) => line.replace(/\r?\n$/, "");
 
-// Line range [start, end) of the list item whose bullet is on `line`, as Markdown parses it.
-function itemRange(markdown: string, line: number): [number, number] | null {
-  for (const block of fromMarkdown(markdown).children) {
+// Line range [start, end) and line-level HTML comment end columns for the list item whose bullet is on `line`.
+function itemMeta(markdown: string, line: number): { range: [number, number]; htmlEndCols: { endCol: number; value: string }[] } | null {
+  const sourceText = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
+  for (const block of fromMarkdown(sourceText).children) {
     if (block.type !== "list") continue;
     for (const item of block.children) {
-      if (item.position?.start.line === line) return [line - 1, item.position.end.line];
+      if (item.position?.start.line !== line) continue;
+      const htmlEndCols: { endCol: number; value: string }[] = [];
+      const first = item.children[0];
+      const collect = (nodes: unknown[]) => {
+        for (const raw of nodes) {
+          const node = raw as { type?: string; value?: string; position?: { start?: { line?: number }; end?: { column?: number } }; children?: unknown[] };
+          if (node.type === "html" && node.value && node.position?.start?.line === line && node.position?.end?.column !== undefined) {
+            htmlEndCols.push({ endCol: node.position.end.column, value: node.value });
+          } else if (node.children) {
+            collect(node.children);
+          }
+        }
+      };
+      if (first?.type === "paragraph") collect(first.children);
+      return { range: [line - 1, item.position.end.line], htmlEndCols };
     }
   }
   return null;
@@ -47,8 +62,10 @@ function findWish(markdown: string, line: number, textMd: string) {
 }
 
 function applyOne(markdown: string, edit: WishEdit): string {
+  const hadBom = markdown.startsWith("\uFEFF");
   const lines = markdown ? markdown.split(/(?<=\n)/) : [];
   const newline = markdown.includes("\r\n") ? "\r\n" : "\n";
+  const restoreBom = (text: string) => (hadBom && text && !text.startsWith("\uFEFF") ? `\uFEFF${text}` : text);
   if (edit.type === "add") {
     const model = parseWishes(markdown);
     const text = `${MARKERS[edit.status]} ${oneLine(edit.text)}`;
@@ -62,16 +79,18 @@ function applyOne(markdown: string, edit: WishEdit): string {
       // A list with only "Waiting on the user" gets its own section placed before it, so the wish isn't nested under it.
       const waiting = model.sections.find((item) => item.wishes.some((wish) => wish.waitingOnUser));
       const at = waiting ? Number(waiting.id.replace("section-", "")) - 1 : -1;
-      if (at >= 0 && /^#{1,6}\s/.test(bodyOf(lines[at] ?? ""))) {
+      if (at >= 0 && /^#{1,6}\s/.test(bodyOf(lines[at] ?? "").replace(/^\uFEFF/, ""))) {
+        if (at === 0 && lines[0]?.startsWith("\uFEFF")) lines[0] = lines[0].slice(1);
         lines.splice(at, 0, `## Wishes${newline}`, newline, `- ${text}${newline}`, newline);
-        return lines.join("");
+        return restoreBom(lines.join(""));
       }
       const body = markdown.replace(/(?:\r?\n)*$/, "");
       return `${body}${body ? `${newline}${newline}` : ""}## Wishes${newline}${newline}- ${text}${newline}`;
     }
-    const range = itemRange(markdown, last.line);
-    const prefix = BULLET.exec(bodyOf(lines[last.line - 1] ?? ""))?.[1];
-    if (!range || !prefix) throw new WishEditError("unsupported");
+    const meta = itemMeta(markdown, last.line);
+    const prefix = BULLET.exec(bodyOf(lines[last.line - 1] ?? "").replace(/^\uFEFF/, ""))?.[1];
+    if (!meta || !prefix) throw new WishEditError("unsupported");
+    const { range } = meta;
     const prevIndex = range[1] - 1;
     if (prevIndex >= 0 && prevIndex < lines.length && !endingOf(lines[prevIndex] ?? "")) {
       lines[prevIndex] = `${lines[prevIndex]}${newline}`;
@@ -82,26 +101,38 @@ function applyOne(markdown: string, edit: WishEdit): string {
     return lines.join("");
   }
   const wish = findWish(markdown, edit.line, edit.textMd);
-  const range = itemRange(markdown, edit.line);
+  const meta = itemMeta(markdown, edit.line);
   const original = lines[edit.line - 1] ?? "";
-  const match = BULLET.exec(bodyOf(original));
-  if (!range || !match) throw new WishEditError("unsupported");
+  const lineBom = edit.line === 1 && original.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const rawLineBody = bodyOf(lineBom ? original.slice(1) : original);
+  const match = BULLET.exec(rawLineBody);
+  if (!meta || !match) throw new WishEditError("unsupported");
+  const { range, htmlEndCols } = meta;
   if (edit.type === "delete") {
     lines.splice(range[0], range[1] - range[0]);
-    return lines.join("");
+    return restoreBom(lines.join(""));
   }
   const [, prefix = "- ", rest = ""] = match;
   if (/^(\*{1,2}|_{1,2})[✅🟡⬜🔁]/u.test(rest)) throw new WishEditError("unsupported");
-  const parsed = parseTrailingMarker(rest);
+  let parsed = parseTrailingMarker(rest);
+  // Authenticate any trailing marker against the CommonMark HTML AST span so code-span text is never touched.
+  if (parsed.marker) {
+    const markerIdx = rawLineBody.lastIndexOf(parsed.marker.raw);
+    const expectedEndCol = markerIdx >= 0 ? markerIdx + parsed.marker.raw.length + 1 : -1;
+    const authenticated = htmlEndCols.some((span) => span.value === parsed.marker!.raw && span.endCol === expectedEndCol);
+    if (!authenticated) {
+      parsed = { text: rest.trim(), bodyBeforeMarker: rest, marker: null, leadingSpaces: "", trailingSpaces: "", markerSuffix: "" };
+    }
+  }
   const marker = parsed.marker ? (edit.text === undefined ? parsed.markerSuffix : `${parsed.leadingSpaces}${parsed.marker.raw}`) : "";
   // The text field shows the wish's first paragraph, so only a one-line paragraph is rewritten.
   if (edit.text !== undefined && parsed.text !== edit.textMd.trim()) throw new WishEditError("unsupported");
   const status = edit.status ?? wish.status;
   const body = edit.text === undefined
-    ? (edit.status ? parsed.bodyBeforeMarker.replace(REOPENED_MARKS, "") : parsed.bodyBeforeMarker)
+    ? (edit.status && (parsed.marker !== null || !rawLineBody.includes("`")) ? parsed.bodyBeforeMarker.replace(REOPENED_MARKS, "") : parsed.bodyBeforeMarker)
     : oneLine(edit.text).replace(REOPENED_MARKS, "");
   const ending = endingOf(original);
-  lines[edit.line - 1] = status === "none" ? `${prefix}${body}${marker}${ending}` : `${prefix}${MARKERS[status]} ${body}${marker}${ending}`;
+  lines[edit.line - 1] = status === "none" ? `${lineBom}${prefix}${body}${marker}${ending}` : `${lineBom}${prefix}${MARKERS[status]} ${body}${marker}${ending}`;
   return lines.join("");
 }
 

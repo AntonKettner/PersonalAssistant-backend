@@ -339,6 +339,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
               note, route, classification, config: settings().config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
               discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
               hasOpenTodoSession: options.hasOpenTodoSession,
+              ownedTokensForNote: (id) => parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(id)))?.todos,
               validateRoute, ownership: storedOwnership,
             }),
           };

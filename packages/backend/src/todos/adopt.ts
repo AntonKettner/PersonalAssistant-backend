@@ -46,7 +46,11 @@ function dedentColumns(line: string, indentCols: number): string {
 // Silently stamps unmarked tasks, upgrades legacy pa:n markers, and re-ids duplicate ids; untouched lines stay byte-identical.
 export function adoptTodosText(
   source: string,
-  options?: { nextId?: (used: ReadonlySet<string>) => string; ownedTokens?: readonly string[] },
+  options?: {
+    nextId?: (used: ReadonlySet<string>) => string;
+    ownedTokens?: readonly string[];
+    ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
+  },
 ): AdoptTodosTextResult {
   if (!source || !editableText(source)) {
     return { content: source, changed: false, stamped: 0, upgraded: 0, deduplicated: 0 };
@@ -62,17 +66,17 @@ export function adoptTodosText(
       byId.set(task.marker.id, group);
     }
   }
-  // For duplicate IDs, reserve the existing ID for the unique row verified by ownedTokens so copies above never steal it.
+  // For duplicate IDs, reserve the existing ID for the unique row verified by note-scoped ownership evidence.
   const reservedOwnerById = new Map<string, number>();
-  if (options?.ownedTokens && options.ownedTokens.length > 0) {
-    for (const [id, group] of byId) {
-      if (group.length < 2) continue;
-      const matches = group.filter(
-        (task) => task.marker?.noteId !== null && task.marker?.noteId !== undefined &&
-          matchesTodoOwnershipHash(lines[task.index] ?? "", task.marker.noteId, options.ownedTokens!),
-      );
-      if (matches.length === 1) reservedOwnerById.set(id, matches[0]!.index);
-    }
+  for (const [id, group] of byId) {
+    if (group.length < 2) continue;
+    const matches = group.filter((task) => {
+      const noteId = task.marker?.noteId;
+      if (noteId === null || noteId === undefined) return false;
+      const tokens = options?.ownedTokensForNote?.(noteId) ?? options?.ownedTokens;
+      return tokens !== undefined && tokens.length > 0 && matchesTodoOwnershipHash(lines[task.index] ?? "", noteId, tokens);
+    });
+    if (matches.length === 1) reservedOwnerById.set(id, matches[0]!.index);
   }
   const seenIds = new Set<string>();
   const alloc = options?.nextId ?? generateItemId;
@@ -181,6 +185,7 @@ export function adoptTodoFile(options: {
   validate?: () => void;
   nextId?: (used: ReadonlySet<string>) => string;
   ownedTokens?: readonly string[];
+  ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
 }): AdoptTodoFileResult {
   if (options.hasOpenEditSession?.()) {
     return { status: "skipped", reason: "open_edit_session" };
@@ -210,7 +215,11 @@ export function adoptTodoFile(options: {
   }
   if (file === undefined) return { status: "unchanged", content: undefined };
   if (!file.editable) return { status: "skipped", reason: "uneditable", content: file.text };
-  const result = adoptTodosText(file.text, { nextId: options.nextId, ownedTokens: options.ownedTokens });
+  const result = adoptTodosText(file.text, {
+    nextId: options.nextId,
+    ownedTokens: options.ownedTokens,
+    ownedTokensForNote: options.ownedTokensForNote,
+  });
   if (!result.changed) return { status: "unchanged", content: file.text };
   if (Buffer.byteLength(result.content) > MAX_BYTES || !editableText(result.content)) {
     return { status: "skipped", reason: "too_large", content: file.text };

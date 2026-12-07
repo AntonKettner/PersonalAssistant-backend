@@ -59,42 +59,49 @@ export function parseTrailingMarker(body: string): ParsedTrailingMarker {
 
 const sha256 = (value: string) => Bun.CryptoHasher.hash("sha256", value, "hex");
 
-// Removes a trailing PA marker while keeping the line's text, meaningful suffix (hard breaks), and line ending intact.
+// Removes a trailing PA marker and any file-level BOM while keeping text, hard-break suffix, and line ending intact.
 export function stripPaMarkerFromLine(line: string): string {
-  const ending = /\r?\n$/.exec(line)?.[0] ?? "";
-  const body = ending ? line.slice(0, -ending.length) : line;
+  const withoutBom = line.startsWith("\uFEFF") ? line.slice(1) : line;
+  const ending = /\r?\n$/.exec(withoutBom)?.[0] ?? "";
+  const body = ending ? withoutBom.slice(0, -ending.length) : withoutBom;
   const parsed = parseTrailingMarker(body);
   return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}${ending}`;
 }
 
 export const todoOwnershipHash = (line: string): string => sha256(stripPaMarkerFromLine(line));
 
-// Encodes item ID with marker-independent content hash when an ID exists; legacy callers pass plain hex hashes.
+// Encodes item ID with marker-independent, BOM-independent content hash when an ID exists.
 export function todoOwnershipToken(line: string): string {
-  const ending = /\r?\n$/.exec(line)?.[0] ?? "";
-  const body = ending ? line.slice(0, -ending.length) : line;
+  const withoutBom = line.startsWith("\uFEFF") ? line.slice(1) : line;
+  const ending = /\r?\n$/.exec(withoutBom)?.[0] ?? "";
+  const body = ending ? withoutBom.slice(0, -ending.length) : withoutBom;
   const parsed = parseTrailingMarker(body);
   const hash = todoOwnershipHash(line);
   return parsed.marker?.id ? `id:${parsed.marker.id}:${hash}` : hash;
 }
 
-// Accepts id-scoped tokens, marker-stripped hashes, stored legacy whole-line hashes, and legacy hashes after adoption.
+// Accepts id-scoped tokens (BOM-invariant), marker-stripped hashes, stored legacy whole-line hashes, and legacy hashes after adoption.
 export function matchesTodoOwnershipHash(line: string, noteId: number, storedHashes: readonly string[]): boolean {
   if (storedHashes.length === 0) return false;
-  const ending = /\r?\n$/.exec(line)?.[0] ?? "";
-  const body = ending ? line.slice(0, -ending.length) : line;
+  const withoutBom = line.startsWith("\uFEFF") ? line.slice(1) : line;
+  const ending = /\r?\n$/.exec(withoutBom)?.[0] ?? "";
+  const body = ending ? withoutBom.slice(0, -ending.length) : withoutBom;
   const parsed = parseTrailingMarker(body);
   const contentHash = todoOwnershipHash(line);
-  if (parsed.marker?.id && storedHashes.includes(`id:${parsed.marker.id}:${contentHash}`)) return true;
+  if (parsed.marker?.id) {
+    if (storedHashes.includes(`id:${parsed.marker.id}:${contentHash}`)) return true;
+    // Compatibility with tokens stored before BOM-stripping when a row moves on/off line 0.
+    const withBomHash = sha256(`\uFEFF${parsed.bodyBeforeMarker}${parsed.trailingSpaces}${ending}`);
+    if (storedHashes.includes(`id:${parsed.marker.id}:${withBomHash}`)) return true;
+  }
   const legacyOnly = storedHashes.filter((entry) => !entry.startsWith("id:"));
   if (legacyOnly.length === 0) return false;
-  if (legacyOnly.includes(contentHash)) return true;
-  if (legacyOnly.includes(sha256(line))) return true;
+  if (legacyOnly.includes(contentHash) || legacyOnly.includes(sha256(line)) || legacyOnly.includes(sha256(withoutBom))) return true;
   if (parsed.marker && !parsed.marker.legacy && parsed.marker.noteId === noteId) {
     const withSameSpacing = `${parsed.bodyBeforeMarker}${parsed.leadingSpaces}<!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
-    if (legacyOnly.includes(sha256(withSameSpacing))) return true;
+    if (legacyOnly.includes(sha256(withSameSpacing)) || legacyOnly.includes(sha256(`\uFEFF${withSameSpacing}`))) return true;
     const canonicalLegacy = `${parsed.bodyBeforeMarker.trimEnd()} <!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
-    if (canonicalLegacy !== withSameSpacing && legacyOnly.includes(sha256(canonicalLegacy))) return true;
+    if (canonicalLegacy !== withSameSpacing && (legacyOnly.includes(sha256(canonicalLegacy)) || legacyOnly.includes(sha256(`\uFEFF${canonicalLegacy}`)))) return true;
   }
   return false;
 }

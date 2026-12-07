@@ -1036,4 +1036,80 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const bomWishes = "\uFEFF## Feature\n\n- ⬜ BOM wish <!-- pa id=wbom1234 -->\n";
     expect(parseWishes(bomWishes).sections[0]?.wishes[0]).toMatchObject({ id: "wbom1234", textMd: "BOM wish" });
   });
+
+  test("R7 regressions: compacted safeRemoveTodoLines, preserved-row & exact-index ownership, Setext heading guard, non-task outerEndLine, BOM wishes add/edit, note-scoped adoption", () => {
+    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
+
+    // 1. Dropping PA parent + PA child with a surviving human note removes ONLY PA child and keeps PA parent + its ownership!
+    const paParentChildNote = [
+      "- [ ] Prev human",
+      "- [ ] PA parent <!-- pa id=p1111111 n=1 -->",
+      "  - [ ] PA child <!-- pa id=c1111111 n=1 -->",
+      "  - human note",
+      "",
+    ].join("\n");
+    const droppedPair = applySynthesis(paParentChildNote, "", 1, {
+      summary_md: "Drop pair",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    }, {
+      ownershipTodos: [
+        todoOwnershipToken("- [ ] PA parent <!-- pa id=p1111111 n=1 -->\n"),
+        todoOwnershipToken("  - [ ] PA child <!-- pa id=c1111111 n=1 -->\n"),
+      ],
+    });
+    expect(droppedPair.todos).toBe("- [ ] Prev human\n- [ ] PA parent <!-- pa id=p1111111 n=1 -->\n  - human note\n");
+    expect(droppedPair.ownedTodos).toEqual([todoOwnershipToken("- [ ] PA parent <!-- pa id=p1111111 n=1 -->\n")]);
+
+    // 2. Exact-index ownership never claims an unowned renamed copy sharing a duplicate ID when adoption is skipped.
+    const dupOpenCopy = "- [ ] Renamed copy <!-- pa id=dup11111 n=1 -->\n- [ ] Original <!-- pa id=dup11111 n=1 -->\n";
+    const origTok = todoOwnershipToken("- [ ] Original <!-- pa id=dup11111 n=1 -->\n");
+    const retainedDup = applySynthesis(dupOpenCopy, "", 1, {
+      summary_md: "Keep",
+      todo_adds: ["Original"],
+      todo_completes: [],
+      timeline_entries: [],
+    }, { ownershipTodos: [origTok] });
+    expect(retainedDup.ownedTodos).toEqual([origTok]);
+
+    // 3. Retiring a PA task between a paragraph and `---` inserts a blank separator instead of turning the paragraph into a Setext heading.
+    const setextTrap = "Intro paragraph\n- [ ] Retire me <!-- pa id=r1111111 n=1 -->\n---\n";
+    const retiredSetext = applySynthesis(setextTrap, "", 1, {
+      summary_md: "Retire",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(parseTodoLines(retiredSetext.todos).headingSignatures).toEqual([]);
+    expect(retiredSetext.todos).toBe("Intro paragraph\n\n---\n");
+
+    // 4. BOM-invariant ownership hash stays valid when a task moves on or off line 0.
+    const bomLine = "\uFEFF- [ ] Task <!-- pa id=b1111111 n=2 -->\n";
+    const plainLine = "- [ ] Task <!-- pa id=b1111111 n=2 -->\n";
+    expect(todoOwnershipToken(bomLine)).toBe(todoOwnershipToken(plainLine));
+
+    // 5. Adding a task after a non-task parent bullet containing a nested task + note inserts AFTER the parent's note.
+    const nonTaskParent = "- Phase 1\n  - [ ] Write spec\n  - note for Phase 1\n";
+    expect(applyTodoEdit(nonTaskParent, { type: "add", text: "Brand new" }))
+      .toBe("- Phase 1\n  - [ ] Write spec\n  - note for Phase 1\n- [ ] Brand new\n");
+
+    // 6. BOM-prefixed wishes: adding after line-1 wish never injects mid-file BOM, and `# Waiting on the user` is recognized.
+    const bomLine1Wish = "\uFEFF- ⬜ First wish <!-- pa id=w1111111 -->\n";
+    const addedAfterBom = applyWishEdit(bomLine1Wish, { type: "add", sectionLine: null, status: "open", text: "Second wish" });
+    expect(addedAfterBom).toBe("\uFEFF- ⬜ First wish <!-- pa id=w1111111 -->\n- ⬜ Second wish\n");
+    const bomWaiting = "\uFEFF# Waiting on the user\n\n- ⬜ Confirm\n";
+    const addedBeforeWaiting = applyWishEdit(bomWaiting, { type: "add", sectionLine: null, status: "open", text: "New wish" });
+    expect(addedBeforeWaiting.startsWith("\uFEFF## Wishes\n\n- ⬜ New wish\n\n# Waiting on the user\n")).toBe(true);
+
+    // 7. Note-scoped ownership reservation in adoptTodosText works across different meetings on the same file.
+    const m1Orig = "- [ ] M1 original <!-- pa id=m1111111 n=1 -->\n";
+    const m1CopyAbove = "- [ ] M1 renamed copy <!-- pa id=m1111111 n=1 -->\n";
+    const adoptedCross = adoptTodosText(`${m1CopyAbove}${m1Orig}`, {
+      ownedTokensForNote: (id) => (id === 1 ? [todoOwnershipToken(m1Orig)] : undefined),
+    });
+    const crossTasks = parseTodoLines(adoptedCross.content).tasks;
+    expect(crossTasks[0]?.marker?.id).not.toBe("m1111111");
+    expect(crossTasks[1]?.marker?.id).toBe("m1111111");
+  });
 });

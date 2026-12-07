@@ -38,7 +38,7 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
   const byIndex = new Map(tasks.map((item) => [item.index, item]));
   if (edit.type === "add") {
     const line = `- [ ] ${oneLine(edit.text)}`;
-    const last = tasks.reduce((max, task) => Math.max(max, task.endLine - 1), -1);
+    const last = tasks.reduce((max, task) => Math.max(max, (task.outerEndLine ?? task.endLine) - 1), -1);
     // The first task follows the file as is, one blank line after any text before it.
     if (last < 0) {
       const gap = !source || /(?:^|\n)\r?\n$/.test(source) ? "" : source.endsWith("\n") ? newline : newline + newline;
@@ -112,29 +112,31 @@ export function createTodoSessions(now: () => number = Date.now) {
   };
 }
 
-const rows = (text: string) =>
-  parseTodoLines(text, "Todos file").tasks.map((task) => ({
-    line: task.line,
-    row: {
-      done: task.done,
-      indent: task.indent,
-      bullet: task.bullet,
-      itemId: task.marker?.id ?? null,
-      noteId: task.marker?.noteId ?? null,
-      text: task.text,
-    },
-  }));
 const typed = (text: string) => text.replace(/\s+/g, " ").trim();
 
 /** The list the new text shows is the old list with exactly this edit, so no edit changes what another line means. */
 export function listsAsEdited(before: string, after: string, edit: TodoEdit): boolean {
-  let old: ReturnType<typeof rows>;
-  let next: ReturnType<typeof rows>;
+  let oldParsed: ReturnType<typeof parseTodoLines>;
+  let nextParsed: ReturnType<typeof parseTodoLines>;
   try {
-    [old, next] = [rows(before), rows(after)];
+    [oldParsed, nextParsed] = [parseTodoLines(before, "Todos file"), parseTodoLines(after, "Todos file")];
   } catch {
     return false;
   }
+  if (!Bun.deepEquals(oldParsed.codeBlockSignatures, nextParsed.codeBlockSignatures)) return false;
+  const mapRows = (parsed: ReturnType<typeof parseTodoLines>) =>
+    parsed.tasks.map((task) => ({
+      line: task.line,
+      row: {
+        done: task.done,
+        indent: task.indent,
+        bullet: task.bullet,
+        itemId: task.marker?.id ?? null,
+        noteId: task.marker?.noteId ?? null,
+        text: task.text,
+      },
+    }));
+  const [old, next] = [mapRows(oldParsed), mapRows(nextParsed)];
   const expected = old.map(({ row }) => row);
   if (edit.type === "add") {
     expected.push({ done: false, indent: "", bullet: "-", itemId: null, noteId: null, text: typed(edit.text) });
@@ -154,6 +156,7 @@ export type TodoEditAdoptOptions = {
   allowedRoots: readonly string[];
   relPath: string;
   homeDir?: string;
+  ownedTokensForNote?: (noteId: number) => readonly string[] | undefined;
 };
 
 /** Writes one edit to the todos file at `path` (listed as `listed`) if it still has `revision`; a concurrent write makes it stale. */
@@ -184,7 +187,7 @@ export function writeTodoEdit(
     let next = edited;
     let needsSnapshot = false;
     if (options?.adopt) {
-      const adopted = adoptTodosText(edited);
+      const adopted = adoptTodosText(edited, { ownedTokensForNote: options.adopt.ownedTokensForNote });
       if (adopted.changed) {
         if (Buffer.byteLength(adopted.content) <= MAX_BYTES && editableText(adopted.content)) {
           next = adopted.content;
