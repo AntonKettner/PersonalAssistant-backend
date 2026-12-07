@@ -743,6 +743,39 @@ process.stdout.write(JSON.stringify({ structured_output: { model } }));
     const timeline2 = readFileSync(timelinePath, "utf8");
     expect(timeline2).toContain("Decided on v2 (human note)");
 
+    // R2 regression: a SECOND consecutive re-extract must STILL preserve the human-edited timeline block (never adopted as PA-owned).
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false, reextract: true })).processed).toEqual([1]);
+    expect(readFileSync(timelinePath, "utf8")).toContain("Decided on v2 (human note)");
+
+    // R2 regression: app edit -> app delete tombstones the original meeting creator + quote so re-extract never resurrects it.
+    h.addNote(30, {
+      title: "Delete Test",
+      createdAt: "2026-12-04T10:00:00.000Z",
+      transcript: "We should publish the changelog.",
+    });
+    h.setHandler((): MeetingExtraction => ({
+      summary_md: "## Summary\nChangelog.",
+      items: [mItem({ kind: "todo.add", heading: null, text: "Publish the changelog", quote: "publish the changelog" })],
+    }));
+    expect((await h.watcher.sync({ dryRun: false, noteId: 30, forceResync: false })).processed).toEqual([30]);
+    const createdTodo = parseTodoLines(readFileSync(todosPath, "utf8")).tasks.find((t) => t.text === "Publish the changelog")!;
+    const createdTodoId = createdTodo.marker!.id!;
+    // Simulate app edit (todo.set) followed by app delete (todo.delete).
+    await h.watcher.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "app", session: "s1", occurredAt: "2026-12-04T11:00:00.000Z" },
+      items: [{ id: createdTodoId, kind: "todo.set", file: ".todos/README.md", text: "Publish the v2 changelog" }],
+    });
+    await h.watcher.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "app", session: "s1", occurredAt: "2026-12-04T12:00:00.000Z" },
+      items: [{ id: createdTodoId, kind: "todo.delete", file: ".todos/README.md", text: "Publish the v2 changelog" }],
+    });
+    expect(readFileSync(todosPath, "utf8")).not.toContain("changelog");
+    // Re-extracting Meeting 30 with the same quote must NOT resurrect the deleted to-do!
+    expect((await h.watcher.sync({ dryRun: false, noteId: 30, forceResync: false, reextract: true })).processed).toEqual([30]);
+    expect(readFileSync(todosPath, "utf8")).not.toContain("changelog");
+
     // Pure writer duplicate-ID guard: two lines with the same ID must never delete either line.
     const { applyItemsToTodoFile } = await import("../src/core/writer");
     const dupDoc = "- [ ] Same task <!-- pa id=dupp1111 n=1 -->\n- [ ] Edited copy <!-- pa id=dupp1111 n=1 -->\n";

@@ -14,6 +14,7 @@ import {
   isItemSolelyOwnedBySource,
   listOwnedItemsForSource,
   syncProjectLogToIndex,
+  TIMELINE_CLEAR_SENTINEL,
   type IndexedItem,
 } from "../../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem, type SourceRef, type StoredEvent } from "../../core/activityLog";
@@ -618,6 +619,7 @@ export function renderMeetingAuditTable(
   const itemById = new Map(items.map((item) => [item.id, item]));
   const rows: AuditRow[] = [];
   for (const res of results) {
+    if (res.itemId === TIMELINE_CLEAR_SENTINEL) continue;
     const src = itemById.get(res.itemId);
     const label = AUDIT_OP_LABEL[res.kind] ?? res.kind;
     let desc = res.text ?? "";
@@ -734,6 +736,7 @@ export function removeMeetingFiles(options: {
   ownedWishItems?: readonly OwnedTodoRecord[];
   hasOpenTodoSession?: () => boolean;
   hasOpenWishSession?: (projectRoot: string) => boolean;
+  onSkippedOpenEditor?: () => void;
   db?: Database;
   now?: () => number;
 }): OwnedBackup[] {
@@ -751,6 +754,7 @@ export function removeMeetingFiles(options: {
     ownedWishItems,
     hasOpenTodoSession,
     hasOpenWishSession,
+    onSkippedOpenEditor,
     db,
     now = Date.now,
   } = options;
@@ -831,8 +835,10 @@ export function removeMeetingFiles(options: {
     const sourceRef: SourceRef = { kind: "meeting", noteId, occurredAt: ts };
     for (const { key, relPath, candidate, enabled, requireIgnored, todoItems, wishItems } of targets) {
       if (!enabled) continue;
-      if (key === "todos" && hasOpenTodoSession?.()) continue;
-      if (key === "wishes" && hasOpenWishSession?.(canonicalRoot)) continue;
+      if ((key === "todos" && hasOpenTodoSession?.()) || (key === "wishes" && hasOpenWishSession?.(canonicalRoot))) {
+        onSkippedOpenEditor?.();
+        continue;
+      }
       let path: string;
       try {
         path = resolveSafePath(candidate, canonicalRoot, allowedRoots, homeDir);
@@ -1087,7 +1093,9 @@ export async function synthesizeMeeting(options: {
       if (storedEvent) {
         writer.adoptProjectFilesUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots);
         const results = writer.applyStoredEventUnlocked(route.id, live.routeRoot, effectiveMap, live.allowedRoots, storedEvent);
-        const timelineApplied = results.some((r) => r.kind === "progress.add" && r.status === "applied") || Boolean(storedEvent.clearTimeline);
+        const timelineApplied = results.some(
+          (r) => (r.kind === "progress.add" || r.itemId === TIMELINE_CLEAR_SENTINEL) && r.status === "applied",
+        );
         return writeRawAndNote(live, cachedOutput.summaryMd, renderMeetingAuditTable(results, [], storedEvent.items), timelineApplied);
       }
     }
@@ -1240,9 +1248,9 @@ export async function synthesizeMeeting(options: {
         replay.save({ storedEventId, summaryMd: validated.summaryMd });
       },
     });
-    const timelineApplied =
-      applied.results.some((r) => r.kind === "progress.add" && r.status === "applied") ||
-      (clearTimeline && !applied.results.some((r) => r.kind === "progress.add" && r.status === "skipped"));
+    const timelineApplied = applied.results.some(
+      (r) => (r.kind === "progress.add" || r.itemId === TIMELINE_CLEAR_SENTINEL) && r.status === "applied",
+    );
 
     return writeRawAndNote(
       live,

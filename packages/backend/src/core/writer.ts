@@ -1192,6 +1192,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           });
         }
         if (shouldClearTimeline && relPath === effectiveMap.timeline.path) {
+          results.push({ itemId: TIMELINE_CLEAR_SENTINEL, kind: "progress.add", file: relPath, status: "skipped", reason });
           logEvents.push({
             v: 1,
             eventId: randomUUID(),
@@ -1247,6 +1248,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           });
         }
         if (shouldClearTimeline && relPath === effectiveMap.timeline.path) {
+          results.push({ itemId: TIMELINE_CLEAR_SENTINEL, kind: "progress.add", file: relPath, status: "skipped", reason });
           logEvents.push({
             v: 1,
             eventId: randomUUID(),
@@ -1322,7 +1324,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
 
       for (const res of pureResult.results) {
         const resFile = res.file || relPath;
-        if (res.itemId !== TIMELINE_CLEAR_SENTINEL) results.push({ ...res, file: resFile });
+        results.push({ ...res, file: resFile });
         if (res.status === "applied") {
           logEvents.push({
             v: 1,

@@ -200,22 +200,27 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
         `UPDATE item_index SET deleted = 1, updated_at = ? WHERE project_id = ? AND item_id = ?`,
         [nowMs, projectId, event.itemId],
       );
-      // Human app deletions tombstone both ID and original normalized source quote so replay/re-extract never resurrects them (§2).
-      if (sourceKind === "app" && existing?.sourceKind && existing.sourceId && existing.sourceKind !== "app" && existing.sourceKind !== "file") {
-        const storedQuote = findStoredQuoteForItem(db, projectId, existing.itemId, existing.sourceKind, existing.sourceId);
-        db.run(
-          `INSERT OR REPLACE INTO item_tombstones (project_id, item_id, source_kind, source_id, item_kind, normalized_quote, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)`,
-          [
-            projectId,
-            existing.itemId,
-            existing.sourceKind,
-            existing.sourceId,
-            existing.kind,
-            storedQuote ? normalizeQuote(storedQuote) : null,
-            event.ts,
-          ],
-        );
+      // Human app deletions tombstone both ID and original normalized source quote (even if the item was previously app-edited).
+      if (sourceKind === "app") {
+        const origin = findOriginalCreatorForItem(db, projectId, event.itemId);
+        const tombSourceKind = origin?.sourceKind ?? (existing?.sourceKind && existing.sourceKind !== "app" && existing.sourceKind !== "file" ? existing.sourceKind : null);
+        const tombSourceId = origin?.sourceId ?? (tombSourceKind ? existing?.sourceId ?? null : null);
+        const tombKind = origin?.itemKind ?? existing?.kind ?? (event.kind === "todo.delete" ? "todo" : "wish");
+        if (tombSourceKind && tombSourceId) {
+          db.run(
+            `INSERT OR REPLACE INTO item_tombstones (project_id, item_id, source_kind, source_id, item_kind, normalized_quote, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)`,
+            [
+              projectId,
+              event.itemId,
+              tombSourceKind,
+              tombSourceId,
+              tombKind,
+              origin?.quote ? normalizeQuote(origin.quote) : null,
+              event.ts,
+            ],
+          );
+        }
       }
     } else if (event.kind === "wish.status" || event.kind === "wish.set") {
       const existing = getIndexedItem(db, projectId, event.itemId);
@@ -397,6 +402,40 @@ export function isItemTombstoned(
     }
   }
   return false;
+}
+
+// Finds the original non-app creator (sourceKind, sourceId, itemKind, quote) of an item from its stored creation event.
+export function findOriginalCreatorForItem(
+  db: Database,
+  projectId: string,
+  itemId: string,
+): { sourceKind: string; sourceId: string; itemKind: string; quote: string | null } | null {
+  const rows = db
+    .query<{ source_kind: string; source_id: string; payload_json: string }, [string]>(
+      `SELECT source_kind, source_id, payload_json FROM activity_events
+       WHERE project_id = ? AND type = 'stored' AND source_kind NOT IN ('app', 'file')
+       ORDER BY ts ASC, rowid ASC`,
+    )
+    .all(projectId);
+  for (const row of rows) {
+    try {
+      const parsed = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
+      if (!parsed.success) continue;
+      for (const item of parsed.data.items) {
+        if (item.id === itemId && (item.kind === "todo.add" || item.kind === "wish.add")) {
+          return {
+            sourceKind: row.source_kind,
+            sourceId: row.source_id,
+            itemKind: item.kind === "todo.add" ? "todo" : "wish",
+            quote: "quote" in item && item.quote ? item.quote : null,
+          };
+        }
+      }
+    } catch {
+      // Skip malformed stored payloads.
+    }
+  }
+  return null;
 }
 
 // Looks up the original verbatim quote from the stored event that created an item (used for human-delete tombstones).

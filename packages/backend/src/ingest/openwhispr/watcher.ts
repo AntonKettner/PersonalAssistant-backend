@@ -333,6 +333,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       fileRel: item.fileRel,
       status: item.status,
     }));
+    let skippedDueToOpenEditor = false;
     const createdBackups = await locks.withProject(original.route.id, () => {
       writer.retirePendingSourceEventsUnlocked({
         projectId: original.route.id,
@@ -349,11 +350,14 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         ownedTodoItems, ownedWishItems,
         hasOpenTodoSession: options.hasOpenTodoSession,
         hasOpenWishSession: options.hasOpenWishSession,
+        onSkippedOpenEditor: () => {
+          skippedDueToOpenEditor = true;
+        },
         db, now,
       });
     });
-    // Only clear the pending cleanup record if no open editor blocked removal of owned items.
-    if (!options.hasOpenTodoSession?.() && !options.hasOpenWishSession?.(original.root)) {
+    // Only clear the pending cleanup record when no file was skipped due to an open editor.
+    if (!skippedDueToOpenEditor) {
       db.run("DELETE FROM kv_state WHERE key = ?", [pendingCleanupKey(noteId)]);
     }
     const prevBackups = (original.ownership.backups ?? []).filter((b): b is { path: string; sha256: string } => typeof b !== "string");
