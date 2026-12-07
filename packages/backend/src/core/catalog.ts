@@ -99,7 +99,7 @@ export function routeFor(entry: Pick<RegistryEntry, "id" | "name" | "root" | "or
   const route = entry.origin === "route" ? settings.routes.routes.find(({ id }) => id === entry.id) : undefined;
   if (!route) return ProjectRouteSchema.safeParse({ id: entry.id, name: entry.name, root_path: entry.root }).data ?? null;
   const yamlRoot = canonical(route.root_path, homeDir);
-  return yamlRoot && sameRoot(yamlRoot, entry.root) ? route : { ...route, root_path: entry.root };
+  return yamlRoot === entry.root ? route : { ...route, root_path: entry.root };
 }
 
 // Routes first in routes.yaml order, then the other registry projects whose folder is live-confined inside a configured root; T3 ones obey discovery.

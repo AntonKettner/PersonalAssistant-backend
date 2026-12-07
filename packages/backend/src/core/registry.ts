@@ -90,8 +90,8 @@ const FiledSchema = z.object({ root: z.string(), route: z.object({ id: z.string(
 const hasLiveT3 = (member: Pick<Member, "t3Status">) => member.t3Status === "verified" || member.t3Status === "ambiguous";
 
 // Physical confinement: exact-case containment inside canonical allowed roots, never targeting '.git'.
-export const admitted = (root: string, allowed: readonly string[]) =>
-  !hasGitPathSegment(root) && allowed.some((parent) => isExactWithin(root, parent));
+export const admitted = (root: string, allowed: readonly string[], allowEqual = true) =>
+  !hasGitPathSegment(root) && allowed.some((parent) => allowEqual ? isExactWithin(root, parent) : root !== parent && isExactWithin(root, parent));
 
 function parseJson<T>(schema: z.ZodType<T>, json: string | null): T | undefined {
   try {
@@ -150,10 +150,11 @@ function breakCycles(members: readonly Member[]): Op[] {
 const refuse = (code: Refusal["code"], reason: string): Refusal => ({ ok: false, code, reason });
 
 // The one decision point for membership, identity and nesting; every registry write asks it first.
-export function decide(state: RegistryState, change: Change): Decision {
+export function decide(state: RegistryState, change: Change, opts?: { breakCycles?: boolean }): Decision {
   const byId = (id: string) => state.members.find((member) => member.id === id);
   const t3Readable = state.t3Readable ?? true;
   const withCycleBreaks = (id: string, baseOp: Op): Decision => {
+    if (opts?.breakCycles === false) return { ok: true, id, ops: [baseOp] };
     const trial = step(state, baseOp);
     return { ok: true, id, ops: [baseOp, ...breakCycles(trial.members)] };
   };
@@ -175,8 +176,11 @@ export function decide(state: RegistryState, change: Change): Decision {
     if (!member) return done();
     if (change.kind === "unroute") {
       if (member.origin !== "route") return done();
+      if (!admitted(member.root, state.allowed, false)) return withCycleBreaks(member.id, { op: "delete", id: member.id });
       if (hasLiveT3(member)) return done({ op: "origin", id: member.id, origin: "t3" });
-      return member.wishes ? done({ op: "origin", id: member.id, origin: "manual" }) : withCycleBreaks(member.id, { op: "delete", id: member.id });
+      if (member.wishes) return done({ op: "origin", id: member.id, origin: "manual" });
+      if (!t3Readable) return done({ op: "origin", id: member.id, origin: "t3" });
+      return withCycleBreaks(member.id, { op: "delete", id: member.id });
     }
     if (member.wishes) {
       if (member.origin === "manual" && hasLiveT3(member)) {
@@ -197,8 +201,11 @@ export function decide(state: RegistryState, change: Change): Decision {
   if (change.id !== undefined && !SlugIdSchema.safeParse(change.id).success) {
     return refuse("unknown", `Invalid project id "${change.id}"`);
   }
-  if (!admitted(root, state.allowed)) return refuse("outside", `${root} is outside the configured roots`);
+  if (!admitted(root, state.allowed, true)) return refuse("outside", `${root} is outside the configured roots`);
   const owner = state.members.find((member) => sameRoot(member.root, root));
+  if (origin !== "route" && owner?.origin !== "route" && !admitted(root, state.allowed, false)) {
+    return refuse("outside", `${root} is outside the configured roots`);
+  }
   if (owner && (change.id === undefined || owner.id === change.id)) {
     const ops: Op[] = [];
     if (origin === "route" && owner.origin !== "route") ops.push({ op: "origin", id: owner.id, origin: "route" });
@@ -270,7 +277,7 @@ export function planRoutes(state: RegistryState, previous: readonly RouteRoot[],
   const ops: Op[] = [];
   let current = state;
   const run = (change: Change): Refusal | null => {
-    const decision = decide(current, change);
+    const decision = decide(current, change, { breakCycles: false });
     if (!decision.ok) return decision;
     for (const op of decision.ops) current = step(current, op);
     ops.push(...decision.ops);
@@ -292,7 +299,7 @@ export function planRoutes(state: RegistryState, previous: readonly RouteRoot[],
     }
   }
   while (pendingMoves.length > 0) {
-    const idx = pendingMoves.findIndex((item) => decide(current, { kind: "route", id: item.id, root: item.root, name: item.name, known: true }).ok);
+    const idx = pendingMoves.findIndex((item) => decide(current, { kind: "route", id: item.id, root: item.root, name: item.name, known: true }, { breakCycles: false }).ok);
     if (idx === -1) {
       const blocked = pendingMoves[0]!;
       const refused = run({ kind: "route", id: blocked.id, root: blocked.root, name: blocked.name, known: true });
@@ -306,6 +313,9 @@ export function planRoutes(state: RegistryState, previous: readonly RouteRoot[],
     const refused = run({ kind: "route", id, root, name, known: before.has(id) });
     if (refused && before.get(id) !== rootKey(root)) return { ops, conflict: refused.reason };
   }
+  const repairs = breakCycles(current.members);
+  for (const op of repairs) current = step(current, op);
+  ops.push(...repairs);
   return { ops, conflict: null };
 }
 
@@ -371,10 +381,14 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     }
   }
 
-  // Maps any project whose file_map_json is NULL, so interrupted registrations or moves self-heal without rescanning mapped rows.
+  // Maps any project whose file_map_json is NULL; best-effort so a map error never rolls back a committed write.
   function mapUnmapped(settings: Settings): void {
-    const unmapped = db.query<{ id: string }, []>("SELECT id FROM project_registry WHERE file_map_json IS NULL").all().map(({ id }) => id);
-    if (unmapped.length) buildMaps(unmapped, settings, { seedLinks: true });
+    try {
+      const unmapped = db.query<{ id: string }, []>("SELECT id FROM project_registry WHERE file_map_json IS NULL").all().map(({ id }) => id);
+      if (unmapped.length) buildMaps(unmapped, settings, { seedLinks: true });
+    } catch {
+      // Unmapped rows self-heal on next sync via file_map_json IS NULL.
+    }
   }
 
   function commit(ops: readonly Op[], settings = options.settings()): void {
@@ -514,6 +528,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         seeded.ops.forEach(execute);
         setKv(db, SEEDED_KEY, String(now()), now());
       }
+      if (t3.ok) bind(t3.rows);
       const synced = computeSync(settings, t3, state(settings, t3.ok));
       synced.ops.forEach(execute);
       if (t3.ok) bind(t3.rows);
@@ -525,7 +540,7 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
   function scan(row: Row, all: readonly Row[], settings: Settings) {
     const map: FileMapEntry[] = [];
     const links: string[] = [];
-    if (!isLiveConfined(row.root, allowed(settings), { requireDir: false, allowEqual: true, homeDir })) return { map, links };
+    if (!isLiveConfined(row.root, allowed(settings), { requireDir: false, allowEqual: row.origin === "route", homeDir })) return { map, links };
     const add = (kind: FileMapKind, path: string) => {
       if (!map.some((entry) => entry.kind === kind && entry.path === path)) map.push({ kind, path });
     };
@@ -641,13 +656,25 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     return view.catalog;
   }
 
+  const overlayT3 = (current: RegistryState, byRoot: Map<string, string[]>): RegistryState => ({
+    ...current,
+    members: current.members.map((m) => {
+      const ids = byRoot.get(rootKey(m.root)) ?? [];
+      const t3Status: T3Status = ids.length === 1 ? "verified" : ids.length > 1 ? "ambiguous" : "missing";
+      return t3Status === m.t3Status ? m : { ...m, t3Status };
+    }),
+  });
+
   // Pure read-only catalog preview: computes seed + sync in memory with zero SQL writes or map scans.
   function previewCatalog(): CatalogProject[] {
     const settings = options.settings();
     const t3 = discoverT3Projects(settings, homeDir);
+    const byRoot = t3.ok ? t3ProjectsByRoot(t3.rows, homeDir) : null;
     let preview = state(settings, t3.ok);
     if (!getKv(db, SEEDED_KEY)) preview = seed(settings, t3, preview).next;
+    if (byRoot) preview = overlayT3(preview, byRoot);
     preview = computeSync(settings, t3, preview).next;
+    if (byRoot) preview = overlayT3(preview, byRoot);
     const previewEntries: RegistryEntry[] = preview.members.map((m) => ({
       id: m.id, root: m.root, name: m.name, origin: m.origin, wishes: m.wishes,
       t3ProjectId: null, t3Status: m.t3Status, parentOverride: m.parentOverride,
@@ -656,21 +683,24 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     return catalogOf(previewEntries, settings, homeDir);
   }
 
-  const matchesRoot = (stored: string, query: string): boolean => {
-    if (sameRoot(stored, normalizeLexical(query, homeDir))) return true;
-    const real = canonical(query, homeDir);
-    return real !== null && sameRoot(stored, real);
-  };
-
-  // A project by the (id, root) it was filed under: today's id, else a unique former-id alias; always returns the canonical CatalogProject.
+  // A project by the (id, root) it was filed under: lexical direct/alias match first, else canonical fallback.
   function resolve(id: string, root?: string | null, fresh = false): CatalogProject | undefined {
     const projects = catalog(fresh);
-    const direct = projects.find((project) => project.route.id === id && (!root || (project.root !== null && matchesRoot(project.root, root))));
-    if (direct) return direct;
-    const matches = aliases().filter((alias) => alias.id === id && (!root || matchesRoot(alias.root, root)));
-    const projectIds = [...new Set(matches.map((alias) => alias.project))];
-    if (projectIds.length !== 1) return undefined;
-    return projects.find(({ route }) => route.id === projectIds[0]);
+    const allAliases = aliases();
+    const matchTarget = (target: string | null): CatalogProject | undefined => {
+      const direct = projects.find((project) => project.route.id === id && (!target || (project.root !== null && sameRoot(project.root, target))));
+      if (direct) return direct;
+      const matches = allAliases.filter((alias) => alias.id === id && (!target || sameRoot(alias.root, target)));
+      const projectIds = [...new Set(matches.map((alias) => alias.project))];
+      if (projectIds.length !== 1) return undefined;
+      return projects.find(({ route }) => route.id === projectIds[0]);
+    };
+    if (!root) return matchTarget(null);
+    const lexical = normalizeLexical(root, homeDir);
+    const byLexical = matchTarget(lexical);
+    if (byLexical) return byLexical;
+    const real = canonical(root, homeDir);
+    return real !== null && !sameRoot(real, lexical) ? matchTarget(real) : undefined;
   }
 
   // Asks the decision point and commits what it decided.
@@ -692,6 +722,10 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
 
   return {
     list,
+    t3Readable: () => {
+      list();
+      return lastT3Readable;
+    },
     catalog,
     previewCatalog,
     resolve,
@@ -710,7 +744,11 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       return decide(state(), { kind: "register", ...input, root });
     },
     // Whether a folder is live-confined as a real directory inside a configured root.
-    admits: (root: string) => isLiveConfined(root, allowed(options.settings()), { requireDir: true, allowEqual: true, homeDir }),
+    admits(root: string): boolean {
+      const lexical = normalizeLexical(root, homeDir);
+      const entry = list().find((item) => sameRoot(item.root, lexical));
+      return isLiveConfined(root, allowed(options.settings()), { requireDir: true, allowEqual: entry?.origin === "route", homeDir });
+    },
     // routes.yaml routes at their registry roots, for the settings view.
     routes: () => {
       const byId = new Map(list().map((entry) => [entry.id, entry]));
@@ -742,16 +780,23 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       const decision = apply({ kind: "register", origin: "manual", root, name, wishes: true });
       return decision.ok ? "ok" : decision.code === "outside" ? "invalid_root" : "exists";
     },
-    remove: (id: string, nextSettings?: Settings) => apply({ kind: "unroute", id }, nextSettings).ok,
+    // Removes a rolled-back or merged auto-scaffold whose folder was already deleted on disk.
+    remove(id: string, nextSettings?: Settings): boolean {
+      list();
+      const settings = nextSettings ?? options.settings();
+      const decision = decide(state(settings, true), { kind: "unroute", id });
+      if (decision.ok) commit(decision.ops, settings);
+      return decision.ok;
+    },
     // Removable in Wishes: lexical match only so a symlink can never delete another project.
     removeRoot(root: string): boolean {
       const lexical = normalizeLexical(root, homeDir);
       const entry = list(true).find((item) => sameRoot(item.root, lexical));
       return entry !== undefined && apply({ kind: "unwish", id: entry.id }).ok;
     },
-    checkRoutes(previous: readonly ProjectRoute[], next: readonly ProjectRoute[]): string | null {
+    checkRoutes(previous: readonly ProjectRoute[], next: readonly ProjectRoute[], nextSettings?: Settings): string | null {
       list();
-      return planRoutes(state(), routeRoots(previous), routeRoots(next)).conflict;
+      return planRoutes(state(nextSettings ?? options.settings()), routeRoots(previous), routeRoots(next)).conflict;
     },
     // A settings save: a changed root moves its route project, a new route registers, a removed one keeps its other memberships.
     applyRoutes(previous: readonly ProjectRoute[], next: readonly ProjectRoute[], nextSettings?: Settings): void {

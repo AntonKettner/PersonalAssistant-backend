@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadValidated } from "@pa/shared/paths";
-import { projectSummaries } from "../src/core/catalog";
+import { projectSummaries, routeFor } from "../src/core/catalog";
+import { createManualProjects } from "../src/main";
 import { type Change, createProjectRegistry, decide, type Member, planRoutes, RegistryConflictError, type RegistryState } from "../src/core/registry";
 import { bindRoots } from "../src/threads/binding";
 import { getKv, openState, setKv } from "../src/core/state";
@@ -414,4 +415,141 @@ test("C1/C3/C4/C5/C6/C7: Round 2 structural invariants", () => {
   const deleteDecision = decide(deleteState, { kind: "unroute", id: "x" });
   expect(deleteDecision).toMatchObject({ ok: true });
   if (deleteDecision.ok) expect(deleteDecision.ops).toContainEqual({ op: "parent", id: "p", parent: null });
+});
+
+test("Round 3 fixes: allowEqual, pre-unroute T3 bind, Wishes visibility, routeFor exact-case, lexical resolve, batch cycles", () => {
+  // 1. allowEqual: false for non-route origins; route allowed on configured root; unroute deletes root-equal route.
+  expect(decide(base, { kind: "register", root: "/r", origin: "manual" })).toMatchObject({ ok: false, code: "outside" });
+  expect(decide(base, { kind: "register", root: "/r", origin: "t3" })).toMatchObject({ ok: false, code: "outside" });
+  expect(decide(base, { kind: "route", id: "root-proj", root: "/r", known: false })).toMatchObject({ ok: true, id: "root-proj" });
+  const rootOwned: RegistryState = {
+    ...base,
+    members: [...base.members, member("root-proj", "/r", { origin: "route", t3Status: "verified", wishes: true })],
+  };
+  expect(decide(rootOwned, { kind: "register", root: "/r", origin: "manual", wishes: true })).toMatchObject({ ok: false, code: "exists" });
+  const rootNoWishes: RegistryState = {
+    ...base,
+    members: [...base.members, member("root-proj", "/r", { origin: "route" })],
+  };
+  expect(decide(rootNoWishes, { kind: "register", root: "/r", origin: "manual", wishes: true })).toMatchObject({
+    ok: true,
+    id: "root-proj",
+    ops: [{ op: "wishes", id: "root-proj", on: true }],
+  });
+  expect(decide(rootOwned, { kind: "unroute", id: "root-proj" })).toMatchObject({
+    ok: true,
+    id: "root-proj",
+    ops: [{ op: "delete", id: "root-proj" }],
+  });
+
+  const t = realTree();
+  const privatRoot = join(t.home, "Privat");
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  expect(registry.addToWishes("Root", privatRoot)).toBe("invalid_root");
+  expect(registry.admits(privatRoot)).toBe(false);
+
+  // 2. sync() binds live T3 snapshot before unroute, preserving frozen ID; unreadable T3 preserves row; previewCatalog matches.
+  const solo = join(t.home, "Privat", "solo");
+  mkdirSync(solo, { recursive: true });
+  const [personal] = t.settings.routes.routes;
+  if (!personal) throw new Error("Expected personal route");
+  const withSolo = [...t.settings.routes.routes, { ...personal, id: "solo-frozen", name: "Solo", root_path: solo }];
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: withSolo } };
+  expect(registry.list(true).find(({ id }) => id === "solo-frozen")).toMatchObject({ origin: "route", t3Status: "missing" });
+  t.t3.run("INSERT INTO projection_projects VALUES ('t3:solo', ?, NULL, NULL, NULL)", [solo]);
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: [personal] } };
+  const previewBeforeSync = registry.previewCatalog();
+  expect(previewBeforeSync.find(({ route }) => route.id === "solo-frozen")).toMatchObject({ root: solo, source: "discovered" });
+  expect(registry.list(true).find(({ id }) => id === "solo-frozen")).toMatchObject({ origin: "t3", t3Status: "verified" });
+
+  // Unreadable T3 preserves an unrouted project as origin 't3' instead of deleting it.
+  expect(decide({ ...base, t3Readable: false }, { kind: "unroute", id: "a" })).toMatchObject({
+    ok: true,
+    id: "a",
+    ops: [{ op: "origin", id: "a", origin: "t3" }],
+  });
+
+  // 3. Wishes manualProjects hides orphaned T3 when !t3Readable, keeps empty plain .chat-wishes/ dir visible and removable, ignores symlinked .chat-wishes.
+  const emptyOrphan = join(t.home, "Privat", "empty-orphan");
+  mkdirSync(join(emptyOrphan, ".chat-wishes"), { recursive: true });
+  const linkOrphan = join(t.home, "Privat", "link-orphan");
+  const linkTarget = join(t.home, "Privat", "wishes-target");
+  mkdirSync(linkOrphan, { recursive: true });
+  mkdirSync(linkTarget, { recursive: true });
+  symlinkSync(linkTarget, join(linkOrphan, ".chat-wishes"));
+  t.t3.run("INSERT INTO projection_projects VALUES ('t3:empty-orphan', ?, NULL, NULL, NULL)", [emptyOrphan]);
+  t.t3.run("INSERT INTO projection_projects VALUES ('t3:link-orphan', ?, NULL, NULL, NULL)", [linkOrphan]);
+  registry.list(true);
+  t.t3.run("DELETE FROM projection_projects WHERE project_id IN ('t3:empty-orphan', 't3:link-orphan')");
+  expect(registry.addToWishes("Notes", t.notes)).toBe("ok");
+  const manual = createManualProjects(registry);
+  expect(manual.list().map(({ root }) => root)).toContain(emptyOrphan);
+  expect(manual.list().map(({ root }) => root)).not.toContain(linkOrphan);
+  const corruptDb = join(t.home, "corrupt-t3.db");
+  writeFileSync(corruptDb, "not a sqlite db");
+  const unreadableSettings = loadValidated(
+    { version: 1, roots: { privat: privatRoot, projects: join(t.home, "Projects") }, threads: { t3_state_db: corruptDb } },
+    t.settings.routes,
+    t.home,
+  );
+  const prevSettings = t.settings;
+  t.settings = unreadableSettings;
+  expect(registry.t3Readable()).toBe(false);
+  expect(manual.list().map(({ root }) => root)).not.toContain(emptyOrphan);
+  expect(manual.list().map(({ root }) => root)).toContain(t.notes);
+  t.settings = prevSettings;
+  expect(registry.t3Readable()).toBe(true);
+  expect(manual.remove(emptyOrphan)).toBe(true);
+  expect(manual.list().map(({ root }) => root)).not.toContain(emptyOrphan);
+
+  // 5. routeFor() uses stored entry.root when YAML root_path does not canonicalize exact-case to entry.root.
+  const caseSettings = loadValidated(
+    { version: 1, roots: { privat: privatRoot, projects: join(t.home, "Projects") } },
+    { version: 1, routes: [{ id: "personal", name: "Personal", root_path: join(t.home, "Privat", "personal") }] },
+    t.home,
+  );
+  const exactEntry = { id: "personal", name: "Personal", root: t.personal, origin: "route" as const };
+  expect(routeFor(exactEntry, caseSettings, t.home)?.root_path).toBe(caseSettings.routes.routes[0]?.root_path);
+  const wrongCaseEntry = { id: "personal", name: "Personal", root: join(t.home, "Privat", "PERSONAL"), origin: "route" as const };
+  expect(routeFor(wrongCaseEntry, caseSettings, t.home)?.root_path).toBe(wrongCaseEntry.root);
+
+  // 6. resolve(id, root) prefers exact lexical (id, root) alias over symlinked direct match.
+  const origDir = join(t.home, "Privat", "orig-project");
+  const movedOrigDir = join(t.home, "Privat", "orig-moved");
+  mkdirSync(origDir, { recursive: true });
+  mkdirSync(movedOrigDir, { recursive: true });
+  const routeRoutes = [
+    ...t.settings.routes.routes,
+    { ...personal, id: "orig-project", name: "Orig", root_path: origDir },
+  ];
+  registry.applyRoutes(t.settings.routes.routes, routeRoutes);
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: routeRoutes } };
+  const movedRoutes = routeRoutes.map((r) => r.id === "orig-project" ? { ...r, root_path: movedOrigDir } : r);
+  registry.applyRoutes(routeRoutes, movedRoutes);
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: movedRoutes } };
+  t.db.run("INSERT OR IGNORE INTO project_alias (id, root, root_key, project_id) VALUES ('personal', ?, ?, 'orig-project')",
+    [origDir, origDir.toLowerCase()]);
+  rmSync(origDir, { recursive: true, force: true });
+  symlinkSync(t.personal, origDir);
+  expect(registry.resolve("personal", origDir, true)).toMatchObject({ route: { id: "orig-project" }, root: movedOrigDir });
+
+  // 7. planRoutes() repairs parent cycles against final batch state regardless of array order.
+  const batchState: RegistryState = {
+    allowed: ["/r"],
+    members: [
+      member("a", "/r/a", { origin: "route", parentOverride: "b" }),
+      member("b", "/r/b", { origin: "route" }),
+    ],
+    aliases: [],
+  };
+  const prevBatch = [{ id: "a", root: "/r/a" }, { id: "b", root: "/r/b" }];
+  const planBA = planRoutes(batchState, prevBatch, [{ id: "b", root: "/r/a/sub" }, { id: "a", root: "/r/a2" }]);
+  expect(planBA.conflict).toBeNull();
+  expect(planBA.ops.some((op) => op.op === "parent")).toBe(false);
+  const planAB = planRoutes(batchState, prevBatch, [{ id: "a", root: "/r/a2" }, { id: "b", root: "/r/a/sub" }]);
+  expect(planAB.conflict).toBeNull();
+  expect(planAB.ops.some((op) => op.op === "parent")).toBe(false);
+  const planStillCyclic = planRoutes(batchState, prevBatch, [{ id: "a", root: "/r/a" }, { id: "b", root: "/r/a/sub" }]);
+  expect(planStillCyclic.conflict).toBeNull();
+  expect(planStillCyclic.ops).toContainEqual({ op: "parent", id: "a", parent: null });
 });

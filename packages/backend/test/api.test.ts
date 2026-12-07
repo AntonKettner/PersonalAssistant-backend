@@ -94,7 +94,7 @@ function harness(wishes?: { complete: Complete; discoveryFails: () => boolean })
   const call = (path: string, init: RequestInit = {}) => fetch(`http://localhost${path}`, { ...init, unix: socket });
   const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
     call(path, { method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
-  return { root, alpha, stateDir, configPath, routesPath, socket, db, settings, seen, scripts, logs, call, send, chatWishes };
+  return { root, alpha, stateDir, configPath, routesPath, socket, db, settings, watcher, seen, scripts, logs, call, send, chatWishes };
 }
 
 async function expectError(response: Response, status: number, code: ApiError["error"]["code"]) {
@@ -387,6 +387,45 @@ describe("pa.sock API", () => {
         { ...chainedBody.routes[1], root_path: betaDir },
       ],
     }, { "if-match": chainedBody.etag }), 409, "CONFLICT");
+  });
+
+  test("PUT /api/routes keeps routes.yaml and SQLite in sync on map failure, and maps RegistryConflictError from beforePublish to 409", async () => {
+    const h = harness();
+    const initial = RoutesResponseSchema.parse(await (await h.call("/api/routes")).json());
+    const moved = join(h.root, "alpha-map-fail");
+    mkdirSync(join(moved, ".todos"), { recursive: true });
+    writeFileSync(join(moved, ".todos", "list.md"), "- [ ] task\n");
+
+    // 4. Simulate a map-generation write failure during PUT /api/routes; SQLite and routes.yaml stay in sync and self-heal on refresh.
+    h.db.exec(`CREATE TRIGGER fail_map_update BEFORE UPDATE OF file_map_json ON project_registry
+      WHEN NEW.file_map_json IS NOT NULL BEGIN SELECT RAISE(ABORT, 'map failed'); END;`);
+    const saved = await h.send("PUT", "/api/routes", {
+      version: 1,
+      routes: [{ ...initial.routes[0], root_path: moved }],
+    }, { "if-match": initial.etag });
+    expect(saved.status).toBe(200);
+    const body = RoutesResponseSchema.parse(await saved.json());
+    expect(body.routes).toMatchObject([{ id: "alpha", root_path: moved }]);
+    expect(readFileSync(h.routesPath, "utf8")).toContain("alpha-map-fail");
+    expect(h.db.query<{ root: string; file_map_json: string | null }, []>("SELECT root, file_map_json FROM project_registry WHERE id = 'alpha'").get())
+      .toEqual({ root: realpathSync(moved), file_map_json: null });
+
+    h.db.exec("DROP TRIGGER fail_map_update;");
+    const healed = h.watcher.registry.list(true).find(({ id }) => id === "alpha");
+    expect(healed?.fileMap).toContainEqual({ kind: "todos", path: ".todos/list.md" });
+
+    // 8. RegistryConflictError thrown in beforePublish (applyRoutes) reaches the 409 CONFLICT handler.
+    const originalCheck = h.watcher.registry.checkRoutes;
+    h.watcher.registry.checkRoutes = () => null;
+    try {
+      await expectError(await h.send("PUT", "/api/routes", {
+        version: 1,
+        routes: [...body.routes, { id: "dup", root_path: moved }],
+      }, { "if-match": body.etag }), 409, "CONFLICT");
+    } finally {
+      h.watcher.registry.checkRoutes = originalCheck;
+    }
+    expect(readFileSync(h.routesPath, "utf8")).not.toContain("dup");
   });
 
   test("invalid settings PUTs return 400 without writing or emitting", async () => {

@@ -4,7 +4,7 @@ import { basename, join } from "node:path";
 import {
   type ApiError, DoctorResponseSchema, getUntrustedProviders, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
   MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsProjectsResponseSchema, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus, type TriageKind,
-  type ProviderErrorKind, type ProviderId, ProviderIdSchema, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
+  type ProviderErrorKind, type ProviderId, ProviderIdSchema, type ProjectRoute, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
   VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema, CategoriesResponseSchema, CategoryAssignSchema,
   CategoryCreateSchema, CategoryPatchSchema, ThreadCategorySchema, ThreadDetailResponseSchema, ThreadSendRequestSchema, ThreadSendResponseSchema,
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
@@ -208,7 +208,7 @@ export function createApi(deps: ApiDeps) {
     try {
       return await work();
     } catch (error) {
-      if (error instanceof HttpError || error instanceof z.ZodError) throw error;
+      if (error instanceof HttpError || error instanceof z.ZodError || error instanceof RegistryConflictError) throw error;
       throw new HttpError(400, "VALIDATION_ERROR", error instanceof Error ? error.message : "Invalid settings");
     }
   }
@@ -344,12 +344,12 @@ export function createApi(deps: ApiDeps) {
     ["PUT", /^\/api\/routes$/, async (request) => {
       const body = await readJson(request);
       const ifMatch = request.headers.get("if-match")?.replace(/^(?:W\/)?"|"$/g, "");
-      let previous = watcher.registry.routes();
+      let previous: ProjectRoute[] = [];
       await updateSettings(() => settings.updateRoutes((validate) => {
         if (ifMatch !== settings.etag()) throw new HttpError(409, "CONFLICT", "Routes changed; reload and retry");
         previous = watcher.registry.routes();
         const candidate = validate(body);
-        const conflict = watcher.registry.checkRoutes(previous, candidate.routes.routes);
+        const conflict = watcher.registry.checkRoutes(previous, candidate.routes.routes, candidate);
         if (conflict) throw new HttpError(409, "CONFLICT", conflict);
         return candidate;
       }, true, (written) => {

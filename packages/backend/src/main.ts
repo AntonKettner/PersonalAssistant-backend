@@ -1,13 +1,13 @@
 import { existsSync, fchmodSync, ftruncateSync, lstatSync, readFileSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
-import { expandHome } from "@pa/shared/paths";
+import { expandHome, isPlainPath } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
-import { CACHE_FILE, createChatWishes, type ManualProjects, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "./automations/chatWishes";
+import { createChatWishes, type ManualProjects, WISHES_DIR, type WishesDiscovery } from "./automations/chatWishes";
 import { createApi, serveApi, VERSION } from "./api/server";
 import { createProviderRunner, resolveCli, scheduleProviderRunPruning } from "./core/providers";
-import { createProjectRegistry } from "./core/registry";
+import { createProjectRegistry, type ProjectRegistry } from "./core/registry";
 import { isMissing, pruneBackups, resolveSafePath } from "./core/safety";
 import { createSecretsStore } from "./core/secrets";
 import { loadSettings, privateDir, resolveRuntimeDirs } from "./core/settings";
@@ -63,6 +63,23 @@ function resolvePaBin(path: string | undefined): string | null {
   if (configured) return isAbsolute(configured) && existsSync(configured) ? configured : null;
   const bundled = join(dirname(process.execPath), "pa");
   return existsSync(bundled) ? bundled : resolveCli("pa", path);
+}
+
+// Manual Wishes projects: explicit wishes entries, plus orphaned T3 folders that still hold a plain '.chat-wishes' directory.
+export function createManualProjects(registry: ProjectRegistry): ManualProjects {
+  return {
+    list: () => {
+      const entries = registry.list();
+      const readable = registry.t3Readable();
+      return entries
+        .filter(({ origin, wishes, t3Status, root }) =>
+          wishes || (readable && origin === "t3" && t3Status === "missing" && registry.admits(root) && isPlainPath(join(root, WISHES_DIR), "dir")))
+        .map(({ name, root }) => ({ name, root }));
+    },
+    add: (name, root) => registry.addToWishes(name, root),
+    remove: (root) => registry.removeRoot(root),
+    admits: (root) => registry.admits(root),
+  };
 }
 
 async function main() {
@@ -168,17 +185,7 @@ async function main() {
       return { ok: true, projects: registry.list().flatMap(({ t3ProjectId, root, name }) =>
         t3ProjectId ? [{ projectId: t3ProjectId, root, name: titles.get(t3ProjectId) || basename(root) || name }] : []) };
     };
-    const hasWishesFiles = (root: string) =>
-      existsSync(join(root, WISHES_DIR, WISHES_FILE)) || existsSync(join(root, WISHES_DIR, CACHE_FILE));
-    const manualProjects: ManualProjects = {
-      list: () => registry.list()
-        .filter(({ origin, wishes, t3Status, root }) =>
-          wishes || (origin === "t3" && t3Status === "missing" && registry.admits(root) && hasWishesFiles(root)))
-        .map(({ name, root }) => ({ name, root })),
-      add: (name, root) => registry.addToWishes(name, root),
-      remove: (root) => registry.removeRoot(root),
-      admits: (root) => registry.admits(root),
-    };
+    const manualProjects = createManualProjects(registry);
     const chatWishes = createChatWishes({
       db: state, providers, log,
       t3: {
