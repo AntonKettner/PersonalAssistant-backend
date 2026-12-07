@@ -336,6 +336,37 @@ export type PendingStoredEvent = {
   pendingRemoveIds: Set<string>;
 };
 
+// Lists unsettled `app` stored events so the sweeper can reconcile provably committed writes from disk without reissuing mutations.
+export function listPendingAppStoredEvents(db: Database, projectId: string): PendingStoredEvent[] {
+  const storedRows = db
+    .query<{ event_id: string; payload_json: string }, [string]>(
+      "SELECT event_id, payload_json FROM activity_events WHERE project_id = ? AND type = 'stored' AND migrated = 0 AND source_kind = 'app' ORDER BY ts ASC, rowid ASC",
+    )
+    .all(projectId);
+  const out: PendingStoredEvent[] = [];
+  for (const row of storedRows) {
+    let parsed: StoredEvent | undefined;
+    try {
+      const res = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
+      if (res.success) parsed = res.data;
+    } catch {
+      continue;
+    }
+    if (!parsed) continue;
+    const settledRows = db
+      .query<{ item_id: string | null }, [string, string]>(
+        "SELECT item_id FROM activity_events WHERE project_id = ? AND stored_event_id = ? AND type IN ('applied', 'skipped', 'undone')",
+      )
+      .all(projectId, row.event_id);
+    const settledItems = new Set(settledRows.flatMap((r) => (r.item_id ? [r.item_id] : [])));
+    const pendingItemIds = new Set(parsed.items.map((i) => i.id).filter((id) => !settledItems.has(id)));
+    if (pendingItemIds.size > 0) {
+      out.push({ event: parsed, pendingItemIds, pendingRemoveIds: new Set() });
+    }
+  }
+  return out;
+}
+
 // Lists stored pipeline events that still have items or removals not yet settled by an applied, skipped, or undone event.
 export function listPendingStoredEvents(db: Database, projectId: string): PendingStoredEvent[] {
   const storedRows = db

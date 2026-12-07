@@ -781,6 +781,96 @@ describe("C3: One writer, activity log, app edits through it", () => {
     h.db.close();
   }, 15_000);
 
+  test("R4 council regressions: duplicate unmarked delete stays stale, renamed secondary ambiguity guard, marked done never ticks different ID, committed app write reconciles read-only", async () => {
+    const h = makeEnv("pa-c3-r4-");
+    mkdirSync(join(h.alpha, ".todos"), { recursive: true });
+    mkdirSync(join(h.alpha, PA_DIR), { recursive: true });
+    const readmePath = join(h.alpha, ".todos", "README.md");
+    const backendPath = join(h.alpha, ".todos", "backend.md");
+    writeFileSync(
+      join(h.alpha, PA_CONFIG_FILE),
+      stringify({ id: "alpha", map: { todo_target: ".todos/README.md", todos: [".todos/README.md", ".todos/backend.md"] } }),
+    );
+
+    // 1. Two unmarked identical tasks: first delete succeeds & stamps survivor; second stale delete is refused (409 stale).
+    writeFileSync(readmePath, "## A\n- [ ] Call supplier\n\n## B\n- [ ] Call supplier\n");
+    writeFileSync(backendPath, "- [ ] Other\n");
+    const list1 = (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    const r1 = list1.projects[0]!.revision;
+    const s1 = "r4-sess-1a";
+    const s2 = "r4-sess-1b";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: s1 })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: s2 })).status).toBe(200);
+    expect(
+      (await h.send("POST", "/api/todos/items", {
+        root: list1.projects[0]!.root,
+        session: s1,
+        revision: r1,
+        edit: { type: "delete", line: 2, current: "Call supplier" },
+      })).status,
+    ).toBe(200);
+    const staleDel = await h.send("POST", "/api/todos/items", {
+      root: list1.projects[0]!.root,
+      session: s2,
+      revision: r1,
+      edit: { type: "delete", line: 2, current: "Call supplier" },
+    });
+    expect([staleDel.status, await staleDel.json()]).toEqual([409, { error: "stale" }]);
+    expect(readFileSync(readmePath, "utf8")).toContain("Call supplier");
+    expect((await h.send("POST", "/api/todos/edit/end", { session: s1 })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/end", { session: s2 })).status).toBe(200);
+
+    // 2. Secondary task had same title at GET /api/todos, then was renamed on disk -> omitting `file` still refuses without deleting primary.
+    writeFileSync(readmePath, "- [ ] Same title <!-- pa id=prim1111 -->\n");
+    writeFileSync(backendPath, "- [ ] Same title <!-- pa id=back2222 -->\n");
+    const list2 = (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    writeFileSync(backendPath, "- [ ] Renamed on disk <!-- pa id=back2222 -->\n");
+    const s3 = "r4-sess-2a";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: s3 })).status).toBe(200);
+    const ambDel = await h.send("POST", "/api/todos/items", {
+      root: list2.projects[0]!.root,
+      session: s3,
+      revision: list2.projects[0]!.revision,
+      edit: { type: "delete", line: 1, current: "Same title" },
+    });
+    expect([ambDel.status, await ambDel.json()]).toEqual([409, { error: "stale" }]);
+    expect(readFileSync(readmePath, "utf8")).toContain("Same title");
+    expect((await h.send("POST", "/api/todos/edit/end", { session: s3 })).status).toBe(200);
+
+    // 3. Deferred completion with a real ID that disappeared returns `skipped` and NEVER ticks a different marked task with same text.
+    const ts = new Date().toISOString();
+    const diffIdDoc = "- [ ] Deploy <!-- pa id=newi9999 -->\n";
+    const doneRes = applyItemsToTodoFile(
+      diffIdDoc,
+      [{ id: "oldi1111", kind: "todo.done", file: ".todos/README.md", text: "Deploy", from: false }],
+      { source: { kind: "meeting", noteId: 300, occurredAt: ts } },
+    );
+    expect(doneRes.changed).toBe(false);
+    expect(doneRes.results[0]).toMatchObject({ status: "skipped", reason: "item_not_found" });
+
+    // 4. Crash after app file commit and before `applied` event: sweeper reconciles read-only and transfers ownership to `app`.
+    await h.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "meeting", noteId: 301, occurredAt: ts },
+      items: [{ id: "recc1111", kind: "todo.add", file: ".todos/README.md", text: "Original meeting task" }],
+    });
+    // Simulate app rename committed on disk + `stored` written, but process crashed before `applied`.
+    writeFileSync(readmePath, readFileSync(readmePath, "utf8").replace("Original meeting task", "Committed app rename"));
+    const appCommitted: StoredEvent = {
+      v: 1,
+      eventId: "evt-app-committed",
+      type: "stored",
+      ts,
+      source: { kind: "app", session: "s-crash", occurredAt: ts },
+      items: [{ id: "recc1111", kind: "todo.set", file: ".todos/README.md", text: "Committed app rename", done: false }],
+    };
+    appendLogEvents(h.alpha, "alpha", h.allowedRoots(), [appCommitted], h.root);
+    indexLogEvents(h.db, "alpha", [appCommitted]);
+    await h.writer.sweepProject("alpha");
+    expect(getIndexedItem(h.db, "alpha", "recc1111")).toMatchObject({ sourceKind: "app", text: "Committed app rename" });
+    h.db.close();
+  }, 15_000);
+
   test("Property test: randomized edits, copies, human renames, and crash replays never delete human lines, keep untouched bytes identical, and replay idempotently", () => {
     let seed = 20261207;
     const rand = (n: number) => {

@@ -570,6 +570,7 @@ export function createApi(deps: ApiDeps) {
             return row ? { title: row.title, createdAt: sqliteUtcToIso(row.note_created_at) } : null;
           },
           onFileRead: (listedPath, revision, text) => revisionSnapshots.record(listedPath, revision, text),
+          onMultiFileRead: (primaryPath, primaryRev, secTexts) => revisionSnapshots.recordSecondaryTexts(primaryPath, primaryRev, secTexts),
         }),
       }));
     }],
@@ -607,8 +608,11 @@ export function createApi(deps: ApiDeps) {
         };
         const resolved = checkWritable();
         if (resolved === null) return "unsupported" as const;
-        // Guard against legacy desktop clients omitting `file` on a multi-file project when any sibling file has a matching task text (at any line).
+        // Guard against legacy desktop clients omitting `file` on a multi-file project when any sibling file had or has a matching task text.
         if (!requestedFile && (edit.type === "set" || edit.type === "delete") && resolved.freshMap.todos.length > 1) {
+          if (revisionSnapshots.hasSecondaryText(resolved.listed, revision, edit.current)) {
+            return "stale" as const;
+          }
           for (const sibling of resolved.freshMap.todos) {
             if (sibling.path === resolved.relPath || !sibling.valid || !sibling.absPath) continue;
             try {

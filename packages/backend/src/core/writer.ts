@@ -14,6 +14,7 @@ import {
   indexLogEvents,
   isItemTombstoned,
   listOwnedItemsForSource,
+  listPendingAppStoredEvents,
   listPendingStoredEvents,
   syncProjectLogToIndex,
   type IndexedItem,
@@ -341,8 +342,8 @@ export function applyItemsToTodoFile(
     if (item.kind === "todo.done") {
       const parsed = parseTodoLines(content, "Todos file");
       let matches = parsed.tasks.filter((t) => t.marker?.id === item.id);
-      if (matches.length === 0 && item.text) {
-        // Fallback for deferred completions of tasks that were unmarked while an editor session was open.
+      if (matches.length === 0 && item.id.startsWith("text:") && item.text) {
+        // Fallback only for deferred completions of tasks that were unmarked while an editor session was open.
         matches = parsed.tasks.filter((t) => t.text === item.text);
       }
       if (matches.length !== 1) {
@@ -1246,7 +1247,89 @@ export function createProjectWriter(options: ProjectWriterOptions) {
     });
   }
 
-  // Sweeper: syncs any unindexed JSONL events into SQLite first, then replays stored-but-unapplied, deferred, and pending-removal events.
+  // Read-only reconciliation of unsettled `app` stored events (recovers crashes between atomicWrite and `applied` without ever mutating disk).
+  function reconcilePendingAppEventsUnlocked(
+    projectId: string,
+    canonicalRoot: string,
+    effectiveMap: EffectiveMap,
+    allowedRoots: readonly string[],
+  ): number {
+    const pendingApp = listPendingAppStoredEvents(db, projectId);
+    if (pendingApp.length === 0) return 0;
+    const ts = new Date(now()).toISOString();
+    const events: ActivityEvent[] = [];
+    for (const entry of pendingApp) {
+      for (const item of entry.event.items) {
+        if (!entry.pendingItemIds.has(item.id)) continue;
+        const resolved = resolveWritableFile(projectId, effectiveMap, item.file);
+        let committed = false;
+        let observedText: string | undefined;
+        let observedStatus: string | undefined;
+        if (resolved?.decision.readable && resolved.decision.absPath && resolved.kind === "todo") {
+          try {
+            const file = readTodos(resolved.decision.absPath);
+            if (file) {
+              const tasks = parseTodoLines(file.text, "Todos file").tasks;
+              const match = tasks.find((t) => t.marker?.id === item.id);
+              if (item.kind === "todo.add" && match) {
+                committed = true;
+                observedText = match.text;
+                observedStatus = match.done ? "done" : "open";
+              } else if (item.kind === "todo.set" && match) {
+                const textOk = item.text === undefined || match.text === item.text;
+                const doneOk = item.done === undefined || match.done === item.done;
+                if (textOk && doneOk) {
+                  committed = true;
+                  observedText = match.text;
+                  observedStatus = match.done ? "done" : "open";
+                }
+              } else if (item.kind === "todo.delete" && !match) {
+                committed = true;
+                observedText = item.text;
+              }
+            }
+          } catch {
+            committed = false;
+          }
+        }
+        if (committed) {
+          events.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "applied",
+            ts,
+            storedEventId: entry.event.eventId,
+            source: entry.event.source,
+            itemId: item.id,
+            kind: item.kind,
+            file: item.file,
+            text: observedText,
+            ...(observedStatus ? { status: observedStatus } : {}),
+          });
+        } else {
+          events.push({
+            v: 1,
+            eventId: randomUUID(),
+            type: "skipped",
+            ts,
+            storedEventId: entry.event.eventId,
+            source: entry.event.source,
+            itemId: item.id,
+            kind: item.kind,
+            file: item.file,
+            reason: "aborted_before_commit",
+          });
+        }
+      }
+    }
+    if (events.length > 0) {
+      appendLogEvents(canonicalRoot, projectId, allowedRoots, events, homeDir);
+      indexLogEvents(db, projectId, events, now());
+    }
+    return pendingApp.length;
+  }
+
+  // Sweeper: syncs any unindexed JSONL events into SQLite first, reconciles committed app writes read-only, then replays pending pipeline events.
   async function sweepProject(projectId: string): Promise<{ processedEvents: number; appliedCount: number; deferredCount: number }> {
     return locks.withProject(projectId, () => {
       const map = registry.effectiveMap(projectId, true);
@@ -1254,8 +1337,9 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       const allowedRoots = options.allowedRoots();
       const canonicalRoot = canonicalizePath(map.root, homeDir);
       syncProjectLogToIndex(db, projectId, canonicalRoot, allowedRoots, homeDir, now());
+      const reconciledApp = reconcilePendingAppEventsUnlocked(projectId, canonicalRoot, map, allowedRoots);
       const pending = listPendingStoredEvents(db, projectId);
-      if (pending.length === 0) return { processedEvents: 0, appliedCount: 0, deferredCount: 0 };
+      if (pending.length === 0) return { processedEvents: reconciledApp, appliedCount: 0, deferredCount: 0 };
       let appliedCount = 0;
       let deferredCount = 0;
       for (const entry of pending) {
@@ -1273,7 +1357,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           else if (r.status === "deferred") deferredCount++;
         }
       }
-      return { processedEvents: pending.length, appliedCount, deferredCount };
+      return { processedEvents: pending.length + reconciledApp, appliedCount, deferredCount };
     });
   }
 

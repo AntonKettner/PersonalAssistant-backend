@@ -75,6 +75,7 @@ export function listTodos(projects: readonly Project[], deps: {
   read: (path: string) => TodosFile | undefined;
   meeting: (noteId: number) => TodoMeeting | null;
   onFileRead?: (listedPath: string, revision: string, text: string) => void;
+  onMultiFileRead?: (primaryListedPath: string, primaryRevision: string, secondaryTexts: readonly string[]) => void;
 }): TodosProject[] {
   return projects.map((project) => {
     const { projectId, name, root, todosPath } = project;
@@ -109,6 +110,7 @@ export function listTodos(projects: readonly Project[], deps: {
 
     const items: TodoItem[] = [];
     const seenAbs = new Set<string>();
+    const secondaryTexts: string[] = [];
     let primaryRevision: string | null = null;
     let primaryEditable = false;
     let anyReady = false;
@@ -133,6 +135,7 @@ export function listTodos(projects: readonly Project[], deps: {
         anyReady = true;
         const parsed = parseTodos(file.text, deps.meeting);
         for (const item of parsed) {
+          if (!isPrimary) secondaryTexts.push(item.text);
           items.push({
             ...item,
             file: relPath,
@@ -147,6 +150,9 @@ export function listTodos(projects: readonly Project[], deps: {
     }
 
     if (!anyReady) return { ...none, state: anyError ? "unreadable" : "missing" };
+    if (primaryRevision && secondaryTexts.length > 0) {
+      deps.onMultiFileRead?.(primaryPath, primaryRevision, secondaryTexts);
+    }
     return {
       projectId,
       name,

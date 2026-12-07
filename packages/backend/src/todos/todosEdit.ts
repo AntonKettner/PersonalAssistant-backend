@@ -108,29 +108,53 @@ export function createTodoSessions(now: () => number = Date.now) {
   };
 }
 
-export type SnapshotTask = { id: string | null; text: string; done: boolean };
+export type SnapshotTask = { id: string | null; text: string; done: boolean; uniqueTextDone: boolean };
 
-// Bounded cache of recently served file revisions -> line-to-item snapshots, enabling per-item revision resolution when unrelated items change.
+// Bounded cache of recently served file revisions -> line-to-item snapshots and multi-file secondary texts.
 export function createRevisionSnapshots(maxEntries = 128) {
   const store = new Map<string, Map<number, SnapshotTask>>();
+  const secondaryTexts = new Map<string, Set<string>>();
   return {
     record(listedPath: string, revision: string, text: string) {
       try {
         const { tasks } = parseTodoLines(text, "Todos file");
+        const counts = new Map<string, number>();
+        for (const task of tasks) {
+          const tdKey = `${task.done ? 1 : 0}\0${task.text}`;
+          counts.set(tdKey, (counts.get(tdKey) ?? 0) + 1);
+        }
         const byLine = new Map<number, SnapshotTask>();
         for (const task of tasks) {
-          byLine.set(task.line, { id: task.marker?.id ?? null, text: task.text, done: task.done });
+          const tdKey = `${task.done ? 1 : 0}\0${task.text}`;
+          byLine.set(task.line, {
+            id: task.marker?.id ?? null,
+            text: task.text,
+            done: task.done,
+            uniqueTextDone: (counts.get(tdKey) ?? 0) === 1,
+          });
         }
         const key = `${listedPath}\0${revision}`;
         store.delete(key);
         store.set(key, byLine);
         if (store.size > maxEntries) {
           const oldest = store.keys().next().value;
-          if (oldest !== undefined) store.delete(oldest);
+          if (oldest !== undefined) {
+            store.delete(oldest);
+            secondaryTexts.delete(oldest);
+          }
         }
       } catch {
         // Ignore unparseable files.
       }
+    },
+    recordSecondaryTexts(primaryListedPath: string, primaryRevision: string, texts: Iterable<string>) {
+      const key = `${primaryListedPath}\0${primaryRevision}`;
+      const set = secondaryTexts.get(key) ?? new Set<string>();
+      for (const text of texts) set.add(text);
+      secondaryTexts.set(key, set);
+    },
+    hasSecondaryText(primaryListedPath: string, primaryRevision: string, text: string): boolean {
+      return secondaryTexts.get(`${primaryListedPath}\0${primaryRevision}`)?.has(text) ?? false;
     },
     lookup(listedPath: string, revision: string, line: number): SnapshotTask | undefined {
       return store.get(`${listedPath}\0${revision}`)?.get(line);
@@ -245,7 +269,7 @@ export function writeTodoEdit(
       } catch {
         return "stale";
       }
-      // 2. Fallback: look up `(listed, revision, edit.line)` in recorded snapshots and resolve by stable marker ID (or unique text+done if unmarked at revision).
+      // 2. Fallback: look up `(listed, revision, edit.line)` in recorded snapshots and resolve by stable marker ID (or unique text+done in both snapshot and live file if unmarked).
       if (resolvedLine === null && options?.snapshots) {
         const snap = options.snapshots.lookup(listed, revision, edit.line);
         if (snap && snap.text === edit.current) {
@@ -253,7 +277,9 @@ export function writeTodoEdit(
             const parsed = parseTodoLines(file.text, "Todos file");
             const matches = snap.id
               ? parsed.tasks.filter((t) => t.marker?.id === snap.id && t.text === snap.text && t.done === snap.done)
-              : parsed.tasks.filter((t) => t.text === snap.text && t.done === snap.done);
+              : snap.uniqueTextDone
+                ? parsed.tasks.filter((t) => t.text === snap.text && t.done === snap.done)
+                : [];
             if (matches.length === 1) resolvedLine = matches[0]!.line;
           } catch {
             return "stale";
