@@ -7,7 +7,8 @@ import { ConfigSchema, ProjectRouteSchema, type MeetingClassification, type Synt
 import { applyWishEdit, WishEditError } from "../src/automations/wishesEdit";
 import { parseWishes } from "../src/automations/wishesMarkdown";
 import { PA_DIR } from "../src/core/fileMap";
-import { formatPaMarker, matchesTodoOwnershipHash, parseTrailingMarker, stripPaMarkerFromLine, todoOwnershipHash } from "../src/core/markers";
+import { formatPaMarker, parseTrailingMarker, stripPaMarkerFromLine } from "../src/core/markers";
+import { matchesTodoOwnershipHash, todoOwnershipHash, todoOwnershipToken } from "../src/core/ownershipMigrator";
 import { type Complete } from "../src/core/providers";
 import { type OpenWhisprNote } from "../src/ingest/openwhispr/db";
 import { applySynthesis, removeMeetingFiles, synthesizeMeeting } from "../src/ingest/openwhispr/executor";
@@ -297,17 +298,6 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       timeline_path: ".meetings/timeline.md",
     });
 
-    // Legacy ownership stored whole-line hashes including `<!-- pa:n42 -->`.
-    const legacyOwnership = {
-      raw: "unused",
-      note: "unused",
-      todos: [
-        Bun.CryptoHasher.hash("sha256", legacyLine1, "hex"),
-        Bun.CryptoHasher.hash("sha256", legacyLine2, "hex"),
-      ],
-      timeline: null,
-    };
-
     // Adopt the file (upgrades `<!-- pa:n42 -->` to `<!-- pa id=<id> n=42 -->`).
     const adopted = adoptTodoFile({
       projectRoot,
@@ -320,18 +310,24 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     });
     expect(adopted.status).toBe("adopted");
 
+    const adoptedTasks = parseTodoLines(readFileSync(todosPath, "utf8")).tasks;
+    const ownedTodoItems = adoptedTasks
+      .filter((t) => t.marker?.noteId === 42 && t.marker.id)
+      .map((t) => ({ itemId: t.marker!.id!, text: t.text, fileRel: ".todos/README.md" }));
+
     // Human edits task 2's text after adoption (keeping its marker).
     const afterAdopt = readFileSync(todosPath, "utf8");
     const edited = afterAdopt.replace("Old meeting task 2", "Human-edited task 2");
     writeFileSync(todosPath, edited);
 
-    // Reroute cleanup with the OLD pre-C2 ownership removes task 1 and preserves task 2 + humanLine.
+    // Reroute cleanup with indexed ID-based ownership removes task 1 and preserves task 2 (edited survivor) + humanLine.
     removeMeetingFiles({
       noteId: 42,
       route,
       root: projectRoot,
       config,
-      ownership: legacyOwnership,
+      ownership: { raw: "unused", note: "unused", timeline: null },
+      ownedTodoItems,
       homeDir: root,
       keepPaths: [],
     });
@@ -714,7 +710,6 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       ownership: filed!.ownership,
       replay: { load: () => undefined, save: () => {} },
     });
-    expect(resynced!.ownership.todos).toHaveLength(0);
     removeMeetingFiles({
       noteId: 21,
       route,
@@ -807,6 +802,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       replay: { load: () => undefined, save: () => {} },
     });
     const origLine = readFileSync(todosPath, "utf8");
+    const origTask = parseTodoLines(origLine).tasks[0]!;
     // Place user's copy (different ID) ABOVE the original line.
     const copyAbove = `- [ ] Original task <!-- pa id=copy9999 n=30 -->\n${origLine}`;
     writeFileSync(todosPath, copyAbove);
@@ -816,6 +812,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       root: projectRoot,
       config,
       ownership: first!.ownership,
+      ownedTodoItems: [{ itemId: origTask.marker!.id!, text: origTask.text, fileRel: ".todos/README.md" }],
       homeDir: root,
       keepPaths: [],
     });
@@ -823,10 +820,10 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(remainingTasks).toHaveLength(1);
     expect(remainingTasks[0]?.marker?.id).toBe("copy9999");
 
-    // 6. Skipped resync (invalid UTF-8) carries forward prior ownership instead of wiping it, and removeMeetingFiles skips invalid UTF-8 without corrupting.
+    // 6. Skipped resync (invalid UTF-8) and removeMeetingFiles skip invalid UTF-8 without corrupting.
     const invalidBytes = Buffer.concat([Buffer.from(origLine), Buffer.from([0xe9]), Buffer.from("\n")]);
     writeFileSync(todosPath, invalidBytes);
-    const skippedResync = await synthesizeMeeting({
+    await synthesizeMeeting({
       note: sampleNote(30, "ID ownership"),
       route,
       classification,
@@ -838,13 +835,13 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       ownership: first!.ownership,
       replay: { load: () => undefined, save: () => {} },
     });
-    expect(skippedResync!.ownership.todos).toEqual(first!.ownership.todos);
     removeMeetingFiles({
       noteId: 30,
       route,
       root: projectRoot,
       config,
       ownership: first!.ownership,
+      ownedTodoItems: [{ itemId: origTask.marker!.id!, text: origTask.text, fileRel: ".todos/README.md" }],
       homeDir: root,
       keepPaths: [],
     });
@@ -852,16 +849,15 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
   }, 15_000);
 
   test("R4 regressions: renamed copy replay, multiline link & code-span markers, indented replacement, PA parent+child batch removal, wish trailing-backslash rename", () => {
-    // 1. Renamed user copy of a meeting task survives unchanged replay when ownershipTodos is passed.
+    // 1. Renamed user copy of a meeting task survives unchanged replay when ownedItems is passed.
     const orig = "- [ ] Ship v1 <!-- pa id=orig1111 n=1 -->\n";
     const renamedCopy = "- [ ] Ship v2 <!-- pa id=copy2222 n=1 -->\n";
-    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
     const replayRes = applySynthesis(`${orig}${renamedCopy}`, "", 1, {
       summary_md: "Replay",
       todo_adds: ["Ship v1"],
       todo_completes: [],
       timeline_entries: [],
-    }, { ownershipTodos: [todoOwnershipToken(orig)] });
+    }, { ownedItems: [{ itemId: "orig1111", text: "Ship v1" }] });
     expect(replayRes.todos).toBe(`${orig}${renamedCopy}`);
 
     // 2. Multiline link and Setext-heading multiline code span are left unstamped; space+backslash hard break preserves text & break; literal trailing backslash stays literal.
@@ -1001,8 +997,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(applyTodoEdit(twoSpace, { type: "set", line: 1, current: "Run tests", text: "Run all tests" }))
       .toBe("- [ ] Run all tests <!-- pa id=abcd1234 -->  \n  and check logs\n");
 
-    // 3. Verified PA row is retired when dropped even if an unowned copy with the same text exists; retained rows keep ownership without prior tokens.
-    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
+    // 3. Verified PA row is retired when dropped even if an unowned copy with the same text exists; retained rows keep ownership.
     const paRow = "- [ ] Ship v2 <!-- pa id=pa222222 n=1 -->\n";
     const copyRow = "- [ ] Ship v2 <!-- pa id=copy1111 n=1 -->\n";
     const retired = applySynthesis(`${copyRow}${paRow}`, "", 1, {
@@ -1010,7 +1005,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       todo_adds: [],
       todo_completes: [],
       timeline_entries: [],
-    }, { ownershipTodos: [todoOwnershipToken(paRow)] });
+    }, { ownedItems: [{ itemId: "pa222222", text: "Ship v2" }] });
     expect(retired.todos).toBe(copyRow);
 
     const preC2Retained = applySynthesis("\uFEFF- [ ] Drop me <!-- pa id=drop1111 n=1 -->\n- [ ] Keep me <!-- pa id=keep2222 n=1 -->", "", 1, {
@@ -1019,8 +1014,8 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       todo_completes: [],
       timeline_entries: [],
     });
-    expect(preC2Retained.ownedTodos).toHaveLength(2);
-    expect(preC2Retained.ownedTodos.some((t) => t.startsWith("id:keep2222:"))).toBe(true);
+    expect(preC2Retained.ownedItems).toHaveLength(2);
+    expect(preC2Retained.ownedItems.some((item) => item.itemId === "keep2222")).toBe(true);
 
     // 4. Retiring a PA task with a surviving human sub-bullet preserves the PA task so the sub-bullet isn't reparented.
     const withSubNote = "- [ ] Prev task\n- [ ] Obsolete PA <!-- pa id=pa333333 n=1 -->\n  - human sub-bullet\n";
@@ -1032,11 +1027,11 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     });
     expect(keptSubNote.todos).toBe(withSubNote);
 
-    // 5. Duplicate ID with renamed copy pasted ABOVE the verified original keeps the original ID on the original row.
+    // 5. Duplicate ID with renamed copy pasted ABOVE the indexed original keeps the original ID on the original row.
     const origOwned = "- [ ] Original <!-- pa id=orig1111 n=1 -->\n";
     const renamedAbove = "- [ ] Renamed copy <!-- pa id=orig1111 n=1 -->\n";
     const adoptedDup = adoptTodosText(`${renamedAbove}${origOwned}`, {
-      ownedTokensForNote: (id) => (id === 1 ? [todoOwnershipToken(origOwned)] : undefined),
+      isIndexedOwner: (id, text) => (id === "orig1111" ? (text === "Original" ? "owner" : "not_owner") : "unknown"),
     });
     const dupTasks = parseTodoLines(adoptedDup.content).tasks;
     expect(dupTasks[0]?.marker?.id).not.toBe("orig1111");
@@ -1047,9 +1042,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(parseWishes(bomWishes).sections[0]?.wishes[0]).toMatchObject({ id: "wbom1234", textMd: "BOM wish" });
   });
 
-  test("R7 regressions: compacted safeRemoveTodoLines, preserved-row & exact-index ownership, Setext heading guard, non-task outerEndLine, BOM wishes add/edit, note-scoped adoption", () => {
-    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
-
+  test("R7 regressions: compacted safeRemoveTodoLines, preserved-row & exact-index ownership, Setext heading guard, non-task outerEndLine, BOM wishes add/edit, index-scoped adoption", () => {
     // 1. Dropping PA parent + PA child with a surviving human note removes ONLY PA child and keeps PA parent + its ownership!
     const paParentChildNote = [
       "- [ ] Prev human",
@@ -1064,24 +1057,23 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       todo_completes: [],
       timeline_entries: [],
     }, {
-      ownershipTodos: [
-        todoOwnershipToken("- [ ] PA parent <!-- pa id=p1111111 n=1 -->\n"),
-        todoOwnershipToken("  - [ ] PA child <!-- pa id=c1111111 n=1 -->\n"),
+      ownedItems: [
+        { itemId: "p1111111", text: "PA parent" },
+        { itemId: "c1111111", text: "PA child" },
       ],
     });
     expect(droppedPair.todos).toBe("- [ ] Prev human\n- [ ] PA parent <!-- pa id=p1111111 n=1 -->\n  - human note\n");
-    expect(droppedPair.ownedTodos).toEqual([todoOwnershipToken("- [ ] PA parent <!-- pa id=p1111111 n=1 -->\n")]);
+    expect(droppedPair.ownedItems).toEqual([{ itemId: "p1111111", text: "PA parent" }]);
 
     // 2. Exact-index ownership never claims an unowned renamed copy sharing a duplicate ID when adoption is skipped.
     const dupOpenCopy = "- [ ] Renamed copy <!-- pa id=dup11111 n=1 -->\n- [ ] Original <!-- pa id=dup11111 n=1 -->\n";
-    const origTok = todoOwnershipToken("- [ ] Original <!-- pa id=dup11111 n=1 -->\n");
     const retainedDup = applySynthesis(dupOpenCopy, "", 1, {
       summary_md: "Keep",
       todo_adds: ["Original"],
       todo_completes: [],
       timeline_entries: [],
-    }, { ownershipTodos: [origTok] });
-    expect(retainedDup.ownedTodos).toEqual([origTok]);
+    }, { ownedItems: [{ itemId: "dup11111", text: "Original" }] });
+    expect(retainedDup.ownedItems).toEqual([{ itemId: "dup11111", text: "Original" }]);
 
     // 3. Retiring a PA task between a paragraph and `---` inserts a blank separator instead of turning the paragraph into a Setext heading.
     const setextTrap = "Intro paragraph\n- [ ] Retire me <!-- pa id=r1111111 n=1 -->\n---\n";
@@ -1094,7 +1086,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(parseTodoLines(retiredSetext.todos).headingSignatures).toEqual([]);
     expect(retiredSetext.todos).toBe("Intro paragraph\n\n---\n");
 
-    // 4. BOM-invariant ownership hash stays valid when a task moves on or off line 0.
+    // 4. BOM-invariant legacy ownership hash stays valid inside the migrator when a task moves on or off line 0.
     const bomLine = "\uFEFF- [ ] Task <!-- pa id=b1111111 n=2 -->\n";
     const plainLine = "- [ ] Task <!-- pa id=b1111111 n=2 -->\n";
     expect(todoOwnershipToken(bomLine)).toBe(todoOwnershipToken(plainLine));
@@ -1112,26 +1104,23 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const addedBeforeWaiting = applyWishEdit(bomWaiting, { type: "add", sectionLine: null, status: "open", text: "New wish" });
     expect(addedBeforeWaiting.startsWith("\uFEFF## Wishes\n\n- ⬜ New wish\n\n# Waiting on the user\n")).toBe(true);
 
-    // 7. Note-scoped ownership reservation in adoptTodosText works across different meetings on the same file.
+    // 7. Index-based duplicate-ID owner reservation in adoptTodosText keeps the matching original.
     const m1Orig = "- [ ] M1 original <!-- pa id=m1111111 n=1 -->\n";
     const m1CopyAbove = "- [ ] M1 renamed copy <!-- pa id=m1111111 n=1 -->\n";
     const adoptedCross = adoptTodosText(`${m1CopyAbove}${m1Orig}`, {
-      ownedTokensForNote: (id) => (id === 1 ? [todoOwnershipToken(m1Orig)] : undefined),
+      isIndexedOwner: (id, text) => (id === "m1111111" ? (text === "M1 original" ? "owner" : "not_owner") : "unknown"),
     });
     const crossTasks = parseTodoLines(adoptedCross.content).tasks;
     expect(crossTasks[0]?.marker?.id).not.toBe("m1111111");
     expect(crossTasks[1]?.marker?.id).toBe("m1111111");
   });
 
-  test("R8 structural fixes: ambiguity never touches, note-scoped only, shared AST invariant, AST text-span wish toggle", () => {
-    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
-
+  test("R8 structural fixes: ambiguity never touches, shared AST invariant, AST text-span wish toggle", () => {
     // 1. Identical copy of a marked task pasted above its original is ambiguous: adopt rekeys BOTH copies (severing old ID), and replay deletes neither.
     const dupLine = "- [ ] Same task <!-- pa id=same1111 n=1 -->\n";
     const dupDoc = `## My checklist\n\n${dupLine}\n## Original\n\n${dupLine}`;
-    const tok = todoOwnershipToken(dupLine);
     const adoptedAmb = adoptTodosText(dupDoc, {
-      ownedTokensForNote: (id) => (id === 1 ? [tok] : undefined),
+      isIndexedOwner: (id, text) => (id === "same1111" ? (text === "Same task" ? "owner" : "not_owner") : "unknown"),
     });
     const ambIds = parseTodoLines(adoptedAmb.content).tasks.map((t) => t.marker?.id);
     expect(ambIds).toHaveLength(2);
@@ -1143,20 +1132,19 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       todo_adds: [],
       todo_completes: [],
       timeline_entries: [],
-    }, { ownershipTodos: [tok] });
+    }, { ownedItems: [{ itemId: "same1111", text: "Same task" }] });
     expect(replayedAmb.todos).toBe(dupDoc);
 
     // 2. Retiring a task with a surviving human note preserves it; once the note is gone, ownership still allows retiring it.
     const withNote = "- [ ] Old task <!-- pa id=old11111 n=1 -->\n  - human note\n";
-    const oldTok = todoOwnershipToken("- [ ] Old task <!-- pa id=old11111 n=1 -->\n");
     const retired = applySynthesis(withNote, "", 1, {
       summary_md: "Drop",
       todo_adds: [],
       todo_completes: [],
       timeline_entries: [],
-    }, { ownershipTodos: [oldTok] });
+    }, { ownedItems: [{ itemId: "old11111", text: "Old task" }] });
     expect(retired.todos).toBe(withNote);
-    expect(retired.ownedTodos).toEqual([oldTok]);
+    expect(retired.ownedItems).toEqual([{ itemId: "old11111", text: "Old task" }]);
 
     // 3. writeTodoEdit delete refuses structural damage (Setext heading creation or reparenting a human sub-bullet).
     const editRoot = tempDir("pa-c2-r8-edit-");
@@ -1181,8 +1169,8 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(doneUnmarked).toBe("- ✅ Run `step`\n");
   });
 
-  test("R9 regressions: pre-C2 duplicate copy, order-independent ownership, slot replacement with notes/continuations, multiline wish 🔁, mixed-bullet delete", () => {
-    // 1. Pre-C2 meeting without persisted ownership tokens never claims either identical copy after adoption.
+  test("R9 regressions: pre-C2 duplicate copy, slot replacement with notes/continuations, multiline wish 🔁, mixed-bullet delete", () => {
+    // 1. Pre-C2 meeting without indexed ownership never claims either identical copy after adoption.
     const preC2Copy = "## My checklist\n\n- [ ] Follow up <!-- pa id=aaaa1111 n=1 -->\n\n## Original\n\n- [ ] Follow up <!-- pa id=bbbb2222 n=1 -->\n";
     const resync1 = applySynthesis(preC2Copy, "", 1, {
       summary_md: "Same",
@@ -1191,21 +1179,9 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       timeline_entries: [],
     });
     expect(resync1.todos).toBe(preC2Copy);
-    expect(resync1.ownedTodos).toEqual([]);
+    expect(resync1.ownedItems).toEqual([]);
 
-    // 2. Order-independent ownership resolution excludes rows implicated in an ambiguous token regardless of token order.
-    const spacedRows = "- [ ] Task  <!-- pa id=aaaa1111 n=1 -->\n- [ ] Task <!-- pa id=bbbb2222 n=1 -->\n";
-    const narrowTok = Bun.CryptoHasher.hash("sha256", "- [ ] Task  <!-- pa:n1 -->\n", "hex");
-    const broadTok = Bun.CryptoHasher.hash("sha256", "- [ ] Task <!-- pa:n1 -->\n", "hex");
-    expect(narrowTok).not.toBe(broadTok);
-    const orderA = applySynthesis(spacedRows, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [narrowTok, broadTok] });
-    const orderB = applySynthesis(spacedRows, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [broadTok, narrowTok] });
-    expect(orderA.todos).toBe(spacedRows);
-    expect(orderB.todos).toBe(spacedRows);
-    expect(orderA.ownedTodos).toEqual([]);
-    expect(orderB.ownedTodos).toEqual([]);
-
-    // 3. Vacated slot with human sub-bullet or continuation is preserved (not hijacked) when new tasks are added.
+    // 2. Vacated slot with human sub-bullet or continuation is preserved (not hijacked) when new tasks are added.
     const withHumanCont = "- [ ] Old <!-- pa id=old11111 n=1 -->\n  human words**\n";
     const replacedCont = applySynthesis(withHumanCont, "", 1, {
       summary_md: "Replace",
@@ -1216,7 +1192,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(replacedCont.todos).toContain("- [ ] Old <!-- pa id=old11111 n=1 -->\n  human words**\n");
     expect(replacedCont.todos).toContain("- [ ] New **topic <!-- pa id=");
 
-    // 4. Multiline soft-wrapped reopened wish clears 🔁 on done toggle, and text edits preserve 🔁 inside inline code.
+    // 3. Multiline soft-wrapped reopened wish clears 🔁 on done toggle, and text edits preserve 🔁 inside inline code.
     const multilineWish = "- ✅ Fix sorting. 🔁 still broken\n  second line\n";
     const wishMeta = parseWishes(multilineWish).sections[0]!.wishes[0]!;
     const doneMultiline = applyWishEdit(multilineWish, { type: "set", line: 1, textMd: wishMeta.textMd, status: "done" });
@@ -1225,7 +1201,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const editedCodeWish = applyWishEdit(inlineCodeWish, { type: "set", line: 1, textMd: "Run `step. 🔁 now`", text: "Execute `step. 🔁 now`" });
     expect(editedCodeWish).toBe("- ✅ Execute `step. 🔁 now` <!-- pa id=wcode111 -->\n");
 
-    // 5. Deleting a different-bullet item between same-bullet unordered lists succeeds in writeTodoEdit.
+    // 4. Deleting a different-bullet item between same-bullet unordered lists succeeds in writeTodoEdit.
     const mixRoot = tempDir("pa-c2-r9-mix-");
     const mixPath = join(mixRoot, "mix.md");
     const mixDoc = "- [ ] Keep A\n* [ ] Delete me\n- [ ] Keep B\n";
@@ -1234,91 +1210,64 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(readFileSync(mixPath, "utf8")).toBe("- [ ] Keep A\n- [ ] Keep B\n");
   });
 
-  test("R10 regressions: dropped ambiguity, pre-edit tick ambiguity, completed ownership, vacated PA subtree + add, failed slot fallback, wish bold/hardbreak/block-prefix, NBSP", () => {
-    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
-
-    // 1. Ambiguous token is dropped from active ownership so deleting the original later never deletes the personal copy.
+  test("R10-R17 regressions: completed ownership, vacated PA subtree, failed slot fallback, wish AST peeling & entities, NBSP", async () => {
+    // 1. Ambiguous duplicate ID is not owned or deleted; verified completed task keeps ownership.
     const dupLine = "- [ ] Task <!-- pa id=dup11111 n=1 -->\n";
-    const dupTok = todoOwnershipToken(dupLine);
-    const resyncDup = applySynthesis(`${dupLine}${dupLine}`, "", 1, { summary_md: "Same", todo_adds: ["Task"], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [dupTok] });
-    expect(resyncDup.ownedTodos).toEqual([]);
-    const afterOrigDeleted = applySynthesis(dupLine, "", 1, { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }, { ownershipTodos: resyncDup.ownedTodos });
-    expect(afterOrigDeleted.todos).toBe(dupLine);
-
-    // 2. Ticking one copy in writeTodoEdit preserves pre-edit ambiguity and rekeys BOTH rows so neither inherits dup11111.
-    const preEditAdopted = adoptTodosText(`- [x] Task <!-- pa id=dup11111 n=1 -->\n${dupLine}`, {
-      ownedTokensForNote: (id) => (id === 1 ? [dupTok] : undefined),
-      preEditText: `${dupLine}${dupLine}`,
-    });
-    const preEditIds = parseTodoLines(preEditAdopted.content).tasks.map((t) => t.marker?.id);
-    expect(preEditAdopted.changed).toBe(true);
-    expect(preEditIds[0]).not.toBe("dup11111");
-    expect(preEditIds[1]).not.toBe("dup11111");
-    expect(preEditIds[0]).not.toBe(preEditIds[1]);
-
-    // 3. Verified completed task keeps its ownership across an unchanged resync.
+    const resyncDup = applySynthesis(`${dupLine}${dupLine}`, "", 1, { summary_md: "Same", todo_adds: ["Task"], todo_completes: [], timeline_entries: [] }, { ownedItems: [{ itemId: "dup11111", text: "Task" }] });
+    expect(resyncDup.ownedItems).toEqual([]);
     const doneRow = "- [x] Shipped <!-- pa id=done1111 n=1 -->\n";
-    const doneTok = todoOwnershipToken(doneRow);
-    const resyncDone = applySynthesis(doneRow, "", 1, { summary_md: "Same", todo_adds: ["Shipped"], todo_completes: [], timeline_entries: [] }, { ownershipTodos: [doneTok] });
-    expect(resyncDone.ownedTodos).toEqual([doneTok]);
+    const resyncDone = applySynthesis(doneRow, "", 1, { summary_md: "Same", todo_adds: ["Shipped"], todo_completes: [], timeline_entries: [] }, { ownedItems: [{ itemId: "done1111", text: "Shipped" }] });
+    expect(resyncDone.ownedItems).toEqual([{ itemId: "done1111", text: "Shipped" }]);
 
-    // 4. Vacated PA parent + vacated PA child with a new addition deletes BOTH old rows and appends the new task at top level.
-    const paSubtree = "- [ ] Old parent <!-- pa id=p1111111 n=1 -->\n  - [ ] Old child <!-- pa id=c2222222 n=1 -->\n- [ ] Keep\n";
-    const replacedSubtree = applySynthesis(paSubtree, "", 1, { summary_md: "Swap", todo_adds: ["New top"], todo_completes: [], timeline_entries: [] });
-    expect(parseTodoLines(replacedSubtree.todos).tasks.map((t) => `${t.indent}${t.text}`)).toEqual(["Keep", "New top"]);
-
-    // 5. Failed slot candidate ("Fix <!DOCTYPE x") does not strand Old 1 or poison valid sibling ("Good task").
-    const slotDoc = "- [ ] Old 1 <!-- pa id=old11111 n=1 -->\n- [ ] Keep human\n";
-    const resSlot = applySynthesis(slotDoc, "", 1, { summary_md: "Mix", todo_adds: ["Fix <!DOCTYPE x", "Good task"], todo_completes: [], timeline_entries: [] });
-    expect(parseTodoLines(resSlot.todos).tasks.map((t) => t.text)).toEqual(["Good task", "Keep human"]);
-
-    // 6. Bold punctuation, trailing 2-space hard break, and block-prefix text edits all clear 🔁 cleanly.
-    const boldWish = "- ✅ **Fix sorting.** 🔁 still broken\n  second line\n";
-    expect(parseWishes(applyWishEdit(boldWish, { type: "set", line: 1, textMd: parseWishes(boldWish).sections[0]!.wishes[0]!.textMd, status: "done" })).sections[0]?.wishes[0]?.status).toBe("done");
-    const hbWish = "- ✅ Fix sorting 🔁  \n  second line\n";
-    expect(parseWishes(applyWishEdit(hbWish, { type: "set", line: 1, textMd: parseWishes(hbWish).sections[0]!.wishes[0]!.textMd, status: "done" })).sections[0]?.wishes[0]?.status).toBe("done");
-    const blockWish = "- ✅ Old text <!-- pa id=w1111111 -->\n";
-    const blockEdited = applyWishEdit(blockWish, { type: "set", line: 1, textMd: "Old text", text: "# Heading. 🔁 still broken" });
-    expect(parseWishes(blockEdited).sections[0]?.wishes[0]?.status).toBe("done");
-
-    // 7. Adoption preserves trailing Unicode nonbreaking space (\u00A0).
-    const nbspDoc = "- [ ] Keep nbsp\u00A0\n";
-    const adoptedNbsp = adoptTodosText(nbspDoc);
-    expect(adoptedNbsp.content).toMatch(/^- \[ \] Keep nbsp\u00A0 <!-- pa id=[0-9a-f]{8} -->\n$/);
-  });
-
-  test("R11 regressions: pendingTodos retry recovery, self-completion ownership, NBSP legacy hash, prompt-time adoption, wish statusText parity & marker guard", async () => {
-    const { todoOwnershipToken } = require("../src/core/markers") as typeof import("../src/core/markers");
-
-    // 1. Self-completing a verified open task carries forward the updated [x] ownership token.
+    // 2. Self-completing a verified open task carries forward ownership.
     const openRow = "- [ ] Ship release <!-- pa id=ship1111 n=1 -->\n";
-    const openTok = todoOwnershipToken(openRow);
     const selfDone = applySynthesis(openRow, "", 1, {
       summary_md: "Done",
       todo_adds: [],
       todo_completes: ["Ship release"],
       timeline_entries: [],
-    }, { ownershipTodos: [openTok] });
+    }, { ownedItems: [{ itemId: "ship1111", text: "Ship release" }] });
     expect(selfDone.todos).toBe("- [x] Ship release <!-- pa id=ship1111 n=1 -->\n");
-    expect(selfDone.ownedTodos).toEqual([todoOwnershipToken("- [x] Ship release <!-- pa id=ship1111 n=1 -->\n")]);
+    expect(selfDone.ownedItems).toEqual([{ itemId: "ship1111", text: "Ship release" }]);
 
-    // 2. Legacy hash fallback preserves trailing NBSP so adding NBSP invalidates legacy ownership.
+    // 3. Vacated PA parent + vacated PA child with a new addition deletes BOTH old rows and appends the new task at top level.
+    const paSubtree = "- [ ] Old parent <!-- pa id=p1111111 n=1 -->\n  - [ ] Old child <!-- pa id=c2222222 n=1 -->\n- [ ] Keep\n";
+    const replacedSubtree = applySynthesis(paSubtree, "", 1, { summary_md: "Swap", todo_adds: ["New top"], todo_completes: [], timeline_entries: [] });
+    expect(parseTodoLines(replacedSubtree.todos).tasks.map((t) => `${t.indent}${t.text}`)).toEqual(["Keep", "New top"]);
+
+    // 4. Failed slot candidate ("Fix <!DOCTYPE x") does not strand Old 1 or poison valid sibling ("Good task").
+    const slotDoc = "- [ ] Old 1 <!-- pa id=old11111 n=1 -->\n- [ ] Keep human\n";
+    const resSlot = applySynthesis(slotDoc, "", 1, { summary_md: "Mix", todo_adds: ["Fix <!DOCTYPE x", "Good task"], todo_completes: [], timeline_entries: [] });
+    expect(parseTodoLines(resSlot.todos).tasks.map((t) => t.text)).toEqual(["Good task", "Keep human"]);
+
+    // 5. Adoption preserves trailing Unicode nonbreaking space (\u00A0), and cross-file existingIds deduplicates a copied ID.
+    const nbspDoc = "- [ ] Keep nbsp\u00A0\n";
+    expect(adoptTodosText(nbspDoc).content).toMatch(/^- \[ \] Keep nbsp\u00A0 <!-- pa id=[0-9a-f]{8} -->\n$/);
     const origLegacyHash = Bun.CryptoHasher.hash("sha256", "- [ ] Follow up <!-- pa:n1 -->\n", "hex");
     expect(matchesTodoOwnershipHash("- [ ] Follow up\u00A0 <!-- pa id=abcd1234 n=1 -->\n", 1, [origLegacyHash])).toBe(false);
+    const bomLegacyHash = Bun.CryptoHasher.hash("sha256", "\uFEFF- [ ] Task <!-- pa:n1 -->\n", "hex");
+    expect(matchesTodoOwnershipHash("- [ ] Task <!-- pa:n1 -->\n", 1, [bomLegacyHash])).toBe(true);
+    const siblingAdopted = adoptTodosText("- [ ] Copied <!-- pa id=abcd1234 -->\n", { existingIds: new Set(["abcd1234"]) });
+    expect(siblingAdopted.changed).toBe(true);
+    expect(parseTodoLines(siblingAdopted.content).tasks[0]?.marker?.id).not.toBe("abcd1234");
 
-    // 3. Wish statusText parity: all 4 reopened forms + HTML entity clear to done; inline-code period does not strip literal 🔁; marker-swallowing rename throws.
+    // 6. Wish statusText parity, escapes, entities, emphasis peeling, and marker guard.
     for (const md of [
+      "- ✅ **Fix sorting.** 🔁 still broken\n  second line\n",
+      "- ✅ Fix sorting 🔁  \n  second line\n",
       "- ✅ **Fix sorting 🔁**\n",
       "- ✅ **Fix sorting. 🔁** still broken\n",
       "- ✅ Fix sorting 🔁\\\n  second line\n",
       "- ✅ Fix sorting. **🔁 still broken**\n",
       "- ✅ Fix. &#128257; still broken\n",
+      "- ✅ Fix sorting 🔁 🔁\\\n  second line\n",
     ]) {
       const wish = parseWishes(md).sections[0]!.wishes[0]!;
       expect(wish.status).toBe("reopened");
-      const edited = applyWishEdit(md, { type: "set", line: 1, textMd: wish.textMd, status: "done" });
-      expect(parseWishes(edited).sections[0]?.wishes[0]?.status).toBe("done");
+      expect(parseWishes(applyWishEdit(md, { type: "set", line: 1, textMd: wish.textMd, status: "done" })).sections[0]?.wishes[0]?.status).toBe("done");
     }
+    const blockWish = "- ✅ Old text <!-- pa id=w1111111 -->\n";
+    expect(parseWishes(applyWishEdit(blockWish, { type: "set", line: 1, textMd: "Old text", text: "# Heading. 🔁 still broken" })).sections[0]?.wishes[0]?.status).toBe("done");
     const literalArrow = "- ✅ Keep `foo.` 🔁 details\n";
     const literalWish = parseWishes(literalArrow).sections[0]!.wishes[0]!;
     expect(literalWish.status).toBe("done");
@@ -1326,107 +1275,6 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(() =>
       applyWishEdit("- ✅ Old <!-- pa id=w1111111 -->\n", { type: "set", line: 1, textMd: "Old", text: "Fix <!DOCTYPE x" }),
     ).toThrow(WishEditError);
-
-    // 4. Prompt-time adoption + pendingTodos retry recovery across replay.save().
-    const root = tempDir("pa-c2-r11-");
-    const projectRoot = join(root, "proj");
-    mkdirSync(projectRoot, { recursive: true });
-    runGit(projectRoot, "init", "-q");
-    const todosPath = join(projectRoot, "todos.md");
-    writeFileSync(todosPath, "- [ ] Existing human\n");
-    const route = ProjectRouteSchema.parse({
-      id: "proj",
-      name: "Proj",
-      root_path: projectRoot,
-      todos_path: "todos.md",
-      timeline_path: "timeline.md",
-      notes_dir: ".personal-assistant/notes",
-      raw_transcripts_dir: ".personal-assistant/raw",
-    });
-    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
-    const classification: MeetingClassification = {
-      project_id: "proj",
-      confidence: 0.99,
-      slug: "proj",
-      reason: "test",
-      one_line_summary: "Sync",
-      participants: ["Anton"],
-      suggested_new_folder_slug: "proj",
-      candidate_project_ids: ["proj"],
-    };
-    let seenPrompt = "";
-    const storedReplay: { output?: SynthesisOutput; pendingTodos?: string[]; pendingTodosSha?: string } = {};
-    const replay = {
-      load: () => storedReplay.output,
-      loadPendingTodos: () => (storedReplay.pendingTodos ? { todos: storedReplay.pendingTodos, sha: storedReplay.pendingTodosSha } : undefined),
-      save: (output: SynthesisOutput) => {
-        storedReplay.output = output;
-      },
-      savePendingTodos: (todos: readonly string[], sha: string) => {
-        storedReplay.pendingTodos = [...new Set([...(storedReplay.pendingTodos ?? []), ...todos])];
-        storedReplay.pendingTodosSha = sha;
-      },
-      restorePendingTodos: (prev: { todos: readonly string[]; sha?: string } | undefined) => {
-        storedReplay.pendingTodos = prev ? [...prev.todos] : undefined;
-        storedReplay.pendingTodosSha = prev?.sha;
-      },
-    };
-    const first = await synthesizeMeeting({
-      note: sampleNote(91, "Prompt adopt"),
-      route,
-      classification,
-      config,
-      complete: (async (_t, prompt) => {
-        seenPrompt = prompt;
-        return {
-          data: { summary_md: "Sync", todo_adds: ["New PA task"], todo_completes: [], timeline_entries: [] },
-          providerId: "anthropic",
-          model: "test",
-        };
-      }) as Complete,
-      backupDir: join(root, "backups"),
-      homeDir: root,
-      isFileAllowed: () => true,
-      stillCurrent: () => true,
-      replay,
-    });
-    expect(seenPrompt).toMatch(/- \[ \] Existing human <!-- pa id=[0-9a-f]{8} -->/);
-    expect(first!.ownership.todos).toHaveLength(1);
-    // Simulate a retry where todos.md already has the written task, stored ownership is empty, and pendingTodos is in replay.
-    const retried = await synthesizeMeeting({
-      note: sampleNote(91, "Prompt adopt"),
-      route,
-      classification,
-      config,
-      complete: fakeComplete({ summary_md: "Unused", todo_adds: [], todo_completes: [], timeline_entries: [] }),
-      backupDir: join(root, "backups"),
-      homeDir: root,
-      isFileAllowed: () => true,
-      stillCurrent: () => true,
-      ownership: { ...first!.ownership, todos: [] },
-      replay,
-    });
-    expect(retried!.ownership.todos).toEqual(first!.ownership.todos);
-  }, 15_000);
-
-  test("R12 regressions: legacy hash revocation/promotion, rejected write recovery guard, wish escape/entity/emphasis/repeat parity, prompt-time abort", async () => {
-    // 1. Adopting two identical legacy rows backed by the same legacy hash revokes that legacy hash permanently.
-    const legacyRow = "- [ ] Ship <!-- pa:n1 -->\n";
-    const legacyHash = Bun.CryptoHasher.hash("sha256", legacyRow, "hex");
-    const dupLegacy = adoptTodosText(`${legacyRow}${legacyRow}`, {
-      ownedTokensForNote: (id) => (id === 1 ? [legacyHash] : undefined),
-    });
-    expect(dupLegacy.ownershipUpdates).toEqual([{ noteId: 1, revoke: [legacyHash], replace: [] }]);
-    // Unique legacy row promotes its legacy hash to an ID-scoped token.
-    const uniqueLegacy = adoptTodosText(legacyRow, {
-      ownedTokensForNote: (id) => (id === 1 ? [legacyHash] : undefined),
-    });
-    expect(uniqueLegacy.ownershipUpdates).toHaveLength(1);
-    expect(uniqueLegacy.ownershipUpdates[0]?.revoke).toEqual([]);
-    expect(uniqueLegacy.ownershipUpdates[0]?.replace[0]?.from).toBe(legacyHash);
-    expect(uniqueLegacy.ownershipUpdates[0]?.replace[0]?.to).toMatch(/^id:[0-9a-f]{8}:/);
-
-    // 2. Wish mapTextNodeChars & stripReopenedByStatusChars: escaped backslashes, &amp;, #X hex, bold opener, repeated 🔁.
     expect(applyWishEdit("- ✅ Path \\\\ 🔁\n", { type: "set", line: 1, textMd: "Path \\\\ 🔁", status: "done" })).toBe("- ✅ Path \\\\\n");
     expect(applyWishEdit("- ✅ Path \\\\\\\\ 🔁\n", { type: "set", line: 1, textMd: "Path \\\\\\\\ 🔁", status: "done" })).toBe("- ✅ Path \\\\\\\\\n");
     expect(applyWishEdit("- ✅ A &amp; B 🔁\n", { type: "set", line: 1, textMd: "A &amp; B 🔁", status: "done" })).toBe("- ✅ A &amp; B\n");
@@ -1434,8 +1282,29 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(applyWishEdit("- ✅ Fix. &#X1F501; later\n", { type: "set", line: 1, textMd: "Fix. &#X1F501; later", status: "done" })).toBe("- ✅ Fix. later\n");
     expect(applyWishEdit("- ✅ Fix. **🔁 still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁 still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
     expect(applyWishEdit("- ✅ Done 🔁 🔁\n", { type: "set", line: 1, textMd: "Done 🔁 🔁", status: "done" })).toBe("- ✅ Done\n");
+    expect(applyWishEdit("- ✅ Fix ***🔁***\n", { type: "set", line: 1, textMd: "Fix ***🔁***", status: "done" })).toBe("- ✅ Fix\n");
+    expect(applyWishEdit("- ✅ Fix __*🔁*__\n", { type: "set", line: 1, textMd: "Fix __*🔁*__", status: "done" })).toBe("- ✅ Fix\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁\tstill broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁\tstill broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁 🔁**\n", { type: "set", line: 1, textMd: "Fix. **🔁 🔁**", status: "done" })).toBe("- ✅ Fix.\n");
+    expect(applyWishEdit("- ✅ Fix. ***🔁* still broken**\n", { type: "set", line: 1, textMd: "Fix. ***🔁* still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁\u00A0still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁\u00A0still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁 *still***\n", { type: "set", line: 1, textMd: "Fix. **🔁 *still***", status: "done" })).toBe("- ✅ Fix. ***still***\n");
+    expect(applyWishEdit("- ✅ Fix. **🔁 *🔁* still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁 *🔁* still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
+    expect(applyWishEdit("- ✅ Fix. __🔁 _still___\n", { type: "set", line: 1, textMd: "Fix. __🔁 _still___", status: "done" })).toBe("- ✅ Fix. ___still___\n");
+    for (const md of [
+      "- ✅ Fix. **🔁 *🔁***\n",
+      "- ✅ Fix. ***🔁* *🔁***\n",
+      "- ✅ Fix. **🔁 _🔁_**\n",
+      "- ✅ Fix. ***🔁* 🔁**\n",
+    ]) {
+      const wish = parseWishes(md).sections[0]!.wishes[0]!;
+      expect(applyWishEdit(md, { type: "set", line: 1, textMd: wish.textMd, status: "done" })).toBe("- ✅ Fix.\n");
+    }
+    expect(applyWishEdit("- ✅ Fix. **Text&#32;** 🔁\n", { type: "set", line: 1, textMd: "Fix. **Text&#32;** 🔁", status: "done" })).toBe("- ✅ Fix. **Text&#32;**\n");
+    expect(applyWishEdit("- ✅ Fix. **&nbsp;🔁 still**\n", { type: "set", line: 1, textMd: "Fix. **&nbsp;🔁 still**", status: "done" })).toBe("- ✅ Fix. **still**\n");
+    expect(applyWishEdit("- ✅ Fix. **&nbsp;🔁**\n", { type: "set", line: 1, textMd: "Fix. **&nbsp;🔁**", status: "done" })).toBe("- ✅ Fix.\n");
 
-    // 3. Prompt-time adoption does not mutate disk when stillCurrent() is false.
+    // 7. Prompt-time adoption does not mutate disk when stillCurrent() is false.
     const root = tempDir("pa-c2-r12-");
     const projectRoot = join(root, "proj");
     mkdirSync(projectRoot, { recursive: true });
@@ -1477,418 +1346,25 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(aborted).toBeNull();
     expect(readFileSync(todosPath, "utf8")).toBe("- [ ] Untouched human\n");
     expect(existsSync(join(projectRoot, PA_DIR))).toBe(false);
-  }, 15_000);
 
-  test("R13 regressions: BOM legacy moved row, MAX_BYTES no phantom promote, triage_items ownership updates, live loadOwnershipTodos mid-flight, wish repeat-hb/nested-emph/tab", async () => {
-    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
-    const { applyNoteOwnershipUpdates, readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
-
-    // 1. Pre-C2 BOM legacy hash moved off line 0 still matches so adoption revokes duplicates.
-    const bomLegacyHash = Bun.CryptoHasher.hash("sha256", "\uFEFF- [ ] Task <!-- pa:n1 -->\n", "hex");
-    const movedDup = "\uFEFF# Todos\n- [ ] Task <!-- pa:n1 -->\n- [ ] Task <!-- pa:n1 -->\n";
-    expect(matchesTodoOwnershipHash("- [ ] Task <!-- pa:n1 -->\n", 1, [bomLegacyHash])).toBe(true);
-    const adoptedBomDup = adoptTodosText(movedDup, { ownedTokensForNote: (id) => (id === 1 ? [bomLegacyHash] : undefined) });
-    expect(adoptedBomDup.ownershipUpdates).toEqual([{ noteId: 1, revoke: [bomLegacyHash], replace: [] }]);
-
-    // 2. writeTodoEdit near MAX_BYTES skips adoption without promoting unwritten IDs.
-    const bigRoot = tempDir("pa-c2-r13-max-");
-    const bigPath = join(bigRoot, "todos.md");
-    const legacyLine = "- [ ] Ship <!-- pa:n1 -->\n";
-    const legacyHash = Bun.CryptoHasher.hash("sha256", legacyLine, "hex");
-    const padLine = `- [ ] ${"x".repeat(80)}\n`;
-    const padCount = Math.floor((1024 * 1024 - 100) / padLine.length);
-    const nearMaxDoc = `${legacyLine}${padLine.repeat(padCount)}`;
-    writeFileSync(bigPath, nearMaxDoc);
-    let capturedUpdates: readonly { noteId: number; revoke: readonly string[]; replace: readonly { from: string; to: string }[] }[] = [];
-    const bigRes = writeTodoEdit(
-      bigPath,
-      bigPath,
-      todosRevision(bigPath, nearMaxDoc),
-      { type: "set", line: 2, current: "x".repeat(80), done: true },
-      () => {},
-      {
-        adopt: {
-          projectRoot: bigRoot,
-          projectId: "big",
-          allowedRoots: [bigRoot],
-          relPath: "todos.md",
-          ownedTokensForNote: (id) => (id === 1 ? [legacyHash] : undefined),
-          onOwnershipUpdate: (u) => {
-            capturedUpdates = u;
-          },
-        },
-      },
-    );
-    expect(bigRes).toBe("ok");
-    expect(capturedUpdates.every((u) => u.replace.length === 0)).toBe(true);
-
-    // 3. triage_items.ownership_json is read by readNoteOwnedTodoTokens and patched by applyNoteOwnershipUpdates.
-    const db = new Database(":memory:");
-    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
-    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
-    const filedObj = {
-      root: "/tmp/p",
-      route: ProjectRouteSchema.parse({ id: "p", root_path: "/tmp/p", notes_dir: ".meetings", raw_transcripts_dir: ".meetings/raw", todos_path: "todos.md", timeline_path: "timeline.md" }),
-      classification: { project_id: "p", confidence: 0.9, slug: "p", reason: "r", one_line_summary: "s", participants: [], suggested_new_folder_slug: "p", candidate_project_ids: ["p"] },
-      ownership: { raw: "r", note: "n", todos: [legacyHash], timeline: null, backups: [] },
-    };
-    db.run("INSERT INTO triage_items (id, note_id, status, ownership_json) VALUES (?, ?, 'pending', ?)", ["t1", 7, JSON.stringify(filedObj)]);
-    expect(readNoteOwnedTodoTokens(db, 7)).toEqual([legacyHash]);
-    applyNoteOwnershipUpdates(db, [{ noteId: 7, revoke: [legacyHash], replace: [] }]);
-    expect(readNoteOwnedTodoTokens(db, 7)).toEqual([]);
-    db.close();
-
-    // 4. Wish stripping handles repeated 🔁 before backslash hard break, nested emphasis, and tab after opener.
-    const repeatHb = "- ✅ Fix sorting 🔁 🔁\\\n  second line\n";
-    expect(parseWishes(applyWishEdit(repeatHb, { type: "set", line: 1, textMd: parseWishes(repeatHb).sections[0]!.wishes[0]!.textMd, status: "done" })).sections[0]?.wishes[0]?.status).toBe("done");
-    expect(applyWishEdit("- ✅ Fix ***🔁***\n", { type: "set", line: 1, textMd: "Fix ***🔁***", status: "done" })).toBe("- ✅ Fix\n");
-    expect(applyWishEdit("- ✅ Fix __*🔁*__\n", { type: "set", line: 1, textMd: "Fix __*🔁*__", status: "done" })).toBe("- ✅ Fix\n");
-    expect(applyWishEdit("- ✅ Fix. **🔁\tstill broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁\tstill broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
-
-    // 5. Mid-flight revocation via loadOwnershipTodos prevents deleting a surviving copy after await complete().
-    const liveRoot = tempDir("pa-c2-r13-live-");
-    const projectRoot = join(liveRoot, "proj");
-    mkdirSync(projectRoot, { recursive: true });
-    runGit(projectRoot, "init", "-q");
-    const todosPath = join(projectRoot, "todos.md");
-    const dupTask = "- [ ] Task <!-- pa:n1 -->\n";
-    const dupHash = Bun.CryptoHasher.hash("sha256", dupTask, "hex");
-    writeFileSync(todosPath, `${dupTask}${dupTask}`);
-    let liveStored: string[] = [dupHash];
-    const route = ProjectRouteSchema.parse({
-      id: "proj",
-      name: "Proj",
-      root_path: projectRoot,
-      todos_path: "todos.md",
-      timeline_path: "timeline.md",
-      notes_dir: ".personal-assistant/notes",
-      raw_transcripts_dir: ".personal-assistant/raw",
-    });
-    const config = ConfigSchema.parse({ version: 1, roots: { privat: liveRoot, projects: liveRoot } });
-    const classification: MeetingClassification = {
-      project_id: "proj",
-      confidence: 0.99,
-      slug: "proj",
-      reason: "test",
-      one_line_summary: "Sync",
-      participants: ["Anton"],
-      suggested_new_folder_slug: "proj",
-      candidate_project_ids: ["proj"],
-    };
-    await synthesizeMeeting({
-      note: sampleNote(1, "Mid-flight"),
-      route,
-      classification,
-      config,
-      hasOpenTodoSession: () => true,
-      loadOwnershipTodos: () => liveStored,
-      ownership: { raw: "r", note: "n", todos: [dupHash], timeline: null, backups: [] },
-      complete: (async () => {
-        // Simulate concurrent app delete of copy 1 + adoption upgrading copy 2 and revoking dupHash in DB.
-        writeFileSync(todosPath, "- [ ] Task <!-- pa id=surv1111 n=1 -->\n");
-        liveStored = [];
-        return {
-          data: { summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] },
-          providerId: "anthropic",
-          model: "test",
-        };
-      }) as Complete,
-      backupDir: join(liveRoot, "backups"),
-      homeDir: liveRoot,
-      isFileAllowed: () => true,
-      stillCurrent: () => true,
-      replay: { load: () => undefined, save: () => {} },
-    });
-    expect(readFileSync(todosPath, "utf8")).toBe("- [ ] Task <!-- pa id=surv1111 n=1 -->\n");
-  }, 15_000);
-
-  test("R14 regressions: crashed-first-run human-edit retry, cross-project scoping, snapshot kept on post-commit callback error, cross-file dedup, wish overlap/nested/NBSP", async () => {
-    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
-    const { applyNoteOwnershipUpdates, readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
-
-    // 1. Crashed first run + human rename before retry preserves the human edit (does not overwrite via marker-only fallback).
-    const root = tempDir("pa-c2-r14-");
-    const projectRoot = join(root, "proj");
-    mkdirSync(projectRoot, { recursive: true });
-    runGit(projectRoot, "init", "-q");
-    const todosPath = join(projectRoot, "todos.md");
-    const firstPublished = "- [ ] Ship <!-- pa id=e3689895 n=1 -->\n";
-    const humanEdited = "- [ ] Ship after QA <!-- pa id=e3689895 n=1 -->\n";
-    const firstTok = `id:e3689895:${todoOwnershipHash(firstPublished)}`;
-    writeFileSync(todosPath, humanEdited);
-    const route = ProjectRouteSchema.parse({
-      id: "proj",
-      name: "Proj",
-      root_path: projectRoot,
-      todos_path: "todos.md",
-      timeline_path: "timeline.md",
-      notes_dir: ".personal-assistant/notes",
-      raw_transcripts_dir: ".personal-assistant/raw",
-    });
-    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
-    const classification: MeetingClassification = {
-      project_id: "proj",
-      confidence: 0.99,
-      slug: "proj",
-      reason: "test",
-      one_line_summary: "Sync",
-      participants: ["Anton"],
-      suggested_new_folder_slug: "proj",
-      candidate_project_ids: ["proj"],
-    };
-    const cachedOut: SynthesisOutput = { summary_md: "Sync", todo_adds: ["Ship"], todo_completes: [], timeline_entries: [] };
-    await synthesizeMeeting({
-      note: sampleNote(1, "Retry"),
-      route,
-      classification,
-      config,
-      complete: fakeComplete(cachedOut),
-      backupDir: join(root, "backups"),
-      homeDir: root,
-      isFileAllowed: () => true,
-      stillCurrent: () => true,
-      replay: {
-        load: () => cachedOut,
-        save: () => {},
-        loadPendingTodos: () => ({
-          todos: [firstTok],
-          sha: Bun.CryptoHasher.hash("sha256", firstPublished, "hex"),
-          path: todosPath,
-          adds: { ship: "e3689895" },
-        }),
-      },
-    });
-    expect(readFileSync(todosPath, "utf8")).toBe(humanEdited);
-
-    // 2. Cross-project scoping prevents Project B from reading or revoking Project A's tokens.
-    const db = new Database(":memory:");
-    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
-    db.run("CREATE TABLE note_sync_state (note_id INTEGER PRIMARY KEY, routed_project_id TEXT, routed_root TEXT)");
-    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
-    db.run("INSERT INTO note_sync_state (note_id, routed_project_id, routed_root) VALUES (1, 'projA', '/tmp/a')");
-    db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, 1)", [
-      "openwhispr_ownership:1",
-      JSON.stringify({ raw: "r", note: "n", todos: ["tokA"], todosPath: "/tmp/a/todos.md", timeline: null }),
-    ]);
-    const scopeB = { projectId: "projB", projectRoot: "/tmp/b", absPath: "/tmp/b/todos.md", isTodoTarget: true };
-    const scopeA = { projectId: "projA", projectRoot: "/tmp/a", absPath: "/tmp/a/todos.md", isTodoTarget: true };
-    expect(readNoteOwnedTodoTokens(db, 1, scopeB)).toBeUndefined();
-    applyNoteOwnershipUpdates(db, [{ noteId: 1, revoke: ["tokA"], replace: [] }], () => 2, scopeB);
-    expect(readNoteOwnedTodoTokens(db, 1, scopeA)).toEqual(["tokA"]);
-    db.close();
-
-    // 3. Post-atomicWrite onOwnershipUpdate failure does NOT erase the permanent pre-adoption snapshot.
-    const snapRoot = tempDir("pa-c2-r14-snap-");
-    const snapTodos = join(snapRoot, "todos.md");
-    const legacyLine1 = "- [ ] Legacy task <!-- pa:n1 -->\n";
-    const legacyBefore = `${legacyLine1}- [ ] Other task\n`;
-    writeFileSync(snapTodos, legacyBefore);
-    expect(() =>
-      writeTodoEdit(
-        snapTodos,
-        snapTodos,
-        todosRevision(snapTodos, legacyBefore),
-        { type: "set", line: 2, current: "Other task", done: true },
-        () => {},
-        {
-          adopt: {
-            projectRoot: snapRoot,
-            projectId: "snap",
-            allowedRoots: [snapRoot],
-            relPath: "todos.md",
-            homeDir: snapRoot,
-            ownedTokensForNote: () => [Bun.CryptoHasher.hash("sha256", legacyLine1, "hex")],
-            onOwnershipUpdate: () => {
-              throw new Error("DB write failed");
-            },
-          },
-        },
-      ),
-    ).toThrow("DB write failed");
-    const snapDir = join(snapRoot, PA_DIR, "history", "pre-adoption");
-    expect(existsSync(snapDir)).toBe(true);
-
-    // 4. Cross-file ID inventory (existingIds) deduplicates a copied ID in a sibling list.
-    const siblingAdopted = adoptTodosText("- [ ] Copied <!-- pa id=abcd1234 -->\n", { existingIds: new Set(["abcd1234"]) });
-    expect(siblingAdopted.changed).toBe(true);
-    expect(parseTodoLines(siblingAdopted.content).tasks[0]?.marker?.id).not.toBe("abcd1234");
-
-    // 5. Wish overlapping spans (**🔁 🔁**), nested emphasis peel (***🔁* still broken**), and NBSP after opener.
-    expect(applyWishEdit("- ✅ Fix. **🔁 🔁**\n", { type: "set", line: 1, textMd: "Fix. **🔁 🔁**", status: "done" })).toBe("- ✅ Fix.\n");
-    expect(applyWishEdit("- ✅ Fix. ***🔁* still broken**\n", { type: "set", line: 1, textMd: "Fix. ***🔁* still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
-    expect(applyWishEdit("- ✅ Fix. **🔁\u00A0still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁\u00A0still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
-  }, 15_000);
-
-  test("R15 regressions: target switch todosPath guard, AST emphasis opener-pair safety, sibling legacy pending isolation", async () => {
-    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
-    const { readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
-
-    // 1. Switching todo_target to new.md with a copied task does not delete the copy in new.md.
-    const root = tempDir("pa-c2-r15-");
-    const projectRoot = join(root, "proj");
-    mkdirSync(projectRoot, { recursive: true });
-    runGit(projectRoot, "init", "-q");
-    const oldPath = join(projectRoot, "old.md");
-    const newPath = join(projectRoot, "new.md");
-    const copiedRow = "- [ ] Ship <!-- pa id=cccc3333 n=1 -->\n";
-    writeFileSync(oldPath, copiedRow);
-    writeFileSync(newPath, copiedRow);
-    const oldTok = `id:cccc3333:${todoOwnershipHash(copiedRow)}`;
-    const route = ProjectRouteSchema.parse({
-      id: "proj",
-      name: "Proj",
-      root_path: projectRoot,
-      todos_path: "new.md",
-      timeline_path: "timeline.md",
-      notes_dir: ".personal-assistant/notes",
-      raw_transcripts_dir: ".personal-assistant/raw",
-    });
-    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
-    const classification: MeetingClassification = {
-      project_id: "proj",
-      confidence: 0.99,
-      slug: "proj",
-      reason: "test",
-      one_line_summary: "Sync",
-      participants: ["Anton"],
-      suggested_new_folder_slug: "proj",
-      candidate_project_ids: ["proj"],
-    };
-    await synthesizeMeeting({
-      note: sampleNote(1, "Switch target"),
-      route,
-      classification,
-      config,
-      ownership: { raw: "r", note: "n", todos: [oldTok], todosPath: oldPath, projectId: "proj", projectRoot, timeline: null },
-      complete: fakeComplete({ summary_md: "Drop", todo_adds: [], todo_completes: [], timeline_entries: [] }),
-      backupDir: join(root, "backups"),
-      homeDir: root,
-      isFileAllowed: () => true,
-      stillCurrent: () => true,
-      replay: { load: () => undefined, save: () => {} },
-    });
-    expect(readFileSync(newPath, "utf8")).toBe(copiedRow);
-
-    // 2. Legacy ReplayEntry without pendingTodosPath is NOT exposed to sibling adoption (isTodoTarget: false).
-    const db = new Database(":memory:");
-    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
-    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
-    db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, 1)", [
-      "openwhispr_synthesis:5",
-      JSON.stringify({ sha: "s", routeId: "proj", output: { summary_md: "s", todo_adds: [], todo_completes: [], timeline_entries: [] }, pendingTodos: ["tok5"] }),
-    ]);
-    expect(readNoteOwnedTodoTokens(db, 5, { projectId: "proj", projectRoot, absPath: join(projectRoot, "sib.md"), isTodoTarget: false })).toBeUndefined();
-    db.close();
-
-    // 3. AST emphasis peeling never pairs two openers (**🔁 *still***, **🔁 *🔁* still broken**).
-    expect(applyWishEdit("- ✅ Fix. **🔁 *still***\n", { type: "set", line: 1, textMd: "Fix. **🔁 *still***", status: "done" })).toBe("- ✅ Fix. ***still***\n");
-    expect(applyWishEdit("- ✅ Fix. **🔁 *🔁* still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁 *🔁* still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
-    expect(applyWishEdit("- ✅ Fix. __🔁 _still___\n", { type: "set", line: 1, textMd: "Fix. __🔁 _still___", status: "done" })).toBe("- ✅ Fix. ___still___\n");
-  }, 15_000);
-
-  test("R16 regressions: unmodified crash-replay retains row, historical alias scoped lookup, skipped target switch preserves ownership, nested multi-🔁 emphasis", async () => {
-    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
-    const { applyNoteOwnershipUpdates, readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
-
-    // 1. Unmodified crash-replay with pendingAdds retains the newly added row and its ownership (never deletes it).
-    const firstRow = "- [ ] Send agenda <!-- pa id=e3689895 n=1 -->\n";
-    const firstTok = `id:e3689895:${todoOwnershipHash(firstRow)}`;
-    const replayedUnmod = applySynthesis(
-      firstRow,
-      "",
-      1,
-      { summary_md: "Sync", todo_adds: ["Send agenda"], todo_completes: [], timeline_entries: [] },
-      { ownershipTodos: [firstTok], pendingAddIds: { "send agenda": "e3689895" } },
-    );
-    expect(replayedUnmod.todos).toBe(firstRow);
-    expect(replayedUnmod.ownedTodos).toEqual([firstTok]);
-
-    // 2. Historical project alias resolves in readNoteOwnedTodoTokens & applyNoteOwnershipUpdates.
-    const db = new Database(":memory:");
-    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
-    db.run("CREATE TABLE note_sync_state (note_id INTEGER PRIMARY KEY, routed_project_id TEXT, routed_root TEXT)");
-    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
-    db.run("CREATE TABLE project_alias (id TEXT NOT NULL, project_id TEXT NOT NULL, root TEXT NOT NULL)");
-    db.run("INSERT INTO project_alias (id, project_id, root) VALUES ('old-alpha', 'alpha', '/tmp/a')");
-    db.run("INSERT INTO note_sync_state (note_id, routed_project_id, routed_root) VALUES (1, 'old-alpha', '/tmp/a')");
-    db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, 1)", [
-      "openwhispr_ownership:1",
-      JSON.stringify({ raw: "r", note: "n", todos: ["tokOld"], todosPath: "/tmp/a/todos.md", timeline: null }),
-    ]);
-    const scopeNew = { projectId: "alpha", projectRoot: "/tmp/a", absPath: "/tmp/a/todos.md", isTodoTarget: true };
-    expect(readNoteOwnedTodoTokens(db, 1, scopeNew)).toEqual(["tokOld"]);
-    applyNoteOwnershipUpdates(db, [{ noteId: 1, revoke: ["tokOld"], replace: [] }], () => 2, scopeNew);
-    expect(readNoteOwnedTodoTokens(db, 1, scopeNew)).toEqual([]);
-    db.close();
-
-    // 3. Nested multiple 🔁 inside emphasis strips cleanly in sequential AST passes without stray asterisks.
-    for (const md of [
-      "- ✅ Fix. **🔁 *🔁***\n",
-      "- ✅ Fix. ***🔁* *🔁***\n",
-      "- ✅ Fix. **🔁 _🔁_**\n",
-      "- ✅ Fix. ***🔁* 🔁**\n",
-    ]) {
-      const wish = parseWishes(md).sections[0]!.wishes[0]!;
-      expect(applyWishEdit(md, { type: "set", line: 1, textMd: wish.textMd, status: "done" })).toBe("- ✅ Fix.\n");
-    }
-  });
-
-  test("R17 regressions: multi-move project_alias, removeMeetingFiles uses ownership.todosPath, contiguous wsChars across ** with entities", async () => {
-    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
-    const { readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
-
-    // 1. Multi-move project_alias matches second historical root (not just first .get() row).
-    const db = new Database(":memory:");
-    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
-    db.run("CREATE TABLE note_sync_state (note_id INTEGER PRIMARY KEY, routed_project_id TEXT, routed_root TEXT)");
-    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
-    db.run("CREATE TABLE project_alias (id TEXT NOT NULL, project_id TEXT NOT NULL, root TEXT NOT NULL)");
-    db.run("INSERT INTO project_alias (id, project_id, root) VALUES ('alpha', 'alpha', '/tmp/r1')");
-    db.run("INSERT INTO project_alias (id, project_id, root) VALUES ('alpha', 'alpha', '/tmp/r2')");
-    db.run("INSERT INTO note_sync_state (note_id, routed_project_id, routed_root) VALUES (1, 'alpha', '/tmp/r2')");
-    db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, 1)", [
-      "openwhispr_ownership:1",
-      JSON.stringify({ raw: "r", note: "n", todos: ["tokR2"], todosPath: "/tmp/r3/todos.md", timeline: null }),
-    ]);
-    expect(readNoteOwnedTodoTokens(db, 1, { projectId: "alpha", projectRoot: "/tmp/r3", absPath: "/tmp/r3/todos.md", isTodoTarget: true })).toEqual(["tokR2"]);
-    db.close();
-
-    // 2. removeMeetingFiles cleans up ownership.todosPath even when route.todos_path points at a different file.
-    const root = tempDir("pa-c2-r17-");
-    const projectRoot = join(root, "proj");
-    mkdirSync(projectRoot, { recursive: true });
-    runGit(projectRoot, "init", "-q");
+    // 8. removeMeetingFiles cleans up cross-file indexed items even when route.todos_path points at a different file.
     const oldPath = join(projectRoot, "old.md");
     const newPath = join(projectRoot, "new.md");
     const ownedLine = "- [ ] Cleanup me <!-- pa id=cln11111 n=5 -->\n";
     writeFileSync(oldPath, `${ownedLine}- [ ] Keep human\n`);
     writeFileSync(newPath, "- [ ] Other file\n");
-    const route = ProjectRouteSchema.parse({
-      id: "proj",
-      name: "Proj",
-      root_path: projectRoot,
-      todos_path: "new.md",
-      timeline_path: "timeline.md",
-      notes_dir: ".personal-assistant/notes",
-      raw_transcripts_dir: ".personal-assistant/raw",
-    });
-    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
     removeMeetingFiles({
       noteId: 5,
-      route,
+      route: { ...route, todos_path: "new.md" },
       root: projectRoot,
       config,
-      ownership: { raw: "r", note: "n", todos: [`id:cln11111:${todoOwnershipHash(ownedLine)}`], todosPath: oldPath, timeline: null },
+      ownership: { raw: "r", note: "n", timeline: null },
+      ownedTodoItems: [{ itemId: "cln11111", text: "Cleanup me", fileRel: "old.md" }],
       homeDir: root,
       keepPaths: [],
       isFileAllowed: () => true,
     });
     expect(readFileSync(oldPath, "utf8")).toBe("- [ ] Keep human\n");
     expect(readFileSync(newPath, "utf8")).toBe("- [ ] Other file\n");
-
-    // 3. Contiguous wsChars across emphasis boundaries preserves ** when HTML entities supply whitespace.
-    expect(applyWishEdit("- ✅ Fix. **Text&#32;** 🔁\n", { type: "set", line: 1, textMd: "Fix. **Text&#32;** 🔁", status: "done" })).toBe("- ✅ Fix. **Text&#32;**\n");
-    expect(applyWishEdit("- ✅ Fix. **&nbsp;🔁 still**\n", { type: "set", line: 1, textMd: "Fix. **&nbsp;🔁 still**", status: "done" })).toBe("- ✅ Fix. **still**\n");
-    expect(applyWishEdit("- ✅ Fix. **&nbsp;🔁**\n", { type: "set", line: 1, textMd: "Fix. **&nbsp;🔁**", status: "done" })).toBe("- ✅ Fix.\n");
-  });
+  }, 15_000);
 });

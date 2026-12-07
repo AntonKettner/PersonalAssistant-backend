@@ -57,8 +57,6 @@ export function parseTrailingMarker(body: string): ParsedTrailingMarker {
   };
 }
 
-const sha256 = (value: string) => Bun.CryptoHasher.hash("sha256", value, "hex");
-
 // Removes a trailing PA marker and any file-level BOM while keeping text, hard-break suffix, and line ending intact.
 export function stripPaMarkerFromLine(line: string): string {
   const withoutBom = line.startsWith("\uFEFF") ? line.slice(1) : line;
@@ -66,49 +64,4 @@ export function stripPaMarkerFromLine(line: string): string {
   const body = ending ? withoutBom.slice(0, -ending.length) : withoutBom;
   const parsed = parseTrailingMarker(body);
   return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}${ending}`;
-}
-
-export const todoOwnershipHash = (line: string): string => sha256(stripPaMarkerFromLine(line));
-
-// Encodes item ID with marker-independent, BOM-independent content hash when an ID exists.
-export function todoOwnershipToken(line: string): string {
-  const withoutBom = line.startsWith("\uFEFF") ? line.slice(1) : line;
-  const ending = /\r?\n$/.exec(withoutBom)?.[0] ?? "";
-  const body = ending ? withoutBom.slice(0, -ending.length) : withoutBom;
-  const parsed = parseTrailingMarker(body);
-  const hash = todoOwnershipHash(line);
-  return parsed.marker?.id ? `id:${parsed.marker.id}:${hash}` : hash;
-}
-
-// Accepts id-scoped tokens (BOM-invariant), marker-stripped hashes, stored legacy whole-line hashes, and legacy hashes after adoption.
-export function matchesTodoOwnershipHash(line: string, noteId: number, storedHashes: readonly string[]): boolean {
-  if (storedHashes.length === 0) return false;
-  const withoutBom = line.startsWith("\uFEFF") ? line.slice(1) : line;
-  const ending = /\r?\n$/.exec(withoutBom)?.[0] ?? "";
-  const body = ending ? withoutBom.slice(0, -ending.length) : withoutBom;
-  const parsed = parseTrailingMarker(body);
-  const contentHash = todoOwnershipHash(line);
-  if (parsed.marker?.id) {
-    if (storedHashes.includes(`id:${parsed.marker.id}:${contentHash}`)) return true;
-    // Compatibility with tokens stored before BOM-stripping when a row moves on/off line 0.
-    const withBomHash = sha256(`\uFEFF${parsed.bodyBeforeMarker}${parsed.trailingSpaces}${ending}`);
-    if (storedHashes.includes(`id:${parsed.marker.id}:${withBomHash}`)) return true;
-  }
-  const legacyOnly = storedHashes.filter((entry) => !entry.startsWith("id:"));
-  if (legacyOnly.length === 0) return false;
-  if (
-    legacyOnly.includes(contentHash) ||
-    legacyOnly.includes(sha256(line)) ||
-    legacyOnly.includes(sha256(withoutBom)) ||
-    legacyOnly.includes(sha256(`\uFEFF${withoutBom}`))
-  ) {
-    return true;
-  }
-  if (parsed.marker && !parsed.marker.legacy && parsed.marker.noteId === noteId) {
-    const withSameSpacing = `${parsed.bodyBeforeMarker}${parsed.leadingSpaces}<!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
-    if (legacyOnly.includes(sha256(withSameSpacing)) || legacyOnly.includes(sha256(`\uFEFF${withSameSpacing}`))) return true;
-    const canonicalLegacy = `${parsed.bodyBeforeMarker.replace(/[ \t]+$/, "")} <!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
-    if (canonicalLegacy !== withSameSpacing && (legacyOnly.includes(sha256(canonicalLegacy)) || legacyOnly.includes(sha256(`\uFEFF${canonicalLegacy}`)))) return true;
-  }
-  return false;
 }

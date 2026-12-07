@@ -236,6 +236,7 @@ async function main() {
       } catch {
         log("openwhispr.poll");
       }
+      void watcher.writer.sweepAll().catch(() => {});
     };
     if (!shutdown.signal.aborted) {
       const loop = () => {

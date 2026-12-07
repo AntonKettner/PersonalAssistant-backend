@@ -7,15 +7,19 @@ export const MAX_BYTES = 1024 * 1024;
 
 export class TodosTooLargeError extends Error {}
 
-/** Names the file and the content a list was read from; an edit made against another revision is refused. */
+// Names the file and the content a list was read from; an edit made against another revision is refused unless per-item revision matches.
 export const todosRevision = (path: string, text: string) => Bun.CryptoHasher.hash("sha256", `${path}\0${text}`, "hex").slice(0, 16);
 
-/** Text an edit writes back byte for byte: well-formed, no U+FFFD, and no lone CR (a break edits don't split on). */
+// Per-item revision hash: unchanged when unrelated items in the same file are added, removed, or shifted.
+export const todoItemRevision = (path: string, id: string, done: boolean, text: string) =>
+  Bun.CryptoHasher.hash("sha256", `${path}\0${id}\0${done ? 1 : 0}\0${text}`, "hex").slice(0, 16);
+
+// Text an edit writes back byte for byte: well-formed, no U+FFFD, and no lone CR (a break edits don't split on).
 export const editableText = (text: string) => text.isWellFormed() && !text.includes("\uFFFD") && !/\r(?!\n)/.test(text);
 
 export type TodosFile = { text: string; editable: boolean };
 
-/** Reads a todos file the one way the list and edits share; undefined when missing, throws when unreadable. */
+// Reads a todos file the one way the list and edits share; undefined when missing, throws when unreadable.
 export function readTodos(path: string): TodosFile | undefined {
   const bytes = readRegularFile(path, MAX_BYTES + 1);
   if (bytes === undefined) return undefined;
@@ -36,7 +40,7 @@ export const sqliteUtcToIso = (value: string | null) =>
 
 export { parseTaskLine as taskLine };
 
-/** Task lines of a todos file (top-level and nested); a trailing PA marker names the item id and/or meeting. Throws on an unclosed fence. */
+// Task lines of a todos file (top-level and nested); a trailing PA marker names the item id and/or meeting. Throws on an unclosed fence.
 export function parseTodos(source: string, meeting: (noteId: number) => TodoMeeting | null): TodoItem[] {
   const { tasks } = parseTodoLines(source, "Todos file");
   const seenIds = new Set<string>();
@@ -56,27 +60,101 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
   });
 }
 
-type Project = { projectId: string; name: string; root: string; todosPath: string };
+type Project = {
+  projectId: string;
+  name: string;
+  root: string;
+  todosPath: string;
+  todoFiles?: readonly string[];
+};
 
-/** Reads every project's todos file; a file that can't be read is reported, never thrown. */
+// Reads every mapped todos file for each project; a file that can't be read is reported, never thrown.
 export function listTodos(projects: readonly Project[], deps: {
-  /** The file to read and whether a symlink redirects it, which makes it read-only. */
-  target: (project: Project) => { path: string; redirected: boolean };
+  // The file to read and whether a symlink or write policy makes it read-only.
+  target: (project: Project, relPath?: string) => { path: string; redirected: boolean };
   read: (path: string) => TodosFile | undefined;
   meeting: (noteId: number) => TodoMeeting | null;
+  onFileRead?: (listedPath: string, revision: string, text: string) => void;
 }): TodosProject[] {
   return projects.map((project) => {
     const { projectId, name, root, todosPath } = project;
-    const path = join(root, todosPath);
-    const none = { projectId, name, root, path, revision: null, editable: false, items: [] };
-    try {
-      const target = deps.target(project);
-      const file = deps.read(target.path);
-      if (file === undefined) return { ...none, state: "missing" };
-      return { projectId, name, root, path, state: "ready", revision: todosRevision(path, file.text),
-        editable: file.editable && !target.redirected, items: parseTodos(file.text, deps.meeting) };
-    } catch {
-      return { ...none, state: "unreadable" };
+    const primaryPath = join(root, todosPath);
+    const none = { projectId, name, root, path: primaryPath, revision: null, editable: false, items: [] };
+    const relPaths = project.todoFiles && project.todoFiles.length > 0
+      ? [...new Set([todosPath, ...project.todoFiles])]
+      : [todosPath];
+    const multiFile = relPaths.length > 1;
+
+    if (!multiFile) {
+      try {
+        const target = deps.target(project, todosPath);
+        const file = deps.read(target.path);
+        if (file === undefined) return { ...none, state: "missing" };
+        const revision = todosRevision(primaryPath, file.text);
+        deps.onFileRead?.(primaryPath, revision, file.text);
+        return {
+          projectId,
+          name,
+          root,
+          path: primaryPath,
+          state: "ready",
+          revision,
+          editable: file.editable && !target.redirected,
+          items: parseTodos(file.text, deps.meeting),
+        };
+      } catch {
+        return { ...none, state: "unreadable" };
+      }
     }
+
+    const items: TodoItem[] = [];
+    const seenAbs = new Set<string>();
+    let primaryRevision: string | null = null;
+    let primaryEditable = false;
+    let anyReady = false;
+    let anyError = false;
+
+    for (const relPath of relPaths) {
+      const listedPath = join(root, relPath);
+      const isPrimary = relPath === todosPath;
+      try {
+        const target = deps.target(project, relPath);
+        if (seenAbs.has(target.path)) continue;
+        seenAbs.add(target.path);
+        const file = deps.read(target.path);
+        if (file === undefined) continue;
+        const fileRev = todosRevision(listedPath, file.text);
+        deps.onFileRead?.(listedPath, fileRev, file.text);
+        const fileEditable = file.editable && !target.redirected;
+        if (isPrimary) {
+          primaryRevision = fileRev;
+          primaryEditable = fileEditable;
+        }
+        anyReady = true;
+        const parsed = parseTodos(file.text, deps.meeting);
+        for (const item of parsed) {
+          items.push({
+            ...item,
+            file: relPath,
+            editable: fileEditable,
+            itemRevision: todoItemRevision(listedPath, item.id, item.done, item.text),
+          });
+        }
+      } catch {
+        anyError = true;
+      }
+    }
+
+    if (!anyReady) return { ...none, state: anyError ? "unreadable" : "missing" };
+    return {
+      projectId,
+      name,
+      root,
+      path: primaryPath,
+      state: "ready",
+      revision: primaryRevision,
+      editable: primaryEditable,
+      items,
+    };
   });
 }
