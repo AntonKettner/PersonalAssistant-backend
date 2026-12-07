@@ -322,6 +322,7 @@ export function preflightMeeting(
 
 export const MeetingOwnershipSchema = z.object({
   raw: z.string(), note: z.string(), todos: z.array(z.string()), timeline: z.string().nullable(),
+  backups: z.array(z.string()).optional(),
 });
 export type MeetingOwnership = z.infer<typeof MeetingOwnershipSchema>;
 const contentHash = (text: string) => Bun.CryptoHasher.hash("sha256", text, "hex");
@@ -492,8 +493,9 @@ export async function synthesizeMeeting(options: {
   ];
   const changed = writes.filter(({ content, current }) => content !== current);
   const backupTargets = changed.map(({ key }) => live.candidates[key]);
+  const createdBackups: string[] = [];
   if (backupTargets.length > 0) {
-    if (touchesPa) backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, backupTargets, homeDir);
+    if (touchesPa) createdBackups.push(...backupToPaHistory(live.routeRoot, route.id, live.allowedRoots, backupTargets, homeDir));
     else backupFiles(backupTargets, backupDir, live.routeRoot, live.allowedRoots);
   }
 
@@ -523,6 +525,7 @@ export async function synthesizeMeeting(options: {
         .filter((line) => !oldTodos.has(line) || options.ownership?.todos.includes(contentHash(line))).map(contentHash)
       : [],
     timeline: block ? contentHash(lines.slice(block.from, block.to + 1).join("")) : null,
+    backups: [...new Set([...(options.ownership?.backups ?? []), ...createdBackups])],
   };
   return { ...live.paths, ownership };
 }

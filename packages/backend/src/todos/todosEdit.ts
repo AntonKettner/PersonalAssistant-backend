@@ -141,6 +141,7 @@ export function writeTodoEdit(
   if (!file.editable) return "unsupported";
   try {
     const next = applyTodoEdit(file.text, edit);
+    if (next === file.text) return "ok";
     // Every write leaves a file the list still shows editable, so typed text can't lock it.
     if (Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) return "unsupported";
     if (!listsAsEdited(file.text, next, edit)) return "unsupported";

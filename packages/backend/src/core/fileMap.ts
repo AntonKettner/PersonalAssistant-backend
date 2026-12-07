@@ -31,11 +31,12 @@ export const PA_DEFAULTS = {
   inbox: `${PA_DIR}/inbox`,
 } as const;
 
-const mapPath = z.preprocess((value) => (value === null ? "" : value), z.string());
+const INVALID_TYPE_PATH = "\x00invalid-type";
+const mapPath = z.preprocess((value) => (typeof value === "string" ? value : value === null ? "" : INVALID_TYPE_PATH), z.string());
 
 export const ProjectMapOverridesSchema = z.object({
   wishes: mapPath.optional(),
-  todos: z.array(mapPath).optional(),
+  todos: z.preprocess((value) => (value === null ? [] : Array.isArray(value) ? value : [INVALID_TYPE_PATH]), z.array(mapPath)).optional(),
   todo_target: mapPath.optional(),
   timeline: mapPath.optional(),
   meetings: mapPath.optional(),
@@ -45,7 +46,7 @@ export const ProjectMapOverridesSchema = z.object({
 
 export const ProjectConfigSchema = z.object({
   id: SlugIdSchema.optional(),
-  map: ProjectMapOverridesSchema.optional(),
+  map: z.preprocess((value) => (value === null ? undefined : value), ProjectMapOverridesSchema).optional(),
 }).strict();
 
 export type ProjectMapOverrides = z.infer<typeof ProjectMapOverridesSchema>;
@@ -163,6 +164,7 @@ export function validateMapEntry(
   const fail = (reason: string): ValidatedMapEntry => ({
     kind, path: relPath, absPath: null, valid: false, readOnly: true, reason,
   });
+  if (relPath === INVALID_TYPE_PATH) return fail("Invalid path: expected a string");
   const syntaxErr = validateRelativeSubpath(relPath);
   if (syntaxErr) return fail(`Invalid path: ${syntaxErr}`);
   if (hasNodeModulesSegment(relPath)) return fail("Path must not target node_modules");

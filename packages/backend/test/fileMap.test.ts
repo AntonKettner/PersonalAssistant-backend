@@ -734,16 +734,25 @@ describe("C1b: Folder and file map", () => {
     });
     const srv = { timeout: () => {} };
 
-    // Broken config.yaml on alpha -> GET /api/routes shows error & rawGitSafe: false; GET /api/todos shows editable: false.
+    // Broken config.yaml on alpha -> GET /api/routes shows error & rawGitSafe: false; GET /api/todos flips existing file to editable: false.
+    mkdirSync(join(h.alphaRoot, ".todos"), { recursive: true });
+    writeFileSync(join(h.alphaRoot, ".todos", "README.md"), "- [ ] Seeded task\n");
     writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), "map: [broken");
     const routesRes = await (await api(new Request("http://localhost/api/routes"), srv)).json() as { pathStatus: { routeId: string; rawGitSafe: boolean; message: string | null }[] };
     const alphaStatus = routesRes.pathStatus.find((p) => p.routeId === "alpha")!;
     expect(alphaStatus.rawGitSafe).toBe(false);
     expect(alphaStatus.message).toContain("invalid YAML");
-    const brokenTodosRes = await (await api(new Request("http://localhost/api/todos"), srv)).json() as { projects: { root: string; editable: boolean }[] };
-    expect(brokenTodosRes.projects.find((p) => p.root === h.alphaRoot)?.editable).toBe(false);
+    const brokenTodosRes = await (await api(new Request("http://localhost/api/todos"), srv)).json() as { projects: { root: string; state: string; editable: boolean }[] };
+    expect(brokenTodosRes.projects.find((p) => p.root === h.alphaRoot)).toMatchObject({ state: "ready", editable: false });
 
-    // Unquoted blank YAML `todo_target:` (parsed as null) skips per-entry instead of becoming configError.
+    // Unquoted blank YAML `todo_target:` and non-string map values (`false`, `2026`) fail per-entry instead of project-wide configError.
+    writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), "id: alpha\nmap:\n  todo_target: false\n  todos:\n    - notes.md\n    - 2026\n");
+    const badTypes = h.registry.effectiveMap("alpha", true)!;
+    expect(badTypes.configError).toBeNull();
+    expect(badTypes.todo_target).toMatchObject({ valid: false, reason: "Invalid path: expected a string" });
+    expect(badTypes.todos.find((t) => t.path === "notes.md")?.valid).toBe(true);
+    expect(badTypes.todos.some((t) => !t.valid && t.reason === "Invalid path: expected a string")).toBe(true);
+
     writeFileSync(join(h.alphaRoot, PA_CONFIG_FILE), "id: alpha\nmap:\n  todo_target:\n");
     const blankTarget = h.registry.effectiveMap("alpha", true)!;
     expect(blankTarget.configError).toBeNull();
