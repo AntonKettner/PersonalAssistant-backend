@@ -77,15 +77,30 @@ type RouteRoot = { id: string; root: string | null; name?: string };
 
 const LEGACY_MANUAL_KEY = "automations.chat_wishes.projects";
 const SEEDED_KEY = "project_registry.seeded";
+const PENDING_ROUTES_KEY = "project_registry.pending_routes";
 const CACHE_MS = 60_000;
 const SCAN_DEPTH = 3;
 const SCAN_BUDGET = 2000;
 
+const OriginSchema = z.enum(["route", "t3", "manual"]);
+const OpSchema: z.ZodType<Op> = z.discriminatedUnion("op", [
+  z.object({ op: z.literal("insert"), id: z.string(), root: z.string(), name: z.string(), origin: OriginSchema }),
+  z.object({ op: z.literal("move"), id: z.string(), from: z.string(), root: z.string(), name: z.string().optional() }),
+  z.object({ op: z.literal("name"), id: z.string(), name: z.string() }),
+  z.object({ op: z.literal("origin"), id: z.string(), origin: OriginSchema }),
+  z.object({ op: z.literal("wishes"), id: z.string(), on: z.boolean() }),
+  z.object({ op: z.literal("alias"), id: z.string(), root: z.string(), project: z.string() }),
+  z.object({ op: z.literal("parent"), id: z.string(), parent: z.string().nullable() }),
+  z.object({ op: z.literal("delete"), id: z.string() }),
+]);
+const PendingRoutesSchema = z.object({ routesHash: z.string(), ops: z.array(OpSchema) });
 const FileMapSchema = z.array(z.object({
   kind: z.enum(["todos", "todo_target", "wishes", "inbox", "timeline", "meetings", "raw_transcripts"]), path: z.string(),
 }));
 const ManualSchema = z.array(z.object({ name: z.string().min(1), root: z.string().min(1) }));
 const FiledSchema = z.object({ root: z.string(), route: z.object({ id: z.string() }) });
+
+export const routesHash = (routes: Settings["routes"]) => Bun.CryptoHasher.hash("sha256", JSON.stringify(routes), "hex");
 
 const hasLiveT3 = (member: Pick<Member, "t3Status">) => member.t3Status === "verified" || member.t3Status === "ambiguous";
 
@@ -182,11 +197,15 @@ export function decide(state: RegistryState, change: Change, opts?: { breakCycle
       if (!t3Readable) return done({ op: "origin", id: member.id, origin: "t3" });
       return withCycleBreaks(member.id, { op: "delete", id: member.id });
     }
+    if (member.t3Status === "ambiguous") return refuse("unknown", `${member.root} was not added by hand`);
+    if (!t3Readable && !(member.origin === "manual" && member.t3Status === "missing")) {
+      return refuse("unknown", `${member.root} was not added by hand`);
+    }
     if (member.wishes) {
       if (member.origin === "manual" && hasLiveT3(member)) {
         return done({ op: "wishes", id: member.id, on: false }, { op: "origin", id: member.id, origin: "t3" });
       }
-      if (member.origin === "manual" && member.t3Status === "missing") {
+      if ((member.origin === "manual" || (member.origin === "t3" && t3Readable)) && member.t3Status === "missing") {
         return withCycleBreaks(member.id, { op: "delete", id: member.id });
       }
       return done({ op: "wishes", id: member.id, on: false });
@@ -207,6 +226,9 @@ export function decide(state: RegistryState, change: Change, opts?: { breakCycle
     return refuse("outside", `${root} is outside the configured roots`);
   }
   if (owner && (change.id === undefined || owner.id === change.id)) {
+    if (change.kind === "route" && change.known && owner.origin === "route" && owner.root !== root) {
+      return withCycleBreaks(owner.id, { op: "move", id: owner.id, from: owner.root, root, ...(change.name !== undefined ? { name: change.name } : {}) });
+    }
     const ops: Op[] = [];
     if (origin === "route" && owner.origin !== "route") ops.push({ op: "origin", id: owner.id, origin: "route" });
     if (change.kind === "route" && change.name !== undefined && change.name !== owner.name) {
@@ -249,7 +271,7 @@ export function step(state: RegistryState, op: Op): RegistryState {
     case "move":
       return {
         ...members((m) => m.id === op.id ? { ...m, root: op.root, name: op.name ?? m.name, t3Status: "missing" } : m),
-        aliases: [...state.aliases, { id: op.id, root: op.from, project: op.id }],
+        aliases: sameRoot(op.from, op.root) ? state.aliases : [...state.aliases, { id: op.id, root: op.from, project: op.id }],
       };
     case "name":
       return members((m) => m.id === op.id ? { ...m, name: op.name } : m);
@@ -292,7 +314,7 @@ export function planRoutes(state: RegistryState, previous: readonly RouteRoot[],
   for (const item of next) {
     if (item.root === null) continue;
     const holder = current.members.find((m) => m.id === item.id);
-    if (before.has(item.id) && holder?.origin === "route" && !sameRoot(holder.root, item.root)) {
+    if (before.has(item.id) && holder?.origin === "route" && holder.root !== item.root) {
       pendingMoves.push({ ...item, root: item.root });
     } else {
       rest.push(item);
@@ -356,7 +378,9 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       case "move":
         db.run(`UPDATE project_registry SET root = ?, root_key = ?, name = COALESCE(?, name), t3_project_id = NULL, t3_status = 'missing',
           file_map_json = NULL, map_generated_at = NULL WHERE id = ?`, [op.root, rootKey(op.root), op.name ?? null, op.id]);
-        db.run("INSERT OR IGNORE INTO project_alias (id, root, root_key, project_id) VALUES (?, ?, ?, ?)", [op.id, op.from, rootKey(op.from), op.id]);
+        if (!sameRoot(op.from, op.root)) {
+          db.run("INSERT OR IGNORE INTO project_alias (id, root, root_key, project_id) VALUES (?, ?, ?, ?)", [op.id, op.from, rootKey(op.from), op.id]);
+        }
         return;
       case "name":
         db.run("UPDATE project_registry SET name = ? WHERE id = ? AND name != ?", [op.name, op.id, op.name]);
@@ -519,6 +543,9 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     return { ops, next: current };
   }
 
+  const deletePendingRoutes = () => db.run("DELETE FROM kv_state WHERE key = ?", [PENDING_ROUTES_KEY]);
+  const readPendingRoutes = () => parseJson(PendingRoutesSchema, getKv(db, PENDING_ROUTES_KEY));
+
   function sync(settings: Settings): void {
     const t3 = discoverT3Projects(settings, homeDir);
     lastT3Readable = t3.ok;
@@ -527,6 +554,12 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         const seeded = seed(settings, t3, state(settings, t3.ok));
         seeded.ops.forEach(execute);
         setKv(db, SEEDED_KEY, String(now()), now());
+      }
+      const pendingRaw = getKv(db, PENDING_ROUTES_KEY);
+      if (pendingRaw !== null) {
+        const pending = parseJson(PendingRoutesSchema, pendingRaw);
+        if (pending && pending.routesHash === routesHash(settings.routes)) pending.ops.forEach(execute);
+        deletePendingRoutes();
       }
       if (t3.ok) bind(t3.rows);
       const synced = computeSync(settings, t3, state(settings, t3.ok));
@@ -579,7 +612,13 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
         if (!item.isDirectory() || budget-- <= 0) continue;
         if (children.has(rootKey(path))) continue;
         if (item.name === ".todos") {
-          for (const file of list(path)) if (file.isFile() && file.name.endsWith(".md")) add("todos", `${relative}/${file.name}`);
+          for (const file of list(path)) {
+            if (!file.isFile() || !file.name.endsWith(".md")) continue;
+            add("todos", `${relative}/${file.name}`);
+            if (depth === 1 && file.name === "README.md" && !map.some((entry) => entry.kind === "todo_target")) {
+              add("todo_target", `${relative}/${file.name}`);
+            }
+          }
           continue;
         }
         if (depth === 1 && item.name === ".chat-wishes") {
@@ -633,8 +672,12 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
   const t3Stamp = (settings: Settings) => {
     const path = defaultStateDb(settings, homeDir);
     return [path, `${path}-wal`].map((file) => {
-      const stat = statSync(file, { throwIfNoEntry: false });
-      return stat ? `${stat.mtimeMs}:${stat.size}` : "-";
+      try {
+        const stat = statSync(file, { throwIfNoEntry: false });
+        return stat ? `${stat.mtimeMs}:${stat.size}` : "-";
+      } catch {
+        return "unreadable";
+      }
     }).join("|");
   };
 
@@ -672,6 +715,10 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
     const byRoot = t3.ok ? t3ProjectsByRoot(t3.rows, homeDir) : null;
     let preview = state(settings, t3.ok);
     if (!getKv(db, SEEDED_KEY)) preview = seed(settings, t3, preview).next;
+    const pending = readPendingRoutes();
+    if (pending && pending.routesHash === routesHash(settings.routes)) {
+      for (const op of pending.ops) preview = step(preview, op);
+    }
     if (byRoot) preview = overlayT3(preview, byRoot);
     preview = computeSync(settings, t3, preview).next;
     if (byRoot) preview = overlayT3(preview, byRoot);
@@ -798,13 +845,36 @@ export function createProjectRegistry(options: { db: Database; settings: () => S
       list();
       return planRoutes(state(nextSettings ?? options.settings()), routeRoots(previous), routeRoots(next)).conflict;
     },
+    // Journals planned route ops before writing routes.yaml so a crash before commit replays cleanly on reopen.
+    stageRoutes(previous: readonly ProjectRoute[], next: readonly ProjectRoute[], nextSettings: Settings): void {
+      list();
+      const plan = planRoutes(state(nextSettings), routeRoots(previous), routeRoots(next));
+      if (plan.conflict) throw new RegistryConflictError(plan.conflict);
+      setKv(db, PENDING_ROUTES_KEY, JSON.stringify({ routesHash: routesHash(nextSettings.routes), ops: plan.ops }), now());
+    },
+    clearPendingRoutes(): void {
+      deletePendingRoutes();
+    },
     // A settings save: a changed root moves its route project, a new route registers, a removed one keeps its other memberships.
     applyRoutes(previous: readonly ProjectRoute[], next: readonly ProjectRoute[], nextSettings?: Settings): void {
-      list();
       const settings = nextSettings ?? options.settings();
+      const pending = readPendingRoutes();
+      if (pending && pending.routesHash === routesHash(settings.routes)) {
+        write(() => {
+          pending.ops.forEach(execute);
+          deletePendingRoutes();
+        });
+        mapUnmapped(settings);
+        return;
+      }
+      list();
       const plan = planRoutes(state(settings), routeRoots(previous), routeRoots(next));
       if (plan.conflict) throw new RegistryConflictError(plan.conflict);
-      commit(plan.ops, settings);
+      write(() => {
+        plan.ops.forEach(execute);
+        deletePendingRoutes();
+      });
+      mapUnmapped(settings);
     },
     setParent: (id: string, parent: string | null) => apply({ kind: "parent", id, parent }).ok,
     regenerateMap: (id: string) => buildMaps([id], options.settings(), { seedLinks: false }),

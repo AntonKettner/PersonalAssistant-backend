@@ -65,15 +65,18 @@ function resolvePaBin(path: string | undefined): string | null {
   return existsSync(bundled) ? bundled : resolveCli("pa", path);
 }
 
-// Manual Wishes projects: explicit wishes entries, plus orphaned T3 folders that still hold a plain '.chat-wishes' directory.
+// Manual Wishes projects: explicit wishes entries (excluding ambiguous or outage-frozen T3 entries), plus orphaned T3 folders with a plain '.chat-wishes' dir.
 export function createManualProjects(registry: ProjectRegistry): ManualProjects {
   return {
     list: () => {
       const entries = registry.list();
       const readable = registry.t3Readable();
       return entries
-        .filter(({ origin, wishes, t3Status, root }) =>
-          wishes || (readable && origin === "t3" && t3Status === "missing" && registry.admits(root) && isPlainPath(join(root, WISHES_DIR), "dir")))
+        .filter(({ origin, wishes, t3Status, root }) => {
+          if (t3Status === "ambiguous") return false;
+          if (!readable) return wishes && origin === "manual" && t3Status === "missing";
+          return wishes || (origin === "t3" && t3Status === "missing" && registry.admits(root) && isPlainPath(join(root, WISHES_DIR), "dir"));
+        })
         .map(({ name, root }) => ({ name, root }));
     },
     add: (name, root) => registry.addToWishes(name, root),

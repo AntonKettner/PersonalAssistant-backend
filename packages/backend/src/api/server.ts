@@ -354,6 +354,9 @@ export function createApi(deps: ApiDeps) {
         return candidate;
       }, true, (written) => {
         watcher.registry.applyRoutes(previous, written.routes.routes, written);
+      }, {
+        beforeWrite: (candidate) => watcher.registry.stageRoutes(previous, candidate.routes.routes, candidate),
+        onRollback: () => watcher.registry.clearPendingRoutes(),
       }));
       return json(await routesResponse());
     }],

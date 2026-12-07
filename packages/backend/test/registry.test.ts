@@ -1,12 +1,13 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadValidated } from "@pa/shared/paths";
 import { projectSummaries, routeFor } from "../src/core/catalog";
 import { createManualProjects } from "../src/main";
-import { type Change, createProjectRegistry, decide, type Member, planRoutes, RegistryConflictError, type RegistryState } from "../src/core/registry";
+import { type Change, createProjectRegistry, decide, type Member, planRoutes, RegistryConflictError, type RegistryState, routesHash } from "../src/core/registry";
+import { loadSettings } from "../src/core/settings";
 import { bindRoots } from "../src/threads/binding";
 import { getKv, openState, setKv } from "../src/core/state";
 
@@ -129,6 +130,7 @@ test("the registry keeps today's ids for a real tree, nests sub-repos, links rep
   expect(map(t.app)).toContain("todos:src/deep/.todos/list.md");
   expect(map(t.app)?.some((entry) => entry.includes("node_modules") || entry.includes("a/b/c"))).toBe(false);
   expect(map(t.linker)).toContain("todos:.todos/README.md");
+  expect(map(t.linker)).toContain("todo_target:.todos/README.md");
 
   const rows = t.db.query<{ note_id: number; routed_project_id: string; routed_root: string }, []>(
     "SELECT note_id, routed_project_id, routed_root FROM note_sync_state WHERE routed_project_id IS NOT NULL").all();
@@ -552,4 +554,124 @@ test("Round 3 fixes: allowEqual, pre-unroute T3 bind, Wishes visibility, routeFo
   const planStillCyclic = planRoutes(batchState, prevBatch, [{ id: "a", root: "/r/a" }, { id: "b", root: "/r/a/sub" }]);
   expect(planStillCyclic.conflict).toBeNull();
   expect(planStillCyclic.ops).toContainEqual({ op: "parent", id: "a", parent: null });
+});
+
+test("Round 4 fixes: case-only move, route journal crash recovery, t3Stamp ENOTDIR, Wishes outage/ambiguous/orphan, todo_target, updateRoutes unlink rollback", async () => {
+  // 1. Case-only route move updates entry.root for the same route ID without self-alias.
+  const caseState: RegistryState = {
+    allowed: ["/r"],
+    members: [member("a", "/r/Alpha", { origin: "route" })],
+    aliases: [],
+  };
+  const casePlan = planRoutes(caseState, [{ id: "a", root: "/r/Alpha" }], [{ id: "a", root: "/r/alpha" }]);
+  expect(casePlan.conflict).toBeNull();
+  expect(casePlan.ops).toEqual([{ op: "move", id: "a", from: "/r/Alpha", root: "/r/alpha" }]);
+
+  const t = realTree();
+  const registry = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  registry.list();
+  const [personal] = t.settings.routes.routes;
+  if (!personal) throw new Error("Expected personal route");
+  // Execute the case-only move directly via applyRoutes against a synthetic mixed-case root in SQLite.
+  const mixedRoot = join(t.home, "Privat", "MixedCase");
+  const lowerRoot = join(t.home, "Privat", "mixedcase");
+  mkdirSync(mixedRoot, { recursive: true });
+  const withMixed = [...t.settings.routes.routes, { ...personal, id: "mixed", name: "Mixed", root_path: mixedRoot }];
+  registry.applyRoutes(t.settings.routes.routes, withMixed);
+  t.settings = { ...t.settings, routes: { ...t.settings.routes, routes: withMixed } };
+  expect(registry.list(true).find(({ id }) => id === "mixed")?.root).toBe(mixedRoot);
+  // Simulate a case-only move by changing the stored casing and applying the route at mixedRoot.
+  t.db.run("UPDATE project_registry SET root = ? WHERE id = 'mixed'", [lowerRoot]);
+  const caseReapply = registry.list(true).find(({ id }) => id === "mixed");
+  expect(caseReapply?.root).toBe(lowerRoot);
+  const backToMixed = withMixed.map((r) => r.id === "mixed" ? { ...r, root_path: mixedRoot } : r);
+  registry.applyRoutes(withMixed, backToMixed);
+  expect(registry.list(true).find(({ id }) => id === "mixed")?.root).toBe(mixedRoot);
+  expect(t.db.query<{ id: string }, []>("SELECT id FROM project_alias WHERE id = 'mixed'").all()).toEqual([]);
+
+  // 2. Crash recovery: pending_routes with matching hash replays move + alias and clears journal; mismatched hash clears without replay.
+  const movedDest = join(t.home, "Privat", "PersonalMoved");
+  mkdirSync(movedDest, { recursive: true });
+  const movedRoutes = withMixed.map((r) => r.id === "personal" ? { ...r, root_path: movedDest } : r);
+  const movedSettings = { ...t.settings, routes: { ...t.settings.routes, routes: movedRoutes } };
+  registry.stageRoutes(withMixed, movedRoutes, movedSettings);
+  expect(getKv(t.db, "project_registry.pending_routes")).not.toBeNull();
+  // Reopen registry with new routes.yaml (movedSettings) while SQLite still has the old personal root.
+  t.settings = movedSettings;
+  const previewAfterCrash = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home }).previewCatalog();
+  expect(previewAfterCrash.find(({ route }) => route.id === "personal")?.root).toBe(movedDest);
+  expect(getKv(t.db, "project_registry.pending_routes")).not.toBeNull();
+  const recovered = createProjectRegistry({ db: t.db, settings: () => t.settings, homeDir: t.home });
+  expect(recovered.list().find(({ id }) => id === "personal")?.root).toBe(movedDest);
+  expect(recovered.resolve("personal", t.personal)).toMatchObject({ root: movedDest, route: { id: "personal" } });
+  expect(getKv(t.db, "project_registry.pending_routes")).toBeNull();
+
+  // Mismatched hash clears stale journal without replaying.
+  setKv(t.db, "project_registry.pending_routes", JSON.stringify({
+    routesHash: routesHash({ version: 1, routes: [] }),
+    ops: [{ op: "delete", id: "personal" }],
+  }));
+  expect(recovered.list(true).some(({ id }) => id === "personal")).toBe(true);
+  expect(getKv(t.db, "project_registry.pending_routes")).toBeNull();
+
+  // 3. t3_state_db set to /dev/null/state.sqlite (ENOTDIR) does not throw in registry.list().
+  const enotdirSettings = loadValidated(
+    { version: 1, roots: { privat: join(t.home, "Privat"), projects: join(t.home, "Projects") }, threads: { t3_state_db: "/dev/null/state.sqlite" } },
+    t.settings.routes,
+    t.home,
+  );
+  const prevSettings = t.settings;
+  t.settings = enotdirSettings;
+  expect(() => recovered.list(true)).not.toThrow();
+  expect(recovered.t3Readable()).toBe(false);
+  t.settings = prevSettings;
+  expect(recovered.t3Readable()).toBe(true);
+
+  // 4. Ambiguous + wishes is never exposed as manual or removable; outage hides non-manual/T3-backed; orphaned t3+wishes deletes in one step.
+  const ambWishesState: RegistryState = {
+    allowed: ["/r"],
+    t3Readable: true,
+    members: [
+      member("amb-w", "/r/amb-w", { origin: "manual", t3Status: "ambiguous", wishes: true }),
+      member("t3-orphan-w", "/r/t3-orphan-w", { origin: "t3", t3Status: "missing", wishes: true }),
+      member("m-ver-w", "/r/m-ver-w", { origin: "manual", t3Status: "verified", wishes: true }),
+      member("m-pure", "/r/m-pure", { origin: "manual", t3Status: "missing", wishes: true }),
+    ],
+    aliases: [],
+  };
+  expect(decide(ambWishesState, { kind: "unwish", id: "amb-w" })).toMatchObject({ ok: false, code: "unknown" });
+  expect(decide({ ...ambWishesState, t3Readable: false }, { kind: "unwish", id: "amb-w" })).toMatchObject({ ok: false, code: "unknown" });
+  expect(decide({ ...ambWishesState, t3Readable: false }, { kind: "unwish", id: "m-ver-w" })).toMatchObject({ ok: false, code: "unknown" });
+  expect(decide({ ...ambWishesState, t3Readable: false }, { kind: "unwish", id: "t3-orphan-w" })).toMatchObject({ ok: false, code: "unknown" });
+  expect(decide({ ...ambWishesState, t3Readable: false }, { kind: "unwish", id: "m-pure" })).toMatchObject({ ok: true, ops: [{ op: "delete", id: "m-pure" }] });
+  expect(decide(ambWishesState, { kind: "unwish", id: "t3-orphan-w" })).toMatchObject({ ok: true, ops: [{ op: "delete", id: "t3-orphan-w" }] });
+
+  // Verify createManualProjects() hides ambiguous+wishes both online and during outage.
+  t.t3.run("INSERT INTO projection_projects VALUES ('second-app', ?, NULL, NULL, NULL)", [t.app.toUpperCase()]);
+  t.db.run("UPDATE project_registry SET wishes = 1 WHERE id = 'app-repo'");
+  expect(recovered.list(true).find(({ id }) => id === "app-repo")).toMatchObject({ t3Status: "ambiguous", wishes: true });
+  const manual = createManualProjects(recovered);
+  expect(manual.list().map(({ root }) => root)).not.toContain(t.app);
+  expect(manual.remove(t.app)).toBe(false);
+  t.settings = enotdirSettings;
+  expect(manual.list().map(({ root }) => root)).not.toContain(t.app);
+  expect(manual.remove(t.app)).toBe(false);
+  t.settings = prevSettings;
+
+  // 6. updateRoutes rollback when routes.yaml did not previously exist unlinks the newly written file on beforePublish failure.
+  const cfgRoot = realpathSync(mkdtempSync(join(tmpdir(), "pa-settings-rb-")));
+  cleanups.push(() => rmSync(cfgRoot, { recursive: true, force: true }));
+  const configDir = join(cfgRoot, "config");
+  const stateDir = join(cfgRoot, "state");
+  const store = loadSettings({ configDir, stateDir, homeDir: cfgRoot });
+  const routesFile = join(configDir, "routes.yaml");
+  rmSync(routesFile, { force: true });
+  await store.reload();
+  expect(existsSync(routesFile)).toBe(false);
+  await expect(store.updateRoutes(
+    (validate) => validate({ version: 1, routes: [{ id: "tmp", name: "Tmp", root_path: join(cfgRoot, "Privat", "Tmp") }] }),
+    false,
+    () => { throw new Error("boom"); },
+  )).rejects.toThrow("boom");
+  expect(existsSync(routesFile)).toBe(false);
 });
