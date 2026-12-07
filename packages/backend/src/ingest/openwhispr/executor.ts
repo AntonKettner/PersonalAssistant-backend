@@ -275,15 +275,17 @@ function applyTodos(
     }
   }
   const noteIdsOnDisk = new Set(tasks.filter((t) => t.owned && t.id !== null).map((t) => t.id!));
+  const replacedIds = new Set(replaced.flatMap((t) => (t.id ? [t.id] : [])));
   const desired = new Map<string, string>();
   for (const text of output.todo_adds) {
     const key = normalizeTodo(text);
     if (desired.has(key)) continue;
     const existing = kept.get(key);
     const pendingId = options?.pendingAddIds?.[key];
-    // If a crashed-run add's ID already survived on disk (e.g. human renamed it), treat the add as applied without duplicating.
-    if (!existing && pendingId && noteIdsOnDisk.has(pendingId)) {
-      audit.push(["Add", text, "applied"]);
+    // If a crashed-run add's ID survived on disk as a human-renamed/ticked row (not in `replaced`), skip duplicating it.
+    if (!existing && pendingId && noteIdsOnDisk.has(pendingId) && !replacedIds.has(pendingId)) {
+      const diskTask = tasks.find((t) => t.owned && t.id === pendingId);
+      audit.push(["Add", text, diskTask && !diskTask.open ? "already_done" : "applied"]);
       continue;
     }
     if (!existing && completedRequests.has(key)) {
@@ -897,7 +899,8 @@ export async function synthesizeMeeting(options: {
     const existingIdsFor = (absPath: string): Set<string> => {
       const out = new Set<string>(projectIds);
       for (const [id, ownerPath] of verifiedOwnerFile) {
-        if (ownerPath !== absPath) out.add(id);
+        if (ownerPath === absPath) out.delete(id);
+        else out.add(id);
       }
       return out;
     };
@@ -936,7 +939,7 @@ export async function synthesizeMeeting(options: {
             }
           },
         });
-        if (res.status === "adopted" || res.status === "unchanged") collectIds(res.content, inventory.projectIds);
+        collectIds(res.content ?? readTodosBounded(decision.absPath), inventory.projectIds);
       } catch {
         // A sibling list that fails adoption (e.g. unclosed fence) never blocks filing the meeting.
       }
@@ -1176,10 +1179,16 @@ export async function synthesizeMeeting(options: {
   }
   const lines = splitLinesPreservingEndings(applied.timeline);
   const block = live.timelineDecision.writable ? timelineBlock(lines, note.id) : undefined;
+  const switchedAway = Boolean(
+    options.ownership?.todosPath && live.todosDecision.absPath && options.ownership.todosPath !== live.todosDecision.absPath,
+  );
+  const preservedTodos = switchedAway
+    ? (options.loadOwnershipTodos?.(options.ownership!.todosPath) ?? options.ownership!.todos)
+    : effectiveOwnershipTodos;
   const ownership: MeetingOwnership = {
     raw: contentHash(rendered.markdown),
     note: contentHash(noteMarkdown),
-    todos: todosWritable ? applied.ownedTodos : [...(effectiveOwnershipTodos ?? [])],
+    todos: todosWritable ? applied.ownedTodos : [...(preservedTodos ?? [])],
     todosPath: todosWritable && live.todosDecision.writable ? live.todosDecision.absPath : options.ownership?.todosPath,
     projectId: route.id,
     projectRoot: live.routeRoot,

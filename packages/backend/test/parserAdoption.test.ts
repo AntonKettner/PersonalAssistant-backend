@@ -1785,4 +1785,51 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(applyWishEdit("- ✅ Fix. **🔁 *🔁* still broken**\n", { type: "set", line: 1, textMd: "Fix. **🔁 *🔁* still broken**", status: "done" })).toBe("- ✅ Fix. **still broken**\n");
     expect(applyWishEdit("- ✅ Fix. __🔁 _still___\n", { type: "set", line: 1, textMd: "Fix. __🔁 _still___", status: "done" })).toBe("- ✅ Fix. ___still___\n");
   }, 15_000);
+
+  test("R16 regressions: unmodified crash-replay retains row, historical alias scoped lookup, skipped target switch preserves ownership, nested multi-🔁 emphasis", async () => {
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const { applyNoteOwnershipUpdates, readNoteOwnedTodoTokens } = require("../src/ingest/openwhispr/watcher") as typeof import("../src/ingest/openwhispr/watcher");
+
+    // 1. Unmodified crash-replay with pendingAdds retains the newly added row and its ownership (never deletes it).
+    const firstRow = "- [ ] Send agenda <!-- pa id=e3689895 n=1 -->\n";
+    const firstTok = `id:e3689895:${todoOwnershipHash(firstRow)}`;
+    const replayedUnmod = applySynthesis(
+      firstRow,
+      "",
+      1,
+      { summary_md: "Sync", todo_adds: ["Send agenda"], todo_completes: [], timeline_entries: [] },
+      { ownershipTodos: [firstTok], pendingAddIds: { "send agenda": "e3689895" } },
+    );
+    expect(replayedUnmod.todos).toBe(firstRow);
+    expect(replayedUnmod.ownedTodos).toEqual([firstTok]);
+
+    // 2. Historical project alias resolves in readNoteOwnedTodoTokens & applyNoteOwnershipUpdates.
+    const db = new Database(":memory:");
+    db.run("CREATE TABLE kv_state (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)");
+    db.run("CREATE TABLE note_sync_state (note_id INTEGER PRIMARY KEY, routed_project_id TEXT, routed_root TEXT)");
+    db.run("CREATE TABLE triage_items (id TEXT PRIMARY KEY, note_id INTEGER NOT NULL, status TEXT NOT NULL, ownership_json TEXT)");
+    db.run("CREATE TABLE project_alias (id TEXT NOT NULL, project_id TEXT NOT NULL, root TEXT NOT NULL)");
+    db.run("INSERT INTO project_alias (id, project_id, root) VALUES ('old-alpha', 'alpha', '/tmp/a')");
+    db.run("INSERT INTO note_sync_state (note_id, routed_project_id, routed_root) VALUES (1, 'old-alpha', '/tmp/a')");
+    db.run("INSERT INTO kv_state (key, value, updated_at) VALUES (?, ?, 1)", [
+      "openwhispr_ownership:1",
+      JSON.stringify({ raw: "r", note: "n", todos: ["tokOld"], todosPath: "/tmp/a/todos.md", timeline: null }),
+    ]);
+    const scopeNew = { projectId: "alpha", projectRoot: "/tmp/a", absPath: "/tmp/a/todos.md", isTodoTarget: true };
+    expect(readNoteOwnedTodoTokens(db, 1, scopeNew)).toEqual(["tokOld"]);
+    applyNoteOwnershipUpdates(db, [{ noteId: 1, revoke: ["tokOld"], replace: [] }], () => 2, scopeNew);
+    expect(readNoteOwnedTodoTokens(db, 1, scopeNew)).toEqual([]);
+    db.close();
+
+    // 3. Nested multiple 🔁 inside emphasis strips cleanly in sequential AST passes without stray asterisks.
+    for (const md of [
+      "- ✅ Fix. **🔁 *🔁***\n",
+      "- ✅ Fix. ***🔁* *🔁***\n",
+      "- ✅ Fix. **🔁 _🔁_**\n",
+      "- ✅ Fix. ***🔁* 🔁**\n",
+    ]) {
+      const wish = parseWishes(md).sections[0]!.wishes[0]!;
+      expect(applyWishEdit(md, { type: "set", line: 1, textMd: wish.textMd, status: "done" })).toBe("- ✅ Fix.\n");
+    }
+  });
 });

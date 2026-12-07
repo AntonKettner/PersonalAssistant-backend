@@ -228,39 +228,36 @@ function stripReopenedOnce(
     if (prev && start <= prev[1]) prev[1] = Math.max(prev[1], end);
     else merged.push([start, end]);
   }
-  let result = bodyBeforeMarker;
-  // Track original-coordinate spans of each AST emphasis/strong node so we only peel true matching pairs.
-  for (const [start, end] of merged.reverse()) {
-    let loIdx = start;
-    let hiIdx = end;
-    let peeledAny = false;
-    // Peel only surrounding emphasis/strong pairs that correspond to an actual AST node (never two openers).
-    let peeled = true;
-    while (peeled) {
-      peeled = false;
-      for (const n of [2, 1]) {
-        const origLo = loIdx - n + restStartIdx;
-        const origHi = hiIdx + n + restStartIdx;
-        if (loIdx >= n && emphasisSpans.some((s) => s.start === origLo && s.end === origHi && s.delimLen === n)) {
-          loIdx -= n;
-          hiIdx += n;
-          peeled = true;
-          peeledAny = true;
-          break;
-        }
+  // Remove only the rightmost merged span per pass so stripReopenedByStatusChars re-parses fresh AST coordinates.
+  const [start, end] = merged.at(-1)!;
+  let loIdx = start;
+  let hiIdx = end;
+  let peeledAny = false;
+  // Peel only surrounding emphasis/strong pairs that correspond to an actual AST node (never two openers).
+  let peeled = true;
+  while (peeled) {
+    peeled = false;
+    for (const n of [2, 1]) {
+      const origLo = loIdx - n + restStartIdx;
+      const origHi = hiIdx + n + restStartIdx;
+      if (loIdx >= n && emphasisSpans.some((s) => s.start === origLo && s.end === origHi && s.delimLen === n)) {
+        loIdx -= n;
+        hiIdx += n;
+        peeled = true;
+        peeledAny = true;
+        break;
       }
     }
-    if (peeledAny) {
-      const beforeTrim = loIdx;
-      while (loIdx > 0 && /\s/.test(result[loIdx - 1]!)) loIdx--;
-      // If peeling left us right after an outer emphasis opener (`***🔁* still broken**`), trim space after `hiIdx`.
-      if (loIdx === beforeTrim && loIdx > 0 && (result[loIdx - 1] === "*" || result[loIdx - 1] === "_")) {
-        while (hiIdx < result.length && /\s/.test(result[hiIdx]!)) hiIdx++;
-      }
-    }
-    result = `${result.slice(0, loIdx)}${result.slice(hiIdx)}`;
   }
-  return result;
+  if (peeledAny) {
+    const beforeTrim = loIdx;
+    while (loIdx > 0 && /\s/.test(bodyBeforeMarker[loIdx - 1]!)) loIdx--;
+    // If peeling left us right after an outer emphasis opener (`***🔁* still broken**`), trim space after `hiIdx`.
+    if (loIdx === beforeTrim && loIdx > 0 && (bodyBeforeMarker[loIdx - 1] === "*" || bodyBeforeMarker[loIdx - 1] === "_")) {
+      while (hiIdx < bodyBeforeMarker.length && /\s/.test(bodyBeforeMarker[hiIdx]!)) hiIdx++;
+    }
+  }
+  return `${bodyBeforeMarker.slice(0, loIdx)}${bodyBeforeMarker.slice(hiIdx)}`;
 }
 
 function stripReopenedByStatusChars(
@@ -273,12 +270,12 @@ function stripReopenedByStatusChars(
 ): string {
   let current = stripReopenedOnce(bodyBeforeMarker, restStartIdx, initialStatusChars, initialEmphasisSpans);
   if (current === bodyBeforeMarker) return current;
-  // Iterate up to 10 times so repeated adjacent `🔁 🔁` marks (including before backslash hard breaks) are cleared.
-  for (let pass = 0; pass < 10; pass++) {
+  // Re-parse AST on each pass so nested/repeated `🔁` marks always see exact updated coordinates.
+  for (let pass = 0; pass < 50; pass++) {
     const probeLine = `- ${statusPrefixForReprobe}${current}`;
     const nextMeta = itemMeta(`${probeLine}\n${continuationLines}`, 1, probeLine);
     const next = stripReopenedOnce(current, 2 + statusPrefixForReprobe.length, nextMeta?.statusChars ?? [], nextMeta?.emphasisSpans ?? []);
-    if (next === current) break;
+    if (next === current || next.length >= current.length) break;
     current = next;
   }
   return current;
