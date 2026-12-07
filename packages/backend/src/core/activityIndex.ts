@@ -50,7 +50,7 @@ const mapItemRow = (row: ItemIndexRow): IndexedItem => ({
   deleted: row.deleted === 1,
 });
 
-function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent, nowMs: number): void {
+function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent, nowMs: number, preserveTrimmed = false): void {
   const sourceKind = event.source.kind;
   const sourceId = sourceIdOf(event.source);
   const migrated = "migrated" in event && event.migrated ? 1 : 0;
@@ -93,6 +93,21 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
   );
 
   if (event.type === "stored") {
+    if (event.source.kind === "thread" && event.source.inboxEntryId) {
+      if (preserveTrimmed) {
+        db.run(
+          `INSERT OR IGNORE INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at) VALUES (?, ?, ?, NULL)`,
+          [projectId, event.source.inboxEntryId, nowMs],
+        );
+      } else {
+        // Live/incremental stored events reset trimmed_at = NULL so a repeated byte-identical entry is protected before ackInboxEntries.
+        db.run(
+          `INSERT INTO inbox_ack (project_id, entry_id, acked_at, trimmed_at) VALUES (?, ?, ?, NULL)
+           ON CONFLICT(project_id, entry_id) DO UPDATE SET acked_at = excluded.acked_at, trimmed_at = NULL`,
+          [projectId, event.source.inboxEntryId, nowMs],
+        );
+      }
+    }
     for (const item of event.items) {
       if (item.kind === "todo.add") {
         db.run(
@@ -144,10 +159,19 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
 
   if (event.type === "applied") {
     if (event.kind === "todo.done") {
-      db.run(
-        `UPDATE item_index SET status = 'done', last_status_ts = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
-        [event.source.occurredAt, nowMs, projectId, event.itemId],
-      );
+      const existing = getIndexedItem(db, projectId, event.itemId);
+      if (existing) {
+        db.run(
+          `UPDATE item_index SET status = 'done', last_status_ts = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
+          [event.source.occurredAt, nowMs, projectId, event.itemId],
+        );
+      } else {
+        db.run(
+          `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
+           VALUES (?, ?, 'todo', ?, ?, 'done', ?, ?, ?, ?, 0, ?)`,
+          [projectId, event.itemId, event.file, event.text ?? "", sourceKind, sourceId, event.eventId, event.source.occurredAt, nowMs],
+        );
+      }
     } else if (event.kind === "todo.set") {
       const existing = getIndexedItem(db, projectId, event.itemId);
       if (existing) {
@@ -173,13 +197,32 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
       );
     } else if (event.kind === "wish.status" || event.kind === "wish.set") {
       const existing = getIndexedItem(db, projectId, event.itemId);
-      const nextSourceKind = sourceKind === "app" ? "app" : (existing?.sourceKind ?? sourceKind);
-      const nextSourceId = sourceKind === "app" ? sourceId : (existing?.sourceId ?? sourceId);
-      db.run(
-        `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), source_kind = ?, source_id = ?, last_status_ts = CASE WHEN ? IS NOT NULL THEN ? ELSE last_status_ts END, updated_at = ?
-         WHERE project_id = ? AND item_id = ?`,
-        [event.text ?? null, event.status ?? null, nextSourceKind, nextSourceId, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
-      );
+      if (existing) {
+        const nextSourceKind = sourceKind === "app" ? "app" : (existing.sourceKind ?? sourceKind);
+        const nextSourceId = sourceKind === "app" ? sourceId : (existing.sourceId ?? sourceId);
+        db.run(
+          `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), source_kind = ?, source_id = ?, last_status_ts = CASE WHEN ? IS NOT NULL THEN ? ELSE last_status_ts END, updated_at = ?
+           WHERE project_id = ? AND item_id = ?`,
+          [event.text ?? null, event.status ?? null, nextSourceKind, nextSourceId, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
+        );
+      } else {
+        db.run(
+          `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
+           VALUES (?, ?, 'wish', ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+          [
+            projectId,
+            event.itemId,
+            event.file,
+            event.text ?? "",
+            event.status ?? "open",
+            sourceKind,
+            sourceId,
+            event.eventId,
+            event.status ? event.source.occurredAt : null,
+            nowMs,
+          ],
+        );
+      }
     }
     return;
   }
@@ -256,7 +299,7 @@ export function rebuildProjectIndex(
     db.run("DELETE FROM item_index WHERE project_id = ?", [projectId]);
     db.run("DELETE FROM item_tombstones WHERE project_id = ?", [projectId]);
     db.run("DELETE FROM project_log_cursor WHERE project_id = ?", [projectId]);
-    for (const { event } of entries) applyEventToIndex(db, projectId, event, nowMs);
+    for (const { event } of entries) applyEventToIndex(db, projectId, event, nowMs, true);
   })();
   return { eventCount: entries.length };
 }

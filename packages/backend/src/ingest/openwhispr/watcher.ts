@@ -54,6 +54,7 @@ type WatcherOptions = {
   locks?: ProjectLocks;
   writer?: ProjectWriter;
   hasOpenTodoSession?: () => boolean;
+  hasOpenWishSession?: (projectRoot: string) => boolean;
   micInUse?: () => Promise<readonly string[] | null>;
   heartbeat?: () => RecordingHeartbeat | null;
   notify?: Notify;
@@ -148,6 +149,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
       homeDir,
       locks,
       hasOpenTodoSession: options.hasOpenTodoSession,
+      hasOpenWishSession: options.hasOpenWishSession,
       now,
     });
   // Rule 2: run the one-way legacy ownership migrator once on startup.
@@ -629,7 +631,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     return { reason: "queued", ...none };
   }
 
-  return { poll, retry, sync, dryRun, readNote, projects, registry, locks, writer, waiting, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain() };
+  return { poll, retry, sync, dryRun, readNote, projects, registry, locks, writer, waiting, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain(), hasPendingWork: () => working.size > 0 || claimed.size > 0 };
 }
 
 export type OpenWhisprWatcher = ReturnType<typeof createOpenWhisprWatcher>;

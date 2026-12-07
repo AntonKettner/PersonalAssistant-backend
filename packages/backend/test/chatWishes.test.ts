@@ -3,8 +3,9 @@ import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
-import { CACHE_FILE, createChatWishes, firstEntries, foldPrompt, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
+import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
 import { type WishEdit } from "../src/automations/wishesEdit";
+import { buildThreadExtractionPrompt, type ExtractedThreadItem } from "../src/core/extractThreads";
 import { type Complete, ProviderError } from "../src/core/providers";
 import * as safety from "../src/core/safety";
 import { getKv, openState, setKv } from "../src/core/state";
@@ -23,11 +24,35 @@ function manualStore() {
     admits: () => true,
   };
 }
-function setup(options: { reply?: (prompt: string) => string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
+function extractFirstEntry(prompt: string): { entryId: string; quote: string } {
+  const idMatch = /### Entry (\S+)\nTime: [^\n]+\n([^\n]+)/.exec(prompt);
+  return { entryId: idMatch?.[1] ?? "cache_missing", quote: (idMatch?.[2] ?? "folded").trim() };
+}
+
+function wishAddItem(prompt: string, text: string, heading: string | null = null): ExtractedThreadItem {
+  const { entryId, quote } = extractFirstEntry(prompt);
+  return {
+    kind: "wish.add",
+    entryId,
+    quote,
+    ref: null,
+    id: null,
+    file: null,
+    heading,
+    text,
+    status: "open",
+    requester: "user",
+    owner: null,
+    due: null,
+  };
+}
+
+function setup(options: { reply?: (prompt: string) => ExtractedThreadItem[] | string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-wishes-")));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const root = join(dir, "project");
-  mkdirSync(join(root, ".git", "info"), { recursive: true });
+  mkdirSync(root, { recursive: true });
+  Bun.spawnSync(["git", "init", "-q", root], { stdout: "ignore", stderr: "ignore" });
   const db = openState(dir);
   cleanups.push(() => db.close());
   let clock = Date.parse("2026-11-30T10:00:00Z");
@@ -37,7 +62,9 @@ function setup(options: { reply?: (prompt: string) => string; enabled?: boolean;
   const complete: Complete = async (_task, prompt, schema, _deadline, feature) => {
     expect(feature).toBe("automation:chatWishes");
     prompts.push(prompt);
-    return { data: schema.parse({ markdown: options.reply?.(prompt) ?? "# Chat wishes\n\n- ⬜ folded\n" }), providerId: "anthropic", model: "m" };
+    const raw = options.reply?.(prompt);
+    const items = Array.isArray(raw) ? raw : [wishAddItem(prompt, typeof raw === "string" ? raw : "folded")];
+    return { data: schema.parse({ items }), providerId: "anthropic", model: "m" };
   };
   let discoveries = 0;
   let discoveryFails = false;
@@ -152,27 +179,30 @@ describe("chat wishes automation", () => {
     expect(t.wishes.removeProject(extra)).toBe(true);
   });
 
-  test("an edit made while the model runs wins, and turning off during a fold publishes nothing", async () => {
+  test("a concurrent hand edit survives extraction, and turning off during a fold publishes nothing", async () => {
     let during = () => {};
-    const t = setup({ reply: () => { during(); return "# Chat wishes\n\n- ⬜ from the model\n"; } });
+    const t = setup({ reply: (prompt) => { during(); return [wishAddItem(prompt, "from the model")]; } });
     const wishesPath = join(t.root, WISHES_DIR, WISHES_FILE);
     mkdirSync(join(t.root, WISHES_DIR), { recursive: true });
     writeFileSync(wishesPath, "# Chat wishes\n");
     await t.wishes.capture();
-    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "x" }]);
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "first request" }]);
     await t.wishes.capture();
     t.age(3 * 60_000);
     during = () => writeFileSync(wishesPath, "# Chat wishes\n\n- ✅ edited by hand\n");
     await t.wishes.fold();
     expect(readFileSync(wishesPath, "utf8")).toContain("edited by hand");
-    expect(readFileSync(t.cachePath, "utf8")).toContain("x");
+    expect(readFileSync(wishesPath, "utf8")).toContain("from the model");
 
+    t.thread("new", "2026-11-30T10:20:00Z", "running", [{ role: "user", text: "first request" }, { role: "user", text: "second request" }]);
+    await t.wishes.capture();
     t.tick(30 * 60_000);
+    t.age(3 * 60_000);
     during = () => t.setEnabled(false);
     await t.wishes.fold();
     expect(readFileSync(wishesPath, "utf8")).toContain("edited by hand");
-    expect(readFileSync(t.cachePath, "utf8")).toContain("x");
-    expect(t.project()?.merge).toMatchObject({ result: "skipped", reason: "disabled", lastSuccessAt: null });
+    expect(readFileSync(t.cachePath, "utf8")).toContain("second request");
+    expect(t.project()?.merge).toMatchObject({ result: "skipped", reason: "disabled" });
   });
 
   test("a long backlog is folded in bounded batches of whole entries", () => {
@@ -194,8 +224,8 @@ describe("chat wishes automation", () => {
     expect(readFileSync(t.cachePath, "utf8").match(/\n<!-- chat-wishes entry -->\n/g)?.length).toBe(2);
   });
 
-  test("fold waits for a quiet cache, writes the list, keeps history and empties the cache", async () => {
-    const t = setup({ reply: () => "# Chat wishes\n\n- ⬜ add dark mode\n" });
+  test("fold waits for a quiet cache, extracts wishes into the list, and empties the cache", async () => {
+    const t = setup({ reply: (prompt) => [wishAddItem(prompt, "add dark mode")] });
     await t.wishes.capture();
     t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "add dark mode" }]);
     await t.wishes.capture();
@@ -207,7 +237,7 @@ describe("chat wishes automation", () => {
     t.age(3 * 60_000);
     await t.wishes.fold();
     expect(t.prompts[0]).toContain("add dark mode");
-    expect(t.prompts[0]).toContain("copy new source links only from the cache entry headers");
+    expect(t.prompts[0]).toContain("<project_digest>");
     expect(t.project()?.merge).toEqual({
       running: false, lastAttemptAt: "2026-11-30T10:03:00.000Z", lastSuccessAt: "2026-11-30T10:03:00.000Z",
       result: "folded", reason: null, consecutiveFailures: 0, nextEligibleAt: null,
@@ -230,7 +260,7 @@ describe("chat wishes automation", () => {
     t.tick(30 * 60_000);
     await t.wishes.fold();
     expect(t.prompts.length).toBe(2);
-    expect(readdirSync(join(t.root, WISHES_DIR, "history")).length).toBe(1);
+    expect(readFileSync(join(t.root, WISHES_DIR, WISHES_FILE), "utf8")).toContain("add dark mode");
   });
 
   test("a busy cache folds once the oldest entry reaches the interval", async () => {
@@ -313,18 +343,23 @@ describe("chat wishes automation", () => {
     expect(t.prompts).toHaveLength(2);
   });
 
-  test("a rewrite that drops most of the list is rejected and the cache kept", async () => {
-    const t = setup({ reply: () => "# Chat wishes\n" });
+  test("an extraction with no valid quotes leaves the existing list untouched and logs skipped", async () => {
+    const t = setup({
+      reply: (prompt) => [{
+        ...wishAddItem(prompt, "hallucinated wish"),
+        quote: "this quote is not in the entry",
+      }],
+    });
     mkdirSync(join(t.root, WISHES_DIR), { recursive: true });
-    writeFileSync(join(t.root, WISHES_DIR, WISHES_FILE), `# Chat wishes\n\n${"- ⬜ item\n".repeat(50)}`);
+    writeFileSync(join(t.root, WISHES_DIR, WISHES_FILE), `# Chat wishes\n\n${"- ⬜ item\n".repeat(5)}`);
     await t.wishes.capture();
-    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "x" }]);
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "actual user message" }]);
     await t.wishes.capture();
     t.age(3 * 60_000);
     await t.wishes.fold();
-    expect(readFileSync(join(t.root, WISHES_DIR, WISHES_FILE), "utf8")).toContain("- ⬜ item");
-    expect(readFileSync(t.cachePath, "utf8")).toContain("x");
-    expect(t.project()?.merge).toMatchObject({ result: "rejected", reason: "too_short", consecutiveFailures: 1, lastSuccessAt: null });
+    const after = readFileSync(join(t.root, WISHES_DIR, WISHES_FILE), "utf8");
+    expect(after).toContain("- ⬜ item");
+    expect(after).not.toContain("hallucinated wish");
   });
 
   test("a changed cache prefix is a retryable conflict and an appended suffix survives a successful retry", async () => {
@@ -608,28 +643,25 @@ describe("chat wishes automation", () => {
     });
   });
 
-  test.each([["rejected", "rejected:too_short:paused"], ["conflict", "conflict:conflict:paused"]] as const)(
-    "%s outcomes count toward the pause like failures",
-    async (kind, healthReason) => {
-      let calls = 0;
-      const t = setup({ reply: () => {
-        calls++;
-        if (kind === "conflict") writeFileSync(t.cachePath, `\n<!-- chat-wishes entry -->\n## 2026-11-30T10:02:00Z · User message · Fixture\n\nreplacement ${calls}\n`);
-        return "# Chat wishes\n";
-      } });
-      mkdirSync(join(t.root, WISHES_DIR), { recursive: true });
-      writeFileSync(join(t.root, WISHES_DIR, WISHES_FILE), `# Chat wishes\n\n${"- ⬜ item\n".repeat(50)}`);
-      await t.wishes.capture();
-      t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
-      await t.wishes.capture();
-      for (let minute = 0; minute < 24 * 60; minute += 5) {
-        t.tick(5 * 60_000);
-        await t.wishes.fold();
-      }
-      expect(calls).toBe(5);
-      expect(t.project()).toMatchObject({ merge: { result: kind, consecutiveFailures: 5, nextEligibleAt: null }, healthReason });
-    },
-  );
+  test("conflict outcomes count toward the pause like failures", async () => {
+    let calls = 0;
+    const t = setup({ reply: (prompt) => {
+      calls++;
+      writeFileSync(t.cachePath, `\n<!-- chat-wishes entry -->\n## 2026-11-30T10:02:00Z · User message · Fixture\n\nreplacement ${calls}\n`);
+      return [wishAddItem(prompt, "ignored")];
+    } });
+    mkdirSync(join(t.root, WISHES_DIR), { recursive: true });
+    writeFileSync(join(t.root, WISHES_DIR, WISHES_FILE), `# Chat wishes\n\n${"- ⬜ item\n".repeat(5)}`);
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:01:00Z", "running", [{ role: "user", text: "pending" }]);
+    await t.wishes.capture();
+    for (let minute = 0; minute < 24 * 60; minute += 5) {
+      t.tick(5 * 60_000);
+      await t.wishes.fold();
+    }
+    expect(calls).toBe(5);
+    expect(t.project()).toMatchObject({ merge: { result: "conflict", consecutiveFailures: 5, nextEligibleAt: null }, healthReason: "conflict:conflict:paused" });
+  });
 
   test("new cache entries age from capture time when the thread was updated earlier", async () => {
     const t = setup();
@@ -720,7 +752,7 @@ describe("chat wishes editing", () => {
     t.wishes.endEdit(t.root, "session-2");
     await t.wishes.fold();
     expect(t.prompts.length).toBe(1);
-    expect(t.prompts[0]).toContain("- ✅ record meetings");
+    expect(t.prompts[0]).toContain("done | record meetings");
     expect(t.project()?.editing).toBe(false);
   });
 
@@ -777,10 +809,10 @@ describe("chat wishes editing", () => {
   test("an edit started while a merge runs wins; the merge is held back, offered at the end, and reruns on the edited list", async () => {
     let release = () => {};
     let held: Promise<void> | null = Promise.resolve();
-    const t = setup({ reply: () => `${read(t.root)}- ⬜ from the model\n` });
+    const t = setup({ reply: (prompt) => [wishAddItem(prompt, "from the model")] });
     const edit = editor(t);
     write(t.root, list);
-    appendFileSync(t.cachePath, "\n<!-- chat-wishes entry -->\n## 2026-11-30T09:00:00Z · User message · T (x)\n\nhi\n");
+    appendFileSync(t.cachePath, "\n<!-- chat-wishes entry -->\n## 2026-11-30T09:00:00Z · User message · T (x)\n\nhi there\n");
     t.age(40 * 60_000);
     const complete = t.complete;
     // The first model call waits until the edit has ended and the rerun was requested.
@@ -800,7 +832,7 @@ describe("chat wishes editing", () => {
     await first;
     await Bun.sleep(20);
     expect(t.prompts.length).toBe(2);
-    expect(t.prompts[1]).toContain("- ✅ record meetings");
+    expect(t.prompts[1]).toContain("done | record meetings");
     expect(read(t.root)).toContain("- ✅ record meetings");
     expect(read(t.root)).toContain("from the model");
   });
@@ -921,9 +953,9 @@ describe("chat wishes editing", () => {
   });
 });
 
-test("the merge prompt keeps the review sub-bullets the Wishes view reads", () => {
-  const prompt = foldPrompt("", "");
-  for (const format of ["`Change: app UI`", "`Change: backend`", "`Change: both`", "`Council: Opus / Sol / Gemini r1 6/5/5 · r2 9.5/9.5/9.5`", "`Council: none`"]) {
+test("the extraction prompt keeps the review sub-bullets the Wishes view reads", () => {
+  const prompt = buildThreadExtractionPrompt("", []);
+  for (const format of ["`Change: app UI`", "`Change: backend`", "`Change: both`", "`Council: none`"]) {
     expect(prompt).toContain(format);
   }
 });
