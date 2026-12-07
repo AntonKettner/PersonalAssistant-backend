@@ -49,9 +49,12 @@ export function adoptTodosText(
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);
-      const trailingMatch = /[ \t]+$/.exec(task.bodyBeforeMarker);
-      const hardBreak = trailingMatch && trailingMatch[0].length >= 2 ? trailingMatch[0] : "";
-      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker.trimEnd()} ${formatPaMarker(id)}${hardBreak}${task.ending}`;
+      const body = task.bodyBeforeMarker;
+      const spaceBreak = / {2,}$/.exec(body);
+      const backslashBreak = !spaceBreak && /(?:^|[^\\])(?:\\\\)*\\$/.test(body);
+      const hardBreak = spaceBreak ? spaceBreak[0] : backslashBreak ? "\\" : "";
+      const baseBody = spaceBreak ? body.slice(0, -spaceBreak[0].length).trimEnd() : backslashBreak ? body.slice(0, -1).trimEnd() : body.trimEnd();
+      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${baseBody} ${formatPaMarker(id)}${hardBreak}${task.ending}`;
       stamped++;
       continue;
     }

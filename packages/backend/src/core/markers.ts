@@ -16,7 +16,7 @@ export type ParsedTrailingMarker = {
   markerSuffix: string;
 };
 
-const TRAILING_MARKER = /([ \t]+)(<!-- pa id=([A-Za-z0-9_-]{4,32})(?: n=(\d{1,15}))? -->|<!-- pa:n(\d{1,15}) -->)([ \t]*)$/;
+const TRAILING_MARKER = /([ \t]+)(<!-- pa id=([A-Za-z0-9_-]{4,32})(?: n=(\d{1,15}))? -->|<!-- pa:n(\d{1,15}) -->)([ \t]*|\\)$/;
 const STANDALONE_MARKER = /^[ \t]*(?:<!-- pa id=[A-Za-z0-9_-]{4,32}(?: n=\d{1,15})? -->|<!-- pa:n\d{1,15} -->)[ \t]*$/;
 
 export const isPaMarkerComment = (value: string): boolean => STANDALONE_MARKER.test(value);
@@ -46,8 +46,9 @@ export function parseTrailingMarker(body: string): ParsedTrailingMarker {
   const legacy = match[5] !== undefined;
   const trailingSpaces = match[6] ?? "";
   const bodyBeforeMarker = body.slice(0, match.index);
+  const text = `${bodyBeforeMarker}${trailingSpaces === "\\" ? "\\" : ""}`.trim();
   return {
-    text: bodyBeforeMarker.trim(),
+    text,
     bodyBeforeMarker,
     marker: { id, noteId, legacy, raw },
     leadingSpaces,

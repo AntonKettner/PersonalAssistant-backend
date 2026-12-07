@@ -179,8 +179,7 @@ export function parseWishes(markdown: string): WishesModel {
     const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
     const slicedLines = rawSliced.split("\n");
     let markerId: string | null = null;
-    const stripped = slicedLines.map((lineText, index) => {
-      if (index !== 0 && index !== slicedLines.length - 1) return lineText;
+    const stripped = slicedLines.map((lineText) => {
       const parsed = parseTrailingMarker(lineText);
       if (parsed.marker?.id && markerId === null) markerId = parsed.marker.id;
       return parsed.bodyBeforeMarker;

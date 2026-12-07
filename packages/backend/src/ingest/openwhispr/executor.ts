@@ -36,7 +36,8 @@ import {
   resolveSafePath,
 } from "../../core/safety";
 import { adoptTodoFile } from "../../todos/adopt";
-import { fencedLines, lineEnding, parseTaskLine, parseTodoLines, splitLinesPreservingEndings } from "../../todos/parser";
+import { fencedLines, lineEnding, parseTodoLines, splitLinesPreservingEndings } from "../../todos/parser";
+import { MAX_BYTES, readTodos, TodosTooLargeError } from "../../todos/todos";
 import { type OpenWhisprNote } from "./db";
 import { meetingSummaryLine, renderTranscript } from "./render";
 
@@ -63,12 +64,9 @@ const normalizeTodo = (text: string) => text.trim().replace(/\s+/g, " ").toLower
 type AuditRow = [operation: string, text: string, status: string];
 
 function meetingTodoIndexes(lines: readonly string[], noteId: number): number[] {
-  const fenced = fencedLines(lines, "Todos file");
-  return lines.flatMap((line, index) => {
-    if (fenced.has(index)) return [];
-    const task = parseTaskLine(line, index);
-    return task?.marker?.noteId === noteId ? [index] : [];
-  });
+  return parseTodoLines(lines.join(""), "Todos file").tasks
+    .filter((task) => task.marker?.noteId === noteId)
+    .map((task) => task.index);
 }
 
 function meetingTodoLines(lines: readonly string[], noteId: number): string[] {
@@ -140,22 +138,33 @@ function applyTodos(
     if (!existing) desired.set(key, text);
   }
 
-  const stripEnding = (raw: string) => raw.replace(/\r?\n$/, "");
-  const additions = [...desired].map(([key, text]) => {
-    const existing = replaced.find((task) => normalizeTodo(task.text) === key);
-    return existing ? stripEnding(lines[existing.index] ?? "") : `- [ ] ${text} ${formatPaMarker(allocId(), noteId)}`;
-  });
+  const hasBom = source.startsWith("\uFEFF");
+  // Keep still-desired owned rows in place (preserving BOM, indent, bullet, marker, and trailing spaces).
+  const retainedKeys = new Set<string>();
+  const vacatedSlots: typeof replaced = [];
   for (const task of replaced) {
+    const key = normalizeTodo(task.text);
+    if (desired.has(key) && !retainedKeys.has(key)) {
+      retainedKeys.add(key);
+    } else {
+      vacatedSlots.push(task);
+    }
+  }
+  const newAdditions = [...desired]
+    .filter(([key]) => !retainedKeys.has(key))
+    .map(([, text]) => `- [ ] ${text} ${formatPaMarker(allocId(), noteId)}`);
+  for (const task of vacatedSlots) {
     const original = lines[task.index] ?? "";
-    const next = additions.shift();
+    const next = newAdditions.shift();
     lines[task.index] = next === undefined ? "" : next + lineEnding(original);
   }
 
   let content = lines.join("");
-  if (additions.length) {
+  if (newAdditions.length) {
     if (content && !content.endsWith("\n")) content += newline;
-    content += additions.join(newline) + newline;
+    content += newAdditions.join(newline) + newline;
   }
+  if (hasBom && content && !content.startsWith("\uFEFF")) content = `\uFEFF${content}`;
   return { content, audit };
 }
 
@@ -491,8 +500,7 @@ export async function synthesizeMeeting(options: {
   }
 
   const currentRaw = readText(live.paths.raw);
-  let adoptedTodos: string | undefined;
-  let didAdoptTodos = false;
+  let currentTodos: string | undefined;
   let todosSkipReason: string | undefined = live.todosDecision.writable ? undefined : live.todosDecision.reason;
   const adoptedPaths = new Set<string>();
   if (live.todosDecision.writable) {
@@ -513,11 +521,23 @@ export async function synthesizeMeeting(options: {
         }
       },
     });
-    if (adopted.status === "adopted") {
-      adoptedTodos = adopted.content;
-      didAdoptTodos = true;
-    } else if (adopted.status === "skipped" && (adopted.reason === "too_large" || adopted.reason === "uneditable")) {
+    if (adopted.status === "adopted" || adopted.status === "unchanged") {
+      currentTodos = adopted.content;
+    } else if (adopted.reason === "too_large" || adopted.reason === "uneditable") {
       todosSkipReason = adopted.reason === "too_large" ? "todos file exceeds size limit" : "todos file is not editable UTF-8";
+    } else {
+      // Even when adoption was skipped (open editor session or concurrent edit), keep strict bounded UTF-8 checks.
+      try {
+        const strict = readTodos(live.todosDecision.absPath);
+        if (strict && !strict.editable) {
+          todosSkipReason = "todos file is not editable UTF-8";
+        } else {
+          currentTodos = strict?.text;
+        }
+      } catch (error) {
+        if (error instanceof TodosTooLargeError) todosSkipReason = "todos file exceeds size limit";
+        else throw error;
+      }
     }
   }
   // Also silently adopt every other writable mapped to-do file in the project.
@@ -535,22 +555,30 @@ export async function synthesizeMeeting(options: {
         policy: decision.policy,
         homeDir,
         hasOpenEditSession: options.hasOpenTodoSession,
+        validate: () => {
+          if (!classifyListWrite(entry, isAllowed).writable) {
+            throw new PathSafetyError("Sibling todos became read-only during adoption");
+          }
+        },
       });
     } catch {
       // A sibling list that fails adoption (e.g. unclosed fence) never blocks filing the meeting.
     }
   }
-  const todosWritable = live.todosDecision.writable && todosSkipReason === undefined;
-  const currentTodos = didAdoptTodos
-    ? adoptedTodos
-    : todosWritable && live.todosDecision.absPath
-      ? readText(live.todosDecision.absPath)
-      : undefined;
+  let todosWritable = live.todosDecision.writable && todosSkipReason === undefined;
   const currentTimeline = live.timelineDecision.readable && live.timelineDecision.absPath ? readText(live.timelineDecision.absPath) : undefined;
-  const applied = applySynthesis(currentTodos ?? "", currentTimeline ?? "", note.id, output, {
+  let applied = applySynthesis(currentTodos ?? "", currentTimeline ?? "", note.id, output, {
     todos: todosSkipReason,
     timeline: live.timelineDecision.writable ? undefined : live.timelineDecision.reason,
   });
+  if (todosWritable && Buffer.byteLength(applied.todos) > MAX_BYTES) {
+    todosSkipReason = "todos file exceeds size limit";
+    todosWritable = false;
+    applied = applySynthesis(currentTodos ?? "", currentTimeline ?? "", note.id, output, {
+      todos: todosSkipReason,
+      timeline: live.timelineDecision.writable ? undefined : live.timelineDecision.reason,
+    });
+  }
   const noteMarkdown = `${meetingSummaryLine(note.id, options.classification.one_line_summary)}\n${applied.note}`;
   const writes: { key: "raw" | "todos" | "timeline" | "note"; content: string; current: string | undefined; requireIgnored: boolean }[] = [
     { key: "raw", content: rendered.markdown, current: currentRaw, requireIgnored: true },
@@ -570,7 +598,15 @@ export async function synthesizeMeeting(options: {
     if (key === "timeline") return options.ownership.timeline !== null && contentHash(current) === options.ownership.timeline;
     const todoLines = splitLinesPreservingEndings(current);
     const ownedIdx = new Set(meetingTodoIndexes(todoLines, note.id));
-    return todoLines.every((line, idx) => !line || (ownedIdx.has(idx) && matchesTodoOwnershipHash(line, note.id, options.ownership!.todos)));
+    const remaining = [...options.ownership.todos];
+    return todoLines.every((line, idx) => {
+      if (!line) return true;
+      if (!ownedIdx.has(idx)) return false;
+      const matchedAt = remaining.findIndex((hash) => matchesTodoOwnershipHash(line, note.id, [hash]));
+      if (matchedAt < 0) return false;
+      remaining.splice(matchedAt, 1);
+      return true;
+    });
   };
   const createdBackups: OwnedBackup[] = [];
   if (changed.length > 0) {
@@ -604,15 +640,29 @@ export async function synthesizeMeeting(options: {
   }
   const lines = splitLinesPreservingEndings(applied.timeline);
   const block = live.timelineDecision.writable ? timelineBlock(lines, note.id) : undefined;
-  const oldTodoHashes = new Set(todosWritable ? meetingTodoLines(splitLinesPreservingEndings(currentTodos ?? ""), note.id).map(todoOwnershipHash) : []);
+  const oldTodoHashes = todosWritable ? meetingTodoLines(splitLinesPreservingEndings(currentTodos ?? ""), note.id).map(todoOwnershipHash) : [];
+  const prevOwned = [...(options.ownership?.todos ?? [])];
+  const nextOwnedTodos: string[] = [];
+  if (todosWritable) {
+    for (const line of meetingTodoLines(splitLinesPreservingEndings(applied.todos), note.id)) {
+      const hash = todoOwnershipHash(line);
+      const oldIdx = oldTodoHashes.indexOf(hash);
+      if (oldIdx < 0) {
+        nextOwnedTodos.push(hash);
+      } else {
+        oldTodoHashes.splice(oldIdx, 1);
+        const prevIdx = prevOwned.findIndex((stored) => matchesTodoOwnershipHash(line, note.id, [stored]));
+        if (prevIdx >= 0) {
+          prevOwned.splice(prevIdx, 1);
+          nextOwnedTodos.push(hash);
+        }
+      }
+    }
+  }
   const ownership: MeetingOwnership = {
     raw: contentHash(rendered.markdown),
     note: contentHash(noteMarkdown),
-    todos: todosWritable
-      ? meetingTodoLines(splitLinesPreservingEndings(applied.todos), note.id)
-        .filter((line) => !oldTodoHashes.has(todoOwnershipHash(line)) || matchesTodoOwnershipHash(line, note.id, options.ownership?.todos ?? []))
-        .map(todoOwnershipHash)
-      : [],
+    todos: nextOwnedTodos,
     timeline: block ? contentHash(lines.slice(block.from, block.to + 1).join("")) : null,
     backups: [
       ...new Map(

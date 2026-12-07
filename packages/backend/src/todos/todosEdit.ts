@@ -2,7 +2,7 @@ import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { adoptTodosText, rollbackPreAdoptionSnapshot } from "./adopt";
-import { fencedLines, lineEnding, parseTaskLine, parseTodoLines, splitLinesPreservingEndings } from "./parser";
+import { lineEnding, parseTodoLines, type ParsedTask } from "./parser";
 import { editableText, MAX_BYTES, readTodos, todosRevision, type TodosFile } from "./todos";
 
 export type TodoEdit =
@@ -26,19 +26,19 @@ function oneLine(text: string): string {
 /** Applies one edit to a todos file; the task it names must still be on its line with the same text. */
 export function applyTodoEdit(source: string, edit: TodoEdit): string {
   // Each line keeps its own terminator, so every line the edit doesn't touch stays byte for byte.
-  const lines = splitLinesPreservingEndings(source);
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
-  let fenced: Set<number>;
+  let lines: string[];
+  let tasks: ParsedTask[];
   try {
-    fenced = fencedLines(lines, "Todos file");
+    ({ lines, tasks } = parseTodoLines(source, "Todos file"));
   } catch (error) {
     if (error instanceof PathSafetyError) throw new TodoEditError("unsupported");
     throw error;
   }
-  const task = (index: number) => (fenced.has(index) ? null : parseTaskLine(lines[index] ?? "", index));
+  const byIndex = new Map(tasks.map((item) => [item.index, item]));
   if (edit.type === "add") {
     const line = `- [ ] ${oneLine(edit.text)}`;
-    const last = lines.findLastIndex((_, index) => task(index) !== null);
+    const last = tasks.at(-1)?.index ?? -1;
     // The first task follows the file as is, one blank line after any text before it.
     if (last < 0) {
       const gap = !source || /(?:^|\n)\r?\n$/.test(source) ? "" : source.endsWith("\n") ? newline : newline + newline;
@@ -51,7 +51,7 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
   }
   const index = edit.line - 1;
   const original = lines[index] ?? "";
-  const found = task(index);
+  const found = byIndex.get(index);
   if (!found || found.text !== edit.current) throw new TodoEditError("stale");
   if (edit.type === "delete") {
     lines.splice(index, 1);

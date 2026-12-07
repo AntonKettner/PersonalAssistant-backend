@@ -605,4 +605,125 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(adoptedSibling).toHaveLength(2);
     expect(adoptedSibling.every((t) => t.marker?.id !== null)).toBe(true);
   });
+
+  test("R2 regressions: CommonMark comments/fences, BOM reorder, 1:1 resync ownership, backslash hard break, middle wish markers, open-lease UTF-8 guard", async () => {
+    // 1. Multiline HTML comment, empty bullet + 4-space fence, and same-line bullet fence never parse or stamp.
+    const trickyMd = [
+      "<!--",
+      "- [ ] Hidden in HTML comment",
+      "-->",
+      "-    ",
+      "    ```",
+      "    - [ ] Fake in empty-bullet fence",
+      "    ```",
+      "- ```md",
+      "  - [ ] Fake in same-line bullet fence",
+      "  ```",
+      "- [ ] Genuine task",
+      "",
+    ].join("\n");
+    expect(parseTodoLines(trickyMd).tasks.map((t) => t.text)).toEqual(["Genuine task"]);
+    const adoptedTricky = adoptTodosText(trickyMd);
+    expect(adoptedTricky.stamped).toBe(1);
+    expect(adoptedTricky.content).toContain("- [ ] Hidden in HTML comment\n");
+    expect(adoptedTricky.content).toContain("    - [ ] Fake in empty-bullet fence\n");
+    expect(adoptedTricky.content).toContain("  - [ ] Fake in same-line bullet fence\n");
+
+    // 2. Reordered meeting replay with line-0 BOM keeps BOM at byte 0 and keeps both tasks in place.
+    const bomMeeting = "\uFEFF- [ ] Send deck <!-- pa id=aaaa1111 n=1 -->\n- [ ] Book venue <!-- pa id=bbbb2222 n=1 -->\n";
+    const reordered = applySynthesis(bomMeeting, "", 1, {
+      summary_md: "Reordered",
+      todo_adds: ["Book venue", "Send deck"],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(reordered.todos).toBe(bomMeeting);
+    expect(parseTodoLines(reordered.todos).tasks.map((t) => t.text)).toEqual(["Send deck", "Book venue"]);
+
+    // 3. Backslash hard break survives adoption with stable task text.
+    const backslashBreak = "- [ ] Review\\\n  continuation\n";
+    const adoptedBackslash = adoptTodosText(backslashBreak);
+    expect(adoptedBackslash.content).toMatch(/^- \[ \] Review <!-- pa id=[0-9a-f]{8} -->\\\n  continuation\n$/);
+    expect(parseTodoLines(adoptedBackslash.content).tasks[0]?.text).toBe("Review\\");
+    expect(adoptTodosText(adoptedBackslash.content).changed).toBe(false);
+
+    // 4. Middle continuation line wish marker is stripped, and status-only toggle keeps trailing hard-break spaces.
+    const multiWish = "## W\n\n- ⬜ Line 1\n  Line 2 <!-- pa id=w3333333 -->\n  Line 3\n- ⬜ Break <!-- pa id=w4444444 -->  \n  Next\n";
+    const parsedMulti = parseWishes(multiWish);
+    expect(parsedMulti.sections[0]?.wishes[0]).toMatchObject({ id: "w3333333", textMd: "Line 1\nLine 2\nLine 3" });
+    const toggledBreak = applyWishEdit(multiWish, { type: "set", line: 6, textMd: "Break\nNext", status: "done" });
+    expect(toggledBreak).toContain("- ✅ Break <!-- pa id=w4444444 -->  \n");
+
+    // 5. Open editor lease still enforces strict UTF-8 check in synthesizeMeeting (never corrupts with U+FFFD).
+    const root = tempDir("pa-c2-r2-");
+    const projectRoot = join(root, "alpha");
+    mkdirSync(join(projectRoot, ".todos"), { recursive: true });
+    mkdirSync(join(projectRoot, ".meetings", "raw"), { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const todosPath = join(projectRoot, ".todos", "README.md");
+    const invalidBytes = Buffer.concat([Buffer.from("- [ ] Keep\n"), Buffer.from([0xe9]), Buffer.from("\n")]);
+    writeFileSync(todosPath, invalidBytes);
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const route = ProjectRouteSchema.parse({
+      id: "alpha",
+      root_path: projectRoot,
+      notes_dir: ".meetings",
+      raw_transcripts_dir: ".meetings/raw",
+      todos_path: ".todos/README.md",
+      timeline_path: ".meetings/timeline.md",
+    });
+    const res = await synthesizeMeeting({
+      note: sampleNote(20, "Open lease invalid UTF-8"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "Summary", todo_adds: ["New"], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      hasOpenTodoSession: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(res).not.toBeNull();
+    expect(readFileSync(todosPath).equals(invalidBytes)).toBe(true);
+
+    // 6. Resync after user copies a meeting task keeps ownership 1:1 so reroute removes only the original.
+    writeFileSync(todosPath, "");
+    const filed = await synthesizeMeeting({
+      note: sampleNote(21, "Copy test"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "Summary", todo_adds: ["Follow up"], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    const line1 = readFileSync(todosPath, "utf8");
+    writeFileSync(todosPath, `${line1}${line1}`);
+    const resynced = await synthesizeMeeting({
+      note: sampleNote(21, "Copy test"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "Summary", todo_adds: ["Follow up"], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      ownership: filed!.ownership,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(resynced!.ownership.todos).toHaveLength(1);
+    removeMeetingFiles({
+      noteId: 21,
+      route,
+      root: projectRoot,
+      config,
+      ownership: resynced!.ownership,
+      homeDir: root,
+      keepPaths: [],
+    });
+    expect(parseTodos(readFileSync(todosPath, "utf8"), () => null).map((t) => t.text)).toEqual(["Follow up"]);
+  });
 });
