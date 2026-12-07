@@ -917,4 +917,65 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const tok = todoOwnershipToken(orig);
     expect(matchesTodoOwnershipHash(orig.replace("\n", "\\\n"), 1, [tok])).toBe(false);
   });
+
+  test("R5 regressions: code/link-ending & 4-space/tab nested adoption, exact column marker auth, legacy hard-break invalidation, multiline add/rename, continuation-link guard", () => {
+    // 1. Everyday tasks ending in inline code, links, autolinks, inline HTML, comments, emphasis+subtask, and code+hard-break ALL stamp.
+    const everyday = [
+      "- [ ] Run `bun test`",
+      "- [ ] Read [the docs](https://example.com)",
+      "- [ ] Check <https://example.com>",
+      "- [ ] Press <kbd>Esc</kbd>",
+      "- [ ] Fix <!-- note -->",
+      "- [ ] Finish **release**",
+      "  - [ ] Subtask",
+      "- [ ] Run `bun test`  ",
+      "  check",
+      "- [ ] Run `bun test`\\",
+      "  check",
+      "    - [ ] Four-space nested `code` and [link](https://example.com)",
+      "\t- [ ] Tab nested `code`",
+      "",
+    ].join("\n");
+    const adoptedEveryday = adoptTodosText(everyday);
+    const everydayTasks = parseTodoLines(adoptedEveryday.content).tasks;
+    expect(everydayTasks).toHaveLength(11);
+    expect(everydayTasks.every((t) => t.marker?.id !== null)).toBe(true);
+
+    // 2. Real comment earlier on the line does NOT authenticate an identical literal inside a multiline code span at the end.
+    const dupCommentTodo = "- [ ] Note <!-- pa:n1 --> and `literal <!-- pa:n1 -->\n  end`\n";
+    expect(parseTodoLines(dupCommentTodo).tasks[0]?.marker).toBeNull();
+    const dupCommentWish = "## W\n\n- ⬜ Note <!-- pa id=abcd1234 --> and `literal <!-- pa id=abcd1234 -->\n  end`\n";
+    expect(parseWishes(dupCommentWish).sections[0]?.wishes[0]?.textMd).toContain("`literal <!-- pa id=abcd1234 -->");
+
+    // 3. Pre-C2 legacy hash is invalidated when a user edits an adopted line to add `\`, ` \`, or `  `.
+    const legacyRaw = "- [ ] Legacy item <!-- pa:n7 -->\n";
+    const legacyHash = Bun.CryptoHasher.hash("sha256", legacyRaw, "hex");
+    const adoptedLegacy = adoptTodosText(legacyRaw).content;
+    expect(matchesTodoOwnershipHash(adoptedLegacy, 7, [legacyHash])).toBe(true);
+    expect(matchesTodoOwnershipHash(adoptedLegacy.replace("\n", "\\\n"), 7, [legacyHash])).toBe(false);
+    expect(matchesTodoOwnershipHash(adoptedLegacy.replace("\n", " \\\n"), 7, [legacyHash])).toBe(false);
+    expect(matchesTodoOwnershipHash(adoptedLegacy.replace("\n", "  \n"), 7, [legacyHash])).toBe(false);
+
+    // 4. applyTodoEdit(add) inserts after a multiline/sub-bulleted final task's endLine, never splitting its body.
+    const multiLast = "- [ ] Last task\n  - non-task note\n";
+    expect(applyTodoEdit(multiLast, { type: "add", text: "Brand new" })).toBe("- [ ] Last task\n  - non-task note\n- [ ] Brand new\n");
+
+    // 5. applyTodoEdit(set text) preserves space+backslash hard break on multiline task and keeps literal backslash on single-line task.
+    const spBs = "- [ ] Review <!-- pa id=abcd1234 --> \\\n  continuation\n";
+    expect(applyTodoEdit(spBs, { type: "set", line: 1, current: "Review \\", text: "Updated \\" }))
+      .toBe("- [ ] Updated <!-- pa id=abcd1234 --> \\\n  continuation\n");
+    const singleBs = "- [ ] Copy C:\\build\\ <!-- pa id=abcd1234 -->\n";
+    expect(applyTodoEdit(singleBs, { type: "set", line: 1, current: "Copy C:\\build\\", text: "Move D:\\dist\\" }))
+      .toBe("- [ ] Move D:\\dist\\ <!-- pa id=abcd1234 -->\n");
+
+    // 6. Removing a PA parent whose 4-space continuation link would become a code block preserves the parent.
+    const contLink = "- [ ] Old parent <!-- pa id=p1111111 n=1 -->\n    [see docs](https://example.com)\n";
+    const keptCont = applySynthesis(contLink, "", 1, {
+      summary_md: "Drop",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(keptCont.todos).toBe(contLink);
+  });
 });

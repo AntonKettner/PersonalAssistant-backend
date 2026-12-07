@@ -173,24 +173,35 @@ export function parseWishes(markdown: string): WishesModel {
 
   const seenIds = new Set<string>();
 
-  function collectHtmlComments(nodes: Inline[], out: Set<string>): void {
+  function collectHtmlComments(nodes: Inline[], out: { line: number; endCol: number; value: string }[]): void {
     for (const node of nodes) {
-      if (node.type === "html") out.add(node.value);
-      else if ("children" in node) collectHtmlComments(node.children, out);
+      if (node.type === "html" && node.position?.start?.line !== undefined && node.position?.end?.column !== undefined) {
+        out.push({ line: node.position.start.line, endCol: node.position.end.column, value: node.value });
+      } else if ("children" in node) {
+        collectHtmlComments(node.children, out);
+      }
     }
   }
 
   function add(paragraph: Paragraph, detailMd: string | null, review: Review | null = null): void {
     const position = paragraph.position;
     if (!position) return;
-    const htmlComments = new Set<string>();
+    const htmlComments: { line: number; endCol: number; value: string }[] = [];
     collectHtmlComments(paragraph.children, htmlComments);
     const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
     const slicedLines = rawSliced.split("\n");
     let markerId: string | null = null;
-    const stripped = slicedLines.map((lineText) => {
+    const stripped = slicedLines.map((lineText, idx) => {
       const parsed = parseTrailingMarker(lineText);
-      if (!parsed.marker || !htmlComments.has(parsed.marker.raw)) return lineText;
+      if (!parsed.marker) return lineText;
+      const lineNum = position.start.line + idx;
+      const rawLine = rawLines[lineNum - 1] ?? "";
+      const markerIdx = rawLine.lastIndexOf(parsed.marker.raw);
+      const expectedEndCol = markerIdx >= 0 ? markerIdx + parsed.marker.raw.length + 1 : -1;
+      const matched = htmlComments.some(
+        (span) => span.line === lineNum && span.value === parsed.marker!.raw && span.endCol === expectedEndCol,
+      );
+      if (!matched) return lineText;
       if (parsed.marker.id && markerId === null) markerId = parsed.marker.id;
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();

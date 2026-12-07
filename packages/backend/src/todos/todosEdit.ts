@@ -38,7 +38,8 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
   const byIndex = new Map(tasks.map((item) => [item.index, item]));
   if (edit.type === "add") {
     const line = `- [ ] ${oneLine(edit.text)}`;
-    const last = tasks.at(-1)?.index ?? -1;
+    const lastTask = tasks.at(-1);
+    const last = lastTask ? lastTask.endLine - 1 : -1;
     // The first task follows the file as is, one blank line after any text before it.
     if (last < 0) {
       const gap = !source || /(?:^|\n)\r?\n$/.test(source) ? "" : source.endsWith("\n") ? newline : newline + newline;
@@ -65,9 +66,10 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
   }
   const nextText = oneLine(edit.text);
   if (found.marker) {
-    const backslashBreak = /(?:^|[^\\\s])(?:\\\\)*\\$/.test(nextText);
-    const body = backslashBreak ? nextText.slice(0, -1) : nextText;
-    const hardBreak = backslashBreak ? "\\" : "";
+    const hasBreakContext = Boolean(found.hasHardBreak || found.endLine > found.line);
+    const bsMatch = hasBreakContext && /(?:^|[^\\])(?:\\\\)*\\$/.test(nextText) ? /([ \t]*\\)$/.exec(nextText) : null;
+    const body = bsMatch ? nextText.slice(0, -bsMatch[1]!.length) : nextText;
+    const hardBreak = bsMatch ? bsMatch[1]! : "";
     lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${body}${found.leadingSpaces}${found.marker.raw}${hardBreak}${found.ending}`;
   } else {
     lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${nextText}${found.ending}`;

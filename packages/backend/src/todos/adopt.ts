@@ -25,6 +25,24 @@ export type AdoptTodosTextResult = {
   deduplicated: number;
 };
 
+function visualColumns(whitespace: string): number {
+  let col = 0;
+  for (const ch of whitespace) col = ch === "\t" ? col + 4 - (col % 4) : col + 1;
+  return col;
+}
+
+// Strips up to `indentCols` visual columns of leading whitespace so nested items parse as top-level list items.
+function dedentColumns(line: string, indentCols: number): string {
+  if (indentCols <= 0) return line;
+  let col = 0;
+  let index = 0;
+  while (col < indentCols && (line[index] === " " || line[index] === "\t")) {
+    col = line[index] === "\t" ? col + 4 - (col % 4) : col + 1;
+    index++;
+  }
+  return " ".repeat(Math.max(0, col - indentCols)) + line.slice(index);
+}
+
 // Silently stamps unmarked tasks, upgrades legacy pa:n markers, and re-ids duplicate ids; untouched lines stay byte-identical.
 export function adoptTodosText(
   source: string,
@@ -67,9 +85,12 @@ export function adoptTodosText(
       const candidateLine = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${baseBody} ${markerRaw}${hardBreak}${task.ending}`;
       // Verify AST equivalence for multiline items or lines with Markdown punctuation that could swallow a marker.
       if (task.endLine > task.line || /[`<[\]\\]/.test(body)) {
+        const indentCols = visualColumns(task.indent);
+        const stripBomAndDedent = (line: string, idx: number) =>
+          dedentColumns(idx === 0 && line.startsWith("\uFEFF") ? line.slice(1) : line, indentCols);
         const itemLines = lines.slice(task.index, task.endLine);
-        const beforeItem = itemLines.join("");
-        const afterItem = [candidateLine, ...itemLines.slice(1)].join("");
+        const beforeItem = itemLines.map(stripBomAndDedent).join("");
+        const afterItem = [candidateLine, ...itemLines.slice(1)].map(stripBomAndDedent).join("");
         if (!isSafeMarkerStamp(beforeItem, afterItem, markerRaw)) continue;
       }
       allIds.add(id);

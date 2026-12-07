@@ -101,6 +101,7 @@ export async function activeMicBundleIds(signal?: AbortSignal): Promise<readonly
 const AutoProject = z.object({ root: z.string(), route: ProjectRouteSchema, classification: MeetingClassificationSchema });
 const FiledProject = AutoProject.extend({ ownership: MeetingOwnershipSchema });
 const autoKey = (noteId: number) => `openwhispr_auto_project:${noteId}`;
+const ownershipKey = (noteId: number) => `openwhispr_ownership:${noteId}`;
 
 function parseStored<T>(schema: z.ZodType<T>, json: string | null | undefined) {
   try {
@@ -331,13 +332,14 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
           };
           if (!filing && !state.routed_project_id) db.run("UPDATE note_sync_state SET routed_project_id = ?, routed_root = ? WHERE note_id = ?", [route.id, root, noteId]);
           const replay = replayFor(noteId, state.transcript_sha256, route.id, !filing ? selectedId : undefined);
+          const storedOwnership = merge ? undefined : filed?.ownership ?? parseStored(MeetingOwnershipSchema, getKv(db, ownershipKey(noteId)));
           return {
             replay,
             paths: await synthesizeMeeting({
               note, route, classification, config: settings().config, complete: providers.complete, backupDir, homeDir, stillCurrent, replay,
               discovered: source === "discovered", effectiveMap, isFileAllowed: (rel) => registry.isFileWriteAllowed(route.id, rel),
               hasOpenTodoSession: options.hasOpenTodoSession,
-              validateRoute, ownership: merge ? undefined : filed?.ownership,
+              validateRoute, ownership: storedOwnership,
             }),
           };
         };
@@ -363,6 +365,7 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
         const changedInbox = db.transaction(() => {
           replay.clear();
           db.run("DELETE FROM kv_state WHERE key = ?", [autoKey(noteId)]);
+          setKv(db, ownershipKey(noteId), JSON.stringify(paths.ownership), now());
           db.run(`UPDATE note_sync_state SET status = 'done', routed_project_id = ?, routed_root = ?, applied_sha256 = ?,
             raw_output_path = ?, note_output_path = ?, attempts = 0, next_retry_at = NULL, last_error = NULL, applied_rev = ?, updated_at = ?
             WHERE note_id = ?`, [route.id, root, state.transcript_sha256, paths.raw, paths.note, note.session?.publishedRev ?? null, now(), noteId]);

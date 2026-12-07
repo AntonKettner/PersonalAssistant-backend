@@ -34,14 +34,15 @@ export function splitLinesPreservingEndings(source: string): string[] {
 }
 
 type MdPosition = {
-  start?: { line?: number; offset?: number };
-  end?: { line?: number; offset?: number };
+  start?: { line?: number; column?: number; offset?: number };
+  end?: { line?: number; column?: number; offset?: number };
 };
 type MdNode = { type: string; value?: string; url?: string; identifier?: string; position?: MdPosition; children?: MdNode[] };
 
+type HtmlSpan = { startCol: number; endCol: number; value: string };
 type ListItemMeta = {
   endLine: number;
-  htmlComments: Set<string>;
+  htmlComments: HtmlSpan[];
   hasHardBreak: boolean;
   unsafeMarkerEnd: boolean;
 };
@@ -51,40 +52,45 @@ const MULTILINE_UNSAFE_INLINE = new Set(["inlineCode", "html", "link", "image", 
 // Single CommonMark AST pass: finds fenced code lines, rejects unclosed fences, and collects list-item metadata.
 function inspectMarkdown(source: string, name: string): {
   fenced: Set<number>;
+  codeBlockCount: number;
   listItems: Map<number, ListItemMeta>;
 } {
   const normalized = source.startsWith("\uFEFF") ? source.slice(1) : source;
   const tree = fromMarkdown(normalized) as unknown as MdNode;
   const fenced = new Set<number>();
+  let codeBlockCount = 0;
   const listItems = new Map<number, ListItemMeta>();
 
   const walk = (node: MdNode) => {
-    if (node.type === "code" && node.position?.start?.offset !== undefined && node.position?.end?.offset !== undefined) {
-      const raw = normalized.slice(node.position.start.offset, node.position.end.offset);
-      const open = /^(`{3,}|~{3,})/.exec(raw);
-      if (open) {
-        const ch = open[1]![0]!;
-        const len = open[1]!.length;
-        const startLine = node.position.start.line ?? 1;
-        const endLine = node.position.end.line ?? startLine;
-        for (let line = startLine; line <= endLine; line++) fenced.add(line - 1);
-        const rawLines = raw.split(/\r?\n/);
-        const lastRaw = rawLines[rawLines.length - 1] ?? "";
-        const closeRe = new RegExp(`^[ \\t>]*${ch}{${len},}[ \\t]*$`);
-        const valueLineCount = !node.value ? 0 : node.value.split(/\r?\n/).length;
-        const closed =
-          !raw.endsWith("\n") &&
-          !raw.endsWith("\r") &&
-          rawLines.length >= 2 &&
-          closeRe.test(lastRaw) &&
-          valueLineCount <= rawLines.length - 2;
-        if (!closed) throw new PathSafetyError(`${name} has an unclosed code fence`);
+    if (node.type === "code") {
+      codeBlockCount++;
+      if (node.position?.start?.offset !== undefined && node.position?.end?.offset !== undefined) {
+        const raw = normalized.slice(node.position.start.offset, node.position.end.offset);
+        const open = /^(`{3,}|~{3,})/.exec(raw);
+        if (open) {
+          const ch = open[1]![0]!;
+          const len = open[1]!.length;
+          const startLine = node.position.start.line ?? 1;
+          const endLine = node.position.end.line ?? startLine;
+          for (let line = startLine; line <= endLine; line++) fenced.add(line - 1);
+          const rawLines = raw.split(/\r?\n/);
+          const lastRaw = rawLines[rawLines.length - 1] ?? "";
+          const closeRe = new RegExp(`^[ \\t>]*${ch}{${len},}[ \\t]*$`);
+          const valueLineCount = !node.value ? 0 : node.value.split(/\r?\n/).length;
+          const closed =
+            !raw.endsWith("\n") &&
+            !raw.endsWith("\r") &&
+            rawLines.length >= 2 &&
+            closeRe.test(lastRaw) &&
+            valueLineCount <= rawLines.length - 2;
+          if (!closed) throw new PathSafetyError(`${name} has an unclosed code fence`);
+        }
       }
     }
     if (node.type === "listItem" && node.position?.start?.line) {
       const startLine = node.position.start.line;
       const endLine = node.position.end?.line ?? startLine;
-      const htmlComments = new Set<string>();
+      const htmlComments: HtmlSpan[] = [];
       let hasHardBreak = false;
       let unsafeMarkerEnd = false;
       const firstChild = node.children?.[0];
@@ -92,8 +98,19 @@ function inspectMarkdown(source: string, name: string): {
         const inspectInline = (inline: MdNode) => {
           const sLine = inline.position?.start?.line ?? 0;
           const eLine = inline.position?.end?.line ?? 0;
-          if (inline.type === "html" && inline.value && sLine === startLine && eLine === startLine) {
-            htmlComments.add(inline.value);
+          if (
+            inline.type === "html" &&
+            inline.value &&
+            sLine === startLine &&
+            eLine === startLine &&
+            inline.position?.start?.column !== undefined &&
+            inline.position?.end?.column !== undefined
+          ) {
+            htmlComments.push({
+              startCol: inline.position.start.column,
+              endCol: inline.position.end.column,
+              value: inline.value,
+            });
           }
           if (inline.type === "break" && sLine === startLine) {
             hasHardBreak = true;
@@ -112,7 +129,7 @@ function inspectMarkdown(source: string, name: string): {
     }
   };
   walk(tree);
-  return { fenced, listItems };
+  return { fenced, codeBlockCount, listItems };
 }
 
 export function fencedLines(lines: readonly string[], name: string): Set<number> {
@@ -120,7 +137,7 @@ export function fencedLines(lines: readonly string[], name: string): Set<number>
   return inspectMarkdown(source, name).fenced;
 }
 
-// Serializes the structural shape of a list item's first block, ignoring a specific inserted PA html marker node.
+// Serializes the structural shape of a list item, ignoring an inserted PA html marker and its preceding separator space.
 function blockShape(markdown: string, ignoreHtml?: string): { shape: string; sawIgnored: boolean } {
   const normalized = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
   const tree = fromMarkdown(normalized) as unknown as MdNode;
@@ -130,9 +147,26 @@ function blockShape(markdown: string, ignoreHtml?: string): { shape: string; saw
       sawIgnored = true;
       return null;
     }
-    const rawChildren = node.children?.map(strip).filter((c) => c !== null) ?? [];
+    const rawChildren = node.children ?? [];
+    const stripped: unknown[] = [];
+    for (let i = 0; i < rawChildren.length; i++) {
+      const child = rawChildren[i]!;
+      const next = rawChildren[i + 1];
+      if (
+        ignoreHtml &&
+        child.type === "text" &&
+        child.value !== undefined &&
+        /^[ \t]+$/.test(child.value) &&
+        next?.type === "html" &&
+        next.value === ignoreHtml
+      ) {
+        continue;
+      }
+      const mapped = strip(child);
+      if (mapped !== null) stripped.push(mapped);
+    }
     const children: unknown[] = [];
-    for (const child of rawChildren) {
+    for (const child of stripped) {
       const prev = children[children.length - 1] as { type?: string } | undefined;
       if (prev?.type === "text" && (child as { type?: string }).type === "text") continue;
       children.push(child);
@@ -169,9 +203,16 @@ export function parseTaskLine(rawLine: string, index = 0, meta?: ListItemMeta): 
   const box = (match[3] ?? " ") as " " | "x" | "X";
   const rest = match[4] ?? "";
   let parsed = parseTrailingMarker(rest);
-  // Require any recognized trailing marker to be a genuine CommonMark HTML node on this line (not inside code).
-  if (parsed.marker && meta && !meta.htmlComments.has(parsed.marker.raw)) {
-    parsed = { text: rest.trim(), bodyBeforeMarker: rest, marker: null, leadingSpaces: "", trailingSpaces: "", markerSuffix: "" };
+  // Require the trailing marker's exact 1-based column span to match a genuine CommonMark HTML AST node.
+  if (parsed.marker && meta) {
+    const restStartCol = indent.length + 6 + 1;
+    const markerStartCol = restStartCol + parsed.bodyBeforeMarker.length + parsed.leadingSpaces.length;
+    const matchedAst = meta.htmlComments.some(
+      (span) => span.value === parsed.marker!.raw && span.startCol === markerStartCol,
+    );
+    if (!matchedAst) {
+      parsed = { text: rest.trim(), bodyBeforeMarker: rest, marker: null, leadingSpaces: "", trailingSpaces: "", markerSuffix: "" };
+    }
   }
   // A body that is empty or only a PA marker is never a valid task.
   if (!parsed.text || isPaMarkerComment(parsed.text)) return null;
@@ -198,9 +239,14 @@ export function parseTaskLine(rawLine: string, index = 0, meta?: ListItemMeta): 
 }
 
 // Parses all top-level and nested task lines in a Markdown file, skipping code blocks and HTML comments.
-export function parseTodoLines(source: string, name = "Todos file"): { lines: string[]; fenced: Set<number>; tasks: ParsedTask[] } {
+export function parseTodoLines(source: string, name = "Todos file"): {
+  lines: string[];
+  fenced: Set<number>;
+  codeBlockCount: number;
+  tasks: ParsedTask[];
+} {
   const lines = splitLinesPreservingEndings(source);
-  const { fenced, listItems } = inspectMarkdown(source, name);
+  const { fenced, codeBlockCount, listItems } = inspectMarkdown(source, name);
   const tasks: ParsedTask[] = [];
   for (let index = 0; index < lines.length; index++) {
     if (fenced.has(index)) continue;
@@ -209,5 +255,5 @@ export function parseTodoLines(source: string, name = "Todos file"): { lines: st
     const task = parseTaskLine(lines[index] ?? "", index, meta);
     if (task) tasks.push(task);
   }
-  return { lines, fenced, tasks };
+  return { lines, fenced, codeBlockCount, tasks };
 }
