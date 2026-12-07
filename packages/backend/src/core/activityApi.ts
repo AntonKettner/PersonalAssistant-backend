@@ -1,12 +1,11 @@
 import { type Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { canonicalizePath } from "@pa/shared/paths";
 import { z } from "zod";
 import { applyWishEdit } from "../automations/wishesEdit";
 import { parseWishes } from "../automations/wishesMarkdown";
-import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
+import { fencedLines, parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { editableText, readTodos } from "../todos/todos";
 import { applyTodoEdit } from "../todos/todosEdit";
 import {
@@ -33,6 +32,7 @@ import {
   type EffectiveMap,
   type ListWriteDecision,
 } from "./fileMap";
+import { parseTrailingMarker } from "./markers";
 import { type ProjectLocks } from "./projectLock";
 import { type ProjectRegistry } from "./registry";
 import {
@@ -45,6 +45,16 @@ import {
   resolveSafePath,
 } from "./safety";
 import { safeRemoveTodoLines } from "./writer";
+
+export const PipelineItemKindSchema = z.enum([
+  "todo.add",
+  "todo.done",
+  "wish.add",
+  "wish.status",
+  "wish.detail",
+  "progress.add",
+]);
+export type PipelineItemKind = z.infer<typeof PipelineItemKindSchema>;
 
 export const UndoRefusalReasonSchema = z.enum([
   "already_undone",
@@ -65,7 +75,7 @@ export type UndoRefusalReason = z.infer<typeof UndoRefusalReasonSchema>;
 export const ActivityEntrySchema = z.object({
   storedEventId: z.string(),
   itemId: z.string(),
-  kind: z.enum(["todo.add", "todo.done", "wish.add", "wish.status", "wish.detail", "progress.add"]),
+  kind: PipelineItemKindSchema,
   file: z.string(),
   text: z.string(),
   status: z.string().nullable(),
@@ -107,13 +117,21 @@ export const ActivityUndoRequestSchema = z.object({
   projectId: z.string().min(1),
   storedEventId: z.string().min(1),
   itemId: z.string().min(1).optional(),
+  itemKind: PipelineItemKindSchema.optional(),
+  itemText: z.string().optional(),
 });
 export type ActivityUndoRequest = z.infer<typeof ActivityUndoRequestSchema>;
 
 export const ActivityUndoResponseSchema = z.object({
   ok: z.boolean(),
   undone: z.array(z.string()),
-  refused: z.array(z.object({ itemId: z.string(), reason: UndoRefusalReasonSchema })),
+  refused: z.array(
+    z.object({
+      itemId: z.string(),
+      kind: PipelineItemKindSchema.optional(),
+      reason: UndoRefusalReasonSchema,
+    }),
+  ),
   error: UndoRefusalReasonSchema.optional(),
 });
 export type ActivityUndoResponse = z.infer<typeof ActivityUndoResponseSchema>;
@@ -129,10 +147,7 @@ export type ActivityApiOptions = {
   now?: () => number;
 };
 
-type PipelineItem = Extract<
-  LogItem,
-  { kind: "todo.add" | "todo.done" | "wish.add" | "wish.status" | "wish.detail" | "progress.add" }
->;
+type PipelineItem = Extract<LogItem, { kind: PipelineItemKind }>;
 
 type SettlementRow = {
   rowid: number;
@@ -153,8 +168,45 @@ const isPipelineItem = (item: LogItem): item is PipelineItem =>
   item.kind === "wish.detail" ||
   item.kind === "progress.add";
 
+const normalizeSpace = (text: string): string => text.replace(/\s+/g, " ").trim();
+
 const stripSourceLink = (textMd: string): string =>
   textMd.replace(/\s*\(\[[^\]]*\]\(<(?:pa-meeting:\/\/\d+|https?:\/\/[^>]+|t3-thread:\/\/[^>]+)>\)\)\s*$/, "").trim();
+
+function settlementKey(itemId: string, itemKind: string, detailText?: string | null): string {
+  if (itemKind === "wish.detail" && detailText) {
+    return `${itemId}\0${itemKind}\0${normalizeSpace(detailText)}`;
+  }
+  return `${itemId}\0${itemKind}`;
+}
+
+function lookupSettlement(map: ReadonlyMap<string, SettlementRow>, item: PipelineItem): SettlementRow | undefined {
+  if (item.kind === "wish.detail") {
+    const exact = map.get(settlementKey(item.id, item.kind, item.text));
+    if (exact) return exact;
+  }
+  return map.get(settlementKey(item.id, item.kind)) ?? map.get(item.id);
+}
+
+function indexSettlementRows(rows: readonly SettlementRow[]) {
+  const applied = new Map<string, SettlementRow>();
+  const skipped = new Map<string, SettlementRow>();
+  const undone = new Map<string, SettlementRow>();
+  for (const row of rows) {
+    if (!row.item_id) continue;
+    const bucket = row.type === "applied" ? applied : row.type === "skipped" ? skipped : row.type === "undone" ? undone : null;
+    if (!bucket) continue;
+    if (row.item_kind) {
+      bucket.set(settlementKey(row.item_id, row.item_kind, row.text), row);
+      if (row.item_kind === "wish.detail" && !row.text) {
+        bucket.set(settlementKey(row.item_id, row.item_kind), row);
+      }
+    } else {
+      bucket.set(row.item_id, row);
+    }
+  }
+  return { applied, skipped, undone };
+}
 
 function resolveMappedEntry(
   registry: ProjectRegistry,
@@ -196,18 +248,68 @@ function itemDisplayText(
   return getIndexedItem(db, projectId, item.id)?.text || appliedRow?.text || item.id;
 }
 
-function findDetailLineIndex(lines: readonly string[], wishLine: number, detailText: string): number {
-  const normalizedTarget = detailText.trim();
-  const startIdx = wishLine;
-  for (let i = startIdx; i < lines.length; i++) {
-    const raw = (lines[i] ?? "").replace(/\r?\n$/, "");
-    if (!raw.trim()) continue;
-    // Stop when we reach a non-indented top-level bullet or heading.
-    if (/^(?:#{1,6}\s|[-*+]\s|\d+\.\s)/.test(raw)) break;
-    const subMatch = /^\s+[-*+]\s+(.*)$/.exec(raw);
-    if (subMatch && subMatch[1]!.trim() === normalizedTarget) return i;
+function indentColumns(rawLine: string): number {
+  let col = 0;
+  for (const ch of rawLine) {
+    if (ch === " ") col += 1;
+    else if (ch === "\t") col += 4 - (col % 4);
+    else break;
   }
-  return -1;
+  return col;
+}
+
+// Counts raw trailing PA markers matching itemId across non-fenced lines (parseWishes deduplicates IDs).
+function countRawWishMarkerIds(content: string, itemId: string): number {
+  const lines = splitLinesPreservingEndings(content);
+  const fenced = fencedLines(lines, "Wishes file");
+  let count = 0;
+  for (let i = 0; i < lines.length; i++) {
+    if (fenced.has(i)) continue;
+    const raw = (lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
+    const parsed = parseTrailingMarker(raw);
+    if (parsed.marker?.id === itemId) count++;
+  }
+  return count;
+}
+
+function findDetailLineMatches(
+  lines: readonly string[],
+  wishLine: number,
+  detailText: string,
+): { indexes: number[]; hasChildrenAt: (idx: number) => boolean } {
+  const normalizedTarget = normalizeSpace(detailText);
+  const wishRaw = (lines[wishLine - 1] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
+  const wishIndent = indentColumns(wishRaw);
+  const blockEnd = (() => {
+    let i = wishLine;
+    while (i < lines.length) {
+      const raw = (lines[i] ?? "").replace(/\r?\n$/, "");
+      if (raw.trim().length > 0 && indentColumns(raw) <= wishIndent) break;
+      i++;
+    }
+    return i;
+  })();
+
+  const indexes: number[] = [];
+  for (let i = wishLine; i < blockEnd; i++) {
+    const raw = (lines[i] ?? "").replace(/\r?\n$/, "");
+    const subMatch = /^\s+[-*+]\s+(.*)$/.exec(raw);
+    if (subMatch && normalizeSpace(subMatch[1]!) === normalizedTarget) {
+      indexes.push(i);
+    }
+  }
+
+  const hasChildrenAt = (idx: number): boolean => {
+    const detailIndent = indentColumns((lines[idx] ?? "").replace(/\r?\n$/, ""));
+    for (let j = idx + 1; j < blockEnd; j++) {
+      const raw = (lines[j] ?? "").replace(/\r?\n$/, "");
+      if (!raw.trim()) continue;
+      return indentColumns(raw) > detailIndent;
+    }
+    return false;
+  };
+
+  return { indexes, hasChildrenAt };
 }
 
 function hasSurvivingChildrenForTask(lines: readonly string[], task: { line: number; endLine: number }): boolean {
@@ -217,29 +319,50 @@ function hasSurvivingChildrenForTask(lines: readonly string[], task: { line: num
   return false;
 }
 
-function findTimelineLineIndex(lines: readonly string[], expectedLine: string): number {
-  const target = expectedLine.trim();
+// Finds the non-fenced <!-- pa:note:<sourceId> --> .. <!-- /pa:note:<sourceId> --> block range.
+function findTimelineBlockRange(lines: readonly string[], source: SourceRef): { openIdx: number; closeIdx: number } | null {
+  const fenced = fencedLines(lines, "Timeline file");
+  const sid = sourceIdOf(source);
+  const openMarker = `<!-- pa:note:${sid} -->`;
+  const closeMarker = `<!-- /pa:note:${sid} -->`;
+  let openIdx = -1;
   for (let i = 0; i < lines.length; i++) {
-    const raw = (lines[i] ?? "").replace(/\r?\n$/, "").trim();
-    if (raw === target) return i;
+    if (fenced.has(i)) continue;
+    const trimmed = (lines[i] ?? "").trim();
+    if (openIdx < 0 && trimmed === openMarker) {
+      openIdx = i;
+    } else if (openIdx >= 0 && trimmed === closeMarker) {
+      return { openIdx, closeIdx: i };
+    }
   }
-  return -1;
+  return null;
+}
+
+function findTimelineLineMatchesInBlock(
+  lines: readonly string[],
+  source: SourceRef,
+  expectedLine: string,
+): number[] {
+  const range = findTimelineBlockRange(lines, source);
+  if (!range) return [];
+  const target = normalizeSpace(expectedLine);
+  const matches: number[] = [];
+  for (let i = range.openIdx + 1; i < range.closeIdx; i++) {
+    const raw = (lines[i] ?? "").replace(/\r?\n$/, "");
+    if (normalizeSpace(raw) === target) matches.push(i);
+  }
+  return matches;
 }
 
 function removeTimelineLine(content: string, lineIdx: number, source: SourceRef): string {
   const lines = splitLinesPreservingEndings(content);
   lines.splice(lineIdx, 1);
-  // If an empty pa:note block remains for this meeting source, remove its empty open/close markers too.
-  if (source.kind === "meeting") {
-    const openMarker = `<!-- pa:note:${source.noteId} -->`;
-    const closeMarker = `<!-- /pa:note:${source.noteId} -->`;
-    const openIdx = lines.findIndex((l) => l.trim() === openMarker);
-    const closeIdx = openIdx >= 0 ? lines.findIndex((l, idx) => idx > openIdx && l.trim() === closeMarker) : -1;
-    if (openIdx >= 0 && closeIdx > openIdx) {
-      const inner = lines.slice(openIdx + 1, closeIdx);
-      if (inner.every((l) => !l.trim())) {
-        lines.splice(openIdx, closeIdx - openIdx + 1);
-      }
+  // If an empty pa:note block remains for this source, remove its empty open/close markers too.
+  const range = findTimelineBlockRange(lines, source);
+  if (range) {
+    const inner = lines.slice(range.openIdx + 1, range.closeIdx);
+    if (inner.every((l) => !l.trim())) {
+      lines.splice(range.openIdx, range.closeIdx - range.openIdx + 1);
     }
   }
   return lines.join("");
@@ -249,19 +372,29 @@ export function createActivityApi(options: ActivityApiOptions) {
   const { db, registry, locks, homeDir } = options;
   const now = options.now ?? (() => Date.now());
 
+  // Finds any later non-undone applied event on itemId from a DIFFERENT stored event (undone later events no longer block earlier undos).
   function findLaterAppliedEvent(
     projectId: string,
+    storedEventId: string,
     itemId: string,
     appliedRow: SettlementRow,
   ): { source_kind: string } | null {
     return db
-      .query<{ source_kind: string }, [string, string, string, string, number]>(
-        `SELECT source_kind FROM activity_events
-         WHERE project_id = ? AND item_id = ? AND type = 'applied'
-           AND (ts > ? OR (ts = ? AND rowid > ?))
-         ORDER BY ts ASC, rowid ASC LIMIT 1`,
+      .query<{ source_kind: string }, [string, string, string, string, string, number]>(
+        `SELECT a.source_kind FROM activity_events a
+         WHERE a.project_id = ? AND a.item_id = ? AND a.type = 'applied'
+           AND (a.stored_event_id IS NULL OR a.stored_event_id != ?)
+           AND (a.ts > ? OR (a.ts = ? AND a.rowid > ?))
+           AND NOT EXISTS (
+             SELECT 1 FROM activity_events u
+             WHERE u.project_id = a.project_id AND u.type = 'undone'
+               AND u.stored_event_id = a.stored_event_id AND u.item_id = a.item_id
+               AND (u.item_kind IS NULL OR u.item_kind = a.item_kind)
+               AND (a.item_kind != 'wish.detail' OR u.text IS NULL OR u.text = a.text)
+           )
+         ORDER BY a.ts ASC, a.rowid ASC LIMIT 1`,
       )
-      .get(projectId, itemId, appliedRow.ts, appliedRow.ts, appliedRow.rowid);
+      .get(projectId, itemId, storedEventId, appliedRow.ts, appliedRow.ts, appliedRow.rowid);
   }
 
   type WritableDecision = Extract<ListWriteDecision, { writable: true }>;
@@ -272,7 +405,9 @@ export function createActivityApi(options: ActivityApiOptions) {
 
   function checkEligibility(
     projectId: string,
+    storedEventId: string,
     map: EffectiveMap | null,
+    source: SourceRef,
     item: PipelineItem,
     appliedRow: SettlementRow | undefined,
     undoneRow: SettlementRow | undefined,
@@ -280,7 +415,7 @@ export function createActivityApi(options: ActivityApiOptions) {
     if (undoneRow) return { ok: false, reason: "already_undone" };
     if (!appliedRow) return { ok: false, reason: "not_applied" };
 
-    const later = findLaterAppliedEvent(projectId, item.id, appliedRow);
+    const later = findLaterAppliedEvent(projectId, storedEventId, item.id, appliedRow);
     if (later) {
       return {
         ok: false,
@@ -297,6 +432,9 @@ export function createActivityApi(options: ActivityApiOptions) {
     if (!existsSync(absPath)) return { ok: false, reason: "file_missing" };
 
     if (item.kind === "todo.add" || item.kind === "todo.done") {
+      if (item.kind === "todo.done" && item.from === true) {
+        return { ok: false, reason: "no_previous_status" };
+      }
       const file = readTodos(absPath);
       if (!file) return { ok: false, reason: "file_missing" };
       if (!editableText(file.text)) return { ok: false, reason: "file_readonly" };
@@ -323,6 +461,8 @@ export function createActivityApi(options: ActivityApiOptions) {
     if (item.kind === "wish.add" || item.kind === "wish.status" || item.kind === "wish.detail") {
       const text = readText(absPath);
       if (text === undefined) return { ok: false, reason: "file_missing" };
+      const rawIdCount = countRawWishMarkerIds(text, item.id);
+      if (rawIdCount > 1) return { ok: false, reason: "ambiguous_id" };
       const model = parseWishes(text);
       const wishes = model.sections.flatMap((s) => s.wishes).filter((w) => w.id === item.id);
       if (wishes.length === 0) return { ok: false, reason: "changed_by_user" };
@@ -330,9 +470,10 @@ export function createActivityApi(options: ActivityApiOptions) {
       const wish = wishes[0]!;
       if (item.kind === "wish.add") {
         const expectedStatus = item.status ?? "open";
+        const expectedText = normalizeSpace(stripSourceLink(appliedRow.text ?? item.text));
         if (
           wish.status !== expectedStatus ||
-          stripSourceLink(wish.textMd) !== stripSourceLink(item.text) ||
+          normalizeSpace(stripSourceLink(wish.textMd)) !== expectedText ||
           Boolean(wish.detailMd)
         ) {
           return { ok: false, reason: "changed_by_user" };
@@ -342,21 +483,22 @@ export function createActivityApi(options: ActivityApiOptions) {
         if (wish.status !== item.status) return { ok: false, reason: "changed_by_user" };
       } else {
         const lines = splitLinesPreservingEndings(text);
-        if (findDetailLineIndex(lines, wish.line, item.text) < 0) {
-          return { ok: false, reason: "changed_by_user" };
-        }
+        const { indexes, hasChildrenAt } = findDetailLineMatches(lines, wish.line, item.text);
+        if (indexes.length === 0) return { ok: false, reason: "changed_by_user" };
+        if (indexes.length > 1) return { ok: false, reason: "ambiguous_id" };
+        if (hasChildrenAt(indexes[0]!)) return { ok: false, reason: "has_children" };
       }
       return { ok: true, decision: resolved.decision, fileContent: text };
     }
 
-    // progress.add
+    // progress.add: match strictly inside this source's pa:note block.
     const text = readText(absPath);
     if (text === undefined) return { ok: false, reason: "file_missing" };
     const expectedLine = `- ${item.date} — ${item.event}`;
     const lines = splitLinesPreservingEndings(text);
-    if (findTimelineLineIndex(lines, expectedLine) < 0) {
-      return { ok: false, reason: "changed_by_user" };
-    }
+    const matches = findTimelineLineMatchesInBlock(lines, source, expectedLine);
+    if (matches.length === 0) return { ok: false, reason: "changed_by_user" };
+    if (matches.length > 1) return { ok: false, reason: "ambiguous_id" };
     return { ok: true, decision: resolved.decision, fileContent: text };
   }
 
@@ -420,21 +562,13 @@ export function createActivityApi(options: ActivityApiOptions) {
         )
         .all(row.project_id, stored.eventId);
 
-      const appliedByItem = new Map<string, SettlementRow>();
-      const skippedByItem = new Map<string, SettlementRow>();
-      const undoneByItem = new Map<string, SettlementRow>();
-      for (const s of settlements) {
-        if (!s.item_id) continue;
-        if (s.type === "applied") appliedByItem.set(s.item_id, s);
-        else if (s.type === "skipped") skippedByItem.set(s.item_id, s);
-        else if (s.type === "undone") undoneByItem.set(s.item_id, s);
-      }
+      const { applied: appliedByKey, skipped: skippedByKey, undone: undoneByKey } = indexSettlementRows(settlements);
 
       const map = maps.get(row.project_id) ?? null;
       const items: ActivityEntry[] = pipelineItems.map((item) => {
-        const appliedRow = appliedByItem.get(item.id);
-        const skippedRow = skippedByItem.get(item.id);
-        const undoneRow = undoneByItem.get(item.id);
+        const appliedRow = lookupSettlement(appliedByKey, item);
+        const skippedRow = lookupSettlement(skippedByKey, item);
+        const undoneRow = lookupSettlement(undoneByKey, item);
         const outcome: ActivityEntry["outcome"] = undoneRow
           ? "undone"
           : appliedRow
@@ -443,7 +577,7 @@ export function createActivityApi(options: ActivityApiOptions) {
               ? "skipped"
               : "pending";
         const reason = undoneRow?.reason ?? skippedRow?.reason ?? null;
-        const elig = checkEligibility(row.project_id, map, item, appliedRow, undoneRow);
+        const elig = checkEligibility(row.project_id, stored.eventId, map, stored.source, item, appliedRow, undoneRow);
         return {
           storedEventId: stored.eventId,
           itemId: item.id,
@@ -506,7 +640,7 @@ export function createActivityApi(options: ActivityApiOptions) {
   }
 
   async function undoActivity(request: ActivityUndoRequest): Promise<ActivityUndoResponse> {
-    const { projectId, storedEventId, itemId } = request;
+    const { projectId, storedEventId, itemId, itemKind, itemText } = request;
     const entry = registry.list().find((item) => item.id === projectId);
     if (!entry) {
       return { ok: false, undone: [], refused: [], error: "not_found" };
@@ -518,7 +652,7 @@ export function createActivityApi(options: ActivityApiOptions) {
       syncProjectLogToIndex(db, projectId, canonicalRoot, allowedRoots, homeDir, now());
 
       if (options.hasOpenEditor?.(entry.root) || options.hasOpenEditor?.(canonicalRoot)) {
-        const refused = itemId ? [{ itemId, reason: "editor_open" as const }] : [];
+        const refused = itemId ? [{ itemId, ...(itemKind ? { kind: itemKind } : {}), reason: "editor_open" as const }] : [];
         return { ok: false, undone: [], refused, error: "editor_open" as const };
       }
 
@@ -529,7 +663,16 @@ export function createActivityApi(options: ActivityApiOptions) {
 
       const allPipeline = stored.items.filter(isPipelineItem);
       const targets = itemId
-        ? allPipeline.filter((i) => i.id === itemId)
+        ? allPipeline
+            .filter((i) => {
+              if (i.id !== itemId) return false;
+              if (itemKind && i.kind !== itemKind) return false;
+              if (itemText !== undefined && i.kind === "wish.detail") {
+                return normalizeSpace(i.text) === normalizeSpace(itemText);
+              }
+              return true;
+            })
+            .reverse()
         : [...allPipeline].reverse();
       if (targets.length === 0) {
         return { ok: false, undone: [], refused: [], error: "not_found" as const };
@@ -537,7 +680,7 @@ export function createActivityApi(options: ActivityApiOptions) {
 
       const map = registry.effectiveMap(projectId, true) ?? null;
       const undone: string[] = [];
-      const refused: { itemId: string; reason: UndoRefusalReason }[] = [];
+      const refused: { itemId: string; kind?: PipelineItemKind; reason: UndoRefusalReason }[] = [];
 
       const settlements = db
         .query<SettlementRow, [string, string]>(
@@ -548,33 +691,28 @@ export function createActivityApi(options: ActivityApiOptions) {
         )
         .all(projectId, stored.eventId);
 
-      const appliedByItem = new Map<string, SettlementRow>();
-      const undoneByItem = new Map<string, SettlementRow>();
-      for (const s of settlements) {
-        if (!s.item_id) continue;
-        if (s.type === "applied") appliedByItem.set(s.item_id, s);
-        else if (s.type === "undone") undoneByItem.set(s.item_id, s);
-      }
-
+      const { applied: appliedByKey, undone: undoneByKey } = indexSettlementRows(settlements);
       const ts = new Date(now()).toISOString();
 
       for (const item of targets) {
         const elig = checkEligibility(
           projectId,
+          stored.eventId,
           map,
+          stored.source,
           item,
-          appliedByItem.get(item.id),
-          undoneByItem.get(item.id),
+          lookupSettlement(appliedByKey, item),
+          lookupSettlement(undoneByKey, item),
         );
         if (!elig.ok) {
-          refused.push({ itemId: item.id, reason: elig.reason });
+          refused.push({ itemId: item.id, kind: item.kind, reason: elig.reason });
           continue;
         }
 
         const { decision, fileContent } = elig;
         const absPath = decision.absPath;
         if (!absPath) {
-          refused.push({ itemId: item.id, reason: "file_readonly" });
+          refused.push({ itemId: item.id, kind: item.kind, reason: "file_readonly" });
           continue;
         }
 
@@ -586,14 +724,14 @@ export function createActivityApi(options: ActivityApiOptions) {
             const parsed = parseTodoLines(fileContent, "Todos file");
             const task = parsed.tasks.find((t) => t.marker?.id === item.id);
             if (!task) {
-              refused.push({ itemId: item.id, reason: "changed_by_user" });
+              refused.push({ itemId: item.id, kind: item.kind, reason: "changed_by_user" });
               continue;
             }
             const lines = [...parsed.lines];
             const newline = fileContent.includes("\r\n") ? "\r\n" : "\n";
             const removed = safeRemoveTodoLines(lines, [task.index], newline);
             if (!removed.has(task.index)) {
-              refused.push({ itemId: item.id, reason: "write_failed" });
+              refused.push({ itemId: item.id, kind: item.kind, reason: "write_failed" });
               continue;
             }
             nextContent = lines.join("");
@@ -601,7 +739,7 @@ export function createActivityApi(options: ActivityApiOptions) {
             const parsed = parseTodoLines(fileContent, "Todos file");
             const task = parsed.tasks.find((t) => t.marker?.id === item.id);
             if (!task || !task.done) {
-              refused.push({ itemId: item.id, reason: "changed_by_user" });
+              refused.push({ itemId: item.id, kind: item.kind, reason: "changed_by_user" });
               continue;
             }
             nextContent = applyTodoEdit(fileContent, {
@@ -614,7 +752,7 @@ export function createActivityApi(options: ActivityApiOptions) {
             const model = parseWishes(fileContent);
             const wish = model.sections.flatMap((s) => s.wishes).find((w) => w.id === item.id);
             if (!wish) {
-              refused.push({ itemId: item.id, reason: "changed_by_user" });
+              refused.push({ itemId: item.id, kind: item.kind, reason: "changed_by_user" });
               continue;
             }
             nextContent = applyWishEdit(fileContent, {
@@ -626,7 +764,7 @@ export function createActivityApi(options: ActivityApiOptions) {
             const model = parseWishes(fileContent);
             const wish = model.sections.flatMap((s) => s.wishes).find((w) => w.id === item.id);
             if (!wish || !item.from) {
-              refused.push({ itemId: item.id, reason: item.from ? "changed_by_user" : "no_previous_status" });
+              refused.push({ itemId: item.id, kind: item.kind, reason: item.from ? "changed_by_user" : "no_previous_status" });
               continue;
             }
             restoredStatus = item.from;
@@ -640,35 +778,43 @@ export function createActivityApi(options: ActivityApiOptions) {
             const model = parseWishes(fileContent);
             const wish = model.sections.flatMap((s) => s.wishes).find((w) => w.id === item.id);
             if (!wish) {
-              refused.push({ itemId: item.id, reason: "changed_by_user" });
+              refused.push({ itemId: item.id, kind: item.kind, reason: "changed_by_user" });
               continue;
             }
             const lines = splitLinesPreservingEndings(fileContent);
-            const idx = findDetailLineIndex(lines, wish.line, item.text);
-            if (idx < 0) {
-              refused.push({ itemId: item.id, reason: "changed_by_user" });
+            const { indexes, hasChildrenAt } = findDetailLineMatches(lines, wish.line, item.text);
+            if (indexes.length !== 1 || hasChildrenAt(indexes[0]!)) {
+              refused.push({
+                itemId: item.id,
+                kind: item.kind,
+                reason: indexes.length === 0 ? "changed_by_user" : indexes.length > 1 ? "ambiguous_id" : "has_children",
+              });
               continue;
             }
-            lines.splice(idx, 1);
+            lines.splice(indexes[0]!, 1);
             nextContent = lines.join("");
           } else {
             // progress.add
             const expectedLine = `- ${item.date} — ${item.event}`;
             const lines = splitLinesPreservingEndings(fileContent);
-            const idx = findTimelineLineIndex(lines, expectedLine);
-            if (idx < 0) {
-              refused.push({ itemId: item.id, reason: "changed_by_user" });
+            const matches = findTimelineLineMatchesInBlock(lines, stored.source, expectedLine);
+            if (matches.length !== 1) {
+              refused.push({
+                itemId: item.id,
+                kind: item.kind,
+                reason: matches.length === 0 ? "changed_by_user" : "ambiguous_id",
+              });
               continue;
             }
-            nextContent = removeTimelineLine(fileContent, idx, stored.source);
+            nextContent = removeTimelineLine(fileContent, matches[0]!, stored.source);
           }
         } catch {
-          refused.push({ itemId: item.id, reason: "write_failed" });
+          refused.push({ itemId: item.id, kind: item.kind, reason: "write_failed" });
           continue;
         }
 
         if (nextContent === null) {
-          refused.push({ itemId: item.id, reason: "write_failed" });
+          refused.push({ itemId: item.id, kind: item.kind, reason: "write_failed" });
           continue;
         }
 
@@ -691,7 +837,7 @@ export function createActivityApi(options: ActivityApiOptions) {
             },
           });
         } catch {
-          refused.push({ itemId: item.id, reason: "write_failed" });
+          refused.push({ itemId: item.id, kind: item.kind, reason: "write_failed" });
           continue;
         }
 
@@ -705,12 +851,23 @@ export function createActivityApi(options: ActivityApiOptions) {
           itemId: item.id,
           itemKind: item.kind,
           ...(restoredStatus ? { restoredStatus } : {}),
+          ...(item.kind === "wish.detail" ? { text: normalizeSpace(item.text) } : {}),
           file: item.file,
           reason: "user_undo",
           ...(item.quote ? { normalizedQuote: normalizeQuote(item.quote) } : {}),
         };
         appendLogEvents(canonicalRoot, projectId, allowedRoots, [undoneEvent], homeDir);
         indexLogEvents(db, projectId, [undoneEvent], now());
+        undoneByKey.set(settlementKey(item.id, item.kind, item.kind === "wish.detail" ? item.text : null), {
+          rowid: Number.MAX_SAFE_INTEGER,
+          event_id: undoneEvent.eventId,
+          ts,
+          type: "undone",
+          item_id: item.id,
+          item_kind: item.kind,
+          text: item.kind === "wish.detail" ? normalizeSpace(item.text) : null,
+          reason: "user_undo",
+        });
         undone.push(item.id);
       }
 

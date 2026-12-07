@@ -251,8 +251,8 @@ describe("C6: Activity API, undo, refusal reasons, and multi-source wishes", () 
     // Whole-source undo refuses both with exact reasons.
     const res = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev1Id });
     expect(res.ok).toBe(false);
-    expect(res.refused).toContainEqual({ itemId: "todo-1", reason: "changed_by_later_entry" });
-    expect(res.refused).toContainEqual({ itemId: "todo-2", reason: "changed_by_user" });
+    expect(res.refused).toContainEqual({ itemId: "todo-1", kind: "todo.add", reason: "changed_by_later_entry" });
+    expect(res.refused).toContainEqual({ itemId: "todo-2", kind: "todo.add", reason: "changed_by_user" });
 
     // Open editor refuses undo.
     env.setEditorOpen(true);
@@ -281,4 +281,76 @@ describe("C6: Activity API, undo, refusal reasons, and multi-source wishes", () 
       { threadId: "meeting:7", title: "Kickoff", link: "pa-meeting://7" },
     ]);
   });
+
+  test("R1 regressions: duplicate wish markers, timeline block scoping, multi-op same itemId, and unblocking after later undo", async () => {
+    const env = makeEnv("pa-c6-r1-");
+    const m1: SourceRef = { kind: "meeting", noteId: 20, title: "M1", occurredAt: "2026-12-01T10:00:00.000Z" };
+    const m2: SourceRef = { kind: "meeting", noteId: 21, title: "M2", occurredAt: "2026-12-02T10:00:00.000Z" };
+
+    // 1. Multi-op same itemId in one stored event (wish.status + wish.detail) undo independently.
+    const { storedEventId: ev1 } = await env.writer.storeAndApply({
+      projectId: "alpha",
+      source: m1,
+      items: [
+        { id: "todo-a", kind: "todo.add", file: ".todos/README.md", text: "Task A", quote: "Do task A" },
+        { id: "w-existing", kind: "wish.status", file: ".chat-wishes/wishes.md", from: "open", status: "done", quote: "Sorting is done" },
+        { id: "w-existing", kind: "wish.detail", file: ".chat-wishes/wishes.md", text: "Benchmarked 10k rows", quote: "We benchmarked 10k rows" },
+        { id: "prog-a", kind: "progress.add", file: ".meetings/timeline.md", date: "2026-12-01", event: "Shipped A", quote: "Shipped A" },
+      ],
+    });
+
+    // Undo ONLY wish.detail -> wish.status stays applied and undoable.
+    const undoDetail = await env.api.undoActivity({
+      projectId: "alpha",
+      storedEventId: ev1,
+      itemId: "w-existing",
+      itemKind: "wish.detail",
+      itemText: "Benchmarked 10k rows",
+    });
+    expect(undoDetail.ok).toBe(true);
+    const afterDetail = env.api.listActivity({ projectId: "alpha" }).groups.find((g) => g.id === ev1)!;
+    expect(afterDetail.items.find((i) => i.kind === "wish.detail")?.outcome).toBe("undone");
+    expect(afterDetail.items.find((i) => i.kind === "wish.status")?.outcome).toBe("applied");
+    expect(afterDetail.items.find((i) => i.kind === "wish.status")?.canUndo).toBe(true);
+
+    // 2. Duplicate pa id= markers in wishes.md -> refused with ambiguous_id (never edits first line).
+    const wishesPath = join(env.alpha, ".chat-wishes/wishes.md");
+    writeFileSync(wishesPath, readFileSync(wishesPath, "utf8") + "- ✅ Duplicate line <!-- pa id=w-existing -->\n");
+    const dupRes = await env.api.undoActivity({
+      projectId: "alpha",
+      storedEventId: ev1,
+      itemId: "w-existing",
+      itemKind: "wish.status",
+    });
+    expect(dupRes.ok).toBe(false);
+    expect(dupRes.error).toBe("ambiguous_id");
+
+    // 3. Timeline undo scoped strictly to source's pa:note block (human line outside block is never deleted).
+    const timelinePath = join(env.alpha, ".meetings/timeline.md");
+    writeFileSync(timelinePath, "# Timeline\n\n- 2026-12-01 — Shipped A\n\n");
+    const tlRes = await env.api.undoActivity({
+      projectId: "alpha",
+      storedEventId: ev1,
+      itemId: "prog-a",
+      itemKind: "progress.add",
+    });
+    expect(tlRes.ok).toBe(false);
+    expect(tlRes.error).toBe("changed_by_user");
+    expect(readFileSync(timelinePath, "utf8")).toContain("- 2026-12-01 — Shipped A");
+
+    // 4. Undoing a later entry (M2 todo.done) unblocks undoing the earlier entry (M1 todo.add).
+    const { storedEventId: ev2 } = await env.writer.storeAndApply({
+      projectId: "alpha",
+      source: m2,
+      items: [{ id: "todo-a", kind: "todo.done", file: ".todos/README.md", text: "Task A", from: false, quote: "Task A done" }],
+    });
+    const blocked = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev1, itemId: "todo-a", itemKind: "todo.add" });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toBe("changed_by_later_entry");
+
+    const undoM2 = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev2, itemId: "todo-a", itemKind: "todo.done" });
+    expect(undoM2.ok).toBe(true);
+    const unblocked = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev1, itemId: "todo-a", itemKind: "todo.add" });
+    expect(unblocked.ok).toBe(true);
+  }, 15_000);
 });

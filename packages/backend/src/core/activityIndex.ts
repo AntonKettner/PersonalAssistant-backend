@@ -274,14 +274,16 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
         [nowMs, projectId, event.itemId],
       );
     } else if (kind === "todo.done") {
+      const prevStatusTs = latestActiveStatusTs(db, projectId, event.itemId);
       db.run(
-        `UPDATE item_index SET status = 'open', updated_at = ? WHERE project_id = ? AND item_id = ?`,
-        [nowMs, projectId, event.itemId],
+        `UPDATE item_index SET status = 'open', last_status_ts = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
+        [prevStatusTs, nowMs, projectId, event.itemId],
       );
     } else if (kind === "wish.status" && event.restoredStatus) {
+      const prevStatusTs = latestActiveStatusTs(db, projectId, event.itemId);
       db.run(
-        `UPDATE item_index SET status = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
-        [event.restoredStatus, nowMs, projectId, event.itemId],
+        `UPDATE item_index SET status = ?, last_status_ts = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
+        [event.restoredStatus, prevStatusTs, nowMs, projectId, event.itemId],
       );
     }
     const useEventSource = sourceKind !== "app" && sourceKind !== "file";
@@ -396,6 +398,36 @@ export function getProjectKnownIds(db: Database, projectId: string): Set<string>
   return new Set(rows.map((r) => r.item_id));
 }
 
+function latestActiveStatusTs(db: Database, projectId: string, itemId: string): string | null {
+  const rows = db
+    .query<{ payload_json: string }, [string, string]>(
+      `SELECT a.payload_json FROM activity_events a
+       WHERE a.project_id = ? AND a.item_id = ? AND a.type = 'applied'
+         AND a.item_kind IN ('todo.done', 'todo.set', 'wish.status', 'wish.set', 'todo.add', 'wish.add')
+         AND NOT EXISTS (
+           SELECT 1 FROM activity_events u
+           WHERE u.project_id = a.project_id AND u.type = 'undone'
+             AND u.stored_event_id = a.stored_event_id AND u.item_id = a.item_id
+             AND (u.item_kind IS NULL OR u.item_kind = a.item_kind)
+         )
+       ORDER BY a.ts DESC, a.rowid DESC`,
+    )
+    .all(projectId, itemId);
+  for (const row of rows) {
+    try {
+      const parsed = AppliedEventSchema.safeParse(JSON.parse(row.payload_json));
+      if (!parsed.success) continue;
+      if ((parsed.data.kind === "todo.set" || parsed.data.kind === "wish.set") && parsed.data.status === undefined) {
+        continue;
+      }
+      return parsed.data.source.occurredAt;
+    } catch {
+      // Skip malformed payloads.
+    }
+  }
+  return null;
+}
+
 export function isItemTombstoned(
   db: Database,
   projectId: string,
@@ -405,16 +437,32 @@ export function isItemTombstoned(
   itemId: string,
   quote?: string | null,
 ): boolean {
-  const byId = db
-    .query<{ item_id: string }, [string, string, string, string]>(
-      "SELECT item_id FROM item_tombstones WHERE project_id = ? AND item_id = ? AND source_kind = ? AND source_id = ?",
-    )
-    .get(projectId, itemId, sourceKind, sourceId);
+  const baseKind = itemKind.split(".")[0] ?? itemKind;
+  const isCreation = itemKind.endsWith(".add") || itemKind === baseKind;
+  const byId = isCreation
+    ? db
+        .query<{ item_id: string }, [string, string, string, string, string, string]>(
+          "SELECT item_id FROM item_tombstones WHERE project_id = ? AND item_id = ? AND source_kind = ? AND source_id = ? AND item_kind IN (?, ?)",
+        )
+        .get(projectId, itemId, sourceKind, sourceId, itemKind, baseKind)
+    : db
+        .query<{ item_id: string }, [string, string, string, string, string]>(
+          "SELECT item_id FROM item_tombstones WHERE project_id = ? AND item_id = ? AND source_kind = ? AND source_id = ? AND item_kind = ?",
+        )
+        .get(projectId, itemId, sourceKind, sourceId, itemKind);
   if (byId) return true;
+  // Also check undone activity_events directly so multiple undone kinds on the same (item_id, source) never collide.
+  const undoneRow = db
+    .query<{ event_id: string }, [string, string, string, string, string]>(
+      `SELECT event_id FROM activity_events
+       WHERE project_id = ? AND type = 'undone' AND source_kind = ? AND source_id = ? AND item_id = ? AND item_kind = ?
+       LIMIT 1`,
+    )
+    .get(projectId, sourceKind, sourceId, itemId, itemKind);
+  if (undoneRow) return true;
   if (quote) {
     const norm = normalizeQuote(quote);
     if (norm) {
-      const baseKind = itemKind.split(".")[0] ?? itemKind;
       const byQuote = db
         .query<{ item_id: string }, [string, string, string, string, string, string]>(
           "SELECT item_id FROM item_tombstones WHERE project_id = ? AND source_kind = ? AND source_id = ? AND item_kind IN (?, ?) AND normalized_quote = ?",
@@ -581,10 +629,16 @@ export function getLastStatusTsExcludingSource(
 ): number {
   const rows = db
     .query<{ payload_json: string }, [string, string, string, string]>(
-      `SELECT payload_json FROM activity_events
-       WHERE project_id = ? AND item_id = ? AND type = 'applied'
-         AND item_kind IN ('todo.done', 'todo.set', 'wish.status', 'wish.set', 'todo.add', 'wish.add')
-         AND NOT (source_kind = ? AND source_id = ?)`,
+      `SELECT a.payload_json FROM activity_events a
+       WHERE a.project_id = ? AND a.item_id = ? AND a.type = 'applied'
+         AND a.item_kind IN ('todo.done', 'todo.set', 'wish.status', 'wish.set', 'todo.add', 'wish.add')
+         AND NOT (a.source_kind = ? AND a.source_id = ?)
+         AND NOT EXISTS (
+           SELECT 1 FROM activity_events u
+           WHERE u.project_id = a.project_id AND u.type = 'undone'
+             AND u.stored_event_id = a.stored_event_id AND u.item_id = a.item_id
+             AND (u.item_kind IS NULL OR u.item_kind = a.item_kind)
+         )`,
     )
     .all(projectId, itemId, excludeSourceKind, excludeSourceId);
   let latest = NaN;

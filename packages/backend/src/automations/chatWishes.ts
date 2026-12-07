@@ -757,11 +757,18 @@ export function createChatWishes(options: {
   function enrichWishSources(projectId: string, list: WishList): WishList {
     const rows = db
       .query<{ item_id: string; payload_json: string }, [string]>(
-        `SELECT item_id, payload_json FROM activity_events
-         WHERE project_id = ? AND type = 'applied'
-           AND item_kind IN ('wish.add', 'wish.status', 'wish.detail')
-           AND source_kind IN ('meeting', 'thread')
-         ORDER BY ts ASC, rowid ASC`,
+        `SELECT a.item_id, a.payload_json FROM activity_events a
+         WHERE a.project_id = ? AND a.type = 'applied'
+           AND a.item_kind IN ('wish.add', 'wish.status', 'wish.detail')
+           AND a.source_kind IN ('meeting', 'thread')
+           AND NOT EXISTS (
+             SELECT 1 FROM activity_events u
+             WHERE u.project_id = a.project_id AND u.type = 'undone'
+               AND u.stored_event_id = a.stored_event_id AND u.item_id = a.item_id
+               AND (u.item_kind IS NULL OR u.item_kind = a.item_kind)
+               AND (a.item_kind != 'wish.detail' OR u.text IS NULL OR u.text = a.text)
+           )
+         ORDER BY a.ts ASC, a.rowid ASC`,
       )
       .all(projectId);
     if (rows.length === 0) return list;
