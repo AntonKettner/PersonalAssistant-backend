@@ -3,7 +3,6 @@ import { isPaMarkerComment, parseTrailingMarker, type PaMarker } from "../core/m
 import { PathSafetyError } from "../core/safety";
 
 const TASK_LINE = /^([ \t]*)([-*+]) \[([ xX])\] ([^\r\n]+)$/;
-const LIST_ITEM_LINE = /^([ \t]*)(?:[-*+]|\d{1,9}[.)])(?:([ \t]+)|$)/;
 
 export type ParsedTask = {
   index: number;
@@ -21,6 +20,7 @@ export type ParsedTask = {
   markerSuffix: string;
   ending: string;
   raw: string;
+  unsafeMarkerEnd?: boolean;
 };
 
 export function lineEnding(line: string): string {
@@ -31,100 +31,74 @@ export function splitLinesPreservingEndings(source: string): string[] {
   return source ? source.split(/(?<=\n)/) : [];
 }
 
-function advanceColumn(startCol: number, whitespace: string): number {
-  let column = startCol;
-  for (const ch of whitespace) {
-    column = ch === "\t" ? column + 4 - (column % 4) : column + 1;
-  }
-  return column;
-}
+type MdPosition = {
+  start?: { line?: number; offset?: number };
+  end?: { line?: number; offset?: number };
+};
+type MdNode = { type: string; value?: string; position?: MdPosition; children?: MdNode[] };
 
-// Tracks top-level and list-container code fences so unclosed fences always fail closed with PathSafetyError.
-export function fencedLines(lines: readonly string[], name: string): Set<number> {
-  const fenced = new Set<number>();
-  let fence: { char: string; length: number; maxCloseIndent: number } | null = null;
-  const listContentIndents: number[] = [];
-
-  lines.forEach((raw, index) => {
-    // A file's leading BOM is not text, so a fence on its first line still opens.
-    const withoutEnding = raw.replace(/\r?\n$/, "");
-    const line = index === 0 ? withoutEnding.replace(/^\uFEFF/, "") : withoutEnding;
-    const leadMatch = /^([ \t]*)/.exec(line);
-    const col = advanceColumn(0, leadMatch?.[1] ?? "");
-    const trimmed = line.slice(leadMatch?.[1]?.length ?? 0);
-
-    if (fence !== null) {
-      fenced.add(index);
-      const closeMatch = /^(`{3,}|~{3,})[ \t]*$/.exec(trimmed);
-      if (
-        closeMatch &&
-        closeMatch[1]![0] === fence.char &&
-        closeMatch[1]!.length >= fence.length &&
-        col <= fence.maxCloseIndent
-      ) {
-        fence = null;
-      }
-      return;
-    }
-
-    if (trimmed.length === 0) return;
-
-    while (listContentIndents.length > 0 && col < listContentIndents[listContentIndents.length - 1]!) {
-      listContentIndents.pop();
-    }
-    const containerIndent = listContentIndents[listContentIndents.length - 1] ?? 0;
-
-    const tryOpenFence = (candidate: string, candidateCol: number, baseContainer: number): boolean => {
-      const openMatch = /^(`{3,}|~{3,})(.*)$/.exec(candidate);
-      if (!openMatch || candidateCol > baseContainer + 3) return false;
-      const marker = openMatch[1]!;
-      const info = openMatch[2] ?? "";
-      // CommonMark: backtick fence info strings cannot contain backticks.
-      if (marker[0] === "`" && info.includes("`")) return false;
-      fence = { char: marker[0]!, length: marker.length, maxCloseIndent: baseContainer + 3 };
-      fenced.add(index);
-      return true;
-    };
-
-    if (tryOpenFence(trimmed, col, containerIndent)) return;
-
-    const listMatch = LIST_ITEM_LINE.exec(line);
-    if (listMatch && col <= containerIndent + 3) {
-      const markerLen = listMatch[0].length - listMatch[1]!.length - (listMatch[2]?.length ?? 0);
-      const afterMarkerCol = col + markerLen;
-      const afterSpaces = listMatch[2] ?? "";
-      const restOfLine = line.slice(listMatch[0].length);
-      // CommonMark: an empty list item or one with >4 spaces after marker has content indent = markerEnd + 1.
-      const spacesWidth = advanceColumn(afterMarkerCol, afterSpaces) - afterMarkerCol;
-      const contentCol = restOfLine.length === 0 || spacesWidth > 4 ? afterMarkerCol + 1 : afterMarkerCol + Math.max(1, spacesWidth);
-      listContentIndents.push(contentCol);
-      if (restOfLine.length > 0 && spacesWidth <= 4) {
-        tryOpenFence(restOfLine, contentCol, contentCol);
-      }
-    }
-  });
-
-  if (fence !== null) throw new PathSafetyError(`${name} has an unclosed code fence`);
-  return fenced;
-}
-
-type MdNode = { type: string; position?: { start?: { line?: number } }; children?: MdNode[] };
-
-// Collects 1-based line numbers of genuine CommonMark list items, excluding HTML comments and code blocks.
-function markdownListItemLines(source: string): Set<number> {
+// Single CommonMark AST pass: finds fenced code lines, rejects unclosed fences, and locates genuine list items.
+function inspectMarkdown(source: string, name: string): {
+  fenced: Set<number>;
+  listItemLines: Set<number>;
+  unsafeMarkerLines: Set<number>;
+} {
   const normalized = source.startsWith("\uFEFF") ? source.slice(1) : source;
   const tree = fromMarkdown(normalized) as unknown as MdNode;
-  const result = new Set<number>();
+  const fenced = new Set<number>();
+  const listItemLines = new Set<number>();
+  const unsafeMarkerLines = new Set<number>();
+
   const walk = (node: MdNode) => {
+    if (node.type === "code" && node.position?.start?.offset !== undefined && node.position?.end?.offset !== undefined) {
+      const raw = normalized.slice(node.position.start.offset, node.position.end.offset);
+      const open = /^(`{3,}|~{3,})/.exec(raw);
+      if (open) {
+        const ch = open[1]![0]!;
+        const len = open[1]!.length;
+        const startLine = node.position.start.line ?? 1;
+        const endLine = node.position.end.line ?? startLine;
+        for (let line = startLine; line <= endLine; line++) fenced.add(line - 1);
+        const rawLines = raw.split(/\r?\n/);
+        const lastRaw = rawLines[rawLines.length - 1] ?? "";
+        const closeRe = new RegExp(`^[ \\t>]*${ch}{${len},}[ \\t]*$`);
+        const valueLineCount = !node.value ? 0 : node.value.split(/\r?\n/).length;
+        const closed =
+          !raw.endsWith("\n") &&
+          !raw.endsWith("\r") &&
+          rawLines.length >= 2 &&
+          closeRe.test(lastRaw) &&
+          valueLineCount <= rawLines.length - 2;
+        if (!closed) throw new PathSafetyError(`${name} has an unclosed code fence`);
+      }
+    }
     if (node.type === "listItem" && node.position?.start?.line) {
-      result.add(node.position.start.line);
+      const startLine = node.position.start.line;
+      listItemLines.add(startLine);
+      const firstChild = node.children?.[0];
+      if (firstChild?.type === "paragraph" && firstChild.children) {
+        const checkInline = (inline: MdNode) => {
+          const sLine = inline.position?.start?.line ?? 0;
+          const eLine = inline.position?.end?.line ?? 0;
+          if ((inline.type === "inlineCode" || inline.type === "html") && sLine <= startLine && eLine > startLine) {
+            unsafeMarkerLines.add(startLine);
+          }
+          if (inline.children) for (const child of inline.children) checkInline(child);
+        };
+        for (const child of firstChild.children) checkInline(child);
+      }
     }
     if (node.children) {
       for (const child of node.children) walk(child);
     }
   };
   walk(tree);
-  return result;
+  return { fenced, listItemLines, unsafeMarkerLines };
+}
+
+export function fencedLines(lines: readonly string[], name: string): Set<number> {
+  const source = lines.some((line) => line.endsWith("\n")) ? lines.join("") : lines.join("\n");
+  return inspectMarkdown(source, name).fenced;
 }
 
 // Parses a single line outside code fences as a top-level or nested Markdown task; null when it isn't one.
@@ -142,6 +116,7 @@ export function parseTaskLine(rawLine: string, index = 0): ParsedTask | null {
   const parsed = parseTrailingMarker(rest);
   // A body that is empty or only a PA marker is never a valid task.
   if (!parsed.text || isPaMarkerComment(parsed.text)) return null;
+  const unclosedHtmlComment = parsed.bodyBeforeMarker.lastIndexOf("<!--") > parsed.bodyBeforeMarker.lastIndexOf("-->");
   return {
     index,
     line: index + 1,
@@ -158,19 +133,22 @@ export function parseTaskLine(rawLine: string, index = 0): ParsedTask | null {
     markerSuffix: parsed.markerSuffix,
     ending,
     raw: rawLine,
+    ...(unclosedHtmlComment ? { unsafeMarkerEnd: true } : {}),
   };
 }
 
 // Parses all top-level and nested task lines in a Markdown file, skipping code blocks and HTML comments.
 export function parseTodoLines(source: string, name = "Todos file"): { lines: string[]; fenced: Set<number>; tasks: ParsedTask[] } {
   const lines = splitLinesPreservingEndings(source);
-  const fenced = fencedLines(lines, name);
-  const listLines = markdownListItemLines(source);
+  const { fenced, listItemLines, unsafeMarkerLines } = inspectMarkdown(source, name);
   const tasks: ParsedTask[] = [];
   for (let index = 0; index < lines.length; index++) {
-    if (fenced.has(index) || !listLines.has(index + 1)) continue;
+    if (fenced.has(index) || !listItemLines.has(index + 1)) continue;
     const task = parseTaskLine(lines[index] ?? "", index);
-    if (task) tasks.push(task);
+    if (task) {
+      if (unsafeMarkerLines.has(task.line)) task.unsafeMarkerEnd = true;
+      tasks.push(task);
+    }
   }
   return { lines, fenced, tasks };
 }

@@ -16,7 +16,7 @@ import {
   type OwnedBackup,
   type ValidatedMapEntry,
 } from "../../core/fileMap";
-import { formatPaMarker, generateItemId, matchesTodoOwnershipHash, todoOwnershipHash } from "../../core/markers";
+import { formatPaMarker, generateItemId, matchesTodoOwnershipHash, todoOwnershipToken } from "../../core/markers";
 import { type Complete } from "../../core/providers";
 import { untrustedBlock } from "../../core/router";
 import {
@@ -116,8 +116,8 @@ function applyTodos(
   const kept = new Map(tasks.filter((task) => task.owned && (!task.open || ambiguous.has(task.index)))
     .map((task) => [normalizeTodo(task.text), task]));
   const openOwned = tasks.filter((task) => task.owned && task.open && !ambiguous.has(task.index));
-  // Keep user-copied open rows (distinct IDs with the same normalized text) untouched on replay.
-  const seenOpenKeys = new Set<string>();
+  // Keep user-copied open rows (distinct IDs matching a kept or earlier open row) untouched on replay.
+  const seenOpenKeys = new Set<string>(kept.keys());
   const replaced: typeof openOwned = [];
   for (const task of openOwned) {
     const key = normalizeTodo(task.text);
@@ -152,17 +152,52 @@ function applyTodos(
   }
   const newAdditions = [...desired]
     .filter(([key]) => !retainedKeys.has(key))
-    .map(([, text]) => `- [ ] ${text} ${formatPaMarker(allocId(), noteId)}`);
+    .map(([, text]) => ({ text, line: `- [ ] ${text} ${formatPaMarker(allocId(), noteId)}` }));
   for (const task of vacatedSlots) {
     const original = lines[task.index] ?? "";
     const next = newAdditions.shift();
-    lines[task.index] = next === undefined ? "" : next + lineEnding(original);
+    if (next !== undefined) {
+      lines[task.index] = next.line + lineEnding(original);
+      continue;
+    }
+    // Never remove a parent line if doing so would hide a nested human child task as an indented code block.
+    const beforeCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
+    lines[task.index] = "";
+    try {
+      const afterCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
+      if (afterCount !== beforeCount - 1) lines[task.index] = original;
+    } catch {
+      lines[task.index] = original;
+    }
   }
 
   let content = lines.join("");
   if (newAdditions.length) {
-    if (content && !content.endsWith("\n")) content += newline;
-    content += newAdditions.join(newline) + newline;
+    const block = newAdditions.map((a) => a.line).join(newline) + newline;
+    const tight = `${content}${content && !content.endsWith("\n") ? newline : ""}${block}`;
+    const expectedCount = parseTodoLines(content, "Todos file").tasks.length + newAdditions.length;
+    let candidate = tight;
+    const parsesAll = (text: string) => {
+      try {
+        return parseTodoLines(text, "Todos file").tasks.length === expectedCount;
+      } catch {
+        return false;
+      }
+    };
+    if (!parsesAll(tight)) {
+      const gapped = `${content}${!content || /(?:^|\n)\r?\n$/.test(content) ? "" : content.endsWith("\n") ? newline : newline + newline}${block}`;
+      if (parsesAll(gapped)) {
+        candidate = gapped;
+      } else {
+        // Fallback: mark any addition that could not become a visible task as unapplied instead of hiding it.
+        const addedSet = new Set(newAdditions.map((a) => a.text));
+        for (const row of audit) {
+          if (row[0] === "Add" && row[2] === "applied" && addedSet.has(row[1])) row[2] = "unapplied";
+        }
+        candidate = content;
+      }
+    }
+    content = candidate;
   }
   if (hasBom && content && !content.startsWith("\uFEFF")) content = `\uFEFF${content}`;
   return { content, audit };
@@ -387,22 +422,49 @@ export function removeMeetingFiles(options: {
       };
       try {
         stillSafe();
-        const source = readText(path);
+        if (requireIgnored && !isGitIgnored(path)) continue;
+        let source: string | undefined;
+        if (key === "todos") {
+          const strict = readTodos(path);
+          if (!strict || !strict.editable) continue;
+          source = strict.text;
+        } else {
+          source = readText(path);
+        }
         if (source === undefined) continue;
         if (key === "raw" || key === "note") {
           if (isGitTracked(path)) continue;
           if (contentHash(source) === ownership[key]) unlinkSync(path);
           continue;
         }
-        if (requireIgnored && !isGitIgnored(path)) continue;
         const lines = splitLinesPreservingEndings(source);
         if (key === "todos") {
-          const remaining = [...ownership.todos];
-          for (const index of meetingTodoIndexes(lines, noteId)) {
-            const matchedAt = remaining.findIndex((hash) => matchesTodoOwnershipHash(lines[index] ?? "", noteId, [hash]));
-            if (matchedAt >= 0) {
-              remaining.splice(matchedAt, 1);
-              lines[index] = "";
+          const indexes = meetingTodoIndexes(lines, noteId);
+          const idTokens = ownership.todos.filter((entry) => entry.startsWith("id:"));
+          const legacyTokens = ownership.todos.filter((entry) => !entry.startsWith("id:"));
+          const toRemove = new Set<number>();
+          for (const index of indexes) {
+            const line = lines[index] ?? "";
+            const idIdx = idTokens.findIndex((token) => matchesTodoOwnershipHash(line, noteId, [token]));
+            if (idIdx >= 0) {
+              idTokens.splice(idIdx, 1);
+              toRemove.add(index);
+            }
+          }
+          // For legacy hashes without item IDs, skip ambiguous multi-line matches so copied rows are never guessed.
+          for (const token of legacyTokens) {
+            const matches = indexes.filter((index) => !toRemove.has(index) && matchesTodoOwnershipHash(lines[index] ?? "", noteId, [token]));
+            if (matches.length === 1) toRemove.add(matches[0]!);
+          }
+          for (const index of toRemove) {
+            const original = lines[index] ?? "";
+            const beforeCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
+            lines[index] = "";
+            try {
+              const afterCount = parseTodoLines(lines.join(""), "Todos file").tasks.length;
+              if (afterCount !== beforeCount - 1) lines[index] = original;
+            } catch {
+              lines[index] = original;
             }
           }
         } else {
@@ -640,24 +702,27 @@ export async function synthesizeMeeting(options: {
   }
   const lines = splitLinesPreservingEndings(applied.timeline);
   const block = live.timelineDecision.writable ? timelineBlock(lines, note.id) : undefined;
-  const oldTodoHashes = todosWritable ? meetingTodoLines(splitLinesPreservingEndings(currentTodos ?? ""), note.id).map(todoOwnershipHash) : [];
+  const oldTodoTokens = todosWritable ? meetingTodoLines(splitLinesPreservingEndings(currentTodos ?? ""), note.id).map(todoOwnershipToken) : [];
   const prevOwned = [...(options.ownership?.todos ?? [])];
   const nextOwnedTodos: string[] = [];
   if (todosWritable) {
     for (const line of meetingTodoLines(splitLinesPreservingEndings(applied.todos), note.id)) {
-      const hash = todoOwnershipHash(line);
-      const oldIdx = oldTodoHashes.indexOf(hash);
+      const token = todoOwnershipToken(line);
+      const oldIdx = oldTodoTokens.indexOf(token);
       if (oldIdx < 0) {
-        nextOwnedTodos.push(hash);
+        nextOwnedTodos.push(token);
       } else {
-        oldTodoHashes.splice(oldIdx, 1);
+        oldTodoTokens.splice(oldIdx, 1);
         const prevIdx = prevOwned.findIndex((stored) => matchesTodoOwnershipHash(line, note.id, [stored]));
         if (prevIdx >= 0) {
           prevOwned.splice(prevIdx, 1);
-          nextOwnedTodos.push(hash);
+          nextOwnedTodos.push(token);
         }
       }
     }
+  } else if (options.ownership?.todos) {
+    // Carry forward prior ownership when todos write is temporarily skipped (e.g. too large or uneditable).
+    nextOwnedTodos.push(...options.ownership.todos);
   }
   const ownership: MeetingOwnership = {
     raw: contentHash(rendered.markdown),

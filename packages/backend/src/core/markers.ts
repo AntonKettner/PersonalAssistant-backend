@@ -69,19 +69,32 @@ export function stripPaMarkerFromLine(line: string): string {
 
 export const todoOwnershipHash = (line: string): string => sha256(stripPaMarkerFromLine(line));
 
-// Accepts new marker-stripped hashes, stored legacy whole-line hashes, and legacy hashes after adoption.
-export function matchesTodoOwnershipHash(line: string, noteId: number, storedHashes: readonly string[]): boolean {
-  if (storedHashes.length === 0) return false;
-  if (storedHashes.includes(todoOwnershipHash(line))) return true;
-  if (storedHashes.includes(sha256(line))) return true;
+// Encodes item ID with marker-independent content hash when an ID exists; legacy callers pass plain hex hashes.
+export function todoOwnershipToken(line: string): string {
   const ending = /\r?\n$/.exec(line)?.[0] ?? "";
   const body = ending ? line.slice(0, -ending.length) : line;
   const parsed = parseTrailingMarker(body);
+  const hash = todoOwnershipHash(line);
+  return parsed.marker?.id ? `id:${parsed.marker.id}:${hash}` : hash;
+}
+
+// Accepts id-scoped tokens, marker-stripped hashes, stored legacy whole-line hashes, and legacy hashes after adoption.
+export function matchesTodoOwnershipHash(line: string, noteId: number, storedHashes: readonly string[]): boolean {
+  if (storedHashes.length === 0) return false;
+  const ending = /\r?\n$/.exec(line)?.[0] ?? "";
+  const body = ending ? line.slice(0, -ending.length) : line;
+  const parsed = parseTrailingMarker(body);
+  const contentHash = todoOwnershipHash(line);
+  if (parsed.marker?.id && storedHashes.includes(`id:${parsed.marker.id}:${contentHash}`)) return true;
+  const legacyOnly = storedHashes.filter((entry) => !entry.startsWith("id:"));
+  if (legacyOnly.length === 0) return false;
+  if (legacyOnly.includes(contentHash)) return true;
+  if (legacyOnly.includes(sha256(line))) return true;
   if (parsed.marker && !parsed.marker.legacy && parsed.marker.noteId === noteId) {
     const withSameSpacing = `${parsed.bodyBeforeMarker}${parsed.leadingSpaces}<!-- pa:n${noteId} -->${parsed.trailingSpaces}${ending}`;
-    if (storedHashes.includes(sha256(withSameSpacing))) return true;
+    if (legacyOnly.includes(sha256(withSameSpacing))) return true;
     const canonicalLegacy = `${parsed.bodyBeforeMarker.trimEnd()} <!-- pa:n${noteId} -->${ending}`;
-    if (canonicalLegacy !== withSameSpacing && storedHashes.includes(sha256(canonicalLegacy))) return true;
+    if (canonicalLegacy !== withSameSpacing && legacyOnly.includes(sha256(canonicalLegacy))) return true;
   }
   return false;
 }

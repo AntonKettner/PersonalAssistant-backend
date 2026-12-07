@@ -46,12 +46,14 @@ export function adoptTodosText(
 
   for (const task of tasks) {
     if (!task.marker) {
+      // Leave rows whose line ends inside a multiline code span or HTML comment unstamped.
+      if (task.unsafeMarkerEnd) continue;
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);
       const body = task.bodyBeforeMarker;
       const spaceBreak = / {2,}$/.exec(body);
-      const backslashBreak = !spaceBreak && /(?:^|[^\\])(?:\\\\)*\\$/.test(body);
+      const backslashBreak = !spaceBreak && /(?:^|[^\\\s])(?:\\\\)*\\$/.test(body);
       const hardBreak = spaceBreak ? spaceBreak[0] : backslashBreak ? "\\" : "";
       const baseBody = spaceBreak ? body.slice(0, -spaceBreak[0].length).trimEnd() : backslashBreak ? body.slice(0, -1).trimEnd() : body.trimEnd();
       lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${baseBody} ${formatPaMarker(id)}${hardBreak}${task.ending}`;

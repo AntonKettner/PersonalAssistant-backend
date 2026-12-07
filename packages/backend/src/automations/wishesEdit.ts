@@ -93,7 +93,7 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const [, prefix = "- ", rest = ""] = match;
   if (/^(\*{1,2}|_{1,2})[✅🟡⬜🔁]/u.test(rest)) throw new WishEditError("unsupported");
   const parsed = parseTrailingMarker(rest);
-  const marker = parsed.marker ? (edit.text === undefined ? parsed.markerSuffix : parsed.markerSuffix.trimEnd()) : "";
+  const marker = parsed.marker ? (edit.text === undefined ? parsed.markerSuffix : `${parsed.leadingSpaces}${parsed.marker.raw}`) : "";
   // The text field shows the wish's first paragraph, so only a one-line paragraph is rewritten.
   if (edit.text !== undefined && parsed.bodyBeforeMarker.trim() !== edit.textMd.trim()) throw new WishEditError("unsupported");
   const status = edit.status ?? wish.status;

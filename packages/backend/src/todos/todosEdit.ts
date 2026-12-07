@@ -63,8 +63,15 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
     lines[index] = original.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ xX]\]/, `$1[${box}]`);
     return lines.join("");
   }
-  const marker = found.marker ? found.markerSuffix.trimEnd() : "";
-  lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${oneLine(edit.text)}${marker}${found.ending}`;
+  const nextText = oneLine(edit.text);
+  if (found.marker) {
+    const backslashBreak = /(?:^|[^\\\s])(?:\\\\)*\\$/.test(nextText);
+    const body = backslashBreak ? nextText.slice(0, -1) : nextText;
+    const hardBreak = backslashBreak ? "\\" : "";
+    lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${body}${found.leadingSpaces}${found.marker.raw}${hardBreak}${found.ending}`;
+  } else {
+    lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${nextText}${found.ending}`;
+  }
   return lines.join("");
 }
 

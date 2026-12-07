@@ -182,7 +182,7 @@ export function parseWishes(markdown: string): WishesModel {
     const stripped = slicedLines.map((lineText) => {
       const parsed = parseTrailingMarker(lineText);
       if (parsed.marker?.id && markerId === null) markerId = parsed.marker.id;
-      return parsed.bodyBeforeMarker;
+      return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();
     const textMd = stripped
       .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+\1\s*/u, "")

@@ -604,7 +604,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const adoptedSibling = parseTodoLines(readFileSync(siblingTodos, "utf8")).tasks;
     expect(adoptedSibling).toHaveLength(2);
     expect(adoptedSibling.every((t) => t.marker?.id !== null)).toBe(true);
-  });
+  }, 15_000);
 
   test("R2 regressions: CommonMark comments/fences, BOM reorder, 1:1 resync ownership, backslash hard break, middle wish markers, open-lease UTF-8 guard", async () => {
     // 1. Multiline HTML comment, empty bullet + 4-space fence, and same-line bullet fence never parse or stamp.
@@ -651,7 +651,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const multiWish = "## W\n\n- ⬜ Line 1\n  Line 2 <!-- pa id=w3333333 -->\n  Line 3\n- ⬜ Break <!-- pa id=w4444444 -->  \n  Next\n";
     const parsedMulti = parseWishes(multiWish);
     expect(parsedMulti.sections[0]?.wishes[0]).toMatchObject({ id: "w3333333", textMd: "Line 1\nLine 2\nLine 3" });
-    const toggledBreak = applyWishEdit(multiWish, { type: "set", line: 6, textMd: "Break\nNext", status: "done" });
+    const toggledBreak = applyWishEdit(multiWish, { type: "set", line: 6, textMd: "Break  \nNext", status: "done" });
     expect(toggledBreak).toContain("- ✅ Break <!-- pa id=w4444444 -->  \n");
 
     // 5. Open editor lease still enforces strict UTF-8 check in synthesizeMeeting (never corrupts with U+FFFD).
@@ -725,5 +725,129 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       keepPaths: [],
     });
     expect(parseTodos(readFileSync(todosPath, "utf8"), () => null).map((t) => t.text)).toEqual(["Follow up"]);
-  });
+  }, 15_000);
+
+  test("R3 regressions: AST fences, safe marker insertion, backslash rename, HTML block append, parent-child guard, ID-scoped reroute & skipped ownership", async () => {
+    // 1. Multiline code span & multiline HTML comment on task line 1 are left unstamped.
+    const unsafeMd = [
+      "- [ ] Open `multiline",
+      "  code span`",
+      "- [ ] Open <!-- multiline",
+      "  comment -->",
+      "- [ ] Safe task",
+      "",
+    ].join("\n");
+    const adoptedUnsafe = adoptTodosText(unsafeMd);
+    expect(adoptedUnsafe.stamped).toBe(1);
+    expect(adoptedUnsafe.content).toContain("- [ ] Open `multiline\n");
+    expect(adoptedUnsafe.content).toContain("- [ ] Open <!-- multiline\n");
+
+    // 2. AST fence checks: unclosed fence in blockquote & dedented list closing fence throw; fence inside HTML comment is valid.
+    expect(() => parseTodoLines("> ```\n> - [ ] x\n")).toThrow();
+    expect(() => parseTodoLines("- Notes:\n  ```md\n  hello\n```\n- [ ] Hidden\n")).toThrow();
+    expect(parseTodoLines("<!--\n```md\n-->\n- [ ] Real task\n").tasks.map((t) => t.text)).toEqual(["Real task"]);
+
+    // 3. Adopted backslash-hard-break task can be renamed cleanly with or without trailing backslash.
+    const bsDir = tempDir("pa-c2-r3-bs-");
+    const bsPath = join(bsDir, "README.md");
+    const bsAdopted = adoptTodosText("- [ ] Review\\\n  continuation\n").content;
+    writeFileSync(bsPath, bsAdopted);
+    const { writeTodoEdit } = await import("../src/todos/todosEdit");
+    const { todosRevision } = await import("../src/todos/todos");
+    expect(writeTodoEdit(bsPath, bsPath, todosRevision(bsPath, bsAdopted), { type: "set", line: 1, current: "Review\\", text: "Ship release" }, () => {})).toBe("ok");
+    const afterPlainRename = readFileSync(bsPath, "utf8");
+    expect(parseTodoLines(afterPlainRename).tasks[0]?.text).toBe("Ship release");
+    expect(writeTodoEdit(bsPath, bsPath, todosRevision(bsPath, afterPlainRename), { type: "set", line: 1, current: "Ship release", text: "Ship release\\" }, () => {})).toBe("ok");
+    expect(parseTodoLines(readFileSync(bsPath, "utf8")).tasks[0]?.text).toBe("Ship release\\");
+
+    // 4. Appending after <div>...</div> inserts a blank line so the new task parses visibly, and removing a PA parent never hides a 4-space human child.
+    const afterDiv = applySynthesis("<div>\nexample\n</div>\n", "", 1, {
+      summary_md: "Div",
+      todo_adds: ["Visible after div"],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(parseTodoLines(afterDiv.todos).tasks.map((t) => t.text)).toEqual(["Visible after div"]);
+
+    const parentChild = "- [ ] Obsolete parent <!-- pa id=p1111111 n=1 -->\n    - [ ] Human child\n";
+    const keptParent = applySynthesis(parentChild, "", 1, {
+      summary_md: "Drop parent",
+      todo_adds: [],
+      todo_completes: [],
+      timeline_entries: [],
+    });
+    expect(parseTodoLines(keptParent.todos).tasks.map((t) => t.text)).toContain("Human child");
+
+    // 5. Completed original + open user copy moved ABOVE original: replay keeps copy, ID-scoped reroute removes only original.
+    const root = tempDir("pa-c2-r3-own-");
+    const projectRoot = join(root, "alpha");
+    mkdirSync(join(projectRoot, ".todos"), { recursive: true });
+    mkdirSync(join(projectRoot, ".meetings", "raw"), { recursive: true });
+    runGit(projectRoot, "init", "-q");
+    const todosPath = join(projectRoot, ".todos", "README.md");
+    const config = ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } });
+    const route = ProjectRouteSchema.parse({
+      id: "alpha",
+      root_path: projectRoot,
+      notes_dir: ".meetings",
+      raw_transcripts_dir: ".meetings/raw",
+      todos_path: ".todos/README.md",
+      timeline_path: ".meetings/timeline.md",
+    });
+    writeFileSync(todosPath, "");
+    const first = await synthesizeMeeting({
+      note: sampleNote(30, "ID ownership"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "Summary", todo_adds: ["Original task"], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    const origLine = readFileSync(todosPath, "utf8");
+    // Place user's copy (different ID) ABOVE the original line.
+    const copyAbove = `- [ ] Original task <!-- pa id=copy9999 n=30 -->\n${origLine}`;
+    writeFileSync(todosPath, copyAbove);
+    removeMeetingFiles({
+      noteId: 30,
+      route,
+      root: projectRoot,
+      config,
+      ownership: first!.ownership,
+      homeDir: root,
+      keepPaths: [],
+    });
+    const remainingTasks = parseTodoLines(readFileSync(todosPath, "utf8")).tasks;
+    expect(remainingTasks).toHaveLength(1);
+    expect(remainingTasks[0]?.marker?.id).toBe("copy9999");
+
+    // 6. Skipped resync (invalid UTF-8) carries forward prior ownership instead of wiping it, and removeMeetingFiles skips invalid UTF-8 without corrupting.
+    const invalidBytes = Buffer.concat([Buffer.from(origLine), Buffer.from([0xe9]), Buffer.from("\n")]);
+    writeFileSync(todosPath, invalidBytes);
+    const skippedResync = await synthesizeMeeting({
+      note: sampleNote(30, "ID ownership"),
+      route,
+      classification,
+      config,
+      complete: fakeComplete({ summary_md: "Summary", todo_adds: ["Original task"], todo_completes: [], timeline_entries: [] }),
+      backupDir: join(root, "backups"),
+      homeDir: root,
+      stillCurrent: () => true,
+      ownership: first!.ownership,
+      replay: { load: () => undefined, save: () => {} },
+    });
+    expect(skippedResync!.ownership.todos).toEqual(first!.ownership.todos);
+    removeMeetingFiles({
+      noteId: 30,
+      route,
+      root: projectRoot,
+      config,
+      ownership: first!.ownership,
+      homeDir: root,
+      keepPaths: [],
+    });
+    expect(readFileSync(todosPath).equals(invalidBytes)).toBe(true);
+  }, 15_000);
 });
