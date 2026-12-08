@@ -24,7 +24,7 @@ function scaffoldFiles(name: string) {
 }
 
 const scaffoldDirs = ["", PA_DIR, `${PA_DIR}/log`, `${PA_DIR}/meetings`, `${PA_DIR}/meetings/raw`, ".meetings", ".meetings/raw", ".todos"];
-const optionalEmptyPaFiles = new Set<string>([PA_DEFAULTS.todo_target, PA_DEFAULTS.timeline]);
+const optionalEmptyPaFiles = new Set<string>([PA_DEFAULTS.todo_target, PA_DEFAULTS.timeline, PA_DEFAULTS.wishes]);
 const PA_LOG_FILE_PATTERN = /^\.personal-assistant\/log\/\d{4}-\d{2}\.jsonl$/;
 
 function isUnmodifiedPaConfig(text: string | undefined, projectId: string): boolean {
@@ -102,13 +102,14 @@ export async function scaffoldProject(options: {
   registry: ProjectRegistry;
   noteId: number;
   name: string;
+  slug?: string;
   parent: "privat" | "projects";
   unique?: boolean;
   homeDir?: string;
 }) {
   const { settings, registry, noteId, homeDir } = options;
   let name = options.name.normalize("NFC");
-  const baseId = slugify(name, "project");
+  const baseId = slugify((options.slug ?? name).normalize("NFC"), "project");
   let routeId = baseId;
   let scaffolded: string | undefined;
   const saved = await settings.updateRoutes((validate) => {
@@ -217,7 +218,7 @@ export async function removeAutoProject(settings: SettingsStore, registry: Proje
   });
 }
 
-function initGit(root: string): boolean {
+export function initGit(root: string): boolean {
   try {
     return Bun.spawnSync({ cmd: ["git", "init", "-b", "main"], cwd: root, env: buildChildEnv(),
       stdout: "ignore", stderr: "ignore", timeout: 3000, killSignal: "SIGKILL" }).success;

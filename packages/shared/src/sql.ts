@@ -8,6 +8,10 @@ export const NOTE_SYNC_STATUSES = [
 
 export type NoteSyncStatus = (typeof NOTE_SYNC_STATUSES)[number];
 
+export const ROUTE_SOURCES = ["ai", "user"] as const;
+
+export type RouteSource = (typeof ROUTE_SOURCES)[number];
+
 export const TRIAGE_STATUSES = ["pending", "resolved", "dismissed"] as const;
 
 export type TriageStatus = (typeof TRIAGE_STATUSES)[number];
@@ -432,5 +436,10 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         resolved_at INTEGER
       );
     `,
+  },
+  {
+    // Provenance of how a meeting's filed project/directory was chosen ('ai' vs explicit 'user' choice).
+    version: 14,
+    sql: `ALTER TABLE note_sync_state ADD COLUMN route_source TEXT CHECK(route_source IS NULL OR route_source IN (${sqlInList(ROUTE_SOURCES)}));`,
   },
 ];

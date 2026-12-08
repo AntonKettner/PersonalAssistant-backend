@@ -3,7 +3,7 @@ import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
   type ApiError, DoctorResponseSchema, getUntrustedProviders, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
-  MeetingActionsRequestSchema, MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsProjectsResponseSchema, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus, type TriageKind,
+  MeetingActionsRequestSchema, MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingReassignRequestSchema, MeetingReassignResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsProjectsResponseSchema, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus, type RouteSource, type TriageKind,
   type ProviderErrorKind, type ProviderId, ProviderIdSchema, type ProjectRoute, ProjectRouteSchema, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
   VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema, CategoriesResponseSchema, CategoryAssignSchema,
   CategoryCreateSchema, CategoryPatchSchema, ThreadCategorySchema, ThreadDetailResponseSchema, ThreadSendRequestSchema, ThreadSendResponseSchema,
@@ -39,7 +39,7 @@ import { type SecretsStore } from "../core/secrets";
 import { type SettingsStore } from "../core/settings";
 import { getKv, setKv } from "../core/state";
 import { applyTriage, TriageError } from "../core/triage";
-import { DryRunError, type OpenWhisprWatcher } from "../ingest/openwhispr/watcher";
+import { DryRunError, type OpenWhisprWatcher, ReassignError } from "../ingest/openwhispr/watcher";
 import { ThreadsError, type ThreadService } from "../threads/service";
 import { type FeatureUsage } from "../usage/features";
 import { type UsageHistory } from "../usage/history";
@@ -136,9 +136,9 @@ const HistoryQuerySchema = z.object({
 
 type MeetingRow = {
   note_id: number; title: string | null; note_created_at: string | null; status: NoteSyncStatus; routed_project_id: string | null;
-  routed_root: string | null; note_output_path: string | null; attempts: number; last_error: string | null; updated_at: number;
+  routed_root: string | null; note_output_path: string | null; route_source: RouteSource | null; attempts: number; last_error: string | null; updated_at: number;
 };
-const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, routed_root, note_output_path, attempts, last_error, updated_at`;
+const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, routed_root, note_output_path, route_source, attempts, last_error, updated_at`;
 
 type ProjectNames = (id: string | null, root: string | null) => { name: string | null; root: string | null };
 
@@ -148,7 +148,7 @@ const toMeeting = (row: MeetingRow, project: ProjectNames): MeetingHistoryDto =>
   return {
     noteId: row.note_id, title: row.title, noteCreatedAt: row.note_created_at, status: row.status,
     routedProjectId: row.routed_project_id, projectName: name, projectRoot: root, noteOutputPath: row.note_output_path,
-    attempts: row.attempts, lastError: row.last_error, updatedAt: row.updated_at,
+    routeSource: row.route_source ?? null, attempts: row.attempts, lastError: row.last_error, updatedAt: row.updated_at,
   };
 };
 
@@ -571,6 +571,37 @@ export function createApi(deps: ApiDeps) {
       const status = await watcher.retry(noteIdParam(id));
       if (status === undefined) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
       return json({ status });
+    }],
+    ["POST", /^\/api\/meetings\/(\d+)\/reassign$/, async (request, [id], server) => {
+      const noteId = noteIdParam(id);
+      const body = MeetingReassignRequestSchema.parse(await readJson(request));
+      if (!meetingById.get(noteId)) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
+      server.timeout(request, 0);
+      try {
+        const result = await watcher.reassignMeeting(noteId, body, {
+          hasOpenTodoSession: () => todoSessions.hasActive(),
+          hasOpenWishSession: (root) => Boolean(deps.chatWishes?.isEditing(root)),
+        });
+        const updated = meetingById.get(noteId);
+        if (!updated) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
+        return json(MeetingReassignResponseSchema.parse({
+          ok: true,
+          meeting: toMeeting(updated, projectNames()),
+          ...(result.warning ? { warning: result.warning } : {}),
+        }));
+      } catch (error) {
+        if (error instanceof HttpError || error instanceof z.ZodError) throw error;
+        if (error instanceof ReassignError) {
+          throw new HttpError(error.status, error.status === 404 ? "NOT_FOUND" : "CONFLICT", error.message);
+        }
+        if (error instanceof TriageError || error instanceof PathSafetyError) {
+          throw new HttpError(409, "CONFLICT", error.message);
+        }
+        if (error instanceof ProviderError) {
+          throw new HttpError(503, "UNAVAILABLE", "Meeting synthesis is unavailable");
+        }
+        throw error;
+      }
     }],
     ["POST", /^\/api\/triage\/([^/]+)\/apply$/, async (request, [encodedId = ""], server) => {
       let id: string;
