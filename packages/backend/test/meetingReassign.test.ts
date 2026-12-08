@@ -1,11 +1,12 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ApiErrorSchema,
   HistoryResponseSchema,
+  InboxResponseSchema,
   MeetingDetailResponseSchema,
   MeetingReassignResponseSchema,
   type SseEvent,
@@ -229,6 +230,7 @@ function makeHarness() {
 
   return {
     root,
+    t3DbPath,
     alphaRoot,
     betaRoot,
     db,
@@ -631,5 +633,394 @@ describe("MTG-11: route_source provenance and POST /api/meetings/:id/reassign", 
     });
     await Promise.all([first, second]);
     expect(events).toEqual(["first:start", "first:end", "second:start", "second:end"]);
+  });
+
+  test("assigning a failed or needs_triage meeting to its provisionally recorded project succeeds, emits inbox.updated, and inbox exposes failedMeetings routeSource", async () => {
+    const h = makeHarness();
+
+    // 1. Force a failed meeting whose provisional routed_project_id is 'alpha' (max_attempts = 1).
+    const currentConfig = h.settings.get().config;
+    await h.settings.updateConfig({
+      ...currentConfig,
+      openwhispr: { ...currentConfig.openwhispr, max_attempts: 1 },
+    });
+    h.addNote(10, { title: "Failed Provisional" });
+    h.setHandler((task) => {
+      if (task === "classification") {
+        return {
+          project_id: "alpha",
+          confidence: 0.9,
+          slug: "failed-prov",
+          participants: ["Alex"],
+          one_line_summary: "Failed provisional",
+          candidate_project_ids: ["alpha", "beta"],
+          suggested_new_folder_slug: "failed-prov",
+          reason: "Matches alpha",
+        };
+      }
+      throw new ProviderError("unavailable");
+    });
+    expect((await h.watcher.sync({ dryRun: false, noteId: 10, forceResync: false })).skipped).toEqual([10]);
+
+    // GET /api/inbox exposes failedMeetings with routeSource='ai'.
+    const inboxBefore = InboxResponseSchema.parse(await (await h.call("/api/inbox")).json());
+    expect(inboxBefore.failedMeetings).toHaveLength(1);
+    expect(inboxBefore.failedMeetings[0]).toMatchObject({
+      noteId: 10,
+      status: "failed",
+      routedProjectId: "alpha",
+      routeSource: "ai",
+    });
+
+    // Restore synthesis handler and assign failed meeting #10 to its provisional project 'alpha'.
+    h.setHandler((task) => {
+      if (task === "classification") {
+        return {
+          project_id: "alpha",
+          confidence: 0.9,
+          slug: "failed-prov",
+          participants: ["Alex"],
+          one_line_summary: "Failed provisional",
+          candidate_project_ids: ["alpha", "beta"],
+          suggested_new_folder_slug: "failed-prov",
+          reason: "Matches alpha",
+        };
+      }
+      return {
+        summary_md: "## Summary\nRecovered cleanly.",
+        items: [mItem({ kind: "todo.add", text: "Follow up after recovery", quote: "ship the feature" })],
+      } satisfies MeetingExtraction;
+    });
+
+    h.seen.length = 0;
+    const retryRes = await h.send("POST", "/api/meetings/10/reassign", { action: "assign", projectId: "alpha" });
+    expect(retryRes.status).toBe(200);
+    const retryBody = MeetingReassignResponseSchema.parse(await retryRes.json());
+    expect(retryBody.meeting).toMatchObject({
+      noteId: 10,
+      status: "done",
+      routedProjectId: "alpha",
+      routeSource: "user",
+    });
+    expect(existsSync(join(h.alphaRoot, ".meetings", "openwhispr-10.md"))).toBe(true);
+    expect(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).toContain("Follow up after recovery");
+    expect(h.seen.some((e) => e.type === "inbox.updated")).toBe(true);
+
+    // 2. needs_triage meeting with provisionally recorded routed_project_id='alpha' assigns to 'alpha' without 409 overlap or self-cleanup.
+    h.addNote(11, { title: "Needs Triage Provisional" });
+    h.setHandler((task) => {
+      if (task === "classification") {
+        return {
+          project_id: "alpha",
+          confidence: 0.3,
+          slug: "triage-prov",
+          participants: [],
+          one_line_summary: "Ambiguous",
+          candidate_project_ids: ["alpha", "beta"],
+          suggested_new_folder_slug: "triage-prov",
+          reason: "Needs triage",
+        };
+      }
+      return {
+        summary_md: "## Summary\nTriage resolved to alpha.",
+        items: [mItem({ kind: "todo.add", text: "Confirm alpha delivery", quote: "ship the feature" })],
+      } satisfies MeetingExtraction;
+    });
+    expect((await h.watcher.sync({ dryRun: false, noteId: 11, forceResync: false })).triage).toEqual([11]);
+    h.db.run("UPDATE note_sync_state SET routed_project_id = 'alpha', routed_root = ? WHERE note_id = 11", [h.alphaRoot]);
+
+    h.seen.length = 0;
+    const triageRes = await h.send("POST", "/api/meetings/11/reassign", { action: "assign", projectId: "alpha" });
+    expect(triageRes.status).toBe(200);
+    const triageBody = MeetingReassignResponseSchema.parse(await triageRes.json());
+    expect(triageBody.meeting).toMatchObject({
+      noteId: 11,
+      status: "done",
+      routedProjectId: "alpha",
+      routeSource: "user",
+    });
+    expect(existsSync(join(h.alphaRoot, ".meetings", "openwhispr-11.md"))).toBe(true);
+    expect(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).toContain("Confirm alpha delivery");
+    expect(h.db.query("SELECT id FROM triage_items WHERE note_id = 11 AND status = 'pending'").get()).toBeNull();
+    expect(h.seen.some((e) => e.type === "inbox.updated")).toBe(true);
+  });
+
+  test("A -> B -> C preserves A's pending cleanup while A -> B -> A cancels stale A cleanup without corrupting A, and drain() tracks in-flight reassigns", async () => {
+    const h = makeHarness();
+    const gammaDir = h.addDiscoveredProject("gamma-t3", "gamma-disc");
+
+    // File meeting #1 into alpha with todo + wish + timeline.
+    h.addNote(1, { title: "Move Chain" });
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false })).processed).toEqual([1]);
+    const alphaWishes = join(h.alphaRoot, PA_DIR, "wishes.md");
+    expect(readFileSync(alphaWishes, "utf8")).toContain("Export button");
+
+    // Move A -> B while wish editor opens on alpha during synthesis so alpha cleanup is deferred.
+    const defaultExtract = (): MeetingExtraction => ({
+      summary_md: "## Summary\nMoved summary.",
+      items: [
+        mItem({ kind: "todo.add", text: "Ship the feature", quote: "ship the feature" }),
+        mItem({ kind: "wish.add", text: "Export button", requester: "Alex", status: "open", quote: "export button" }),
+        mItem({ kind: "progress.add", date: "2026-12-01", event: "Aligned on scope", quote: "aligned on scope" }),
+      ],
+    });
+    h.setHandler((task) => {
+      if (task === "synthesis") h.setWishEditingRoot(h.alphaRoot);
+      return defaultExtract();
+    });
+    const moveAB = await h.send("POST", "/api/meetings/1/reassign", { action: "assign", projectId: "beta" });
+    expect(moveAB.status).toBe(200);
+    expect(h.db.query("SELECT value FROM kv_state WHERE key = 'openwhispr_pending_cleanup:1:alpha'").get()).not.toBeNull();
+    expect(readFileSync(alphaWishes, "utf8")).toContain("Export button");
+
+    // Move B -> C while alpha's wish editor is still open; alpha's pending cleanup key must be preserved.
+    h.setHandler(() => defaultExtract());
+    const moveBC = await h.send("POST", "/api/meetings/1/reassign", { action: "assign", projectId: "gamma-disc" });
+    expect(moveBC.status).toBe(200);
+    expect(h.db.query("SELECT value FROM kv_state WHERE key = 'openwhispr_pending_cleanup:1:alpha'").get()).not.toBeNull();
+    expect(h.db.query("SELECT value FROM kv_state WHERE key = 'openwhispr_pending_cleanup:1:beta'").get()).toBeNull();
+    expect(existsSync(join(h.betaRoot, ".meetings", "openwhispr-1.md"))).toBe(false);
+    expect(existsSync(join(gammaDir, PA_DIR, "meetings", "openwhispr-1.md"))).toBe(true);
+
+    // Once alpha's wish editor closes, poll() + drain() runs alpha's preserved pending cleanup cleanly.
+    h.setWishEditingRoot(null);
+    h.watcher.poll();
+    await h.watcher.drain();
+    expect(h.db.query("SELECT value FROM kv_state WHERE key = 'openwhispr_pending_cleanup:1:alpha'").get()).toBeNull();
+    expect(readFileSync(alphaWishes, "utf8")).not.toContain("Export button");
+    expect(existsSync(join(gammaDir, PA_DIR, "meetings", "openwhispr-1.md"))).toBe(true);
+
+    // Now test A -> B -> A: stale pending cleanup for A must be cancelled and never corrupt A.
+    h.addNote(2, { title: "Bounce Back" });
+    h.setHandler((task) => {
+      if (task === "classification") {
+        return {
+          project_id: "alpha",
+          confidence: 0.9,
+          slug: "bounce",
+          participants: ["Alex"],
+          one_line_summary: "Bounce back",
+          candidate_project_ids: ["alpha", "beta"],
+          suggested_new_folder_slug: "bounce",
+          reason: "Matches alpha",
+        };
+      }
+      return defaultExtract();
+    });
+    expect((await h.watcher.sync({ dryRun: false, noteId: 2, forceResync: false })).processed).toEqual([2]);
+
+    // Move 2: A -> B with wish editor opening mid-synthesis on alpha to retain pending cleanup for alpha.
+    h.setHandler((task) => {
+      if (task === "synthesis") h.setWishEditingRoot(h.alphaRoot);
+      return defaultExtract();
+    });
+    expect((await h.send("POST", "/api/meetings/2/reassign", { action: "assign", projectId: "beta" })).status).toBe(200);
+    const savedAlphaPending = h.db
+      .query<{ value: string }, []>("SELECT value FROM kv_state WHERE key = 'openwhispr_pending_cleanup:2:alpha'")
+      .get();
+    expect(savedAlphaPending).not.toBeNull();
+
+    // Move 2 back: B -> A, while also verifying watcher.drain() waits for in-flight reassignMeeting.
+    h.setWishEditingRoot(null);
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    h.setHandler(async () => {
+      entered.resolve();
+      await release.promise;
+      return defaultExtract();
+    });
+    const moveBA = h.watcher.reassignMeeting(2, { action: "assign", projectId: "alpha" });
+    await entered.promise;
+    let drained = false;
+    const drainPromise = h.watcher.drain().then(() => {
+      drained = true;
+    });
+    await Bun.sleep(15);
+    expect(drained).toBe(false);
+    // poll() must also skip pending cleanup while noteId 2 is claimed.
+    h.watcher.poll();
+    release.resolve();
+    await moveBA;
+    await drainPromise;
+    expect(drained).toBe(true);
+
+    // Even if a stale pending cleanup row for alpha exists (or legacy key openwhispr_pending_cleanup:2), poll() cancels it without corrupting alpha.
+    h.db.run(
+      "INSERT OR REPLACE INTO kv_state (key, value, updated_at) VALUES ('openwhispr_pending_cleanup:2', ?, 1)",
+      [savedAlphaPending!.value],
+    );
+    h.watcher.poll();
+    await h.watcher.drain();
+    expect(h.db.query("SELECT key FROM kv_state WHERE key LIKE 'openwhispr_pending_cleanup:2%'").all()).toHaveLength(0);
+    expect(existsSync(join(h.alphaRoot, ".meetings", "openwhispr-2.md"))).toBe(true);
+    expect(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).toContain("Ship the feature");
+    expect(readFileSync(alphaWishes, "utf8")).toContain("Export button");
+    expect(readFileSync(join(h.alphaRoot, ".meetings", "timeline.md"), "utf8")).toContain("<!-- pa:note:2 -->");
+  });
+
+  test("action='confirm' returns 409 on needs_triage, failed, and preexisting meetings", async () => {
+    const h = makeHarness();
+    h.addNote(1, { title: "Triage Note" });
+    h.addNote(2, { title: "Failed Note" });
+    h.addNote(3, { title: "Preexisting Note" });
+    h.db.run(
+      `INSERT INTO note_sync_state (note_id, space_id, account_id, title, note_created_at, status, transcript_sha256, last_seen_change_at, routed_project_id, updated_at)
+       VALUES (1, 10, 'a', 'Triage Note', '2026-12-01 10:00:00', 'needs_triage', 'sha1', 1, 'alpha', 1),
+              (2, 10, 'a', 'Failed Note', '2026-12-01 10:00:00', 'failed', 'sha2', 1, 'alpha', 1),
+              (3, 10, 'a', 'Preexisting Note', '2026-12-01 10:00:00', 'preexisting', 'sha3', 1, NULL, 1)`,
+    );
+
+    for (const id of [1, 2, 3]) {
+      const res = await h.send("POST", `/api/meetings/${id}/reassign`, { action: "confirm" });
+      expect(res.status).toBe(409);
+      expect(ApiErrorSchema.parse(await res.json()).error.code).toBe("CONFLICT");
+    }
+  });
+
+  test("reassigning a review_new_project meeting to another project tears down the auto-created project cleanly even with an empty .personal-assistant/wishes.md", async () => {
+    const h = makeHarness();
+    h.addNote(1, { title: "Auto Created Topic" });
+    h.setHandler((task) => {
+      if (task === "classification") {
+        return {
+          project_id: null,
+          confidence: 0.05,
+          slug: "auto-topic",
+          participants: ["Alex"],
+          one_line_summary: "Auto topic",
+          candidate_project_ids: ["alpha", "beta"],
+          suggested_new_folder_slug: "auto-topic",
+          reason: "No match",
+        };
+      }
+      return {
+        summary_md: "## Summary\nAuto topic summary.",
+        items: [
+          mItem({ kind: "todo.add", text: "Auto todo", quote: "ship the feature" }),
+          mItem({ kind: "progress.add", date: "2026-12-01", event: "Auto event", quote: "aligned on scope" }),
+        ],
+      } satisfies MeetingExtraction;
+    });
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false })).processed).toEqual([1]);
+
+    const autoDir = join(h.root, "auto-topic");
+    expect(existsSync(autoDir)).toBe(true);
+    // Simulate an empty .personal-assistant/wishes.md present in the auto-created project.
+    writeFileSync(join(autoDir, PA_DIR, "wishes.md"), "");
+
+    const res = await h.send("POST", "/api/meetings/1/reassign", { action: "assign", projectId: "beta" });
+    expect(res.status).toBe(200);
+    expect(MeetingReassignResponseSchema.parse(await res.json()).meeting).toMatchObject({
+      noteId: 1,
+      routedProjectId: "beta",
+      routeSource: "user",
+    });
+
+    // Auto-created project folder, route, and registry entry must be cleanly removed.
+    expect(existsSync(autoDir)).toBe(false);
+    expect(h.settings.get().routes.routes.map((r) => r.id)).not.toContain("auto-topic");
+    expect(h.watcher.registry.resolve("auto-topic", null, true)).toBeUndefined();
+    expect(h.db.query("SELECT id FROM triage_items WHERE note_id = 1 AND status = 'pending'").get()).toBeNull();
+    expect(existsSync(join(h.betaRoot, ".meetings", "openwhispr-1.md"))).toBe(true);
+  });
+
+  test("create_project rollback after partial writes leaves no orphan folder, route, or registry entry", async () => {
+    const h = makeHarness();
+    h.addNote(1, { title: "Partial Write Rollback" });
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false })).processed).toEqual([1]);
+
+    // Simulate a commit failure AFTER synthesizeMeeting writes todos, wishes, timeline, logs, and meeting notes into the newly created project.
+    h.db.exec(`
+      CREATE TEMP TRIGGER fail_partial_proj_commit
+      BEFORE UPDATE ON note_sync_state
+      WHEN NEW.routed_project_id = 'partial-proj'
+      BEGIN
+        SELECT RAISE(ABORT, 'simulated commit failure');
+      END;
+    `);
+
+    const res = await h.send("POST", "/api/meetings/1/reassign", {
+      action: "create_project",
+      slug: "partial-proj",
+      name: "Partial Proj",
+    });
+    expect(res.status).toBe(500);
+    h.db.exec("DROP TRIGGER IF EXISTS fail_partial_proj_commit");
+
+    // Partial writes must be rolled back completely with no orphan folder, route, registry entry, or index rows.
+    expect(existsSync(join(h.root, "partial-proj"))).toBe(false);
+    expect(h.settings.get().routes.routes.map((r) => r.id)).not.toContain("partial-proj");
+    expect(h.watcher.registry.resolve("partial-proj", null, true)).toBeUndefined();
+    const indexedCount = h.db
+      .query<{ n: number }, []>("SELECT COUNT(*) AS n FROM activity_events WHERE project_id = 'partial-proj'")
+      .get();
+    expect(indexedCount?.n ?? 0).toBe(0);
+    // Original meeting in alpha remains untouched.
+    expect(MeetingDetailResponseSchema.parse(await (await h.call("/api/meetings/1")).json()).meeting.routedProjectId).toBe("alpha");
+    expect(existsSync(join(h.alphaRoot, ".meetings", "openwhispr-1.md"))).toBe(true);
+  });
+
+  test("create_project supports git_init=true, cleans up uncataloged .personal-assistant/timeline.md, and refuses symlinked uncataloged routed_root", async () => {
+    const h = makeHarness();
+    h.addNote(1, { title: "Git And Uncataloged" });
+    expect((await h.watcher.sync({ dryRun: false, noteId: 1, forceResync: false })).processed).toEqual([1]);
+
+    // 1. create_project with git_init: true initializes a git repo with no warning.
+    const gitRes = await h.send("POST", "/api/meetings/1/reassign", {
+      action: "create_project",
+      slug: "git-init-proj",
+      name: "Git Init Proj",
+      git_init: true,
+    });
+    expect(gitRes.status).toBe(200);
+    const gitBody = MeetingReassignResponseSchema.parse(await gitRes.json());
+    expect(gitBody.warning).toBeUndefined();
+    expect(gitBody.meeting.routedProjectId).toBe("git-init-proj");
+    expect(existsSync(join(h.root, "git-init-proj", ".git"))).toBe(true);
+
+    // 2. Uncataloged discovered project cleans up .personal-assistant/timeline.md as well as meeting files.
+    const discDir = h.addDiscoveredProject("uncat-t3", "uncat-disc");
+    expect((await h.send("POST", "/api/meetings/1/reassign", { action: "assign", projectId: "uncat-disc" })).status).toBe(200);
+    const discNote = join(discDir, PA_DIR, "meetings", "openwhispr-1.md");
+    const discTimeline = join(discDir, PA_DIR, "timeline.md");
+    expect(existsSync(discNote)).toBe(true);
+    expect(readFileSync(discTimeline, "utf8")).toContain("<!-- pa:note:1 -->");
+
+    // Remove the discovered project from T3 DB so it becomes uncataloged.
+    {
+      using t3 = new Database(h.t3DbPath);
+      t3.run("DELETE FROM projection_projects WHERE project_id = 'uncat-t3'");
+    }
+    expect((await h.send("POST", "/api/meetings/1/reassign", { action: "assign", projectId: "beta" })).status).toBe(200);
+    expect(existsSync(discNote)).toBe(false);
+    expect(readFileSync(discTimeline, "utf8")).not.toContain("<!-- pa:note:1 -->");
+
+    // 3. Uncataloged symlinked routed_root must NOT redirect cleanup to another directory.
+    const symDiscDir = h.addDiscoveredProject("sym-t3", "sym-disc");
+    expect((await h.send("POST", "/api/meetings/1/reassign", { action: "assign", projectId: "sym-disc" })).status).toBe(200);
+    const victimDir = join(h.root, "victim-dir");
+    mkdirSync(join(victimDir, PA_DIR, "meetings", "raw"), { recursive: true });
+    const victimNote = join(victimDir, PA_DIR, "meetings", "openwhispr-1.md");
+    const victimTimeline = join(victimDir, PA_DIR, "timeline.md");
+    const originalNoteContent = readFileSync(join(symDiscDir, PA_DIR, "meetings", "openwhispr-1.md"), "utf8");
+    const originalTimelineContent = readFileSync(join(symDiscDir, PA_DIR, "timeline.md"), "utf8");
+    writeFileSync(victimNote, originalNoteContent);
+    writeFileSync(victimTimeline, originalTimelineContent);
+
+    // Uncatalog sym-disc and replace its folder with a symlink to victimDir.
+    {
+      using t3 = new Database(h.t3DbPath);
+      t3.run("DELETE FROM projection_projects WHERE project_id = 'sym-t3'");
+    }
+    rmSync(symDiscDir, { recursive: true, force: true });
+    symlinkSync(victimDir, symDiscDir);
+
+    const symMove = await h.send("POST", "/api/meetings/1/reassign", { action: "assign", projectId: "alpha" });
+    expect(symMove.status).toBe(200);
+    expect(MeetingReassignResponseSchema.parse(await symMove.json()).meeting.routedProjectId).toBe("alpha");
+    // Victim directory files must remain completely intact (symlink cleanup refused cleanly).
+    expect(existsSync(victimNote)).toBe(true);
+    expect(readFileSync(victimNote, "utf8")).toBe(originalNoteContent);
+    expect(readFileSync(victimTimeline, "utf8")).toBe(originalTimelineContent);
   });
 });

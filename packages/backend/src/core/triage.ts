@@ -24,7 +24,7 @@ function scaffoldFiles(name: string) {
 }
 
 const scaffoldDirs = ["", PA_DIR, `${PA_DIR}/log`, `${PA_DIR}/meetings`, `${PA_DIR}/meetings/raw`, ".meetings", ".meetings/raw", ".todos"];
-const optionalEmptyPaFiles = new Set<string>([PA_DEFAULTS.todo_target, PA_DEFAULTS.timeline]);
+const optionalEmptyPaFiles = new Set<string>([PA_DEFAULTS.todo_target, PA_DEFAULTS.timeline, PA_DEFAULTS.wishes]);
 const PA_LOG_FILE_PATTERN = /^\.personal-assistant\/log\/\d{4}-\d{2}\.jsonl$/;
 
 function isUnmodifiedPaConfig(text: string | undefined, projectId: string): boolean {
