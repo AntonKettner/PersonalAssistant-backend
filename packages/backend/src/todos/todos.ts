@@ -71,9 +71,9 @@ type Project = {
 };
 
 // Reads every mapped todos file for each project; a file that can't be read is reported, never thrown.
-export function listTodos(projects: readonly Project[], deps: {
+export function listTodos<T extends Project>(projects: readonly T[], deps: {
   // The file to read and whether a symlink or write policy makes it read-only.
-  target: (project: Project, relPath?: string) => { path: string; redirected: boolean };
+  target: (project: T, relPath?: string) => { path: string; redirected: boolean };
   read: (path: string) => TodosFile | undefined;
   meeting: (noteId: number) => TodoMeeting | null;
   onFileRead?: (listedPath: string, revision: string, text: string) => void;

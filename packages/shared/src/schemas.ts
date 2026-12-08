@@ -16,6 +16,7 @@ export const TaskKindSchema = z.enum([
   "classification",
   "synthesis",
   "speech_distill",
+  "meeting_actions",
 ]);
 export type TaskKind = z.infer<typeof TaskKindSchema>;
 
@@ -1050,6 +1051,47 @@ export const MeetingDetailResponseSchema = z.object({
   waiting: MeetingWaitingSchema.nullable(),
 });
 export type MeetingDetailResponse = z.infer<typeof MeetingDetailResponseSchema>;
+
+export const TodoResponsibilitySchema = z.enum(["mine", "waiting_on"]);
+
+const todoEditText = z.string().min(1).max(2000);
+export const TodoEditSchema = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("set"), line: z.int().positive(), current: z.string().min(1), done: z.boolean().optional(), text: todoEditText.optional() })
+    .refine((edit) => edit.done !== undefined || edit.text !== undefined),
+  z.object({ type: z.literal("delete"), line: z.int().positive(), current: z.string().min(1) }),
+  z.object({ type: z.literal("add"), text: todoEditText, noteId: z.int().positive().optional() }),
+]);
+export type TodoEdit = z.infer<typeof TodoEditSchema>;
+
+export const ActionCategorySchema = z.enum(["codebase", "server", "infra", "research", "people"]);
+export const ActionTimingBucketSchema = z.enum(["now", "later"]);
+export const ActionChunkSchema = z.object({
+  id: z.string(),
+  category: ActionCategorySchema,
+  subcategory: z.string().nullable(),
+  timing: ActionTimingBucketSchema,
+  timingDetail: z.string().nullable(),
+  title: z.string(),
+  summary: z.string(),
+  todoIds: z.array(z.string()),
+  todoTexts: z.array(z.string()),
+  prompt: z.string(),
+  canExecuteDirectly: z.boolean(),
+});
+export type ActionChunk = z.infer<typeof ActionChunkSchema>;
+
+export const MeetingActionsRequestSchema = z.object({ refresh: z.boolean().optional() }).strict();
+export type MeetingActionsRequest = z.infer<typeof MeetingActionsRequestSchema>;
+export const MeetingActionsResponseSchema = z.object({
+  noteId: z.int().positive(),
+  projectId: z.string(),
+  projectName: z.string(),
+  projectRoot: z.string(),
+  generatedAt: z.string(),
+  docsUsed: z.array(z.string()),
+  chunks: z.array(ActionChunkSchema),
+});
+export type MeetingActionsResponse = z.infer<typeof MeetingActionsResponseSchema>;
 
 export const DictationHistoryDtoSchema = z.object({
   id: z.string().min(1),

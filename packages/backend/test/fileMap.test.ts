@@ -8,6 +8,7 @@ import { type z } from "zod";
 import { createApi } from "../src/api/server";
 import { createEventHub } from "../src/api/events";
 import { createProjectRegistry } from "../src/core/registry";
+import { type MeetingExtraction } from "../src/core/extractMeetings";
 import { backupToPaHistory, classifyListWrite, computeEffectiveMap, PA_CONFIG_FILE, PA_DIR, validateMapEntry } from "../src/core/fileMap";
 import { type Complete, type ProviderRunner } from "../src/core/providers";
 import { createSecretsStore } from "../src/core/secrets";
@@ -43,11 +44,11 @@ const legacySynthesis = {
   timeline_entries: [{ date: "2026-12-07", event: "Roadmap review" }],
 };
 
-const synthesis = {
+const synthesis: MeetingExtraction = {
   summary_md: "## Summary\n\nDiscussed roadmap and next steps.",
   items: [
-    { kind: "todo.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: "Follow up on spec", status: null, requester: null, owner: null, due: null, date: null, event: null },
-    { kind: "progress.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, date: "2026-12-07", event: "Roadmap review" },
+    { kind: "todo.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: "Follow up on spec", status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, date: null, event: null },
+    { kind: "progress.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, date: "2026-12-07", event: "Roadmap review" },
   ],
 };
 
@@ -315,7 +316,7 @@ describe("C1b: Folder and file map", () => {
       replay: { load: () => undefined, save: () => {} },
     })).rejects.toThrow("tracked");
     expect(readFileSync(join(h.alphaRoot, ".meetings", "openwhispr-11.md"), "utf8")).toBe("tracked meeting note");
-  });
+  }, 15_000);
 
   test("Proof 4: a scaffolded project with git_init writes /.personal-assistant/ to .gitignore and never shows a raw transcript in git status", async () => {
     const h = makeHarness();

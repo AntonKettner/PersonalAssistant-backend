@@ -1,15 +1,13 @@
+import { type TodoEdit } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
-import { generateItemId } from "../core/markers";
+import { formatPaMarker, generateItemId } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { adoptTodosText, rollbackPreAdoptionSnapshot, type IndexedOwnerMatch } from "./adopt";
 import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
 import { editableText, MAX_BYTES, readTodos, todoItemRevision, todosRevision, type TodosFile } from "./todos";
 
-export type TodoEdit =
-  | { type: "set"; line: number; current: string; done?: boolean; text?: string }
-  | { type: "delete"; line: number; current: string }
-  | { type: "add"; text: string };
+export type { TodoEdit } from "@pa/shared";
 
 export class TodoEditError extends Error {
   constructor(readonly code: "stale" | "unsupported") {
@@ -26,6 +24,10 @@ function oneLine(text: string): string {
 
 // Applies one edit to a todos file; the task it names must still be on its line with the same text.
 export function applyTodoEdit(source: string, edit: TodoEdit): string {
+  return editTodoText(source, edit).content;
+}
+
+function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<string>): { content: string; addedId?: string } {
   // Each line keeps its own terminator, so every line the edit doesn't touch stays byte for byte.
   const newline = source.includes("\r\n") ? "\r\n" : "\n";
   let lines: string[];
@@ -38,15 +40,23 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
   }
   const byIndex = new Map(tasks.map((item) => [item.index, item]));
   if (edit.type === "add") {
-    const line = `- [ ] ${oneLine(edit.text)}`;
+    let line = `- [ ] ${oneLine(edit.text)}`;
+    let addedId: string | undefined;
+    if (edit.noteId !== undefined) {
+      if (!Number.isSafeInteger(edit.noteId) || edit.noteId <= 0) throw new TodoEditError("unsupported");
+      const used = new Set(reservedIds);
+      for (const { marker } of tasks) if (marker?.id) used.add(marker.id);
+      addedId = generateItemId(used);
+      line += ` ${formatPaMarker(addedId, edit.noteId)}`;
+    }
     const last = tasks.reduce((max, task) => Math.max(max, (task.outerEndLine ?? task.endLine) - 1), -1);
     if (last < 0) {
       const gap = !source || /(?:^|\n)\r?\n$/.test(source) ? "" : source.endsWith("\n") ? newline : newline + newline;
-      return `${source}${gap}${line}${newline}`;
+      return { content: `${source}${gap}${line}${newline}`, addedId };
     }
     if (lineEnding(lines[last] ?? "")) lines.splice(last + 1, 0, line + newline);
     else lines.splice(last, 1, `${lines[last]}${newline}`, line);
-    return lines.join("");
+    return { content: lines.join(""), addedId };
   }
   const index = edit.line - 1;
   const original = lines[index] ?? "";
@@ -54,12 +64,12 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
   if (!found || found.text !== edit.current) throw new TodoEditError("stale");
   if (edit.type === "delete") {
     lines.splice(index, 1);
-    return lines.join("");
+    return { content: lines.join("") };
   }
   const box = edit.done === undefined ? found.box : edit.done ? "x" : " ";
   if (edit.text === undefined) {
     lines[index] = original.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ xX]\]/, `$1[${box}]`);
-    return lines.join("");
+    return { content: lines.join("") };
   }
   const nextText = oneLine(edit.text);
   const hasBreakContext = Boolean(found.hasHardBreak || found.hasContinuationLine);
@@ -73,7 +83,7 @@ export function applyTodoEdit(source: string, edit: TodoEdit): string {
     const spaceBreak = found.hasHardBreak ? (/ {2,}$/.exec(found.bodyBeforeMarker)?.[0] ?? "") : "";
     lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${nextText}${spaceBreak}${found.ending}`;
   }
-  return lines.join("");
+  return { content: lines.join("") };
 }
 
 // An editor's lease lasts this long after its last sign of use, so a left-open editor stops counting as open.
@@ -167,7 +177,7 @@ export type RevisionSnapshots = ReturnType<typeof createRevisionSnapshots>;
 const typed = (text: string) => text.replace(/\s+/g, " ").trim();
 
 // The list the new text shows is the old list with exactly this edit, so no edit changes what another line means.
-export function listsAsEdited(before: string, after: string, edit: TodoEdit): boolean {
+export function listsAsEdited(before: string, after: string, edit: TodoEdit, addedId?: string): boolean {
   let oldParsed: ReturnType<typeof parseTodoLines>;
   let nextParsed: ReturnType<typeof parseTodoLines>;
   try {
@@ -199,7 +209,9 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit): bo
   const [old, next] = [mapRows(oldParsed), mapRows(nextParsed)];
   const expected = old.map(({ row }) => row);
   if (edit.type === "add") {
-    expected.push({ done: false, indent: "", bullet: "-", itemId: null, noteId: null, text: typed(edit.text) });
+    const itemId = edit.noteId === undefined ? null : addedId ?? next.at(-1)?.row.itemId;
+    if (edit.noteId !== undefined && (!itemId || expected.some((row) => row.itemId === itemId))) return false;
+    expected.push({ done: false, indent: "", bullet: "-", itemId: itemId ?? null, noteId: edit.noteId ?? null, text: typed(edit.text) });
   } else {
     const at = old.findIndex(({ line }) => line === edit.line);
     const row = expected[at];
@@ -226,6 +238,7 @@ export type TodoEditAppliedInfo = {
   kind: "todo.add" | "todo.set" | "todo.delete";
   text: string;
   done?: boolean;
+  noteId?: number;
 };
 
 // Writes one edit to the todos file at `path` (listed as `listed`) if it matches `revision`, per-item revision, or recorded snapshot.
@@ -299,10 +312,13 @@ export function writeTodoEdit(
   try {
     const beforeTasks = parseTodoLines(file.text, "Todos file").tasks;
     const targetBefore = effectiveEdit.type === "add" ? undefined : beforeTasks.find((t) => t.line === effectiveEdit.line);
-    const edited = applyTodoEdit(file.text, effectiveEdit);
+    const reservedIds = effectiveEdit.type === "add" && effectiveEdit.noteId !== undefined
+      ? new Set([...(options?.adopt?.existingIds ?? []), ...(options?.adopt?.otherFileIds ?? [])])
+      : undefined;
+    const { content: edited, addedId } = editTodoText(file.text, effectiveEdit, reservedIds);
     if (edited === file.text) return "ok";
     if (Buffer.byteLength(edited) > MAX_BYTES || !editableText(edited)) return "unsupported";
-    if (!listsAsEdited(file.text, edited, effectiveEdit)) return "unsupported";
+    if (!listsAsEdited(file.text, edited, effectiveEdit, addedId)) return "unsupported";
     let next = edited;
     let needsSnapshot = false;
     if (options?.adopt) {
@@ -317,13 +333,17 @@ export function writeTodoEdit(
       }
     }
     const afterTasks = parseTodoLines(next, "Todos file").tasks;
+    const addedMarker = effectiveEdit.type === "add" ? afterTasks.at(-1)?.marker : undefined;
+    if (effectiveEdit.type === "add" && effectiveEdit.noteId !== undefined &&
+      (!addedMarker || addedMarker.id !== addedId || addedMarker.noteId !== effectiveEdit.noteId)) return "unsupported";
     const plannedInfo: TodoEditAppliedInfo =
       effectiveEdit.type === "add"
         ? {
-            itemId: afterTasks.at(-1)?.marker?.id ?? generateItemId(options?.adopt?.existingIds),
+            itemId: addedMarker?.id ?? generateItemId(options?.adopt?.existingIds),
             kind: "todo.add",
             text: typed(effectiveEdit.text),
             done: false,
+            ...(effectiveEdit.noteId === undefined ? {} : { noteId: effectiveEdit.noteId }),
           }
         : effectiveEdit.type === "delete"
           ? {

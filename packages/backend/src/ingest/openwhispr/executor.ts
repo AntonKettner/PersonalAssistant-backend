@@ -22,6 +22,7 @@ import { buildProjectDigest, type DigestLookup } from "../../core/digest";
 import {
   buildMeetingExtractionPrompt,
   classifyMeetingOwnedItems,
+  ExtractedMeetingItemSchema,
   MeetingExtractionSchema,
   validateAndConvertMeetingExtraction,
   type MeetingExtraction,
@@ -601,7 +602,13 @@ export const StoredReplayRefSchema = z.object({
 });
 export type StoredReplayRef = z.infer<typeof StoredReplayRefSchema>;
 
-export const MeetingReplayOutputSchema = z.union([MeetingExtractionSchema, SynthesisOutputSchema, StoredReplayRefSchema]);
+const ReplayExtractionSchema = MeetingExtractionSchema.extend({
+  items: ExtractedMeetingItemSchema.extend({
+    responsibility: ExtractedMeetingItemSchema.shape.responsibility.default(null),
+    timing: ExtractedMeetingItemSchema.shape.timing.default(null),
+  }).array().max(100),
+});
+export const MeetingReplayOutputSchema = z.union([ReplayExtractionSchema, SynthesisOutputSchema, StoredReplayRefSchema]);
 export type MeetingReplayOutput = z.infer<typeof MeetingReplayOutputSchema>;
 
 function isStoredReplayRef(output: MeetingReplayOutput): output is StoredReplayRef {
@@ -1178,6 +1185,7 @@ export async function synthesizeMeeting(options: {
         transcriptMarkdown: rendered.markdown,
         noteContent: note.content,
         meetingDate,
+        selfLabel: config.self_label,
         instructions: route.instructions,
       });
       // Pass Infinity so providers.ts enforces the chosen provider's own timeout_sec rather than Anthropic's (§2).

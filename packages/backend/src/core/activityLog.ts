@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { TodoResponsibilitySchema } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { z } from "zod";
 import { ensurePersonalAssistantDir, inspectPathSegments, PA_DIR } from "./fileMap";
@@ -47,6 +48,9 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
     text: z.string(),
     owner: z.string().nullable().optional(),
     due: z.string().nullable().optional(),
+    responsibility: TodoResponsibilitySchema.nullable().optional(),
+    timing: z.string().nullable().optional(),
+    noteId: z.int().positive().optional(),
     quote: z.string().nullable().optional(),
   }),
   z.object({

@@ -5,13 +5,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type ApiError, ApiErrorSchema, DoctorResponseSchema, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
-  MeetingDetailResponseSchema, ProvidersResponseSchema, RoutesResponseSchema, type SseEvent,
+  MeetingActionsResponseSchema, MeetingDetailResponseSchema, ProvidersResponseSchema, RoutesResponseSchema, type SseEvent, TodosResponseSchema,
 } from "@pa/shared";
 import { stringify } from "yaml";
 import { createEventHub } from "../src/api/events";
 import { createApi, MAX_BODY_BYTES, serveApi } from "../src/api/server";
 import { CACHE_FILE, createChatWishes, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
-import { type Complete, createProviderRunner } from "../src/core/providers";
+import { readProjectLog } from "../src/core/activityLog";
+import { PA_CONFIG_FILE } from "../src/core/fileMap";
+import { type Complete, createProviderRunner, ProviderError } from "../src/core/providers";
 import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings } from "../src/core/settings";
 import { openState, setKv } from "../src/core/state";
@@ -39,7 +41,7 @@ function temp() {
   return dir;
 }
 
-function harness(wishes?: { complete: Complete; discoveryFails: () => boolean }) {
+function harness(wishes?: { complete: Complete; discoveryFails: () => boolean }, meetingComplete?: Complete) {
   const root = temp();
   const stateDir = join(root, "state");
   const configDir = join(root, "config");
@@ -60,7 +62,9 @@ function harness(wishes?: { complete: Complete; discoveryFails: () => boolean })
   const db = openState(stateDir);
   const providers = createProviderRunner({ db, config: () => settings.get().config });
   const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes });
-  const watcher = createOpenWhisprWatcher({ db, settings, read, providers, stateDir, homeDir: root, notify, micInUse: async () => [] });
+  const watcher = createOpenWhisprWatcher({ db, settings, read,
+    providers: meetingComplete ? { ...providers, complete: meetingComplete } : providers,
+    stateDir, homeDir: root, notify, micInUse: async () => [] });
   const secrets = createSecretsStore({ PA_TEST_MODE: "1", PA_TEST_SONIOX_API_KEY: "k", PA_TEST_T3_WEBHOOK_URL: "https://t3.example.test/hook" });
   const scripts: string[][] = [];
   const socket = join(stateDir, "pa.sock");
@@ -556,6 +560,97 @@ describe("pa.sock API", () => {
     expect(await (await h.send("POST", "/api/triage/t1/apply", { action: "dismiss" })).json()).toEqual({ status: "preexisting" });
     expect(existsSync(staged)).toBe(false);
     expect(h.seen).toContainEqual({ type: "inbox.updated", pendingCount: 0 });
+  });
+
+  test("a manually added meeting to-do is logged and included in actions alongside mapped files", async () => {
+    let addedId = "";
+    let calls = 0;
+    let providerPrompt = "";
+    const complete: Complete = async (task, prompt, schema, deadline, feature, signal) => {
+      expect([task, deadline, feature]).toEqual(["meeting_actions", Infinity, "meetings"]);
+      expect(signal).toBeInstanceOf(AbortSignal);
+      calls++;
+      providerPrompt = prompt;
+      return { data: schema.parse({ chunks: [{
+        category: "codebase", subcategory: "documentation", timing: "now", timingDetail: null,
+        title: "Update the release checklist", summary: "Document the release checks.",
+        todoIds: [addedId, "task-second"], todoTexts: [], prompt: "Update the checklist in docs/operations.md.", canExecuteDirectly: true,
+      }] }), providerId: "anthropic", model: "fixture" };
+    };
+    const h = harness(undefined, complete);
+    for (const dir of [".todos", ".meetings", "docs"]) mkdirSync(join(h.alpha, dir));
+    mkdirSync(join(h.alpha, ".personal-assistant"), { recursive: true });
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: {
+      todo_target: ".todos/README.md", todos: [".todos/README.md", ".todos/secondary.md"],
+    } }));
+    const todoFile = join(h.alpha, ".todos", "README.md");
+    const summary = join(h.alpha, ".meetings", "openwhispr-42.md");
+    writeFileSync(todoFile, "- [x] Already checked <!-- pa id=done-item n=42 -->\n- [ ] Other meeting <!-- pa id=other-item n=43 -->\n");
+    writeFileSync(join(h.alpha, ".todos", "secondary.md"), "- [ ] List expected checks <!-- pa id=task-second n=42 -->\n");
+    writeFileSync(summary, "# Checklist planning\n\nAgree which checks run on release.\n");
+    writeFileSync(join(h.alpha, "docs", "operations.md"), "# Release checklist\n\nThe test host is test.example.test.\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, title, note_created_at, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, note_output_path, updated_at) VALUES (42, 'Release planning', '2026-12-01 10:00:00', 'done', 'sha', 1, 'alpha', ?, 1)`, [summary]);
+
+    const readProject = async () => TodosResponseSchema.parse(await (await h.call("/api/todos")).json()).projects[0]!;
+    const { revision } = await readProject();
+    const session = "meeting-edit-session";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    const add = (noteId: number) => h.send("POST", "/api/todos/items", {
+      root: h.alpha, revision, session, edit: { type: "add", text: "Document the release checks", noteId },
+    });
+    await expectError(await add(0), 400, "VALIDATION_ERROR");
+    expect((await add(42)).status).toBe(200);
+    const added = (await readProject()).items.find((item) => item.text === "Document the release checks");
+    expect(added).toMatchObject({ done: false, source: { noteId: 42, title: "Release planning", createdAt: "2026-12-01T10:00:00Z" } });
+    addedId = added!.id;
+    expect(readFileSync(todoFile, "utf8")).toContain(`- [ ] Document the release checks <!-- pa id=${addedId} n=42 -->`);
+    expect(readProjectLog(h.alpha, [h.root]).map(({ event }) => event)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "stored", source: expect.objectContaining({ kind: "app", session }), items: [
+        { kind: "todo.add", id: addedId, file: ".todos/README.md", text: "Document the release checks", noteId: 42 },
+      ] }),
+      expect.objectContaining({ type: "applied", itemId: addedId, source: expect.objectContaining({ kind: "app" }) }),
+    ]));
+
+    const path = "/api/meetings/42/actions";
+    const response = await h.call(path, { method: "POST" });
+    expect(response.status).toBe(200);
+    const result = MeetingActionsResponseSchema.parse(await response.json());
+    expect(result).toMatchObject({ noteId: 42, projectId: "alpha", projectName: "alpha", projectRoot: h.alpha,
+      docsUsed: ["docs/operations.md"], chunks: [{ todoIds: [addedId, "task-second"], todoTexts: ["Document the release checks", "List expected checks"] }],
+    });
+    expect(result.chunks[0]?.prompt).toContain(`pa:id=${addedId} in \".todos/README.md\"`);
+    expect(result.chunks[0]?.prompt).toContain('pa:id=task-second in ".todos/secondary.md"');
+    expect(providerPrompt).toContain("test.example.test");
+    expect(providerPrompt).toContain("Checklist planning");
+    expect(providerPrompt).not.toContain("Other meeting");
+    expect(providerPrompt).not.toContain("done-item");
+    expect(await (await h.send("POST", path, {})).json()).toEqual(result);
+    expect(calls).toBe(1);
+    expect((await h.send("POST", path, { refresh: true })).status).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  test("meeting actions validates requests and returns 404 for unfiled meetings and 503 without a provider", async () => {
+    let calls = 0;
+    const h = harness(undefined, async () => {
+      calls++;
+      throw new ProviderError("cli_missing");
+    });
+    const summary = join(h.alpha, ".meetings", "openwhispr-12.md");
+    mkdirSync(join(h.alpha, ".meetings"));
+    writeFileSync(summary, "- Review the rollout checklist\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, note_output_path, updated_at) VALUES (11, 'active', 'sha', 1, 'alpha', NULL, 1), (12, 'done', 'sha', 1, 'alpha', ?, 1)`, [summary]);
+    const actions = (id: number, body: unknown = {}) => h.send("POST", `/api/meetings/${id}/actions`, body);
+    await expectError(await actions(0), 404, "NOT_FOUND");
+    await expectError(await actions(99), 404, "NOT_FOUND");
+    await expectError(await actions(11), 404, "NOT_FOUND");
+    await expectError(await actions(12, { refresh: "yes" }), 400, "VALIDATION_ERROR");
+    await expectError(await actions(12, { extra: true }), 400, "VALIDATION_ERROR");
+    expect(calls).toBe(0);
+    await expectError(await actions(12), 503, "UNAVAILABLE");
+    expect(calls).toBe(1);
   });
 
   test("meetings projects exposes both sources and dry run validates the limit", async () => {
