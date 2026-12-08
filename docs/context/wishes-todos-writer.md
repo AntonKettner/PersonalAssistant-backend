@@ -13,17 +13,17 @@ Every project's to-dos, wishes, and timeline flow through **one** registry, **on
   - Merges discovered `.todos/` / `.chat-wishes/` / `.meetings/` with overrides and enforces the 3-tier write policy (`file_write_allowances`, migration 10).
 - **Catalog (`packages/backend/src/core/catalog.ts`):** Read-only project catalog facade used by routing and threads.
 
-## Markers, AST Parser & Silent Adoption (C2, C4)
-- **Markers (`packages/backend/src/core/markers.ts`):** Canonical grammar `<!-- pa id=<id> -->` / `<!-- pa id=<id> n=<noteId> -->`, legacy `pa:n` support, BOM-invariant ownership hashes.
-- **To-Dos (`packages/backend/src/todos/parser.ts`, `packages/backend/src/todos/adopt.ts`, `packages/backend/src/todos/todos.ts`, `packages/backend/src/todos/todosEdit.ts`):** CommonMark AST parser supporting nested tasks and hard breaks.
+## Markers, AST Parser & Silent Adoption (C2, C4, THR-11)
+- **Markers (`packages/backend/src/core/markers.ts`):** Canonical grammar `<!-- pa id=<id> [n=<noteId>] [w=<wishId>[,...]] [cov=partial|full] [<extra>] -->`, legacy `pa:n` support, lossless unknown-token preservation, BOM-invariant ownership hashes.
+- **To-Dos (`packages/backend/src/todos/parser.ts`, `packages/backend/src/todos/adopt.ts`, `packages/backend/src/todos/todos.ts`, `packages/backend/src/todos/todosEdit.ts`):** CommonMark AST parser supporting 3 statuses (`- [ ]` `open`, `- [/]` `partly`, `- [x]` `done`), direct `- Note: …` sub-bullets, nested tasks, wish links (`linkedWishIds`, `wishCoverage`), and hard breaks.
   - Silent adoption saves a permanent pre-adoption snapshot in `.personal-assistant/history/pre-adoption/` and skips while editor sessions are open (`createTodoSessions`).
-- **Wishes (`packages/backend/src/automations/wishesMarkdown.ts`, `packages/backend/src/automations/wishesAdopt.ts`, `packages/backend/src/automations/wishesEdit.ts`):** Parses checklists, review lines (`Change:` / `Council:`), and multi-source badges (`wish.sources`), preserving markers on inline edits.
+- **Wishes (`packages/backend/src/automations/wishesMarkdown.ts`, `packages/backend/src/automations/wishesAdopt.ts`, `packages/backend/src/automations/wishesEdit.ts`):** 3 active statuses (`open`, `partly`, `done`; legacy `🔁` maps to `open`), GFM/emoji markers, `- Note: …` sub-bullets (excluded from `detailMd`), review lines (`Change:` / `Council:`), multi-source badges (`wish.sources`), and derived status rollup from linked to-dos across project + sub-projects (`linkedTodos`, `derivedStatus`, `effectiveStatus`).
 
-## Single Writer, Activity Log & Undo (C3, C6)
+## Single Writer, Activity Log & Undo (C3, C6, THR-13)
 - **Project lock (`packages/backend/src/core/projectLock.ts`):** Per-project FIFO adopt-to-apply mutex (`withProject`) shared by thread extraction, meeting extraction, app edits, and undo.
 - **Writer (`packages/backend/src/core/writer.ts`):** Pure writers for to-dos, wishes, and timeline plus stateful `storeAndApply`, cross-file ID removal, open-editor deferral, and sweeper reconciliation.
-- **Activity log & SQLite index (`packages/backend/src/core/activityLog.ts`, `packages/backend/src/core/activityIndex.ts`):** Append-only `.personal-assistant/log/YYYY-MM.jsonl` synced incrementally into migration 11 tables (`activity_events`, `item_index`, `item_tombstones`, `project_log_cursor`).
-- **Activity API & Undo (`packages/backend/src/core/activityApi.ts`):** `GET /api/activity` and `POST /api/activity/undo` with per-item and whole-source undo across all 6 item kinds (`todo.add`, `todo.done`, `wish.add`, `wish.status`, `wish.detail`, `progress.add`).
+- **Activity log & SQLite index (`packages/backend/src/core/activityLog.ts`, `packages/backend/src/core/activityIndex.ts`):** Append-only `.personal-assistant/log/YYYY-MM.jsonl` synced incrementally via `project_log_cursor` (byte offset + mtime) into migration 11/15 tables (`activity_events`, `item_index`, `item_tombstones`, `project_log_cursor`).
+- **Activity API & Undo (`packages/backend/src/core/activityApi.ts`):** `GET /api/activity` (keyset pagination `limit`/`cursor`/`before`, `hasMore`, `nextCursor`, multi-project filtering by `projectId`/`projectIds`/`projectRoot`/`projectRoots` with parent-includes-subprojects expansion, batched SQL & cached file AST checks) and `POST /api/activity/undo` with per-item and whole-source undo across all 6 item kinds (`todo.add`, `todo.done`, `wish.add`, `wish.status`, `wish.detail`, `progress.add`).
   - Returns structured refusal codes from `UndoRefusalReasonSchema` (12 codes, e.g. `changed_by_user`, `changed_by_later_entry`, `file_readonly`, `has_children`, `editor_open`, `already_undone`).
 - **Legacy migration (`packages/backend/src/core/ownershipMigrator.ts`):** One-way migrator from pre-C3 multi-store ownership fields.
 

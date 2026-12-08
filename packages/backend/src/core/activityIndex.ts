@@ -2,10 +2,11 @@ import { type Database } from "bun:sqlite";
 import {
   AppliedEventSchema,
   normalizeQuote,
-  readProjectLog,
+  readProjectLogIncremental,
   sourceIdOf,
   StoredEventSchema,
   type ActivityEvent,
+  type LogFileCursor,
   type StoredEvent,
 } from "./activityLog";
 
@@ -75,12 +76,13 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
 
   db.run(
     `INSERT OR IGNORE INTO activity_events
-      (project_id, event_id, ts, type, stored_event_id, source_kind, source_id, item_id, item_kind, file_rel, text, reason, payload_json, migrated)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      (project_id, event_id, ts, occurred_at, type, stored_event_id, source_kind, source_id, item_id, item_kind, file_rel, text, reason, payload_json, migrated)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       projectId,
       event.eventId,
       event.ts,
+      event.source.occurredAt,
       event.type,
       storedEventId,
       sourceKind,
@@ -313,7 +315,7 @@ export function indexLogEvents(db: Database, projectId: string, events: readonly
   })();
 }
 
-// Incrementally syncs any unindexed JSONL activity log events from disk into SQLite (recovers crashes between JSONL append and DB index).
+// Incrementally syncs any unindexed JSONL activity log events from disk into SQLite using per-file byte/mtime cursors.
 export function syncProjectLogToIndex(
   db: Database,
   projectId: string,
@@ -322,8 +324,16 @@ export function syncProjectLogToIndex(
   homeDir?: string,
   nowMs = Date.now(),
 ): { syncedEvents: number } {
-  const entries = readProjectLog(projectRoot, allowedRoots, homeDir);
-  if (entries.length === 0) return { syncedEvents: 0 };
+  const cursorRows = db
+    .query<{ log_file: string; byte_offset: number; mtime_ms: number }, [string]>(
+      "SELECT log_file, byte_offset, mtime_ms FROM project_log_cursor WHERE project_id = ?",
+    )
+    .all(projectId);
+  const cursors = new Map<string, LogFileCursor>(
+    cursorRows.map((row) => [row.log_file, { byteOffset: row.byte_offset, mtimeMs: row.mtime_ms }]),
+  );
+  const { events: entries, cursors: updatedCursors } = readProjectLogIncremental(projectRoot, allowedRoots, cursors, homeDir);
+  if (entries.length === 0 && updatedCursors.length === 0) return { syncedEvents: 0 };
   let syncedEvents = 0;
   db.transaction(() => {
     const existsStmt = db.query<{ event_id: string }, [string, string]>(
@@ -333,6 +343,16 @@ export function syncProjectLogToIndex(
       if (existsStmt.get(projectId, event.eventId)) continue;
       applyEventToIndex(db, projectId, event, nowMs);
       syncedEvents++;
+    }
+    const upsertCursor = db.query<void, [string, string, number, number]>(
+      `INSERT INTO project_log_cursor (project_id, log_file, byte_offset, mtime_ms)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(project_id, log_file) DO UPDATE SET
+         byte_offset = excluded.byte_offset,
+         mtime_ms = excluded.mtime_ms`,
+    );
+    for (const cursor of updatedCursors) {
+      upsertCursor.run(projectId, cursor.file, cursor.byteOffset, cursor.mtimeMs);
     }
   })();
   return { syncedEvents };
@@ -347,13 +367,19 @@ export function rebuildProjectIndex(
   homeDir?: string,
   nowMs = Date.now(),
 ): { eventCount: number } {
-  const entries = readProjectLog(projectRoot, allowedRoots, homeDir);
+  const { events: entries, cursors } = readProjectLogIncremental(projectRoot, allowedRoots, new Map(), homeDir);
   db.transaction(() => {
     db.run("DELETE FROM activity_events WHERE project_id = ?", [projectId]);
     db.run("DELETE FROM item_index WHERE project_id = ?", [projectId]);
     db.run("DELETE FROM item_tombstones WHERE project_id = ?", [projectId]);
     db.run("DELETE FROM project_log_cursor WHERE project_id = ?", [projectId]);
     for (const { event } of entries) applyEventToIndex(db, projectId, event, nowMs, true);
+    const insertCursor = db.query<void, [string, string, number, number]>(
+      `INSERT INTO project_log_cursor (project_id, log_file, byte_offset, mtime_ms) VALUES (?, ?, ?, ?)`,
+    );
+    for (const cursor of cursors) {
+      insertCursor.run(projectId, cursor.file, cursor.byteOffset, cursor.mtimeMs);
+    }
   })();
   return { eventCount: entries.length };
 }

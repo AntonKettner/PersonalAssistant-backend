@@ -1,10 +1,10 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { TodoResponsibilitySchema } from "@pa/shared";
+import { TodoResponsibilitySchema, TodoStatusSchema, WishCoverageSchema } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { z } from "zod";
 import { ensurePersonalAssistantDir, inspectPathSegments, PA_DIR } from "./fileMap";
-import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, PathSafetyError, readRegularFile, resolveSafePath } from "./safety";
+import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, PathSafetyError, resolveSafePath } from "./safety";
 
 export const PA_LOG_DIR = `${PA_DIR}/log`;
 const LOG_FILE_NAME = /^\d{4}-\d{2}\.jsonl$/;
@@ -36,6 +36,9 @@ export const SourceRefSchema = z.discriminatedUnion("kind", [
 ]);
 export type SourceRef = z.infer<typeof SourceRefSchema>;
 
+export const ActiveWishStatusSchema = z.enum(["open", "partly", "done"]);
+export type ActiveWishStatus = z.infer<typeof ActiveWishStatusSchema>;
+// Retains legacy "reopened" for parsing historical JSONL logs; new writes emit only 3 active statuses.
 export const WishStatusValueSchema = z.enum(["open", "partly", "done", "reopened"]);
 export type WishStatusValue = z.infer<typeof WishStatusValueSchema>;
 
@@ -46,11 +49,14 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
     file: z.string().min(1),
     heading: z.string().nullable().optional(),
     text: z.string(),
+    status: TodoStatusSchema.optional(),
     owner: z.string().nullable().optional(),
     due: z.string().nullable().optional(),
     responsibility: TodoResponsibilitySchema.nullable().optional(),
     timing: z.string().nullable().optional(),
     noteId: z.int().positive().optional(),
+    wishIds: z.array(z.string().min(1)).optional(),
+    wishCoverage: WishCoverageSchema.optional(),
     quote: z.string().nullable().optional(),
   }),
   z.object({
@@ -67,6 +73,7 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
     file: z.string().min(1),
     text: z.string().optional(),
     done: z.boolean().optional(),
+    status: TodoStatusSchema.optional(),
   }),
   z.object({
     id: z.string().min(1),
@@ -273,25 +280,74 @@ export function appendLogEvents(
   }
 }
 
-// Reads all valid activity events from <project>/.personal-assistant/log/*.jsonl in chronological filename order.
-export function readProjectLog(
+export type LogFileCursor = {
+  byteOffset: number;
+  mtimeMs: number;
+};
+
+export type IncrementalLogRead = {
+  events: { file: string; event: ActivityEvent }[];
+  cursors: { file: string; byteOffset: number; mtimeMs: number }[];
+};
+
+function parseLogChunk(
+  file: string,
+  buf: Buffer,
+  startOffset: number,
+  out: { file: string; event: ActivityEvent }[],
+): number {
+  if (buf.length === 0) return startOffset;
+  const text = buf.toString("utf8");
+  const endsWithNewline = buf[buf.length - 1] === 0x0a;
+  const rawLines = text.split(/\r?\n/);
+  const completeCount = endsWithNewline ? rawLines.length : rawLines.length - 1;
+  for (let i = 0; i < completeCount; i++) {
+    const line = rawLines[i] ?? "";
+    if (!line.trim()) continue;
+    try {
+      const parsed = ActivityEventSchema.safeParse(JSON.parse(line));
+      if (parsed.success) out.push({ file, event: parsed.data });
+    } catch {
+      // Ignore malformed JSONL lines.
+    }
+  }
+  if (endsWithNewline) return startOffset + buf.length;
+  const tail = rawLines[rawLines.length - 1] ?? "";
+  if (!tail.trim()) return startOffset + buf.length;
+  try {
+    const parsed = ActivityEventSchema.safeParse(JSON.parse(tail));
+    if (parsed.success) {
+      out.push({ file, event: parsed.data });
+      return startOffset + buf.length;
+    }
+  } catch {
+    // Keep cursor before an incomplete trailing line so it is re-read once finished.
+  }
+  const lastNewline = buf.lastIndexOf(0x0a);
+  return lastNewline >= 0 ? startOffset + lastNewline + 1 : startOffset;
+}
+
+// Reads only appended or modified JSONL log bytes using per-file cursors, skipping unchanged files without opening them.
+export function readProjectLogIncremental(
   projectRoot: string,
   allowedRoots: readonly string[],
+  cursors: ReadonlyMap<string, LogFileCursor>,
   homeDir?: string,
-): { file: string; event: ActivityEvent }[] {
+): IncrementalLogRead {
   const canonicalRoot = canonicalizePath(projectRoot, homeDir);
-  if (inspectPathSegments(canonicalRoot, PA_LOG_DIR) !== "ok") return [];
+  if (inspectPathSegments(canonicalRoot, PA_LOG_DIR) !== "ok") return { events: [], cursors: [] };
   let logDir: string;
   try {
     logDir = resolveSafePath(join(canonicalRoot, PA_LOG_DIR), canonicalRoot, allowedRoots, homeDir);
   } catch {
-    return [];
+    return { events: [], cursors: [] };
   }
-  if (logDir !== join(canonicalRoot, PA_LOG_DIR)) return [];
+  if (logDir !== join(canonicalRoot, PA_LOG_DIR)) return { events: [], cursors: [] };
   const stat = lstatSync(logDir, { throwIfNoEntry: false });
-  if (!stat?.isDirectory()) return [];
+  if (!stat?.isDirectory()) return { events: [], cursors: [] };
   const files = readdirSync(logDir).filter((name) => LOG_FILE_NAME.test(name)).sort();
-  const out: { file: string; event: ActivityEvent }[] = [];
+  const events: { file: string; event: ActivityEvent }[] = [];
+  const updatedCursors: { file: string; byteOffset: number; mtimeMs: number }[] = [];
   for (const file of files) {
     const relPath = `${PA_LOG_DIR}/${file}`;
     if (inspectPathSegments(canonicalRoot, relPath) !== "ok") continue;
@@ -302,18 +358,49 @@ export function readProjectLog(
       continue;
     }
     if (absPath !== join(canonicalRoot, relPath)) continue;
-    const raw = readRegularFile(absPath);
-    if (!raw) continue;
-    const text = raw.toString("utf8");
-    for (const line of text.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      try {
-        const parsed = ActivityEventSchema.safeParse(JSON.parse(line));
-        if (parsed.success) out.push({ file, event: parsed.data });
-      } catch {
-        // Ignore truncated or malformed JSONL tail lines after an abrupt crash.
+    const fileStat = lstatSync(absPath, { throwIfNoEntry: false });
+    if (!fileStat?.isFile()) continue;
+    const mtimeMs = Math.round(fileStat.mtimeMs);
+    const prev = cursors.get(file);
+    if (prev && prev.byteOffset === fileStat.size && prev.mtimeMs === mtimeMs) continue;
+    let fd: number;
+    try {
+      fd = openSync(absPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    } catch {
+      continue;
+    }
+    try {
+      const fdStat = fstatSync(fd);
+      if (!fdStat.isFile()) continue;
+      const actualMtime = Math.round(fdStat.mtimeMs);
+      const size = fdStat.size;
+      if (prev && prev.byteOffset === size && prev.mtimeMs === actualMtime) continue;
+      const startOffset = prev && size > prev.byteOffset ? prev.byteOffset : 0;
+      const toRead = size - startOffset;
+      let nextOffset = startOffset;
+      if (toRead > 0) {
+        const buf = Buffer.allocUnsafe(toRead);
+        let filled = 0;
+        while (filled < toRead) {
+          const n = readSync(fd, buf, filled, toRead - filled, startOffset + filled);
+          if (n <= 0) break;
+          filled += n;
+        }
+        nextOffset = parseLogChunk(file, filled === toRead ? buf : buf.subarray(0, filled), startOffset, events);
       }
+      updatedCursors.push({ file, byteOffset: nextOffset, mtimeMs: actualMtime });
+    } finally {
+      closeSync(fd);
     }
   }
-  return out;
+  return { events, cursors: updatedCursors };
+}
+
+// Reads all valid activity events from <project>/.personal-assistant/log/*.jsonl in chronological filename order.
+export function readProjectLog(
+  projectRoot: string,
+  allowedRoots: readonly string[],
+  homeDir?: string,
+): { file: string; event: ActivityEvent }[] {
+  return readProjectLogIncremental(projectRoot, allowedRoots, new Map(), homeDir).events;
 }

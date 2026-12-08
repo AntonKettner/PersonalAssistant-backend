@@ -46,6 +46,8 @@ function mItem(partial: Partial<ExtractedMeetingItem> & Pick<ExtractedMeetingIte
     due: null,
     responsibility: null,
     timing: null,
+    wish_ids: null,
+    coverage: null,
     date: null,
     event: null,
     ...partial,

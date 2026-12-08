@@ -1,3 +1,4 @@
+import { type TodoStatus, type WishCoverage } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPaMarkerComment, parseTrailingMarker } from "../core/markers";
 
@@ -6,18 +7,32 @@ type Paragraph = Extract<Block, { type: "paragraph" }>;
 type Inline = Paragraph["children"][number];
 type Link = Extract<Inline, { type: "link" }>;
 
-export type WishStatus = "open" | "partly" | "done" | "reopened" | "none";
-type Counts = Record<WishStatus, number>;
+export type ActiveWishStatus = "open" | "partly" | "done";
+export type WishStatus = ActiveWishStatus | "none";
+export type Counts = Record<WishStatus, number>;
 export type Source = { threadId: string; title: string | null; link: string | null };
 type Change = "app" | "backend" | "both";
 type Council = { members: string[]; rounds: { round: number; scores: (number | null)[] }[]; note: string | null };
 export type Review = { change: Change | null; council: Council | "none" | null };
-type Wish = {
+export type LinkedTodoSummary = {
+  id: string;
+  text: string;
+  status: TodoStatus;
+  note: string | null;
+  projectId: string;
+  file: string;
+  coverage: WishCoverage;
+};
+export type Wish = {
   id: string;
   status: WishStatus;
+  derivedStatus: ActiveWishStatus | null;
+  effectiveStatus: ActiveWishStatus;
+  linkedTodos: LinkedTodoSummary[];
   waitingOnUser: boolean;
   textMd: string;
   detailMd: string | null;
+  note: string | null;
   review: Review | null;
   source: Source | null;
   sources: Source[];
@@ -26,7 +41,34 @@ type Wish = {
 type Section = { id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };
 export type WishesModel = { sections: Section[]; counts: Counts };
 
-export const emptyWishes = (): WishesModel => ({ sections: [], counts: { open: 0, partly: 0, done: 0, reopened: 0, none: 0 } });
+export const emptyWishes = (): WishesModel => ({ sections: [], counts: { open: 0, partly: 0, done: 0, none: 0 } });
+
+// Computes derived wish status from linked to-dos: all done + full coverage -> done; any progress or partial done -> partly; all open -> open.
+export function computeDerivedWishStatus(
+  linkedTodos: readonly Pick<LinkedTodoSummary, "status" | "coverage">[],
+): ActiveWishStatus | null {
+  if (linkedTodos.length === 0) return null;
+  if (linkedTodos.every((todo) => todo.status === "done")) {
+    return linkedTodos.some((todo) => todo.coverage === "partial") ? "partly" : "done";
+  }
+  if (linkedTodos.some((todo) => todo.status === "done" || todo.status === "partly")) {
+    return "partly";
+  }
+  return "open";
+}
+
+// Computes effective wish status: falls back to wish's own status when unlinked; manual override or explicit done on wish wins over derived status.
+export function computeEffectiveWishStatus(
+  wishStatus: WishStatus,
+  derivedStatus: ActiveWishStatus | null,
+  hasManualOverride = false,
+): ActiveWishStatus {
+  const own: ActiveWishStatus = wishStatus === "none" ? "open" : wishStatus;
+  if (derivedStatus === null) return own;
+  if (hasManualOverride) return own;
+  if (wishStatus === "done") return "done";
+  return derivedStatus;
+}
 
 function plain(nodes: Inline[]): string {
   return nodes.map((node) => {
@@ -107,11 +149,18 @@ function sourceLine(nodes: Inline[]): Source | null {
   return threadSource(link, true);
 }
 
+const GFM_BOX = /^\[([ /xX])\]\s+/;
+
+// Parses wish status into the 3 active statuses (open, partly, done) or none; legacy reopened (🔁) maps to open.
 function wishStatus(nodes: Inline[]): WishStatus {
   const line = statusText(nodes).split("\n", 1)[0]?.trim() ?? "";
+  const gfm = GFM_BOX.exec(line);
+  if (gfm) {
+    return gfm[1] === "x" || gfm[1] === "X" ? "done" : gfm[1] === "/" ? "partly" : "open";
+  }
   const leading = /^[✅🟡⬜🔁]/u.exec(line)?.[0];
-  if (leading === "✅" && (/\s🔁\uFE0F?$/u.test(line) || /[.!?;:]\s+🔁\uFE0F?(?=\s)/u.test(line))) return "reopened";
-  return leading === "✅" ? "done" : leading === "🟡" ? "partly" : leading === "⬜" ? "open" : leading === "🔁" ? "reopened" : "none";
+  if (leading === "✅" && (/\s🔁\uFE0F?$/u.test(line) || /[.!?;:]\s+🔁\uFE0F?(?=\s)/u.test(line))) return "open";
+  return leading === "✅" ? "done" : leading === "🟡" ? "partly" : leading === "⬜" || leading === "🔁" ? "open" : "none";
 }
 
 const CHANGES = new Map<string, Change>([
@@ -120,6 +169,7 @@ const CHANGES = new Map<string, Change>([
 const SCORE = /^(?:10(?:\.0)?|\d(?:\.\d)?|[–—-])$/;
 const ROUND = /^r([1-9]\d*)\s+(.+)$/i;
 const MEMBER = /^\p{L}[\p{L}\p{N} .-]*$/u;
+const NOTE_SUB_BULLET = /^[ \t]+[-*+][ \t]+Note:[ \t]+(.+)$/i;
 
 // Reads exactly `Opus / Sol / Gemini r1 6/5/5 · r2 9.5/9.5/– (note)` or `none`; any other shape stays a detail.
 export function parseCouncil(value: string): Council | "none" | null {
@@ -157,30 +207,47 @@ const textOnly = (nodes: Inline[]): boolean =>
 
 type Item = Extract<Block, { type: "list" }>["children"][number];
 
-// `Change:` and `Council:` sub-bullets of a wish; only the lines that parse are taken out of its details.
-function reviewOf(details: Item["children"]): { review: Review | null; lines: Set<number> } {
+// Extracts `Change:`, `Council:`, and `Note:` sub-bullets of a wish and returns their line numbers to exclude from `detailMd`.
+function reviewAndNoteOf(
+  details: Item["children"],
+  rawLines: readonly string[],
+): { review: Review | null; note: string | null; lines: Set<number> } {
   const review: Review = { change: null, council: null };
+  let hasReview = false;
+  let note: string | null = null;
   const lines = new Set<number>();
   for (const block of details) {
     if (block.type !== "list") continue;
     for (const item of block.children) {
       const [first] = item.children;
-      const match = first?.type === "paragraph" && textOnly(first.children) ? /^(change|council)\s*:\s*(.+?)\.?$/i.exec(plain(first.children).trim()) : null;
-      if (!match?.[2] || !item.position || item.children.length > 1) continue;
+      if (!item.position || item.children.length > 1 || first?.type !== "paragraph") continue;
+      if (note === null && item.position.start.line === item.position.end.line) {
+        const rawLine = rawLines[item.position.start.line - 1] ?? "";
+        const noteMatch = NOTE_SUB_BULLET.exec(rawLine);
+        if (noteMatch?.[1]?.trim()) {
+          note = noteMatch[1].trim();
+          lines.add(item.position.start.line);
+          continue;
+        }
+      }
+      const match = textOnly(first.children) ? /^(change|council)\s*:\s*(.+?)\.?$/i.exec(plain(first.children).trim()) : null;
+      if (!match?.[2]) continue;
       const [, key = "", value] = match;
       if (key.toLowerCase() === "change") {
         const change = CHANGES.get(value.toLowerCase());
         if (!change || review.change) continue;
         review.change = change;
+        hasReview = true;
       } else {
         const parsed = parseCouncil(value);
         if (!parsed || review.council) continue;
         review.council = parsed;
+        hasReview = true;
       }
       for (let line = item.position.start.line; line <= item.position.end.line; line++) lines.add(line);
     }
   }
-  return { review: lines.size ? review : null, lines };
+  return { review: hasReview ? review : null, note, lines };
 }
 
 const WAITING = /^waiting on (?:the user|you)\b/i;
@@ -221,7 +288,13 @@ export function parseWishes(markdown: string): WishesModel {
     }
   }
 
-  function add(paragraph: Paragraph, detailMd: string | null, review: Review | null = null, details: Item["children"] = []): void {
+  function add(
+    paragraph: Paragraph,
+    detailMd: string | null,
+    review: Review | null = null,
+    note: string | null = null,
+    details: Item["children"] = [],
+  ): void {
     const position = paragraph.position;
     if (!position) return;
     const htmlComments: { line: number; endCol: number; value: string }[] = [];
@@ -244,14 +317,17 @@ export function parseWishes(markdown: string): WishesModel {
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();
     const textMd = stripped
+      .replace(/^\[[ /xX]\]\s+/, "")
       .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+\1\s*/u, "")
-      .replace(/^[✅🟡⬜🔁\uFE0F\s]+/u, "").replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+/u, "$1");
+      .replace(/^[✅🟡⬜🔁\uFE0F\s]+/u, "")
+      .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+/u, "$1");
     if (!textMd || isPaMarkerComment(textMd)) return;
     if (!section) {
       section = { id: `section-${headingLine}`, title, source, wishes: [], counts: emptyWishes().counts };
       model.sections.push(section);
     }
     const status = wishStatus(paragraph.children);
+    const effectiveStatus = computeEffectiveWishStatus(status, null);
     const line = position.start.line;
     const candidateId = markerId ?? `wish-${line}`;
     const id = seenIds.has(candidateId) ? `wish:${line}` : candidateId;
@@ -267,7 +343,21 @@ export function parseWishes(markdown: string): WishesModel {
       allWishSources.push(source);
     }
     if (details.length > 0) collectBlockSources(details, allWishSources, seenSources);
-    section.wishes.push({ id, status, waitingOnUser: waitingDepth > 0, textMd, detailMd, review, source: primarySource, sources: allWishSources, line });
+    section.wishes.push({
+      id,
+      status,
+      derivedStatus: null,
+      effectiveStatus,
+      linkedTodos: [],
+      waitingOnUser: waitingDepth > 0,
+      textMd,
+      detailMd,
+      note,
+      review,
+      source: primarySource,
+      sources: allWishSources,
+      line,
+    });
     if (status !== "none") {
       section.counts[status]++;
       model.counts[status]++;
@@ -296,7 +386,7 @@ export function parseWishes(markdown: string): WishesModel {
         if (first?.type !== "paragraph") continue;
         const start = details[0]?.position?.start;
         const end = details.at(-1)?.position?.end.line;
-        const { review, lines } = reviewOf(details);
+        const { review, note, lines } = reviewAndNoteOf(details, rawLines);
         const blank = (line: number) => /^\s*$/.test(rawLines[line - 1] ?? "x");
         // A removed run between two blank lines takes one of them along, so a loose list keeps single gaps.
         for (const runEnd of [...lines].filter((line) => !lines.has(line + 1))) {
@@ -305,7 +395,7 @@ export function parseWishes(markdown: string): WishesModel {
           if (blank(runStart - 1) && blank(runEnd + 1)) lines.add(runEnd + 1);
         }
         const detail = start && end !== undefined ? detailText(start.line, end, lines) : "";
-        add(first, detail || null, review, details);
+        add(first, detail || null, review, note, details);
       }
     }
   }

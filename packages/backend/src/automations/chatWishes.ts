@@ -2,7 +2,7 @@ import { type Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
-import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
+import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
 import { indexLogEvents, syncProjectLogToIndex } from "../core/activityIndex";
@@ -48,8 +48,18 @@ import { type FileMapEntry, type ProjectRegistry, type RegistryEntry } from "../
 import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, PathSafetyError, readText, resolveSafePath, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
 import { createProjectWriter, type ProjectWriter } from "../core/writer";
+import { parseTodoLines } from "../todos/parser";
+import { readTodos } from "../todos/todos";
 import { applyWishEdit, type WishEdit, WishEditError } from "./wishesEdit";
-import { emptyWishes, parseWishes, type Source, type WishesModel } from "./wishesMarkdown";
+import {
+  computeDerivedWishStatus,
+  computeEffectiveWishStatus,
+  emptyWishes,
+  parseWishes,
+  type LinkedTodoSummary,
+  type Source,
+  type WishesModel,
+} from "./wishesMarkdown";
 
 export const WISHES_DIR = ".chat-wishes";
 export const WISHES_FILE = "wishes.md";
@@ -78,7 +88,7 @@ const mergeKey = (root: string) => `automations.chat_wishes.merge.${root}`;
 
 const TEMPLATE = `# Chat wishes
 
-Every wish from this project's chats, compressed. ✅ done · 🟡 partly · ⬜ open · 🔁 reopened.
+Every wish from this project's chats, compressed. ✅ done · 🟡 partly · ⬜ open.
 `;
 
 const SeenSchema = z.object({ updatedAt: z.string(), hashes: z.array(z.string()), final: z.string().nullable() });
@@ -242,11 +252,15 @@ export function createChatWishes(options: {
     return { projectId, map, allowed };
   };
 
-  const resolveProject = (root: string, name = basename(root) || root): { projectId: string; name: string; map: EffectiveMap; allowed: readonly string[] } | null => {
+  const resolveProject = (
+    root: string,
+    name = basename(root) || root,
+    fresh = true,
+  ): { projectId: string; name: string; map: EffectiveMap; allowed: readonly string[] } | null => {
     if (registry) {
       const entry = registry.list().find((item) => sameRoot(item.root, root));
       if (entry) {
-        const map = registry.effectiveMap(entry.id, true);
+        const map = registry.effectiveMap(entry.id, fresh);
         if (!map) return null;
         const allowed = options.allowedRoots ? options.allowedRoots() : [dirname(root)];
         return { projectId: entry.id, name: entry.name || name, map, allowed };
@@ -827,12 +841,175 @@ export function createChatWishes(options: {
     return changed ? { ...list, sections } : list;
   }
 
+  type ScannedLinkedTodo = LinkedTodoSummary & { wishIds: string[] };
+
+  function scanProjectLinkedTodos(projectId: string, map: EffectiveMap): ScannedLinkedTodo[] {
+    const out: ScannedLinkedTodo[] = [];
+    const seenAbs = new Set<string>();
+    const isAllowed = (rel: string) => (registry ? registry.isFileWriteAllowed(projectId, rel) : true);
+    for (const entry of [map.todo_target, ...map.todos]) {
+      const decision = classifyListWrite(entry, isAllowed);
+      if (!decision.readable || !decision.absPath || seenAbs.has(decision.absPath)) continue;
+      seenAbs.add(decision.absPath);
+      try {
+        const file = readTodos(decision.absPath);
+        if (!file) continue;
+        const { tasks } = parseTodoLines(file.text, "Todos file");
+        const markerCounts = new Map<string, number>();
+        for (const { marker } of tasks) {
+          if (marker?.id) markerCounts.set(marker.id, (markerCounts.get(marker.id) ?? 0) + 1);
+        }
+        for (const task of tasks) {
+          const wishIds = task.marker?.wishIds ?? [];
+          if (wishIds.length === 0) continue;
+          const markerId = task.marker?.id ?? null;
+          const id = markerId && markerCounts.get(markerId) === 1 ? markerId : `${task.line}:${task.text}`;
+          out.push({
+            id,
+            text: task.text,
+            status: task.status,
+            note: task.note,
+            projectId,
+            file: entry.path,
+            coverage: task.marker?.wishCoverage ?? "full",
+            wishIds,
+          });
+        }
+      } catch {
+        // Unreadable or oversized to-do files never block chat-wishes snapshots.
+      }
+    }
+    return out;
+  }
+
+  function loadManualWishOverrides(projectId: string, wishIds: readonly string[]): Map<string, { tsMs: number; status: string }> {
+    const overrides = new Map<string, { tsMs: number; status: string }>();
+    if (wishIds.length === 0) return overrides;
+    const placeholders = wishIds.map(() => "?").join(", ");
+    const rows = db
+      .query<{ item_id: string; ts: string; payload_json: string }, string[]>(
+        `SELECT a.item_id, a.ts, a.payload_json FROM activity_events a
+         WHERE a.project_id = ? AND a.type = 'applied' AND a.source_kind = 'app' AND a.item_kind = 'wish.set'
+           AND a.item_id IN (${placeholders})
+         ORDER BY a.ts DESC, a.rowid DESC`,
+      )
+      .all(projectId, ...wishIds);
+    for (const row of rows) {
+      if (overrides.has(row.item_id)) continue;
+      try {
+        const parsed = AppliedEventSchema.safeParse(JSON.parse(row.payload_json));
+        if (!parsed.success || !parsed.data.status) continue;
+        const tsMs = Date.parse(parsed.data.source.occurredAt || row.ts);
+        if (!Number.isFinite(tsMs)) continue;
+        const normalized = parsed.data.status === "reopened" ? "open" : parsed.data.status;
+        overrides.set(row.item_id, { tsMs, status: normalized });
+      } catch {
+        // Skip malformed payloads.
+      }
+    }
+    return overrides;
+  }
+
+  function loadTodoStatusTimestamps(projectIds: readonly string[], todoIds: readonly string[]): Map<string, number> {
+    const out = new Map<string, number>();
+    if (projectIds.length === 0 || todoIds.length === 0) return out;
+    const pPlaceholders = projectIds.map(() => "?").join(", ");
+    const tPlaceholders = todoIds.map(() => "?").join(", ");
+    const rows = db
+      .query<{ project_id: string; item_id: string; last_status_ts: string | null }, string[]>(
+        `SELECT project_id, item_id, last_status_ts FROM item_index
+         WHERE project_id IN (${pPlaceholders}) AND item_id IN (${tPlaceholders}) AND last_status_ts IS NOT NULL`,
+      )
+      .all(...projectIds, ...todoIds);
+    for (const row of rows) {
+      if (!row.last_status_ts) continue;
+      const ms = Date.parse(row.last_status_ts);
+      if (Number.isFinite(ms)) out.set(`${row.project_id}\0${row.item_id}`, ms);
+    }
+    return out;
+  }
+
+  function enrichWishRollup(
+    projectId: string,
+    list: WishList,
+    scopeProjectIds: readonly string[],
+    scannedTodos: readonly ScannedLinkedTodo[],
+  ): WishList {
+    if (scannedTodos.length === 0) return list;
+    const byWishId = new Map<string, LinkedTodoSummary[]>();
+    const seenPerWish = new Map<string, Set<string>>();
+    for (const todo of scannedTodos) {
+      const { wishIds, ...summary } = todo;
+      const dedupeKey = `${summary.projectId}\0${summary.file}\0${summary.id}`;
+      for (const wishId of wishIds) {
+        let seen = seenPerWish.get(wishId);
+        if (!seen) {
+          seen = new Set<string>();
+          seenPerWish.set(wishId, seen);
+        }
+        if (seen.has(dedupeKey)) continue;
+        seen.add(dedupeKey);
+        const bucket = byWishId.get(wishId) ?? [];
+        bucket.push(summary);
+        byWishId.set(wishId, bucket);
+      }
+    }
+
+    const linkedWishIds: string[] = [];
+    const linkedTodoIds = new Set<string>();
+    for (const section of list.sections) {
+      for (const wish of section.wishes) {
+        const linked = byWishId.get(wish.id);
+        if (linked && linked.length > 0) {
+          linkedWishIds.push(wish.id);
+          for (const t of linked) linkedTodoIds.add(t.id);
+        }
+      }
+    }
+    if (linkedWishIds.length === 0) return list;
+
+    const manualOverrides = loadManualWishOverrides(projectId, linkedWishIds);
+    const todoStatusTs = loadTodoStatusTimestamps(scopeProjectIds, [...linkedTodoIds]);
+    const totalCounts = emptyWishes().counts;
+    const sections = list.sections.map((section) => {
+      const secCounts = emptyWishes().counts;
+      const wishes = section.wishes.map((wish) => {
+        const linkedTodos = byWishId.get(wish.id) ?? [];
+        const derivedStatus = computeDerivedWishStatus(linkedTodos);
+        let hasManualOverride = false;
+        if (derivedStatus !== null) {
+          const override = manualOverrides.get(wish.id);
+          if (override && override.status === wish.status) {
+            let maxTodoTs = -Infinity;
+            for (const todo of linkedTodos) {
+              const ts = todoStatusTs.get(`${todo.projectId}\0${todo.id}`);
+              if (ts !== undefined && ts > maxTodoTs) maxTodoTs = ts;
+            }
+            hasManualOverride = override.tsMs > maxTodoTs;
+          }
+        }
+        const effectiveStatus = computeEffectiveWishStatus(wish.status, derivedStatus, hasManualOverride);
+        if (wish.status !== "none") {
+          secCounts[effectiveStatus]++;
+          totalCounts[effectiveStatus]++;
+        }
+        return linkedTodos.length > 0 ? { ...wish, linkedTodos, derivedStatus, effectiveStatus } : wish;
+      });
+      return { ...section, wishes, counts: secCounts };
+    });
+    return { ...list, sections, counts: totalCounts };
+  }
+
   function inspectProject(
     project: WishesProject,
     config: WishesConfig,
     observed: number,
     added: boolean,
-    opts?: { forceInclude?: boolean; entry?: RegistryEntry },
+    opts?: {
+      forceInclude?: boolean;
+      entry?: RegistryEntry;
+      todosForScope?: (projectId: string, map: EffectiveMap) => { scopeIds: string[]; todos: ScannedLinkedTodo[] };
+    },
   ): ChatWishesProject | undefined {
     const { root } = project;
     if (!isAbsolute(root)) return;
@@ -851,13 +1028,19 @@ export function createChatWishes(options: {
         health: "problem", healthReason: "unreadable",
       };
     }
-    const ctx = resolveProject(root, project.name);
+    const ctx = resolveProject(root, project.name, false);
     if (!ctx) return;
     const wishesAbs = ctx.map.wishes.valid ? ctx.map.wishes.absPath : null;
     const rawList: WishList = wishesAbs
       ? readList(wishesAbs)
       : { state: "unreadable", updatedAt: null, revision: null, ...emptyWishes() };
-    const list = rawList.state === "ready" ? enrichWishSources(ctx.projectId, rawList) : rawList;
+    let list = rawList.state === "ready" ? enrichWishSources(ctx.projectId, rawList) : rawList;
+    if (list.state === "ready") {
+      const scope = opts?.todosForScope
+        ? opts.todosForScope(ctx.projectId, ctx.map)
+        : { scopeIds: [ctx.projectId], todos: scanProjectLinkedTodos(ctx.projectId, ctx.map) };
+      list = enrichWishRollup(ctx.projectId, list, scope.scopeIds, scope.todos);
+    }
 
     const canonicalRoot = canonicalizePath(root, homeDir);
     const pending = readPendingInboxEntries(db, ctx.projectId, ctx.map.inbox, canonicalRoot, ctx.allowed, homeDir);
@@ -895,10 +1078,47 @@ export function createChatWishes(options: {
     const discovery = discover();
     const registryEntries = registry ? registry.list() : [];
     const entryById = new Map(registryEntries.map((item) => [item.id, item]));
+    const childrenByParent = new Map<string, string[]>();
+    for (const item of registryEntries) {
+      if (!item.parent) continue;
+      const list = childrenByParent.get(item.parent) ?? [];
+      list.push(item.id);
+      childrenByParent.set(item.parent, list);
+    }
+    const scannedByProjectId = new Map<string, ScannedLinkedTodo[]>();
+    const todosForProject = (projectId: string, fallbackMap?: EffectiveMap): ScannedLinkedTodo[] => {
+      const cached = scannedByProjectId.get(projectId);
+      if (cached) return cached;
+      const map = fallbackMap ?? (registry ? registry.effectiveMap(projectId) : null);
+      const scanned = map ? scanProjectLinkedTodos(projectId, map) : [];
+      scannedByProjectId.set(projectId, scanned);
+      return scanned;
+    };
+    const todosForScope = (projectId: string, map: EffectiveMap): { scopeIds: string[]; todos: ScannedLinkedTodo[] } => {
+      const scopeIds: string[] = [projectId];
+      const visited = new Set<string>([projectId]);
+      const queue: string[] = [projectId];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        for (const childId of childrenByParent.get(current) ?? []) {
+          if (!visited.has(childId)) {
+            visited.add(childId);
+            scopeIds.push(childId);
+            queue.push(childId);
+          }
+        }
+      }
+      const todos: ScannedLinkedTodo[] = [];
+      for (const id of scopeIds) {
+        todos.push(...todosForProject(id, id === projectId ? map : undefined));
+      }
+      return { scopeIds, todos };
+    };
     const findEntry = (root: string) => registryEntries.find((item) => sameRoot(item.root, root));
     const projects = discovery.projects.flatMap((project) => {
       const view = inspectProject(project, config, observed, project.projectId.startsWith(MANUAL_PREFIX), {
         entry: findEntry(project.root),
+        todosForScope,
       });
       return view ? [view] : [];
     });
@@ -924,6 +1144,7 @@ export function createChatWishes(options: {
           const view = inspectProject(ancestorProject, config, observed, ancestor.wishes, {
             forceInclude: true,
             entry: ancestor,
+            todosForScope,
           });
           if (view) {
             projects.push(view);
@@ -1044,6 +1265,7 @@ export function createChatWishes(options: {
           reason: "deleted_by_user",
         });
       } else if (edit.type === "set" && (edit.status !== undefined || edit.text !== undefined)) {
+        const normalizedStatus = edit.status === "reopened" ? "open" : edit.status;
         events.push({
           v: 1,
           eventId: randomUUID(),
@@ -1054,7 +1276,7 @@ export function createChatWishes(options: {
           kind: "wish.set",
           file: decision.relPath,
           ...(edit.text !== undefined ? { text: edit.text.replace(/\s+/g, " ").trim() } : {}),
-          ...(edit.status !== undefined ? { status: edit.status } : {}),
+          ...(normalizedStatus !== undefined ? { status: normalizedStatus } : {}),
         });
       }
       if (events.length === 0) return;

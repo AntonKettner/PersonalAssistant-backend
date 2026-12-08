@@ -89,6 +89,8 @@ function item(partial: Partial<ExtractedThreadItem> & Pick<ExtractedThreadItem, 
     requester: null,
     owner: null,
     due: null,
+    wish_ids: null,
+    coverage: null,
     ...partial,
   };
 }

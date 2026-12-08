@@ -1,10 +1,21 @@
 import { randomBytes } from "node:crypto";
+import { type WishCoverage } from "@pa/shared";
 
 export type PaMarker = {
   id: string | null;
   noteId: number | null;
+  wishIds: string[];
+  wishCoverage: WishCoverage;
+  extraTokens: readonly string[];
   legacy: boolean;
   raw: string;
+};
+
+export type FormatPaMarkerOptions = {
+  noteId?: number | null;
+  wishIds?: readonly string[];
+  wishCoverage?: WishCoverage;
+  extraTokens?: readonly string[];
 };
 
 export type ParsedTrailingMarker = {
@@ -16,13 +27,59 @@ export type ParsedTrailingMarker = {
   markerSuffix: string;
 };
 
-const TRAILING_MARKER = /([ \t]+)(<!-- pa id=([A-Za-z0-9_-]{4,32})(?: n=(\d{1,16}))? -->|<!-- pa:n(\d{1,16}) -->)([ \t]*|[ \t]*\\)$/;
+const TRAILING_COMMENT = /([ \t]+)(<!-- pa(?::n(\d{1,16})| ([^<>]+?)) -->)([ \t]*|[ \t]*\\)$/;
+const ID_VALUE = /^[A-Za-z0-9_-]{4,32}$/;
+const NOTE_VALUE = /^\d{1,16}$/;
+const WISH_ID_VALUE = /^[A-Za-z0-9_-]{1,32}$/;
+const EXTRA_TOKEN = /^[A-Za-z][A-Za-z0-9_-]*=[^\s<>]+$/;
+
+function sanitizeWishIds(ids: readonly string[] | undefined): string[] {
+  if (!ids || ids.length === 0) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of ids) {
+    if (!WISH_ID_VALUE.test(raw) || seen.has(raw)) continue;
+    seen.add(raw);
+    out.push(raw);
+  }
+  return out;
+}
+
+function sanitizeExtraTokens(tokens: readonly string[] | undefined): string[] {
+  if (!tokens || tokens.length === 0) return [];
+  const out: string[] = [];
+  for (const token of tokens) {
+    if (!EXTRA_TOKEN.test(token) || token.includes("--")) continue;
+    const key = token.slice(0, token.indexOf("="));
+    if (key === "id" || key === "n" || key === "w" || key === "cov") continue;
+    out.push(token);
+  }
+  return out;
+}
 
 export const isPaMarkerComment = (value: string): boolean =>
   parseTrailingMarker(` ${value}`).marker?.raw === value.replace(/^[ \t]+|[ \t]+$/g, "");
 
-export function formatPaMarker(id: string, noteId?: number | null): string {
-  return noteId !== null && noteId !== undefined ? `<!-- pa id=${id} n=${noteId} -->` : `<!-- pa id=${id} -->`;
+export function formatPaMarker(id: string, noteIdOrOptions?: number | null | FormatPaMarkerOptions): string {
+  const opts: FormatPaMarkerOptions =
+    typeof noteIdOrOptions === "number" || noteIdOrOptions === null || noteIdOrOptions === undefined
+      ? { noteId: noteIdOrOptions }
+      : noteIdOrOptions;
+  const parts = [`id=${id}`];
+  if (opts.noteId !== null && opts.noteId !== undefined) {
+    parts.push(`n=${opts.noteId}`);
+  }
+  const wishIds = sanitizeWishIds(opts.wishIds);
+  if (wishIds.length > 0) {
+    parts.push(`w=${wishIds.join(",")}`);
+    if (opts.wishCoverage === "partial") {
+      parts.push("cov=partial");
+    }
+  }
+  for (const extra of sanitizeExtraTokens(opts.extraTokens)) {
+    parts.push(extra);
+  }
+  return `<!-- pa ${parts.join(" ")} -->`;
 }
 
 export function generateItemId(used?: ReadonlySet<string>): string {
@@ -33,25 +90,85 @@ export function generateItemId(used?: ReadonlySet<string>): string {
   return randomBytes(8).toString("hex");
 }
 
+function parseCanonicalTokens(tokenText: string): Omit<PaMarker, "legacy" | "raw"> | null {
+  if (tokenText.includes("--") || /^\s|\s$/.test(tokenText) || /\s{2,}|\t/.test(tokenText)) return null;
+  const tokens = tokenText.split(" ");
+  let id: string | null = null;
+  let noteId: number | null = null;
+  let wishIds: string[] = [];
+  let wishCoverage: WishCoverage = "full";
+  let sawWish = false;
+  let sawCov = false;
+  const extraTokens: string[] = [];
+
+  for (const token of tokens) {
+    const eq = token.indexOf("=");
+    if (eq <= 0 || eq === token.length - 1) return null;
+    const key = token.slice(0, eq);
+    const val = token.slice(eq + 1);
+    if (key === "id") {
+      if (id !== null || !ID_VALUE.test(val)) return null;
+      id = val;
+    } else if (key === "n") {
+      if (noteId !== null || !NOTE_VALUE.test(val)) return null;
+      const parsed = Number(val);
+      if (!Number.isSafeInteger(parsed)) return null;
+      noteId = parsed;
+    } else if (key === "w") {
+      if (sawWish) return null;
+      sawWish = true;
+      const rawIds = val.split(",");
+      if (rawIds.some((item) => !WISH_ID_VALUE.test(item))) return null;
+      wishIds = sanitizeWishIds(rawIds);
+    } else if (key === "cov") {
+      if (sawCov || (val !== "partial" && val !== "full")) return null;
+      sawCov = true;
+      wishCoverage = val;
+    } else {
+      if (!EXTRA_TOKEN.test(token)) return null;
+      extraTokens.push(token);
+    }
+  }
+  if (id === null) return null;
+  return { id, noteId, wishIds, wishCoverage: wishIds.length > 0 ? wishCoverage : "full", extraTokens };
+}
+
 // Splits a line body (without line ending) into its text before any trailing PA marker and the parsed marker.
 export function parseTrailingMarker(body: string): ParsedTrailingMarker {
-  const match = TRAILING_MARKER.exec(body);
-  const note = match?.[4] ?? match?.[5];
-  const noteId = note === undefined ? null : Number(note);
-  if (!match || (noteId !== null && !Number.isSafeInteger(noteId))) {
-    return { text: body.trim(), bodyBeforeMarker: body, marker: null, leadingSpaces: "", trailingSpaces: "", markerSuffix: "" };
-  }
+  const none: ParsedTrailingMarker = {
+    text: body.trim(),
+    bodyBeforeMarker: body,
+    marker: null,
+    leadingSpaces: "",
+    trailingSpaces: "",
+    markerSuffix: "",
+  };
+  const match = TRAILING_COMMENT.exec(body);
+  if (!match) return none;
   const leadingSpaces = match[1] ?? "";
   const raw = match[2] ?? "";
-  const id = match[3] ?? null;
-  const legacy = match[5] !== undefined;
-  const trailingSpaces = match[6] ?? "";
+  const legacyNote = match[3];
+  const canonicalTokens = match[4];
+  const trailingSpaces = match[5] ?? "";
+
+  let marker: PaMarker | null = null;
+  if (legacyNote !== undefined) {
+    const noteId = Number(legacyNote);
+    if (!Number.isSafeInteger(noteId)) return none;
+    marker = { id: null, noteId, wishIds: [], wishCoverage: "full", extraTokens: [], legacy: true, raw };
+  } else if (canonicalTokens !== undefined) {
+    const parsed = parseCanonicalTokens(canonicalTokens);
+    if (!parsed) return none;
+    marker = { ...parsed, legacy: false, raw };
+  }
+  if (!marker) return none;
+
   const bodyBeforeMarker = body.slice(0, match.index);
   const text = `${bodyBeforeMarker}${trailingSpaces.endsWith("\\") ? trailingSpaces : ""}`.trim();
   return {
     text,
     bodyBeforeMarker,
-    marker: { id, noteId, legacy, raw },
+    marker,
     leadingSpaces,
     trailingSpaces,
     markerSuffix: body.slice(match.index),

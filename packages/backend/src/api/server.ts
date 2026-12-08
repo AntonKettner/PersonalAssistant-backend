@@ -20,6 +20,7 @@ import { type ChatWishes } from "../automations/chatWishes";
 import { getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listInactiveMeetingTodoTexts } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
+  ActivityCursorError,
   ActivityResponseSchema,
   ActivityUndoRequestSchema,
   ActivityUndoResponseSchema,
@@ -322,17 +323,33 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
-  const editStatus = z.enum(["open", "partly", "done", "reopened"]);
+  const editStatus = z
+    .enum(["open", "partly", "done", "reopened"])
+    .transform((value): "open" | "partly" | "done" => (value === "reopened" ? "open" : value));
   const wishText = z.string().min(1).max(2000);
+  const wishNote = z.string().max(2000).nullable();
   const EditSession = z.string().regex(/^[\w-]{8,64}$/);
   const ChatWishEditSchema = z.object({
     root: z.string(),
     session: EditSession,
     revision: z.string().max(64).nullable(),
     edit: z.discriminatedUnion("type", [
-      z.object({ type: z.literal("set"), line: z.number().int().positive(), textMd: z.string(), status: editStatus.optional(), text: wishText.optional() }),
+      z.object({
+        type: z.literal("set"),
+        line: z.number().int().positive(),
+        textMd: z.string(),
+        status: editStatus.optional(),
+        text: wishText.optional(),
+        note: wishNote.optional(),
+      }),
       z.object({ type: z.literal("delete"), line: z.number().int().positive(), textMd: z.string() }),
-      z.object({ type: z.literal("add"), sectionLine: z.number().int().nonnegative().nullable(), status: editStatus, text: wishText }),
+      z.object({
+        type: z.literal("add"),
+        sectionLine: z.number().int().nonnegative().nullable(),
+        status: editStatus,
+        text: wishText,
+        note: wishNote.optional(),
+      }),
     ]),
   });
 
@@ -758,7 +775,10 @@ export function createApi(deps: ApiDeps) {
           }
         }
         const existingIds = getProjectKnownIds(db, project.projectId);
-        if (edit.type === "add" && edit.noteId !== undefined) {
+        const mayStampNewId =
+          (edit.type === "add" && (edit.noteId !== undefined || (edit.linkedWishIds?.length ?? 0) > 0)) ||
+          (edit.type === "set" && (edit.linkedWishIds?.length ?? 0) > 0);
+        if (mayStampNewId) {
           const seen = new Set([resolved.path]);
           for (const sibling of [resolved.freshMap.todo_target, ...resolved.freshMap.todos]) {
             if (!sibling.valid || !sibling.absPath || seen.has(sibling.absPath)) continue;
@@ -811,10 +831,24 @@ export function createApi(deps: ApiDeps) {
               const storedEventId = crypto.randomUUID();
               const logItem: LogItem =
                 info.kind === "todo.add"
-                  ? { id: info.itemId, kind: "todo.add", file: resolved.relPath, text: info.text, noteId: info.noteId }
+                  ? {
+                      id: info.itemId,
+                      kind: "todo.add",
+                      file: resolved.relPath,
+                      text: info.text,
+                      ...(info.status && info.status !== "open" ? { status: info.status } : {}),
+                      noteId: info.noteId,
+                    }
                   : info.kind === "todo.delete"
                     ? { id: info.itemId, kind: "todo.delete", file: resolved.relPath, text: info.text }
-                    : { id: info.itemId, kind: "todo.set", file: resolved.relPath, text: info.text, done: info.done };
+                    : {
+                        id: info.itemId,
+                        kind: "todo.set",
+                        file: resolved.relPath,
+                        text: info.text,
+                        done: info.done,
+                        ...(info.status ? { status: info.status } : {}),
+                      };
               const storedEvent: ActivityEvent = { v: 1, eventId: storedEventId, type: "stored", ts, source, items: [logItem] };
               appendLogEvents(project.root, project.projectId, resolved.roots, [storedEvent], homeDir);
               indexLogEvents(db, project.projectId, [storedEvent]);
@@ -838,6 +872,7 @@ export function createApi(deps: ApiDeps) {
               indexLogEvents(db, project.projectId, [skippedEvent]);
             },
             onApplied: (info) => {
+              const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
               const appliedEvent: ActivityEvent = {
                 v: 1,
                 eventId: crypto.randomUUID(),
@@ -849,7 +884,7 @@ export function createApi(deps: ApiDeps) {
                 kind: info.kind,
                 file: resolved.relPath,
                 text: info.text,
-                ...(info.done !== undefined ? { status: info.done ? "done" : "open" } : {}),
+                ...(status !== undefined ? { status } : {}),
               };
               appendLogEvents(project.root, project.projectId, resolved.roots, [appliedEvent], homeDir);
               indexLogEvents(db, project.projectId, [appliedEvent]);
@@ -879,7 +914,7 @@ export function createApi(deps: ApiDeps) {
       const result = action === "touch" ? automation.touchEdit(root, session) : automation.beginEdit(root, session);
       return result === "ok" ? json({ ok: true }) : json({ error: result }, result === "unknown_root" ? 404 : 409);
     }],
-    ["POST", /^\/api\/chat-wishes\/wishes$/, async (request) => {
+    ["POST", /^\/api\/chat-wishes\/(?:wishes|items)$/, async (request) => {
       const automation = chatWishesDeps();
       const { root, session, revision, edit } = ChatWishEditSchema.parse(await readJson(request));
       const result = automation.editWish(root, session, revision, edit);
@@ -930,13 +965,45 @@ export function createApi(deps: ApiDeps) {
     }],
     ["GET", /^\/api\/activity$/, (request) => {
       const params = new URL(request.url).searchParams;
-      const projectId = params.get("projectId") || undefined;
+      const splitComma = (values: readonly string[]) =>
+        values.flatMap((v) => v.split(",")).map((v) => v.trim()).filter(Boolean);
+      const projectIds = splitComma([...params.getAll("projectId"), ...params.getAll("projectIds")]);
+      const projectRoots = [
+        ...params.getAll("projectRoot").map((v) => v.trim()).filter(Boolean),
+        ...splitComma(params.getAll("projectRoots")),
+      ];
+      const rawIncludeSub = params.get("includeSubprojects");
+      const includeSubprojects = rawIncludeSub === null ? true : rawIncludeSub !== "false" && rawIncludeSub !== "0";
       const rawLimit = params.get("limit");
-      const limit = rawLimit !== null ? Number(rawLimit) : undefined;
-      if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > 200)) {
-        throw new HttpError(400, "VALIDATION_ERROR", "Invalid activity limit");
+      let limit: number | undefined;
+      if (rawLimit !== null && rawLimit.trim() !== "") {
+        const parsedLimit = Number(rawLimit);
+        if (!Number.isInteger(parsedLimit)) {
+          throw new HttpError(400, "VALIDATION_ERROR", "Invalid activity limit");
+        }
+        limit = parsedLimit;
       }
-      return json(ActivityResponseSchema.parse(activityApi.listActivity({ projectId, limit })));
+      const cursor = params.get("cursor") || undefined;
+      const before = params.get("before") || undefined;
+      try {
+        return json(
+          ActivityResponseSchema.parse(
+            activityApi.listActivity({
+              ...(projectIds.length > 0 ? { projectIds } : {}),
+              ...(projectRoots.length > 0 ? { projectRoots } : {}),
+              includeSubprojects,
+              limit,
+              cursor,
+              before,
+            }),
+          ),
+        );
+      } catch (error) {
+        if (error instanceof ActivityCursorError) {
+          throw new HttpError(400, "VALIDATION_ERROR", error.message);
+        }
+        throw error;
+      }
     }],
     ["POST", /^\/api\/activity\/undo$/, async (request) => {
       const body = ActivityUndoRequestSchema.parse(await readJson(request));

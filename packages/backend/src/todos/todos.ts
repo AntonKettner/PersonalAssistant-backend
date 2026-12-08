@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { type TodoItem, type TodosProject } from "@pa/shared";
+import { type TodoItem, type TodosProject, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { readRegularFile } from "../core/safety";
 import { parseTaskLine, parseTodoLines } from "./parser";
 
@@ -11,8 +11,22 @@ export class TodosTooLargeError extends Error {}
 export const todosRevision = (path: string, text: string) => Bun.CryptoHasher.hash("sha256", `${path}\0${text}`, "hex").slice(0, 16);
 
 // Per-item revision hash: unchanged when unrelated items in the same file are added, removed, or shifted.
-export const todoItemRevision = (path: string, id: string, done: boolean, text: string) =>
-  Bun.CryptoHasher.hash("sha256", `${path}\0${id}\0${done ? 1 : 0}\0${text}`, "hex").slice(0, 16);
+export const todoItemRevision = (
+  path: string,
+  id: string,
+  statusOrDone: TodoStatus | boolean,
+  text: string,
+  note: string | null = null,
+  linkedWishIds: readonly string[] = [],
+  wishCoverage: WishCoverage = "full",
+) => {
+  const status: TodoStatus = typeof statusOrDone === "boolean" ? (statusOrDone ? "done" : "open") : statusOrDone;
+  return Bun.CryptoHasher.hash(
+    "sha256",
+    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}`,
+    "hex",
+  ).slice(0, 16);
+};
 
 // Text an edit writes back byte for byte: well-formed, no U+FFFD, and no lone CR (a break edits don't split on).
 export const editableText = (text: string) => text.isWellFormed() && !text.includes("\uFFFD") && !/\r(?!\n)/.test(text);
@@ -56,7 +70,11 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
       id,
       line: task.line,
       text: task.text,
+      status: task.status,
       done: task.done,
+      note: task.note,
+      linkedWishIds: task.marker?.wishIds ?? [],
+      wishCoverage: task.marker?.wishCoverage ?? "full",
       source: noteId === null ? null : { noteId, title: found?.title ?? null, createdAt: found?.createdAt ?? null },
     };
   });
@@ -148,7 +166,7 @@ export function listTodos<T extends Project>(projects: readonly T[], deps: {
             ...item,
             file: relPath,
             editable: fileEditable,
-            itemRevision: todoItemRevision(listedPath, item.id, item.done, item.text),
+            itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage),
             fileRevision: fileRev,
           });
         }

@@ -1,20 +1,26 @@
+import { type TodoStatus } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPaMarkerComment, parseTrailingMarker, type PaMarker } from "../core/markers";
 import { PathSafetyError } from "../core/safety";
 
-const TASK_LINE = /^([ \t]*)([-*+]) \[([ xX])\] ([^\r\n]+)$/;
+const TASK_LINE = /^([ \t]*)([-*+]) \[([ /xX])\] ([^\r\n]+)$/;
+const NOTE_LINE = /^([ \t]*)([-*+])[ \t]+Note:[ \t]+([^\r\n]+)$/i;
 
 export type ParsedTask = {
   index: number;
   line: number;
   endLine: number;
   outerEndLine: number;
+  firstBlockEndLine: number;
   bom: string;
   indent: string;
   bullet: "-" | "*" | "+";
-  box: " " | "x" | "X";
+  box: " " | "/" | "x" | "X";
+  status: TodoStatus;
   done: boolean;
   text: string;
+  note: string | null;
+  noteLine: number | null;
   bodyBeforeMarker: string;
   marker: PaMarker | null;
   leadingSpaces: string;
@@ -45,10 +51,13 @@ type HtmlSpan = { startCol: number; endCol: number; value: string };
 type ListItemMeta = {
   endLine: number;
   outerEndLine: number;
+  firstBlockEndLine: number;
   htmlComments: HtmlSpan[];
   hasHardBreak: boolean;
   hasContinuationLine: boolean;
   unsafeMarkerEnd: boolean;
+  note: string | null;
+  noteLine: number | null;
 };
 
 const MULTILINE_UNSAFE_INLINE = new Set(["inlineCode", "html", "link", "image", "linkReference", "imageReference"]);
@@ -61,6 +70,7 @@ function inspectMarkdown(source: string, name: string): {
   listItems: Map<number, ListItemMeta>;
 } {
   const normalized = source.startsWith("\uFEFF") ? source.slice(1) : source;
+  const rawLines = normalized.split(/\r?\n/);
   const tree = fromMarkdown(normalized) as unknown as MdNode;
   const fenced = new Set<number>();
   const codeBlockSignatures: string[] = [];
@@ -107,6 +117,7 @@ function inspectMarkdown(source: string, name: string): {
       let hasContinuationLine = false;
       let unsafeMarkerEnd = false;
       const firstChild = node.children?.[0];
+      const firstBlockEndLine = firstChild?.position?.end?.line ?? startLine;
       if ((firstChild?.type === "paragraph" || firstChild?.type === "heading") && firstChild.children) {
         hasContinuationLine = (firstChild.position?.end?.line ?? startLine) > startLine;
         const inspectInline = (inline: MdNode) => {
@@ -136,7 +147,38 @@ function inspectMarkdown(source: string, name: string): {
         };
         for (const child of firstChild.children) inspectInline(child);
       }
-      listItems.set(startLine, { endLine, outerEndLine, htmlComments, hasHardBreak, hasContinuationLine, unsafeMarkerEnd });
+      let note: string | null = null;
+      let noteLine: number | null = null;
+      for (const child of (node.children ?? []).slice(1)) {
+        if (child.type !== "list" || note !== null) continue;
+        for (const subItem of child.children ?? []) {
+          if (subItem.type !== "listItem") continue;
+          const sLine = subItem.position?.start?.line;
+          const eLine = subItem.position?.end?.line;
+          if (sLine === undefined || eLine !== sLine || subItem.children?.length !== 1 || subItem.children[0]?.type !== "paragraph") {
+            continue;
+          }
+          const rawSub = rawLines[sLine - 1] ?? "";
+          if (TASK_LINE.test(rawSub)) continue;
+          const noteMatch = NOTE_LINE.exec(rawSub);
+          if (noteMatch?.[3]?.trim()) {
+            note = noteMatch[3].trim();
+            noteLine = sLine;
+            break;
+          }
+        }
+      }
+      listItems.set(startLine, {
+        endLine,
+        outerEndLine,
+        firstBlockEndLine,
+        htmlComments,
+        hasHardBreak,
+        hasContinuationLine,
+        unsafeMarkerEnd,
+        note,
+        noteLine,
+      });
     }
     if (node.children) {
       for (const child of node.children) walk(child, nextEnclosingEnd);
@@ -261,7 +303,8 @@ export function parseTaskLine(rawLine: string, index = 0, meta?: ListItemMeta): 
   if (!match) return null;
   const indent = match[1] ?? "";
   const bullet = (match[2] ?? "-") as "-" | "*" | "+";
-  const box = (match[3] ?? " ") as " " | "x" | "X";
+  const box = (match[3] ?? " ") as " " | "/" | "x" | "X";
+  const status: TodoStatus = box === "x" || box === "X" ? "done" : box === "/" ? "partly" : "open";
   const rest = match[4] ?? "";
   let parsed = parseTrailingMarker(rest);
   // Require the trailing marker's exact 1-based column span to match a genuine CommonMark HTML AST node.
@@ -282,12 +325,16 @@ export function parseTaskLine(rawLine: string, index = 0, meta?: ListItemMeta): 
     line: index + 1,
     endLine: meta?.endLine ?? index + 1,
     outerEndLine: meta?.outerEndLine ?? meta?.endLine ?? index + 1,
+    firstBlockEndLine: meta?.firstBlockEndLine ?? index + 1,
     bom,
     indent,
     bullet,
     box,
-    done: box !== " ",
+    status,
+    done: status === "done",
     text: parsed.text,
+    note: meta?.note ?? null,
+    noteLine: meta?.noteLine ?? null,
     bodyBeforeMarker: parsed.bodyBeforeMarker,
     marker: parsed.marker,
     leadingSpaces: parsed.leadingSpaces,

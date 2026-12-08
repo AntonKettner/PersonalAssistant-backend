@@ -136,7 +136,13 @@ export function adoptTodosText(
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);
-      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker}${task.leadingSpaces}${formatPaMarker(id, task.marker.noteId)}${task.trailingSpaces}${task.ending}`;
+      const upgradedMarker = formatPaMarker(id, {
+        noteId: task.marker.noteId,
+        wishIds: task.marker.wishIds,
+        wishCoverage: task.marker.wishCoverage,
+        extraTokens: task.marker.extraTokens,
+      });
+      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker}${task.leadingSpaces}${upgradedMarker}${task.trailingSpaces}${task.ending}`;
       upgraded++;
       continue;
     }
@@ -145,7 +151,13 @@ export function adoptTodosText(
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);
-      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker}${task.leadingSpaces}${formatPaMarker(id, task.marker.noteId)}${task.trailingSpaces}${task.ending}`;
+      const rekeyedMarker = formatPaMarker(id, {
+        noteId: task.marker.noteId,
+        wishIds: task.marker.wishIds,
+        wishCoverage: task.marker.wishCoverage,
+        extraTokens: task.marker.extraTokens,
+      });
+      lines[task.index] = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${task.bodyBeforeMarker}${task.leadingSpaces}${rekeyedMarker}${task.trailingSpaces}${task.ending}`;
       deduplicated++;
       continue;
     }

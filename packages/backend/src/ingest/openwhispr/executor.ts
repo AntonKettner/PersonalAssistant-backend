@@ -604,8 +604,14 @@ export type StoredReplayRef = z.infer<typeof StoredReplayRefSchema>;
 
 const ReplayExtractionSchema = MeetingExtractionSchema.extend({
   items: ExtractedMeetingItemSchema.extend({
+    status: z
+      .enum(["open", "partly", "done", "reopened"])
+      .nullable()
+      .transform((value) => (value === "reopened" ? "open" : value)),
     responsibility: ExtractedMeetingItemSchema.shape.responsibility.default(null),
     timing: ExtractedMeetingItemSchema.shape.timing.default(null),
+    wish_ids: ExtractedMeetingItemSchema.shape.wish_ids.default(null),
+    coverage: ExtractedMeetingItemSchema.shape.coverage.default(null),
   }).array().max(100),
 });
 export const MeetingReplayOutputSchema = z.union([ReplayExtractionSchema, SynthesisOutputSchema, StoredReplayRefSchema]);

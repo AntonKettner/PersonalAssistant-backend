@@ -44,6 +44,8 @@ function wishAddItem(prompt: string, text: string, heading: string | null = null
     requester: "user",
     owner: null,
     due: null,
+    wish_ids: null,
+    coverage: null,
   };
 }
 
@@ -901,7 +903,7 @@ describe("chat wishes editing", () => {
     const added = t.wishes.snapshot().projects.find((project) => project.root === extra);
     expect(added).toMatchObject({ name: "Extra one", manual: true, list: { state: "missing", revision: null } });
     expect(edit(extra, { type: "add", sectionLine: null, status: "open", text: "first" })).toBe("ok");
-    expect(read(extra)).toBe("# Chat wishes\n\nEvery wish from this project's chats, compressed. ✅ done · 🟡 partly · ⬜ open · 🔁 reopened.\n\n## Wishes\n\n- ⬜ first\n");
+    expect(read(extra)).toBe("# Chat wishes\n\nEvery wish from this project's chats, compressed. ✅ done · 🟡 partly · ⬜ open.\n\n## Wishes\n\n- ⬜ first\n");
     await t.wishes.capture();
     expect(existsSync(join(extra, WISHES_DIR, CACHE_FILE))).toBe(false);
     expect(t.wishes.removeProject(t.root)).toBe(false);

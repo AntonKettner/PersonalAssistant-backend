@@ -1,12 +1,12 @@
 import { type Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { canonicalizePath } from "@pa/shared/paths";
+import { canonicalizePath, isExactWithin } from "@pa/shared/paths";
 import { z } from "zod";
 import { applyWishEdit } from "../automations/wishesEdit";
-import { parseWishes } from "../automations/wishesMarkdown";
-import { fencedLines, parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
-import { editableText, readTodos } from "../todos/todos";
+import { parseWishes, type WishesModel } from "../automations/wishesMarkdown";
+import { fencedLines, parseTodoLines, splitLinesPreservingEndings, type ParsedTask } from "../todos/parser";
+import { editableText, readTodos, type TodosFile } from "../todos/todos";
 import { applyTodoEdit } from "../todos/todosEdit";
 import {
   getIndexedItem,
@@ -24,6 +24,7 @@ import {
   type SourceRef,
   type StoredEvent,
 } from "./activityLog";
+import { sameRoot } from "./catalog";
 import {
   backupToPaHistory,
   classifyListWrite,
@@ -110,8 +111,57 @@ export const ActivityResponseSchema = z.object({
   version: z.literal(1),
   observedAt: z.string(),
   groups: z.array(ActivityGroupSchema),
+  hasMore: z.boolean(),
+  nextCursor: z.string().nullable(),
 });
 export type ActivityResponse = z.infer<typeof ActivityResponseSchema>;
+
+export const DEFAULT_ACTIVITY_LIMIT = 30;
+export const MAX_ACTIVITY_LIMIT = 200;
+
+export class ActivityCursorError extends Error {
+  constructor(message = "Invalid activity cursor") {
+    super(message);
+  }
+}
+
+export type ActivityCursor = {
+  occurredAt: string;
+  ts: string;
+  eventId: string;
+};
+
+const CursorPayloadSchema = z.object({
+  o: z.string().min(1),
+  t: z.string().min(1),
+  e: z.string().min(1),
+});
+
+export function encodeActivityCursor(cursor: ActivityCursor): string {
+  return Buffer.from(JSON.stringify({ o: cursor.occurredAt, t: cursor.ts, e: cursor.eventId }), "utf8").toString("base64url");
+}
+
+export function decodeActivityCursor(raw: string): ActivityCursor | null {
+  if (!raw || raw.length > 512) return null;
+  try {
+    const parsed = CursorPayloadSchema.safeParse(JSON.parse(Buffer.from(raw, "base64url").toString("utf8")));
+    if (!parsed.success) return null;
+    return { occurredAt: parsed.data.o, ts: parsed.data.t, eventId: parsed.data.e };
+  } catch {
+    return null;
+  }
+}
+
+export type ListActivityParams = {
+  projectId?: string;
+  projectIds?: readonly string[];
+  projectRoot?: string;
+  projectRoots?: readonly string[];
+  includeSubprojects?: boolean;
+  limit?: number;
+  cursor?: string;
+  before?: string;
+};
 
 export const ActivityUndoRequestSchema = z.object({
   projectId: z.string().min(1),
@@ -151,6 +201,8 @@ type PipelineItem = Extract<LogItem, { kind: PipelineItemKind }>;
 
 type SettlementRow = {
   rowid: number;
+  project_id?: string;
+  stored_event_id?: string | null;
   event_id: string;
   ts: string;
   type: string;
@@ -158,6 +210,42 @@ type SettlementRow = {
   item_kind: string | null;
   text: string | null;
   reason: string | null;
+};
+
+type ActiveAppliedRow = {
+  item_id: string;
+  stored_event_id: string | null;
+  source_kind: string;
+  ts: string;
+  rowid: number;
+};
+
+type CachedTodoFile = {
+  file: TodosFile | null;
+  editable: boolean;
+  parsed: ReturnType<typeof parseTodoLines> | null;
+  tasksById: Map<string, ParsedTask[]>;
+};
+
+type CachedWishFile = {
+  text: string | null;
+  model: WishesModel | null;
+  wishesById: Map<string, WishesModel["sections"][number]["wishes"]>;
+  rawIdCounts: Map<string, number>;
+  lines: string[];
+};
+
+type CachedTimelineFile = {
+  text: string | null;
+  lines: string[];
+};
+
+type EligibilityCache = {
+  mappedEntries: Map<string, ReturnType<typeof resolveMappedEntry>>;
+  todoFiles: Map<string, CachedTodoFile>;
+  wishFiles: Map<string, CachedWishFile>;
+  timelineFiles: Map<string, CachedTimelineFile>;
+  activeAppliedByProject: Map<string, Map<string, ActiveAppliedRow[]>>;
 };
 
 const isPipelineItem = (item: LogItem): item is PipelineItem =>
@@ -235,17 +323,20 @@ function itemDisplayText(
   projectId: string,
   item: PipelineItem,
   appliedRow: SettlementRow | undefined,
+  indexedTexts?: ReadonlyMap<string, string>,
 ): string {
   if (item.kind === "progress.add") return `${item.date} — ${item.event}`;
   if (item.kind === "todo.add" || item.kind === "wish.add" || item.kind === "wish.detail") {
     return item.text;
   }
+  const lookupIndexed = () =>
+    indexedTexts ? indexedTexts.get(`${projectId}\0${item.id}`) : getIndexedItem(db, projectId, item.id)?.text;
   if (item.kind === "todo.done") {
     if (item.text) return item.text;
     if (appliedRow?.text) return appliedRow.text;
-    return getIndexedItem(db, projectId, item.id)?.text || item.id;
+    return lookupIndexed() || item.id;
   }
-  return getIndexedItem(db, projectId, item.id)?.text || appliedRow?.text || item.id;
+  return lookupIndexed() || appliedRow?.text || item.id;
 }
 
 function indentColumns(rawLine: string): number {
@@ -258,18 +349,19 @@ function indentColumns(rawLine: string): number {
   return col;
 }
 
-// Counts raw trailing PA markers matching itemId across non-fenced lines (parseWishes deduplicates IDs).
-function countRawWishMarkerIds(content: string, itemId: string): number {
+// Counts all raw trailing PA marker IDs across non-fenced lines in one pass (parseWishes deduplicates IDs).
+function countAllRawWishMarkerIds(content: string): Map<string, number> {
   const lines = splitLinesPreservingEndings(content);
   const fenced = fencedLines(lines, "Wishes file");
-  let count = 0;
+  const counts = new Map<string, number>();
   for (let i = 0; i < lines.length; i++) {
     if (fenced.has(i)) continue;
     const raw = (lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
     const parsed = parseTrailingMarker(raw);
-    if (parsed.marker?.id === itemId) count++;
+    const id = parsed.marker?.id;
+    if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
   }
-  return count;
+  return counts;
 }
 
 function findDetailLineMatches(
@@ -403,6 +495,90 @@ export function createActivityApi(options: ActivityApiOptions) {
     | { ok: true; decision: WritableDecision; fileContent: string }
     | { ok: false; reason: UndoRefusalReason };
 
+  function getCachedTodoFile(absPath: string, cache?: EligibilityCache): CachedTodoFile {
+    const existing = cache?.todoFiles.get(absPath);
+    if (existing) return existing;
+    const file = readTodos(absPath) ?? null;
+    let editable = false;
+    let parsed: ReturnType<typeof parseTodoLines> | null = null;
+    const tasksById = new Map<string, ParsedTask[]>();
+    if (file) {
+      editable = editableText(file.text);
+      if (editable) {
+        try {
+          parsed = parseTodoLines(file.text, "Todos file");
+          for (const task of parsed.tasks) {
+            const id = task.marker?.id;
+            if (!id) continue;
+            const list = tasksById.get(id) ?? [];
+            list.push(task);
+            tasksById.set(id, list);
+          }
+        } catch {
+          parsed = null;
+        }
+      }
+    }
+    const entry: CachedTodoFile = { file, editable, parsed, tasksById };
+    cache?.todoFiles.set(absPath, entry);
+    return entry;
+  }
+
+  function getCachedWishFile(absPath: string, cache?: EligibilityCache): CachedWishFile {
+    const existing = cache?.wishFiles.get(absPath);
+    if (existing) return existing;
+    const text = readText(absPath) ?? null;
+    let model: WishesModel | null = null;
+    const wishesById = new Map<string, WishesModel["sections"][number]["wishes"]>();
+    let rawIdCounts = new Map<string, number>();
+    let lines: string[] = [];
+    if (text !== null) {
+      lines = splitLinesPreservingEndings(text);
+      rawIdCounts = countAllRawWishMarkerIds(text);
+      model = parseWishes(text);
+      for (const section of model.sections) {
+        for (const wish of section.wishes) {
+          const list = wishesById.get(wish.id) ?? [];
+          list.push(wish);
+          wishesById.set(wish.id, list);
+        }
+      }
+    }
+    const entry: CachedWishFile = { text, model, wishesById, rawIdCounts, lines };
+    cache?.wishFiles.set(absPath, entry);
+    return entry;
+  }
+
+  function getCachedTimelineFile(absPath: string, cache?: EligibilityCache): CachedTimelineFile {
+    const existing = cache?.timelineFiles.get(absPath);
+    if (existing) return existing;
+    const text = readText(absPath) ?? null;
+    const lines = text !== null ? splitLinesPreservingEndings(text) : [];
+    const entry: CachedTimelineFile = { text, lines };
+    cache?.timelineFiles.set(absPath, entry);
+    return entry;
+  }
+
+  function findLaterAppliedCached(
+    projectId: string,
+    storedEventId: string,
+    itemId: string,
+    appliedRow: SettlementRow,
+    cache?: EligibilityCache,
+  ): { source_kind: string } | null {
+    const byItem = cache?.activeAppliedByProject.get(projectId);
+    if (!byItem) return findLaterAppliedEvent(projectId, storedEventId, itemId, appliedRow);
+    const rows = byItem.get(itemId);
+    if (!rows || rows.length === 0) return null;
+    for (const row of rows) {
+      if (row.stored_event_id !== null && row.stored_event_id === storedEventId) continue;
+      if (row.ts > appliedRow.ts || (row.ts === appliedRow.ts && row.rowid > appliedRow.rowid)) {
+        return { source_kind: row.source_kind };
+      }
+    }
+    return null;
+  }
+
   function checkEligibility(
     projectId: string,
     storedEventId: string,
@@ -411,11 +587,12 @@ export function createActivityApi(options: ActivityApiOptions) {
     item: PipelineItem,
     appliedRow: SettlementRow | undefined,
     undoneRow: SettlementRow | undefined,
+    cache?: EligibilityCache,
   ): EligibilityResult {
     if (undoneRow) return { ok: false, reason: "already_undone" };
     if (!appliedRow) return { ok: false, reason: "not_applied" };
 
-    const later = findLaterAppliedEvent(projectId, storedEventId, item.id, appliedRow);
+    const later = findLaterAppliedCached(projectId, storedEventId, item.id, appliedRow, cache);
     if (later) {
       return {
         ok: false,
@@ -424,7 +601,14 @@ export function createActivityApi(options: ActivityApiOptions) {
     }
 
     if (!map || map.configError) return { ok: false, reason: "file_readonly" };
-    const resolved = resolveMappedEntry(registry, projectId, map, item.file);
+    const mapCacheKey = `${projectId}\0${item.file}`;
+    let resolved: ReturnType<typeof resolveMappedEntry>;
+    if (cache?.mappedEntries.has(mapCacheKey)) {
+      resolved = cache.mappedEntries.get(mapCacheKey) ?? null;
+    } else {
+      resolved = resolveMappedEntry(registry, projectId, map, item.file);
+      cache?.mappedEntries.set(mapCacheKey, resolved);
+    }
     if (!resolved || !resolved.decision.writable || !resolved.decision.absPath) {
       return { ok: false, reason: "file_readonly" };
     }
@@ -435,16 +619,10 @@ export function createActivityApi(options: ActivityApiOptions) {
       if (item.kind === "todo.done" && item.from === true) {
         return { ok: false, reason: "no_previous_status" };
       }
-      const file = readTodos(absPath);
-      if (!file) return { ok: false, reason: "file_missing" };
-      if (!editableText(file.text)) return { ok: false, reason: "file_readonly" };
-      let parsed: ReturnType<typeof parseTodoLines>;
-      try {
-        parsed = parseTodoLines(file.text, "Todos file");
-      } catch {
-        return { ok: false, reason: "file_readonly" };
-      }
-      const matches = parsed.tasks.filter((t) => t.marker?.id === item.id);
+      const cached = getCachedTodoFile(absPath, cache);
+      if (!cached.file) return { ok: false, reason: "file_missing" };
+      if (!cached.editable || !cached.parsed) return { ok: false, reason: "file_readonly" };
+      const matches = cached.tasksById.get(item.id) ?? [];
       if (matches.length === 0) return { ok: false, reason: "changed_by_user" };
       if (matches.length > 1) return { ok: false, reason: "ambiguous_id" };
       const task = matches[0]!;
@@ -454,120 +632,322 @@ export function createActivityApi(options: ActivityApiOptions) {
         if (task.done || task.text !== expectedText || (noteId !== undefined && task.marker?.noteId !== noteId)) {
           return { ok: false, reason: "changed_by_user" };
         }
-        if (hasSurvivingChildrenForTask(parsed.lines, task)) return { ok: false, reason: "has_children" };
+        if (hasSurvivingChildrenForTask(cached.parsed.lines, task)) return { ok: false, reason: "has_children" };
       } else {
         if (!task.done) return { ok: false, reason: "changed_by_user" };
       }
-      return { ok: true, decision: resolved.decision, fileContent: file.text };
+      return { ok: true, decision: resolved.decision, fileContent: cached.file.text };
     }
 
     if (item.kind === "wish.add" || item.kind === "wish.status" || item.kind === "wish.detail") {
-      const text = readText(absPath);
-      if (text === undefined) return { ok: false, reason: "file_missing" };
-      const rawIdCount = countRawWishMarkerIds(text, item.id);
+      const cached = getCachedWishFile(absPath, cache);
+      if (cached.text === null || !cached.model) return { ok: false, reason: "file_missing" };
+      const rawIdCount = cached.rawIdCounts.get(item.id) ?? 0;
       if (rawIdCount > 1) return { ok: false, reason: "ambiguous_id" };
-      const model = parseWishes(text);
-      const wishes = model.sections.flatMap((s) => s.wishes).filter((w) => w.id === item.id);
+      const wishes = cached.wishesById.get(item.id) ?? [];
       if (wishes.length === 0) return { ok: false, reason: "changed_by_user" };
       if (wishes.length > 1) return { ok: false, reason: "ambiguous_id" };
       const wish = wishes[0]!;
       if (item.kind === "wish.add") {
-        const expectedStatus = item.status ?? "open";
+        const expectedStatus = item.status === "reopened" ? "open" : (item.status ?? "open");
         const expectedText = normalizeSpace(stripSourceLink(appliedRow.text ?? item.text));
         if (
           wish.status !== expectedStatus ||
           normalizeSpace(stripSourceLink(wish.textMd)) !== expectedText ||
-          Boolean(wish.detailMd)
+          Boolean(wish.detailMd || wish.note)
         ) {
           return { ok: false, reason: "changed_by_user" };
         }
       } else if (item.kind === "wish.status") {
         if (!item.from) return { ok: false, reason: "no_previous_status" };
-        if (wish.status !== item.status) return { ok: false, reason: "changed_by_user" };
+        const expectedStatus = item.status === "reopened" ? "open" : item.status;
+        if (wish.status !== expectedStatus) return { ok: false, reason: "changed_by_user" };
       } else {
-        const lines = splitLinesPreservingEndings(text);
-        const { indexes, hasChildrenAt } = findDetailLineMatches(lines, wish.line, item.text);
+        const { indexes, hasChildrenAt } = findDetailLineMatches(cached.lines, wish.line, item.text);
         if (indexes.length === 0) return { ok: false, reason: "changed_by_user" };
         if (indexes.length > 1) return { ok: false, reason: "ambiguous_id" };
         if (hasChildrenAt(indexes[0]!)) return { ok: false, reason: "has_children" };
       }
-      return { ok: true, decision: resolved.decision, fileContent: text };
+      return { ok: true, decision: resolved.decision, fileContent: cached.text };
     }
 
     // progress.add: match strictly inside this source's pa:note block.
-    const text = readText(absPath);
-    if (text === undefined) return { ok: false, reason: "file_missing" };
+    const cached = getCachedTimelineFile(absPath, cache);
+    if (cached.text === null) return { ok: false, reason: "file_missing" };
     const expectedLine = `- ${item.date} — ${item.event}`;
-    const lines = splitLinesPreservingEndings(text);
-    const matches = findTimelineLineMatchesInBlock(lines, source, expectedLine);
+    const matches = findTimelineLineMatchesInBlock(cached.lines, source, expectedLine);
     if (matches.length === 0) return { ok: false, reason: "changed_by_user" };
     if (matches.length > 1) return { ok: false, reason: "ambiguous_id" };
-    return { ok: true, decision: resolved.decision, fileContent: text };
+    return { ok: true, decision: resolved.decision, fileContent: cached.text };
   }
 
-  function listActivity(params?: { projectId?: string; limit?: number }): ActivityResponse {
-    const limit = Math.min(Math.max(params?.limit ?? 50, 1), 200);
-    const allowedRoots = options.allowedRoots();
-    const entries = params?.projectId
-      ? registry.list().filter((item) => item.id === params.projectId)
-      : registry.list();
+  // Resolves multi-project filters by IDs and normalized roots, expanding parents to include sub-projects by default.
+  function resolveFilteredProjects(params?: ListActivityParams) {
+    const allEntries = registry.list();
+    const rawIds = [
+      ...(params?.projectId ? [params.projectId] : []),
+      ...(params?.projectIds ?? []),
+    ].map((id) => id.trim()).filter(Boolean);
+    const rawRoots = [
+      ...(params?.projectRoot ? [params.projectRoot] : []),
+      ...(params?.projectRoots ?? []),
+    ].map((root) => root.trim()).filter(Boolean);
+    const hasFilter = rawIds.length > 0 || rawRoots.length > 0;
+    if (!hasFilter) return { entries: allEntries, filtered: false };
 
-    const maps = new Map<string, EffectiveMap | null>();
+    const includeSubprojects = params?.includeSubprojects !== false;
+    const matchedIds = new Set<string>();
+    const idSet = new Set(rawIds);
+    const normalizedRoots = rawRoots.map((root) => canonicalizePath(root, homeDir));
+
+    for (const entry of allEntries) {
+      if (idSet.has(entry.id)) {
+        matchedIds.add(entry.id);
+        continue;
+      }
+      if (normalizedRoots.length === 0) continue;
+      const entryCanonical = canonicalizePath(entry.root, homeDir);
+      for (const filterRoot of normalizedRoots) {
+        if (
+          sameRoot(entry.root, filterRoot) ||
+          sameRoot(entryCanonical, filterRoot) ||
+          (includeSubprojects && isExactWithin(entryCanonical, filterRoot))
+        ) {
+          matchedIds.add(entry.id);
+          break;
+        }
+      }
+    }
+
+    if (includeSubprojects && matchedIds.size > 0) {
+      const childrenByParent = new Map<string, string[]>();
+      for (const entry of allEntries) {
+        if (!entry.parent) continue;
+        const list = childrenByParent.get(entry.parent) ?? [];
+        list.push(entry.id);
+        childrenByParent.set(entry.parent, list);
+      }
+      const queue = [...matchedIds];
+      while (queue.length > 0) {
+        const current = queue.shift()!;
+        for (const childId of childrenByParent.get(current) ?? []) {
+          if (!matchedIds.has(childId)) {
+            matchedIds.add(childId);
+            queue.push(childId);
+          }
+        }
+      }
+    }
+
+    return { entries: allEntries.filter((entry) => matchedIds.has(entry.id)), filtered: true };
+  }
+
+  function listActivity(params?: ListActivityParams): ActivityResponse {
+    const rawLimit = params?.limit ?? DEFAULT_ACTIVITY_LIMIT;
+    const limit = Number.isFinite(rawLimit)
+      ? Math.min(Math.max(Math.trunc(rawLimit), 1), MAX_ACTIVITY_LIMIT)
+      : DEFAULT_ACTIVITY_LIMIT;
+    const rawCursor = params?.cursor ?? params?.before;
+    const initialCursor = rawCursor ? decodeActivityCursor(rawCursor) : null;
+    if (rawCursor && !initialCursor) {
+      throw new ActivityCursorError("Invalid activity cursor");
+    }
+
+    const observedAt = new Date(now()).toISOString();
+    const { entries, filtered } = resolveFilteredProjects(params);
+    if (entries.length === 0) {
+      return { version: 1, observedAt, groups: [], hasMore: false, nextCursor: null };
+    }
+
+    const allowedRoots = options.allowedRoots();
     const projectById = new Map(entries.map((entry) => [entry.id, entry]));
+    const syncNow = now();
     for (const entry of entries) {
       const canonicalRoot = canonicalizePath(entry.root, homeDir);
       try {
-        syncProjectLogToIndex(db, entry.id, canonicalRoot, allowedRoots, homeDir, now());
+        syncProjectLogToIndex(db, entry.id, canonicalRoot, allowedRoots, homeDir, syncNow);
       } catch {
         // Ignore unreadable log directories during list.
       }
-      maps.set(entry.id, registry.effectiveMap(entry.id, true) ?? null);
     }
 
-    const storedRows = params?.projectId
-      ? db
-          .query<{ project_id: string; event_id: string; ts: string; payload_json: string }, [string, number]>(
-            `SELECT project_id, event_id, ts, payload_json FROM activity_events
-             WHERE project_id = ? AND type = 'stored' AND migrated = 0 AND source_kind IN ('meeting', 'thread')
-             ORDER BY ts DESC, rowid DESC LIMIT ?`,
-          )
-          .all(params.projectId, limit)
-      : db
-          .query<{ project_id: string; event_id: string; ts: string; payload_json: string }, [number]>(
-            `SELECT project_id, event_id, ts, payload_json FROM activity_events
-             WHERE type = 'stored' AND migrated = 0 AND source_kind IN ('meeting', 'thread')
-             ORDER BY ts DESC, rowid DESC LIMIT ?`,
-          )
-          .all(limit);
+    const filterProjectIds = filtered ? entries.map((entry) => entry.id) : null;
+    type StoredCandidate = {
+      projectId: string;
+      occurredAt: string;
+      ts: string;
+      eventId: string;
+      stored: StoredEvent;
+      pipelineItems: PipelineItem[];
+    };
+    const validCandidates: StoredCandidate[] = [];
+    let sqlCursor: ActivityCursor | null = initialCursor;
+    const batchSize = limit + 1;
 
-    const groups: ActivityGroup[] = [];
-    for (const row of storedRows) {
-      const project = projectById.get(row.project_id);
-      if (!project) continue;
-      let stored: StoredEvent;
-      try {
-        const parsed = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
-        if (!parsed.success) continue;
-        stored = parsed.data;
-      } catch {
-        continue;
+    // Fetch keyset-paginated stored rows until limit + 1 valid groups are collected or SQL is exhausted.
+    while (validCandidates.length < limit + 1) {
+      const clauses: string[] = ["type = 'stored'", "migrated = 0", "source_kind IN ('meeting', 'thread')"];
+      const bindings: (string | number)[] = [];
+      if (filterProjectIds) {
+        clauses.push(`project_id IN (${filterProjectIds.map(() => "?").join(", ")})`);
+        bindings.push(...filterProjectIds);
       }
-      if (stored.source.kind !== "meeting" && stored.source.kind !== "thread") continue;
-      const pipelineItems = stored.items.filter(isPipelineItem);
-      if (pipelineItems.length === 0) continue;
+      if (sqlCursor) {
+        clauses.push(
+          "(COALESCE(occurred_at, ts) < ? OR (COALESCE(occurred_at, ts) = ? AND ts < ?) OR (COALESCE(occurred_at, ts) = ? AND ts = ? AND event_id < ?))",
+        );
+        bindings.push(
+          sqlCursor.occurredAt,
+          sqlCursor.occurredAt,
+          sqlCursor.ts,
+          sqlCursor.occurredAt,
+          sqlCursor.ts,
+          sqlCursor.eventId,
+        );
+      }
+      bindings.push(batchSize);
 
-      const settlements = db
-        .query<SettlementRow, [string, string]>(
-          `SELECT rowid, event_id, ts, type, item_id, item_kind, text, reason
+      const storedRows = db
+        .query<
+          { project_id: string; event_id: string; ts: string; occurred_at: string | null; payload_json: string },
+          (string | number)[]
+        >(
+          `SELECT project_id, event_id, ts, COALESCE(occurred_at, ts) AS occurred_at, payload_json
            FROM activity_events
-           WHERE project_id = ? AND stored_event_id = ? AND type IN ('applied', 'skipped', 'undone')
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY COALESCE(occurred_at, ts) DESC, ts DESC, event_id DESC
+           LIMIT ?`,
+        )
+        .all(...bindings);
+
+      if (storedRows.length === 0) break;
+      for (const row of storedRows) {
+        const occurredAt = row.occurred_at ?? row.ts;
+        sqlCursor = { occurredAt, ts: row.ts, eventId: row.event_id };
+        if (!projectById.has(row.project_id)) continue;
+        let stored: StoredEvent;
+        try {
+          const parsed = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
+          if (!parsed.success) continue;
+          stored = parsed.data;
+        } catch {
+          continue;
+        }
+        if (stored.source.kind !== "meeting" && stored.source.kind !== "thread") continue;
+        const pipelineItems = stored.items.filter(isPipelineItem);
+        if (pipelineItems.length === 0) continue;
+        validCandidates.push({
+          projectId: row.project_id,
+          occurredAt,
+          ts: row.ts,
+          eventId: row.event_id,
+          stored,
+          pipelineItems,
+        });
+        if (validCandidates.length >= limit + 1) break;
+      }
+      if (storedRows.length < batchSize) break;
+    }
+
+    const hasMore = validCandidates.length > limit;
+    const pageCandidates = validCandidates.slice(0, limit);
+    if (pageCandidates.length === 0) {
+      return { version: 1, observedAt, groups: [], hasMore: false, nextCursor: null };
+    }
+
+    // Batch-load effective maps, settlements, item display texts, and later applied events ONLY for projects on this page.
+    const maps = new Map<string, EffectiveMap | null>();
+    const storedIdsByProject = new Map<string, Set<string>>();
+    const itemIdsByProject = new Map<string, Set<string>>();
+    for (const candidate of pageCandidates) {
+      if (!maps.has(candidate.projectId)) {
+        maps.set(candidate.projectId, registry.effectiveMap(candidate.projectId) ?? null);
+      }
+      const sSet = storedIdsByProject.get(candidate.projectId) ?? new Set<string>();
+      sSet.add(candidate.eventId);
+      storedIdsByProject.set(candidate.projectId, sSet);
+      const iSet = itemIdsByProject.get(candidate.projectId) ?? new Set<string>();
+      for (const item of candidate.pipelineItems) iSet.add(item.id);
+      itemIdsByProject.set(candidate.projectId, iSet);
+    }
+
+    const settlementsByKey = new Map<string, SettlementRow[]>();
+    const indexedTexts = new Map<string, string>();
+    const activeAppliedByProject = new Map<string, Map<string, ActiveAppliedRow[]>>();
+
+    for (const [projectId, storedIdSet] of storedIdsByProject) {
+      const storedIds = [...storedIdSet];
+      const placeholders = storedIds.map(() => "?").join(", ");
+      const rows = db
+        .query<SettlementRow, string[]>(
+          `SELECT rowid, project_id, stored_event_id, event_id, ts, type, item_id, item_kind, text, reason
+           FROM activity_events
+           WHERE project_id = ? AND stored_event_id IN (${placeholders}) AND type IN ('applied', 'skipped', 'undone')
            ORDER BY rowid ASC`,
         )
-        .all(row.project_id, stored.eventId);
+        .all(projectId, ...storedIds);
+      for (const row of rows) {
+        if (!row.stored_event_id) continue;
+        const key = `${projectId}\0${row.stored_event_id}`;
+        const list = settlementsByKey.get(key) ?? [];
+        list.push(row);
+        settlementsByKey.set(key, list);
+      }
 
+      const itemIds = [...(itemIdsByProject.get(projectId) ?? [])];
+      if (itemIds.length > 0) {
+        const itemPlaceholders = itemIds.map(() => "?").join(", ");
+        const idxRows = db
+          .query<{ item_id: string; text: string }, string[]>(
+            `SELECT item_id, text FROM item_index WHERE project_id = ? AND item_id IN (${itemPlaceholders})`,
+          )
+          .all(projectId, ...itemIds);
+        for (const r of idxRows) {
+          indexedTexts.set(`${projectId}\0${r.item_id}`, r.text);
+        }
+
+        const activeRows = db
+          .query<ActiveAppliedRow, string[]>(
+            `SELECT a.item_id, a.stored_event_id, a.source_kind, a.ts, a.rowid
+             FROM activity_events a
+             WHERE a.project_id = ? AND a.item_id IN (${itemPlaceholders}) AND a.type = 'applied'
+               AND NOT EXISTS (
+                 SELECT 1 FROM activity_events u
+                 WHERE u.project_id = a.project_id AND u.type = 'undone'
+                   AND u.stored_event_id = a.stored_event_id AND u.item_id = a.item_id
+                   AND (u.item_kind IS NULL OR u.item_kind = a.item_kind)
+                   AND (a.item_kind != 'wish.detail' OR u.text IS NULL OR u.text = a.text)
+               )
+             ORDER BY a.ts ASC, a.rowid ASC`,
+          )
+          .all(projectId, ...itemIds);
+        const byItem = new Map<string, ActiveAppliedRow[]>();
+        for (const r of activeRows) {
+          const list = byItem.get(r.item_id) ?? [];
+          list.push(r);
+          byItem.set(r.item_id, list);
+        }
+        activeAppliedByProject.set(projectId, byItem);
+      }
+    }
+
+    const cache: EligibilityCache = {
+      mappedEntries: new Map(),
+      todoFiles: new Map(),
+      wishFiles: new Map(),
+      timelineFiles: new Map(),
+      activeAppliedByProject,
+    };
+
+    const groups: ActivityGroup[] = [];
+    for (const candidate of pageCandidates) {
+      const project = projectById.get(candidate.projectId);
+      if (!project) continue;
+      const { stored, pipelineItems } = candidate;
+      const settlements = settlementsByKey.get(`${candidate.projectId}\0${stored.eventId}`) ?? [];
       const { applied: appliedByKey, skipped: skippedByKey, undone: undoneByKey } = indexSettlementRows(settlements);
+      const map = maps.get(candidate.projectId) ?? null;
 
-      const map = maps.get(row.project_id) ?? null;
       const items: ActivityEntry[] = pipelineItems.map((item) => {
         const appliedRow = lookupSettlement(appliedByKey, item);
         const skippedRow = lookupSettlement(skippedByKey, item);
@@ -580,24 +960,35 @@ export function createActivityApi(options: ActivityApiOptions) {
               ? "skipped"
               : "pending";
         const reason = undoneRow?.reason ?? skippedRow?.reason ?? null;
-        const elig = checkEligibility(row.project_id, stored.eventId, map, stored.source, item, appliedRow, undoneRow);
+        const elig = checkEligibility(
+          candidate.projectId,
+          stored.eventId,
+          map,
+          stored.source,
+          item,
+          appliedRow,
+          undoneRow,
+          cache,
+        );
+        const normalizeWishStatus = (value: string | null | undefined) =>
+          value === "reopened" ? "open" : (value ?? null);
         return {
           storedEventId: stored.eventId,
           itemId: item.id,
           kind: item.kind,
           file: item.file,
-          text: itemDisplayText(db, row.project_id, item, appliedRow),
+          text: itemDisplayText(db, candidate.projectId, item, appliedRow, indexedTexts),
           status:
             item.kind === "wish.status"
-              ? item.status
+              ? normalizeWishStatus(item.status)
               : item.kind === "wish.add"
-                ? (item.status ?? "open")
+                ? normalizeWishStatus(item.status ?? "open")
                 : item.kind === "todo.done"
                   ? "done"
                   : null,
           fromStatus:
             item.kind === "wish.status"
-              ? (item.from ?? null)
+              ? normalizeWishStatus(item.from)
               : item.kind === "todo.done"
                 ? (item.from === true ? "done" : "open")
                 : null,
@@ -610,6 +1001,7 @@ export function createActivityApi(options: ActivityApiOptions) {
       });
 
       const src = stored.source;
+      if (src.kind !== "meeting" && src.kind !== "thread") continue;
       const title =
         src.kind === "meeting"
           ? (src.title ?? options.meetingTitle?.(src.noteId) ?? null)
@@ -634,12 +1026,12 @@ export function createActivityApi(options: ActivityApiOptions) {
       });
     }
 
-    groups.sort((a, b) => {
-      const cmp = b.source.occurredAt.localeCompare(a.source.occurredAt);
-      return cmp !== 0 ? cmp : b.ts.localeCompare(a.ts);
-    });
+    const last = pageCandidates.at(-1);
+    const nextCursor = hasMore && last
+      ? encodeActivityCursor({ occurredAt: last.occurredAt, ts: last.ts, eventId: last.eventId })
+      : null;
 
-    return { version: 1, observedAt: new Date(now()).toISOString(), groups };
+    return { version: 1, observedAt, groups, hasMore, nextCursor };
   }
 
   async function undoActivity(request: ActivityUndoRequest): Promise<ActivityUndoResponse> {
@@ -770,12 +1162,13 @@ export function createActivityApi(options: ActivityApiOptions) {
               refused.push({ itemId: item.id, kind: item.kind, reason: item.from ? "changed_by_user" : "no_previous_status" });
               continue;
             }
-            restoredStatus = item.from;
+            const restored = item.from === "reopened" ? "open" : item.from;
+            restoredStatus = restored;
             nextContent = applyWishEdit(fileContent, {
               type: "set",
               line: wish.line,
               textMd: wish.textMd,
-              status: item.from,
+              status: restored,
             });
           } else if (item.kind === "wish.detail") {
             const model = parseWishes(fileContent);

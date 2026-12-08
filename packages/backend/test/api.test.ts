@@ -193,6 +193,8 @@ describe("pa.sock API", () => {
             requester: "user",
             owner: null,
             due: null,
+            wish_ids: null,
+            coverage: null,
           }],
         }),
         providerId: "anthropic",
@@ -214,7 +216,7 @@ describe("pa.sock API", () => {
       version: 1, enabled: true, intervalMin: 30, discoveryError: null,
       projects: [{
         projectId: "alpha", name: "Alpha Project", root: h.alpha, eligible: true,
-        list: { state: "missing", updatedAt: null, sections: [], counts: { open: 0, partly: 0, done: 0, reopened: 0, none: 0 } },
+        list: { state: "missing", updatedAt: null, sections: [], counts: { open: 0, partly: 0, done: 0, none: 0 } },
         cache: { pending: 1, oldestAt: at }, merge: { running: false, lastSuccessAt: null },
         health: "queued", healthReason: null,
       }],

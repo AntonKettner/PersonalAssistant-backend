@@ -47,8 +47,8 @@ const legacySynthesis = {
 const synthesis: MeetingExtraction = {
   summary_md: "## Summary\n\nDiscussed roadmap and next steps.",
   items: [
-    { kind: "todo.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: "Follow up on spec", status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, date: null, event: null },
-    { kind: "progress.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, date: "2026-12-07", event: "Roadmap review" },
+    { kind: "todo.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: "Follow up on spec", status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, wish_ids: null, coverage: null, date: null, event: null },
+    { kind: "progress.add", quote: "discussed the roadmap", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, wish_ids: null, coverage: null, date: "2026-12-07", event: "Roadmap review" },
   ],
 };
 

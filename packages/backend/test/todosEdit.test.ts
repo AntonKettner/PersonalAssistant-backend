@@ -96,7 +96,7 @@ describe("todo edits", () => {
     expect(adopted.stamped).toBe(1);
     expect(parseTodos(adopted.content, () => null).at(-1)).toEqual(added);
     const done = applyTodoEdit(adopted.content, { type: "set", line: added.line, current: added.text, done: true, text: "Reviewed" });
-    expect(parseTodos(done, () => null).at(-1)).toEqual({ ...added, text: "Reviewed", done: true });
+    expect(parseTodos(done, () => null).at(-1)).toEqual({ ...added, text: "Reviewed", status: "done", done: true });
     for (const noteId of [0, -2, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       expect(code(() => applyTodoEdit(source, { ...edit, noteId }))).toBe("unsupported");
     }

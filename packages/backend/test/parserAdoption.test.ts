@@ -63,15 +63,39 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
   test("marker grammar parses new and legacy forms, strips cleanly, and matches old and new ownership hashes", () => {
     const newWithNote = parseTrailingMarker("Deploy release <!-- pa id=abcd1234 n=52 -->");
     expect(newWithNote.text).toBe("Deploy release");
-    expect(newWithNote.marker).toEqual({ id: "abcd1234", noteId: 52, legacy: false, raw: "<!-- pa id=abcd1234 n=52 -->" });
+    expect(newWithNote.marker).toEqual({
+      id: "abcd1234",
+      noteId: 52,
+      wishIds: [],
+      wishCoverage: "full",
+      extraTokens: [],
+      legacy: false,
+      raw: "<!-- pa id=abcd1234 n=52 -->",
+    });
 
     const newOnlyId = parseTrailingMarker("Human task <!-- pa id=deadbeef -->  ");
     expect(newOnlyId.text).toBe("Human task");
-    expect(newOnlyId.marker).toEqual({ id: "deadbeef", noteId: null, legacy: false, raw: "<!-- pa id=deadbeef -->" });
+    expect(newOnlyId.marker).toEqual({
+      id: "deadbeef",
+      noteId: null,
+      wishIds: [],
+      wishCoverage: "full",
+      extraTokens: [],
+      legacy: false,
+      raw: "<!-- pa id=deadbeef -->",
+    });
 
     const legacy = parseTrailingMarker("Legacy task <!-- pa:n7 -->");
     expect(legacy.text).toBe("Legacy task");
-    expect(legacy.marker).toEqual({ id: null, noteId: 7, legacy: true, raw: "<!-- pa:n7 -->" });
+    expect(legacy.marker).toEqual({
+      id: null,
+      noteId: 7,
+      wishIds: [],
+      wishCoverage: "full",
+      extraTokens: [],
+      legacy: true,
+      raw: "<!-- pa:n7 -->",
+    });
 
     const legacyLine = "- [ ] Legacy task <!-- pa:n7 -->\n";
     const adoptedLine = `- [ ] Legacy task ${formatPaMarker("abcd1234", 7)}\n`;
@@ -392,7 +416,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     ].join("\n");
     const model = parseWishes(md);
     expect(model.sections[0]?.wishes).toMatchObject([
-      { id: "w1234567", status: "reopened", textMd: "Shipped and reopened 🔁" },
+      { id: "w1234567", status: "open", textMd: "Shipped and reopened 🔁" },
       { id: "w2345678", status: "open", textMd: "Plain wish" },
       { status: "partly", textMd: "Partly done" },
     ]);
@@ -471,7 +495,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     const parsedCrlf = parseWishes(crlfWishes);
     expect(parsedCrlf.sections[0]?.wishes).toMatchObject([
       { id: "w1111111", textMd: "First line\nSecond line" },
-      { id: "w2222222", status: "reopened", textMd: "Done item 🔁" },
+      { id: "w2222222", status: "open", textMd: "Done item 🔁" },
     ]);
     const editedCrlf = applyWishEdit(crlfWishes, { type: "set", line: 5, textMd: "Done item 🔁", status: "done" });
     expect(editedCrlf).toContain("- ✅ Done item <!-- pa id=w2222222 -->\r\n");
@@ -1263,7 +1287,7 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
       "- ✅ Fix sorting 🔁 🔁\\\n  second line\n",
     ]) {
       const wish = parseWishes(md).sections[0]!.wishes[0]!;
-      expect(wish.status).toBe("reopened");
+      expect(wish.status).toBe("open");
       expect(parseWishes(applyWishEdit(md, { type: "set", line: 1, textMd: wish.textMd, status: "done" })).sections[0]?.wishes[0]?.status).toBe("done");
     }
     const blockWish = "- ✅ Old text <!-- pa id=w1111111 -->\n";

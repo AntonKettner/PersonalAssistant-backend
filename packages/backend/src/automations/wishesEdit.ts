@@ -1,12 +1,13 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPaMarkerComment, parseTrailingMarker } from "../core/markers";
-import { parseWishes, type WishStatus } from "./wishesMarkdown";
+import { parseWishes, type ActiveWishStatus, type WishStatus } from "./wishesMarkdown";
 
-export type EditStatus = Exclude<WishStatus, "none">;
+export type EditStatus = ActiveWishStatus;
+export type InputEditStatus = EditStatus | "reopened";
 export type WishEdit =
-  | { type: "set"; line: number; textMd: string; status?: EditStatus; text?: string }
+  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null }
   | { type: "delete"; line: number; textMd: string }
-  | { type: "add"; sectionLine: number | null; status: EditStatus; text: string };
+  | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null };
 
 export class WishEditError extends Error {
   constructor(readonly code: "stale" | "unsupported") {
@@ -14,16 +15,25 @@ export class WishEditError extends Error {
   }
 }
 
-const MARKERS: Record<EditStatus, string> = { open: "⬜", partly: "🟡", done: "✅", reopened: "🔁" };
+const normalizeEditStatus = (status: InputEditStatus): EditStatus => (status === "reopened" ? "open" : status);
+const MARKERS: Record<EditStatus, string> = { open: "⬜", partly: "🟡", done: "✅" };
+const GFM_MARKERS: Record<EditStatus, string> = { open: "[ ]", partly: "[/]", done: "[x]" };
 // Only plain one-line bullets are edited; anything fancier is left to the file itself.
-const BULLET = /^(\s*[-*+] )(?:[✅🟡⬜🔁]️? ?)?(.*)$/u;
-// Matches the exact reopened-wish grammar from wishesMarkdown.ts on flattened statusText.
+const BULLET = /^(\s*[-*+] )(?:(\[[ /xX]\]) |[✅🟡⬜🔁]\uFE0F? ?)?(.*)$/u;
+const NOTE_SUB_BULLET = /^([ \t]+[-*+])[ \t]+Note:[ \t]+(.+)$/i;
+// Matches the exact legacy reopened-wish grammar on flattened statusText so edits strip stale `🔁` marks cleanly.
 const REOPENED_TAIL = /(\s+)(🔁\uFE0F?)$/u;
 const REOPENED_MID = /(?<=[.!?;:])(\s+)(🔁\uFE0F?)(?=\s)/gu;
 
 function oneLine(text: string): string {
   const value = text.replace(/\s+/g, " ").trim();
   if (!value || value.includes("<!--")) throw new WishEditError("unsupported");
+  return value;
+}
+
+function oneLineNote(note: string): string {
+  const value = note.replace(/\s+/g, " ").trim();
+  if (value.includes("<!--")) throw new WishEditError("unsupported");
   return value;
 }
 
@@ -102,15 +112,18 @@ function mapTextNodeChars(decoded: string, rawLine: string, startCol: number, en
 
 type EmphasisSpan = { start: number; end: number; delimLen: number };
 
-// Line range [start, end), HTML comment spans, flattened first-line statusText char map, and AST emphasis spans for `line`.
+// Line range [start, end), first-block end line, direct Note line, HTML comment spans, statusText char map, and AST emphasis spans.
 function itemMeta(markdown: string, line: number, rawLine?: string): {
   range: [number, number];
+  firstBlockEndLine: number;
+  noteLine: number | null;
   htmlEndCols: { endCol: number; value: string }[];
   statusChars: StatusChar[];
   emphasisSpans: EmphasisSpan[];
 } | null {
   const sourceText = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;
-  const lineText = rawLine ?? (sourceText.split(/\r?\n/)[line - 1] ?? "");
+  const splitLines = sourceText.split(/\r?\n/);
+  const lineText = rawLine ?? (splitLines[line - 1] ?? "");
   for (const block of fromMarkdown(sourceText).children) {
     if (block.type !== "list") continue;
     for (const item of block.children) {
@@ -120,6 +133,23 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
       const emphasisSpans: EmphasisSpan[] = [];
       let stopped = false;
       const first = item.children[0];
+      const firstBlockEndLine = first?.position?.end?.line ?? line;
+      let noteLine: number | null = null;
+      for (const child of item.children.slice(1)) {
+        if (child.type !== "list" || noteLine !== null) continue;
+        for (const sub of child.children) {
+          const sLine = sub.position?.start.line;
+          const eLine = sub.position?.end.line;
+          if (sLine === undefined || eLine !== sLine || sub.children.length !== 1 || sub.children[0]?.type !== "paragraph") {
+            continue;
+          }
+          const rawSub = splitLines[sLine - 1] ?? "";
+          if (NOTE_SUB_BULLET.test(rawSub)) {
+            noteLine = sLine;
+            break;
+          }
+        }
+      }
       const collect = (nodes: unknown[], inStatus: boolean) => {
         for (const raw of nodes) {
           const node = raw as {
@@ -170,13 +200,13 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
         }
       };
       if (first?.type === "paragraph") collect(first.children, true);
-      return { range: [line - 1, item.position.end.line], htmlEndCols, statusChars, emphasisSpans };
+      return { range: [line - 1, item.position.end.line], firstBlockEndLine, noteLine, htmlEndCols, statusChars, emphasisSpans };
     }
   }
   return null;
 }
 
-// Removes reopened `🔁` marks from `bodyBeforeMarker` using the exact AST `statusText` grammar from wishesMarkdown.ts.
+// Removes legacy reopened `🔁` marks from `bodyBeforeMarker` using the exact AST `statusText` grammar.
 function stripReopenedOnce(
   bodyBeforeMarker: string,
   restStartIdx: number,
@@ -302,7 +332,9 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const restoreBom = (text: string) => (hadBom && text && !text.startsWith("\uFEFF") ? `\uFEFF${text}` : text);
   if (edit.type === "add") {
     const model = parseWishes(markdown);
-    const text = `${MARKERS[edit.status]} ${oneLine(edit.text)}`;
+    const status = normalizeEditStatus(edit.status);
+    const text = `${MARKERS[status]} ${oneLine(edit.text)}`;
+    const noteText = typeof edit.note === "string" ? oneLineNote(edit.note) : "";
     // With no section named, a new wish goes to the last section of its own, never into "Waiting on the user".
     const section = edit.sectionLine === null
       ? model.sections.findLast((item) => !item.wishes.some((wish) => wish.waitingOnUser))
@@ -310,27 +342,33 @@ function applyOne(markdown: string, edit: WishEdit): string {
     const last = section?.wishes.at(-1);
     if (edit.sectionLine !== null && !last) throw new WishEditError("stale");
     if (!last) {
+      const noteBlock = noteText ? `  - Note: ${noteText}${newline}` : "";
       // A list with only "Waiting on the user" gets its own section placed before it, so the wish isn't nested under it.
       const waiting = model.sections.find((item) => item.wishes.some((wish) => wish.waitingOnUser));
       const at = waiting ? Number(waiting.id.replace("section-", "")) - 1 : -1;
       if (at >= 0 && /^#{1,6}\s/.test(bodyOf(lines[at] ?? "").replace(/^\uFEFF/, ""))) {
         if (at === 0 && lines[0]?.startsWith("\uFEFF")) lines[0] = lines[0].slice(1);
-        lines.splice(at, 0, `## Wishes${newline}`, newline, `- ${text}${newline}`, newline);
+        const inserted = [`## Wishes${newline}`, newline, `- ${text}${newline}`];
+        if (noteBlock) inserted.push(noteBlock);
+        inserted.push(newline);
+        lines.splice(at, 0, ...inserted);
         return restoreBom(lines.join(""));
       }
       const body = markdown.replace(/(?:\r?\n)*$/, "");
-      return `${body}${body ? `${newline}${newline}` : ""}## Wishes${newline}${newline}- ${text}${newline}`;
+      return `${body}${body ? `${newline}${newline}` : ""}## Wishes${newline}${newline}- ${text}${newline}${noteBlock}`;
     }
     const meta = itemMeta(markdown, last.line);
     const prefix = BULLET.exec(bodyOf(lines[last.line - 1] ?? "").replace(/^\uFEFF/, ""))?.[1];
     if (!meta || !prefix) throw new WishEditError("unsupported");
+    const indent = /^(\s*)/.exec(prefix)?.[1] ?? "";
     const { range } = meta;
     const prevIndex = range[1] - 1;
+    const insertedLines = noteText ? [`${prefix}${text}`, `${indent}  - Note: ${noteText}`] : [`${prefix}${text}`];
     if (prevIndex >= 0 && prevIndex < lines.length && !endingOf(lines[prevIndex] ?? "")) {
       lines[prevIndex] = `${lines[prevIndex]}${newline}`;
-      lines.splice(range[1], 0, `${prefix}${text}`);
+      lines.splice(range[1], 0, ...insertedLines.map((l, idx) => (idx < insertedLines.length - 1 ? `${l}${newline}` : l)));
     } else {
-      lines.splice(range[1], 0, `${prefix}${text}${newline}`);
+      lines.splice(range[1], 0, ...insertedLines.map((l) => `${l}${newline}`));
     }
     return lines.join("");
   }
@@ -341,51 +379,87 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const meta = itemMeta(markdown, edit.line, rawLineBody);
   const match = BULLET.exec(rawLineBody);
   if (!meta || !match) throw new WishEditError("unsupported");
-  const { range, htmlEndCols, statusChars, emphasisSpans } = meta;
+  const { range, firstBlockEndLine, noteLine, htmlEndCols, statusChars, emphasisSpans } = meta;
   if (edit.type === "delete") {
     lines.splice(range[0], range[1] - range[0]);
     return restoreBom(lines.join(""));
   }
-  const [, prefix = "- ", rest = ""] = match;
-  if (/^(\*{1,2}|_{1,2})[✅🟡⬜🔁]/u.test(rest)) throw new WishEditError("unsupported");
-  let parsed = parseTrailingMarker(rest);
-  // Authenticate any trailing marker against the CommonMark HTML AST span so code-span text is never touched.
-  if (parsed.marker) {
-    const markerIdx = rawLineBody.lastIndexOf(parsed.marker.raw);
-    const expectedEndCol = markerIdx >= 0 ? markerIdx + parsed.marker.raw.length + 1 : -1;
-    const authenticated = htmlEndCols.some((span) => span.value === parsed.marker!.raw && span.endCol === expectedEndCol);
-    if (!authenticated) {
-      parsed = { text: rest.trim(), bodyBeforeMarker: rest, marker: null, leadingSpaces: "", trailingSpaces: "", markerSuffix: "" };
+
+  const [, prefix = "- ", gfmBox, rest = ""] = match;
+  const wishIndent = /^(\s*)/.exec(prefix)?.[1] ?? "";
+  const headlineChanged = edit.status !== undefined || edit.text !== undefined;
+  let parsedMarkerRaw: string | null = null;
+  let nextLineBody = rawLineBody;
+
+  if (headlineChanged) {
+    if (/^(\*{1,2}|_{1,2})[✅🟡⬜🔁]/u.test(rest)) throw new WishEditError("unsupported");
+    let parsed = parseTrailingMarker(rest);
+    // Authenticate any trailing marker against the CommonMark HTML AST span so code-span text is never touched.
+    if (parsed.marker) {
+      const markerIdx = rawLineBody.lastIndexOf(parsed.marker.raw);
+      const expectedEndCol = markerIdx >= 0 ? markerIdx + parsed.marker.raw.length + 1 : -1;
+      const authenticated = htmlEndCols.some((span) => span.value === parsed.marker!.raw && span.endCol === expectedEndCol);
+      if (!authenticated) {
+        parsed = { text: rest.trim(), bodyBeforeMarker: rest, marker: null, leadingSpaces: "", trailingSpaces: "", markerSuffix: "" };
+      }
+    }
+    parsedMarkerRaw = parsed.marker?.raw ?? null;
+    const marker = parsed.marker ? (edit.text === undefined ? parsed.markerSuffix : `${parsed.leadingSpaces}${parsed.marker.raw}`) : "";
+    // The text field shows the wish's first paragraph, so only a one-line paragraph is rewritten.
+    if (edit.text !== undefined && parsed.text !== edit.textMd.trim()) throw new WishEditError("unsupported");
+    const status: WishStatus = edit.status !== undefined ? normalizeEditStatus(edit.status) : wish.status;
+    const markerToken = status === "none" ? "" : gfmBox ? GFM_MARKERS[status] : MARKERS[status];
+    const statusPrefix = status === "none" ? "" : `${markerToken} `;
+    const restStartIdx = rawLineBody.length - rest.length;
+    const continuationLines = range[1] > edit.line ? lines.slice(edit.line, range[1]).join("") : "";
+    let body: string;
+    if (edit.text === undefined) {
+      body = edit.status
+        ? stripReopenedByStatusChars(parsed.bodyBeforeMarker, restStartIdx, statusChars, emphasisSpans, statusPrefix, continuationLines)
+        : parsed.bodyBeforeMarker;
+    } else {
+      const nextOneLine = oneLine(edit.text);
+      const probeLine = `- ${statusPrefix}${nextOneLine}`;
+      const nextMeta = itemMeta(`${probeLine}\n`, 1, probeLine);
+      body = stripReopenedByStatusChars(nextOneLine, 2 + statusPrefix.length, nextMeta?.statusChars ?? [], nextMeta?.emphasisSpans ?? [], statusPrefix);
+    }
+    const ending = endingOf(original);
+    nextLineBody = status === "none" ? `${prefix}${body}${marker}` : `${prefix}${markerToken} ${body}${marker}`;
+    lines[edit.line - 1] = `${lineBom}${nextLineBody}${ending}`;
+  }
+
+  if (edit.note !== undefined) {
+    const nextNote = edit.note === null ? "" : oneLineNote(edit.note);
+    if (nextNote === "") {
+      if (noteLine !== null) {
+        lines.splice(noteLine - 1, 1);
+      }
+    } else if (noteLine !== null) {
+      const prevLine = lines[noteLine - 1] ?? "";
+      const prevEnding = endingOf(prevLine);
+      const noteMatch = NOTE_SUB_BULLET.exec(bodyOf(prevLine));
+      const notePrefix = noteMatch?.[1] ?? `${wishIndent}  -`;
+      lines[noteLine - 1] = `${notePrefix} Note: ${nextNote}${prevEnding}`;
+    } else {
+      const insertAt = firstBlockEndLine;
+      const prevIdx = insertAt - 1;
+      const noteLineText = `${wishIndent}  - Note: ${nextNote}`;
+      if (prevIdx >= 0 && prevIdx < lines.length && !endingOf(lines[prevIdx] ?? "")) {
+        lines[prevIdx] = `${lines[prevIdx]}${newline}`;
+        lines.splice(insertAt, 0, noteLineText);
+      } else {
+        lines.splice(insertAt, 0, `${noteLineText}${newline}`);
+      }
     }
   }
-  const marker = parsed.marker ? (edit.text === undefined ? parsed.markerSuffix : `${parsed.leadingSpaces}${parsed.marker.raw}`) : "";
-  // The text field shows the wish's first paragraph, so only a one-line paragraph is rewritten.
-  if (edit.text !== undefined && parsed.text !== edit.textMd.trim()) throw new WishEditError("unsupported");
-  const status = edit.status ?? wish.status;
-  const restStartIdx = rawLineBody.length - rest.length;
-  const statusPrefix = status === "none" ? "" : `${MARKERS[status]} `;
-  const continuationLines = range[1] > edit.line ? lines.slice(edit.line, range[1]).join("") : "";
-  let body: string;
-  if (edit.text === undefined) {
-    body = edit.status
-      ? stripReopenedByStatusChars(parsed.bodyBeforeMarker, restStartIdx, statusChars, emphasisSpans, statusPrefix, continuationLines)
-      : parsed.bodyBeforeMarker;
-  } else {
-    const nextOneLine = oneLine(edit.text);
-    const probeLine = `- ${statusPrefix}${nextOneLine}`;
-    const nextMeta = itemMeta(`${probeLine}\n`, 1, probeLine);
-    body = stripReopenedByStatusChars(nextOneLine, 2 + statusPrefix.length, nextMeta?.statusChars ?? [], nextMeta?.emphasisSpans ?? [], statusPrefix);
-  }
-  const ending = endingOf(original);
-  const nextLineBody = status === "none" ? `${prefix}${body}${marker}` : `${prefix}${MARKERS[status]} ${body}${marker}`;
-  lines[edit.line - 1] = `${lineBom}${nextLineBody}${ending}`;
+
   const out = lines.join("");
   // Reject edits that cause an existing PA marker to be swallowed into HTML/code syntax.
-  if (parsed.marker) {
+  if (headlineChanged && parsedMarkerRaw) {
     const afterMeta = itemMeta(out, edit.line, nextLineBody);
-    const markerIdx = nextLineBody.lastIndexOf(parsed.marker.raw);
-    const expectedEndCol = markerIdx >= 0 ? markerIdx + parsed.marker.raw.length + 1 : -1;
-    const stillHtml = afterMeta?.htmlEndCols.some((span) => span.value === parsed.marker!.raw && span.endCol === expectedEndCol) ?? false;
+    const markerIdx = nextLineBody.lastIndexOf(parsedMarkerRaw);
+    const expectedEndCol = markerIdx >= 0 ? markerIdx + parsedMarkerRaw.length + 1 : -1;
+    const stillHtml = afterMeta?.htmlEndCols.some((span) => span.value === parsedMarkerRaw && span.endCol === expectedEndCol) ?? false;
     if (!stillHtml) throw new WishEditError("unsupported");
   }
   return out;

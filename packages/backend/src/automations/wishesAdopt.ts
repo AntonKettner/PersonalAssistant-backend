@@ -93,6 +93,9 @@ export function adoptWishesText(
     status: string;
     markerId: string | null;
     markerNoteId: number | null;
+    markerWishIds: string[];
+    markerWishCoverage: "full" | "partial";
+    markerExtraTokens: readonly string[];
     bodyBeforeMarker: string;
     leadingSpaces: string;
     trailingSpaces: string;
@@ -126,6 +129,9 @@ export function adoptWishesText(
       status: wish.status,
       markerId,
       markerNoteId,
+      markerWishIds: authed && parsed.marker ? parsed.marker.wishIds : [],
+      markerWishCoverage: authed && parsed.marker ? parsed.marker.wishCoverage : "full",
+      markerExtraTokens: authed && parsed.marker ? parsed.marker.extraTokens : [],
       bodyBeforeMarker: authed ? parsed.bodyBeforeMarker : rawBody,
       leadingSpaces: authed ? parsed.leadingSpaces : "",
       trailingSpaces: authed ? parsed.trailingSpaces : "",
@@ -185,7 +191,12 @@ export function adoptWishesText(
     const reserved = reservedIndexById.get(c.markerId);
     if (rekeyAllIds.has(c.markerId) || seenIds.has(c.markerId) || (reserved !== undefined && reserved !== c.index)) {
       const id = alloc(allIds);
-      const markerRaw = formatPaMarker(id, c.markerNoteId);
+      const markerRaw = formatPaMarker(id, {
+        noteId: c.markerNoteId,
+        wishIds: c.markerWishIds,
+        wishCoverage: c.markerWishCoverage,
+        extraTokens: c.markerExtraTokens,
+      });
       lines[c.index] = `${c.bom}${c.bodyBeforeMarker}${c.leadingSpaces}${markerRaw}${c.trailingSpaces}${c.ending}`;
       allIds.add(id);
       seenIds.add(id);
