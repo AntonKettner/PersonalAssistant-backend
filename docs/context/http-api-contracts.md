@@ -1,0 +1,38 @@
+# Local HTTP API, Contracts & Boot Lifecycle (`backend/`)
+
+## Runtime Boot & Supervision (`packages/backend/src/main.ts`)
+- **Single-writer lock:** Acquires `flock(LOCK_EX | LOCK_NB)` on `stateDir/backend.lock` via `packages/shared/src/lock.ts` (SQLite file locks do not block a second Bun writer).
+- **Unix socket:** Binds `0600` `pa.sock` under umask `0177` (`serveApi` in `packages/backend/src/api/server.ts`, `idleTimeout: 0` so SSE streams survive).
+  - **Hard 104-byte socket path limit:** Startup exits with code `78` (`EXIT_CONFIG`) if `Buffer.byteLength(socketPath) >= 104` — this is why tests need `TMPDIR=/tmp`.
+- **Supervised mode (`PA_SUPERVISED=1`):** Reads newline-delimited `StdinSecretsFrameSchema` frames from Electron via `packages/backend/src/core/secrets.ts`; stdin EOF triggers clean shutdown within `1s`.
+- **Settings & reload (`packages/backend/src/core/settings.ts`):** Pure lexical `loadValidated`, `fs.watch` live reload (keeps last-good config on invalid edit), serialized `updateRoutes` mutex. Templates live in `config/config.example.yaml` and `config/routes.example.yaml`.
+- **Security & confinement (`packages/shared/src/paths.ts`, `packages/backend/src/core/safety.ts`):** Write/read-time `assertConfinedPath` enforces `target -> routeRoot -> allowedRoots`; `appendGitExclude` is the sole `.git/info/exclude` exception.
+
+## Shared Contracts & SQLite Schema (`packages/shared/`)
+- **DTOs & Zod schemas:** `packages/shared/src/schemas.ts`, `packages/shared/src/todos.ts`, `packages/shared/src/threads.ts`, re-exported from `packages/shared/src/index.ts`.
+- **Database migrations:** `packages/shared/src/sql.ts` holds `STATE_DB_OPEN_PRAGMAS` and ordered `MIGRATIONS` (currently through migration 13: `project_parent_suggestions`), applied by `packages/backend/src/core/state.ts`.
+- **Child env hygiene:** `packages/shared/src/env.ts` (`buildChildEnv`, `buildProviderEnv`) sanitizes env for every spawned process.
+
+## HTTP Route Families (`packages/backend/src/api/server.ts`)
+- **Health, config & SSE:** `GET /api/health`, `GET /api/doctor`, `GET/PUT /api/config`, `GET/PUT /api/routes`, `GET /api/secrets/status`, `POST /api/onboarding/complete`, `GET /api/events` (SSE via `packages/backend/src/api/events.ts`).
+- **Meetings & triage:** `GET /api/inbox`, `GET /api/history`, `GET /api/meetings/projects`, `GET /api/meetings/:noteId`, `POST /api/meetings/sync`, `POST /api/meetings/dry-run`, `POST /api/meetings/:noteId/retry`, `POST /api/triage/:id/apply`.
+- **Wishes & project tree:**
+  - `GET /api/chat-wishes`, `POST /api/chat-wishes/fold`, `POST /api/chat-wishes/edit/(begin|touch|end)`, `POST /api/chat-wishes/wishes`, `POST /api/chat-wishes/projects`, `POST /api/chat-wishes/projects/remove`.
+  - `POST /api/projects/parent`, `GET/POST /api/projects/parent-suggestions`.
+- **To-Dos & Activity:**
+  - `GET /api/todos`, `POST /api/todos/edit/(begin|touch|end)`, `POST /api/todos/items`.
+  - `GET /api/activity`, `POST /api/activity/undo`.
+- **Threads & voice:**
+  - `GET/POST /api/threads`, `GET /api/threads/:id`, `POST /api/threads/:id/messages`, `PUT /api/threads/:id/category`, `PUT /api/threads/voice-target`, `GET/POST/PATCH/DELETE /api/thread-categories`.
+  - `POST /api/voice/dispatch`, `POST /api/voice/launch/:id/consume`.
+- **Providers, automations & usage:**
+  - `GET /api/providers`, `POST /api/providers/:id/reset`, `GET/PUT /api/automations/settings`.
+  - `GET/PUT /api/usage/settings`, `GET /api/usage/(limits|history|activity|features|rates)`.
+- **Limits & errors:** 1 MB body cap (`413 PAYLOAD_TOO_LARGE`); Zod failures return `400 VALIDATION_ERROR`; registry conflicts return `409 CONFLICT`.
+
+## CLI & Cross-Repo Checklist
+- **CLI (`packages/cli/src/main.ts`, `packages/cli/src/client.ts`):** `pa health | voice dispatch | voice launch | meetings sync | triage apply` over `pa.sock`.
+- **When adding/changing an endpoint:**
+  1. Update `packages/shared/src/schemas.ts`, `packages/backend/src/api/server.ts`, `packages/backend/test/api.test.ts`, and `packages/shared/test/contracts.test.ts`.
+  2. Wire the app side in `app/src/helpers/paThreadsIpc.js` (or `app/src/helpers/paMeetingFiling.js`), `app/preload.js`, and `app/src/types/electron.ts`.
+- **Tests:** `TMPDIR=/tmp bun test packages/shared/test/contracts.test.ts packages/shared/test/lock.test.ts packages/backend/test/api.test.ts packages/cli/test/cli.test.ts`

@@ -9,6 +9,7 @@
   "scripts": {
     "typecheck": "tsc -b packages/shared packages/backend packages/cli",
     "test": "bun test packages/shared packages/backend packages/cli",
+    "context:check": "bun scripts/check-context-paths.ts",
     "build:helper": "mkdir -p packages/native/bin && swiftc -O -target arm64-apple-macos14.0 packages/native/macos-helper.swift -o packages/native/bin/macos-helper",
     "build:backend-bin": "bun build --compile packages/backend/src/main.ts --outfile dist/bin/pa-backend",
     "build:cli-bin": "bun build --compile packages/cli/src/main.ts --outfile dist/bin/pa",
