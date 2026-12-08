@@ -1,0 +1,40 @@
+# Wishes, To-Dos, Registry, Writer & Activity Log (`backend/`)
+
+## Architecture (Post C0–C6 + Slices 6–7)
+Every project's to-dos, wishes, and timeline flow through **one** registry, **one** file map, **one** per-project FIFO lock, **one** writer, and **one** append-only activity log indexed in SQLite.
+
+## Project Registry, Nesting & File Map (C1a, C1b, Slices 6–7)
+- **Registry (`packages/backend/src/core/registry.ts`):** Single project list in SQLite (`project_registry`, `project_alias`, migration 9) unifying `routes.yaml` routes, T3 projects, and manually added Wishes folders.
+  - Stable IDs (`SlugIdSchema`), aliases on move/rename, `t3_status` (`verified | ambiguous | missing`), `wishesEligible`.
+  - Tri-state `parentOverride` (`""` explicit top-level detach, `null` automatic filesystem nesting, `<parentId>` manual parent) with cycle detection (`setParentResult`).
+- **AI parent suggestions (`packages/backend/src/core/parentSuggestions.ts`):** Migration 13 (`project_parent_suggestions`), wired via `registry.onInserted` in `packages/backend/src/main.ts`.
+  - Uses metadata-first candidate ranking, cycle/staleness guards, and manual-parent reconciliation.
+- **Folder & file map (`packages/backend/src/core/fileMap.ts`):** Manages per-project `.personal-assistant/` (`config.yaml`, `.git/info/exclude`, `history/` backups).
+  - Merges discovered `.todos/` / `.chat-wishes/` / `.meetings/` with overrides and enforces the 3-tier write policy (`file_write_allowances`, migration 10).
+- **Catalog (`packages/backend/src/core/catalog.ts`):** Read-only project catalog facade used by routing and threads.
+
+## Markers, AST Parser & Silent Adoption (C2, C4)
+- **Markers (`packages/backend/src/core/markers.ts`):** Canonical grammar `<!-- pa id=<id> -->` / `<!-- pa id=<id> n=<noteId> -->`, legacy `pa:n` support, BOM-invariant ownership hashes.
+- **To-Dos (`packages/backend/src/todos/parser.ts`, `packages/backend/src/todos/adopt.ts`, `packages/backend/src/todos/todos.ts`, `packages/backend/src/todos/todosEdit.ts`):** CommonMark AST parser supporting nested tasks and hard breaks.
+  - Silent adoption saves a permanent pre-adoption snapshot in `.personal-assistant/history/pre-adoption/` and skips while editor sessions are open (`createTodoSessions`).
+- **Wishes (`packages/backend/src/automations/wishesMarkdown.ts`, `packages/backend/src/automations/wishesAdopt.ts`, `packages/backend/src/automations/wishesEdit.ts`):** Parses checklists, review lines (`Change:` / `Council:`), and multi-source badges (`wish.sources`), preserving markers on inline edits.
+
+## Single Writer, Activity Log & Undo (C3, C6)
+- **Project lock (`packages/backend/src/core/projectLock.ts`):** Per-project FIFO adopt-to-apply mutex (`withProject`) shared by thread extraction, meeting extraction, app edits, and undo.
+- **Writer (`packages/backend/src/core/writer.ts`):** Pure writers for to-dos, wishes, and timeline plus stateful `storeAndApply`, cross-file ID removal, open-editor deferral, and sweeper reconciliation.
+- **Activity log & SQLite index (`packages/backend/src/core/activityLog.ts`, `packages/backend/src/core/activityIndex.ts`):** Append-only `.personal-assistant/log/YYYY-MM.jsonl` synced incrementally into migration 11 tables (`activity_events`, `item_index`, `item_tombstones`, `project_log_cursor`).
+- **Activity API & Undo (`packages/backend/src/core/activityApi.ts`):** `GET /api/activity` and `POST /api/activity/undo` with per-item and whole-source undo across all 6 item kinds (`todo.add`, `todo.done`, `wish.add`, `wish.status`, `wish.detail`, `progress.add`).
+  - Returns structured refusal codes from `UndoRefusalReasonSchema` (12 codes, e.g. `changed_by_user`, `changed_by_later_entry`, `file_readonly`, `has_children`, `editor_open`, `already_undone`).
+- **Legacy migration (`packages/backend/src/core/ownershipMigrator.ts`):** One-way migrator from pre-C3 multi-store ownership fields.
+
+## Thread Extraction Pipeline (C0, C4)
+- **Orchestrator (`packages/backend/src/automations/chatWishes.ts`):** Polls T3 threads into project inbox, enforces C0 exponential failure backoff (pauses after 5 consecutive failures; manual fold resets), caps threads at 80% of daily budget to preserve 20% meeting headroom, and yields to pending meetings.
+- **Inbox, digest & extractor:**
+  - `packages/backend/src/core/inbox.ts` (migration 12 `inbox_ack`, reads legacy `.chat-wishes/cache.md` or `.personal-assistant/inbox/YYYY-MM.jsonl`).
+  - `packages/backend/src/core/digest.ts` (~40k-token budget) -> `packages/backend/src/core/extractThreads.ts` (flat structured schema, quote checks, `lastStatusTs` ordering).
+- **Deleted legacy trap:** Do NOT look for old whole-file wishes merge (`foldPrompt` / `FoldSchema` / `MIN_KEPT_RATIO`) or C2 multi-store ownership sync (`applyNoteOwnershipUpdates`, `pendingTodos`) — both were replaced in C3/C4.
+
+## Targeted Tests
+- `TMPDIR=/tmp bun test packages/backend/test/registry.test.ts packages/backend/test/fileMap.test.ts packages/backend/test/projectTree.test.ts packages/backend/test/parentSuggestions.test.ts`
+- `TMPDIR=/tmp bun test packages/backend/test/parserAdoption.test.ts packages/backend/test/writerLog.test.ts packages/backend/test/threadsExtraction.test.ts packages/backend/test/activityApi.test.ts`
+- `TMPDIR=/tmp bun test packages/backend/test/todos.test.ts packages/backend/test/todosEdit.test.ts packages/backend/test/chatWishes.test.ts packages/backend/test/wishesMarkdown.test.ts`

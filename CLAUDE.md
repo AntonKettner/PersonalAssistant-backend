@@ -1,4 +1,4 @@
-# PersonalAssistant
+# PersonalAssistant (`backend/`)
 
 Repo-centric macOS desktop application and local control plane built with TypeScript, Bun, React, Tailwind CSS, Electron, and Swift.
 
@@ -10,4 +10,34 @@ Repo-centric macOS desktop application and local control plane built with TypeSc
 - **Privacy & Repo Hygiene:** Keep this repository completely free of real personal names, private project paths, meeting transcripts, API keys, or secrets. Runtime config lives in `~/.config/personal-assistant/`, encrypted secrets live in Electron `safeStorage` (`secrets.enc`), and state lives in `~/.local/state/personal-assistant/`.
 - **Git Commits:** Never include `Co-Authored-By:` or AI attribution trailers in commit messages. Never commit `dist/` artifacts.
 - **Overnight Context:** Record completed milestones, council scores, and decisions in `docs/BUILD_CONTEXT.md`.
-- **Verification:** Run `bun run typecheck && bun test` after edits before committing.
+- **Verification:** Run `bun run typecheck && TMPDIR=/tmp bun test && bun run context:check` after edits before committing (`TMPDIR=/tmp` keeps Unix socket paths under macOS's 104-byte limit).
+
+## Entry-Point Index
+
+| Subsystem / Flow | Entry Points | Tests | Context Card |
+| --- | --- | --- | --- |
+| Daemon boot & lock | `packages/backend/src/main.ts`, `packages/shared/src/lock.ts`, `packages/backend/src/core/settings.ts` | `packages/shared/test/lock.test.ts` | `docs/context/http-api-contracts.md` |
+| Local HTTP API & SSE | `packages/backend/src/api/server.ts`, `packages/backend/src/api/events.ts`, `packages/shared/src/schemas.ts` | `packages/backend/test/api.test.ts` | `docs/context/http-api-contracts.md` |
+| Shared DTOs & SQLite DDL | `packages/shared/src/schemas.ts`, `packages/shared/src/sql.ts`, `packages/backend/src/core/state.ts` | `packages/shared/test/contracts.test.ts` | `docs/context/http-api-contracts.md` |
+| Path confinement & Git safety | `packages/shared/src/paths.ts`, `packages/backend/src/core/safety.ts`, `packages/shared/src/env.ts` | `packages/backend/test/backend.test.ts` | `docs/context/http-api-contracts.md` |
+| Project registry & nesting | `packages/backend/src/core/registry.ts`, `packages/backend/src/core/fileMap.ts`, `packages/backend/src/core/parentSuggestions.ts` | `packages/backend/test/registry.test.ts`, `packages/backend/test/projectTree.test.ts`, `packages/backend/test/parentSuggestions.test.ts` | `docs/context/wishes-todos-writer.md` |
+| Markers, parser & adoption | `packages/backend/src/core/markers.ts`, `packages/backend/src/todos/parser.ts`, `packages/backend/src/todos/adopt.ts` | `packages/backend/test/parserAdoption.test.ts` | `docs/context/wishes-todos-writer.md` |
+| Single writer & activity log | `packages/backend/src/core/writer.ts`, `packages/backend/src/core/projectLock.ts`, `packages/backend/src/core/activityLog.ts` | `packages/backend/test/writerLog.test.ts` | `docs/context/wishes-todos-writer.md` |
+| Activity API & undo (C6) | `packages/backend/src/core/activityApi.ts`, `packages/backend/src/core/activityIndex.ts` | `packages/backend/test/activityApi.test.ts` | `docs/context/wishes-todos-writer.md` |
+| Wishes & thread extraction (C4) | `packages/backend/src/automations/chatWishes.ts`, `packages/backend/src/core/extractThreads.ts`, `packages/backend/src/core/inbox.ts` | `packages/backend/test/threadsExtraction.test.ts`, `packages/backend/test/chatWishes.test.ts` | `docs/context/wishes-todos-writer.md` |
+| Wishes markdown & inline edit | `packages/backend/src/automations/wishesMarkdown.ts`, `packages/backend/src/automations/wishesEdit.ts`, `packages/backend/src/automations/wishesAdopt.ts` | `packages/backend/test/wishesMarkdown.test.ts` | `docs/context/wishes-todos-writer.md` |
+| To-Dos read & inline edit | `packages/backend/src/todos/todos.ts`, `packages/backend/src/todos/todosEdit.ts`, `packages/shared/src/todos.ts` | `packages/backend/test/todos.test.ts`, `packages/backend/test/todosEdit.test.ts` | `docs/context/wishes-todos-writer.md` |
+| OpenWhispr ingest & watcher | `packages/backend/src/ingest/openwhispr/db.ts`, `packages/backend/src/ingest/openwhispr/watcher.ts`, `packages/backend/src/ingest/openwhispr/executor.ts` | `packages/backend/test/meetingsExtraction.test.ts` | `docs/context/meetings-ingest.md` |
+| Meeting extraction (C5) & triage | `packages/backend/src/core/extractMeetings.ts`, `packages/backend/src/core/triage.ts`, `packages/backend/src/core/router.ts` | `packages/backend/test/meetingsExtraction.test.ts`, `packages/backend/test/routing.test.ts` | `docs/context/meetings-ingest.md` |
+| Providers & CLI PATH runner | `packages/backend/src/core/providers.ts`, `packages/backend/src/core/secrets.ts` | `packages/backend/test/backend.test.ts` | `docs/context/providers-threads-usage-testing.md` |
+| T3 threads & voice dispatch | `packages/backend/src/threads/service.ts`, `packages/backend/src/threads/t3.ts`, `packages/backend/src/voice/dispatch.ts` | `packages/backend/test/threads.test.ts`, `packages/backend/test/voice.test.ts` | `docs/context/providers-threads-usage-testing.md` |
+| Usage limits, history & pricing | `packages/backend/src/usage/limits.ts`, `packages/backend/src/usage/history.ts`, `packages/backend/src/usage/features.ts` | `packages/backend/test/usage.test.ts` | `docs/context/providers-threads-usage-testing.md` |
+| `pa` CLI & macOS helper | `packages/cli/src/main.ts`, `packages/cli/src/client.ts`, `packages/native/macos-helper.swift` | `packages/cli/test/cli.test.ts` | `docs/context/http-api-contracts.md` |
+
+## On-Demand Context Cards (Load Lazily)
+
+- Read `docs/context/wishes-todos-writer.md` before touching registry, `.personal-assistant/` file maps, markers, parser/adoption, writer, activity log/undo, wishes, or to-dos.
+- Read `docs/context/meetings-ingest.md` before touching OpenWhispr SQLite ingest, meeting watcher/executor, C5 meeting extraction, routing, or triage.
+- Read `docs/context/http-api-contracts.md` before adding/changing HTTP endpoints, Zod DTOs, SQLite migrations, SSE events, or `pa` CLI commands.
+- Read `docs/context/providers-threads-usage-testing.md` before touching provider CLI spawning, T3 threads, voice dispatch, usage/insights, or running tests.
+- Reference config templates in `config/*.example.yaml`; `docs/BUILD_CONTEXT.md` holds milestone history (C0–C6, Slices 6–7). `specs/` are early design specs (note: Downloads ingest in `specs/04-ingest-downloads.md` was never built).
