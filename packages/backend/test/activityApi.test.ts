@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { stringify } from "yaml";
 import { parseWishes } from "../src/automations/wishesMarkdown";
 import { createActivityApi } from "../src/core/activityApi";
-import { getIndexedItem, isItemTombstoned } from "../src/core/activityIndex";
+import { getIndexedItem, indexLogEvents, isItemTombstoned } from "../src/core/activityIndex";
 import { type SourceRef } from "../src/core/activityLog";
 import { createProjectLocks } from "../src/core/projectLock";
 import { createProjectRegistry } from "../src/core/registry";
@@ -259,6 +259,32 @@ describe("C6: Activity API, undo, refusal reasons, and multi-source wishes", () 
     const editorRes = await env.api.undoActivity({ projectId: "alpha", storedEventId: ev1Id, itemId: "todo-1" });
     expect(editorRes.ok).toBe(false);
     expect(editorRes.error).toBe("editor_open");
+  });
+
+  test("direct undo refuses an added to-do whose meeting stamp changed", async () => {
+    const env = makeEnv("pa-c6-stamp-");
+    const ts = "2026-12-01T10:00:00Z";
+    const source = { kind: "meeting" as const, noteId: 42, occurredAt: ts };
+    const file = ".todos/README.md";
+    const path = join(env.alpha, file);
+    const text = "Verify rollout";
+    writeFileSync(path, `- [ ] ${text} <!-- pa id=stamped n=42 -->\n`);
+    indexLogEvents(env.db, "alpha", [
+      { v: 1, type: "stored", eventId: "stamped-stored", ts, source, items: [
+        { kind: "todo.add", id: "stamped", file, text, noteId: 42 },
+      ] },
+      { v: 1, type: "applied", eventId: "stamped-applied", storedEventId: "stamped-stored", ts, source,
+        kind: "todo.add", itemId: "stamped", file, text },
+    ]);
+    const listed = () => env.api.listActivity({ projectId: "alpha" }).groups[0]?.items[0];
+    expect(listed()?.canUndo).toBe(true);
+
+    const changed = `- [ ] ${text} <!-- pa id=stamped n=43 -->\n`;
+    writeFileSync(path, changed);
+    expect(listed()).toMatchObject({ canUndo: false, undoRefusalReason: "changed_by_user" });
+    const result = await env.api.undoActivity({ projectId: "alpha", storedEventId: "stamped-stored", itemId: "stamped" });
+    expect(result).toMatchObject({ ok: false, error: "changed_by_user" });
+    expect(readFileSync(path, "utf8")).toBe(changed);
   });
 
   test("parseWishes collects multiple thread and meeting sources per wish", () => {

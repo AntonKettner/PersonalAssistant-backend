@@ -6,13 +6,14 @@ import { join } from "node:path";
 import { stringify } from "yaml";
 import { parseWishes } from "../src/automations/wishesMarkdown";
 import { getIndexedItem, listOwnedItemsForSource } from "../src/core/activityIndex";
-import { readProjectLog } from "../src/core/activityLog";
-import { type ExtractedMeetingItem, type MeetingExtraction } from "../src/core/extractMeetings";
+import { LogItemSchema, readProjectLog } from "../src/core/activityLog";
+import { MeetingExtractionSchema, type ExtractedMeetingItem, type MeetingExtraction } from "../src/core/extractMeetings";
 import { PA_DIR } from "../src/core/fileMap";
-import { createProviderRunner, type Complete } from "../src/core/providers";
+import { createProviderRunner, providerSchemaJson, type Complete } from "../src/core/providers";
 import { loadSettings } from "../src/core/settings";
 import { openState } from "../src/core/state";
 import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
+import { MeetingReplayOutputSchema } from "../src/ingest/openwhispr/executor";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
 import { parseTodoLines } from "../src/todos/parser";
 
@@ -43,11 +44,74 @@ function mItem(partial: Partial<ExtractedMeetingItem> & Pick<ExtractedMeetingIte
     requester: null,
     owner: null,
     due: null,
+    responsibility: null,
+    timing: null,
     date: null,
     event: null,
     ...partial,
   };
 }
+
+test("pre-upgrade replay output and to-do activity remain readable", () => {
+  const { responsibility: _responsibility, timing: _timing, ...legacy } = mItem({
+    kind: "todo.add", quote: "prepare the checklist", text: "Prepare the checklist",
+  });
+  const cached = { summary_md: "A checklist is needed.", items: [legacy] };
+  expect(MeetingExtractionSchema.safeParse(cached).success).toBe(false);
+  expect(MeetingReplayOutputSchema.parse(cached)).toEqual({
+    ...cached, items: [{ ...legacy, responsibility: null, timing: null }],
+  });
+  const logItem = { kind: "todo.add", id: "task0001", file: "todos.md", text: "Prepare the checklist" } as const;
+  expect(LogItemSchema.parse(logItem)).toEqual(logItem);
+});
+
+test("the extraction provider schema closes root and nested objects", () => {
+  const json = providerSchemaJson(MeetingExtractionSchema);
+  expect(json.match(/"additionalProperties":false/g)).toHaveLength(2);
+  expect(json).not.toContain('"$schema"');
+});
+
+test("meeting sync writes responsibility and timing to the to-do and activity log", async () => {
+  const h = makeHarness();
+  const mine = "Run the smoke test once the build finishes";
+  const waiting = "The release team will send the sign-off tomorrow";
+  const alreadyTagged = "Waiting on the reviewer by Friday";
+  const unassigned = "Wait for the acknowledgment";
+  const unnamed = "Waiting on the final sign-off";
+  h.addNote(41, { title: "Release planning", transcript: [mine, waiting, alreadyTagged, unassigned, unnamed].join("\n") });
+  let prompt = "";
+  h.setHandler((_task, text): MeetingExtraction => {
+    prompt = text;
+    return { summary_md: "Release follow-up", items: [
+      mItem({ kind: "todo.add", quote: mine, text: "Run the smoke test", responsibility: "mine", timing: "once the build\nfinishes" }),
+      mItem({ kind: "todo.add", quote: waiting, text: "Send the sign-off", owner: "release team", responsibility: "waiting_on", due: "tomorrow", timing: "Tomorrow" }),
+      mItem({ kind: "todo.add", quote: alreadyTagged, text: alreadyTagged, owner: "reviewer", responsibility: "waiting_on", due: "friday", timing: "Friday" }),
+      mItem({ kind: "todo.add", quote: unassigned, text: unassigned, responsibility: "waiting_on", timing: "today 13:30" }),
+      mItem({ kind: "todo.add", quote: unnamed, text: unnamed, owner: "release team", responsibility: "waiting_on",
+        timing: "after [stage 2] <!-- next build" }),
+    ] };
+  });
+  expect((await h.watcher.sync({ dryRun: false, noteId: 41, forceResync: false })).processed).toEqual([41]);
+  for (const instruction of ["`mine`", "`waiting_on`", "`now`", "`today 13:30`", "No duplicates", "No false done", "Verbatim quote", "Sensible placement"]) {
+    expect(prompt).toContain(instruction);
+  }
+  const tasks = parseTodoLines(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).tasks;
+  expect(tasks.map(({ text, marker }) => [text, marker?.noteId])).toEqual([
+    ["Run the smoke test [when: once the build finishes]", 41],
+    ["[waiting on release team] Send the sign-off [due: tomorrow]", 41],
+    [alreadyTagged, 41],
+    ["[waiting on] Wait for the acknowledgment [when: today 13:30]", 41],
+    ["Waiting on the final sign-off (release team) [when: after (stage 2) next build]", 41],
+  ]);
+  const stored = readProjectLog(h.alphaRoot, [h.root]).find(({ event }) => event.type === "stored")?.event;
+  expect(stored?.type === "stored" ? stored.items : []).toMatchObject([
+    { kind: "todo.add", responsibility: "mine", timing: "once the build finishes" },
+    { kind: "todo.add", responsibility: "waiting_on", timing: "Tomorrow" },
+    { kind: "todo.add", responsibility: "waiting_on", timing: "Friday" },
+    { kind: "todo.add", responsibility: "waiting_on", timing: "today 13:30" },
+    { kind: "todo.add", responsibility: "waiting_on", timing: "after (stage 2) next build" },
+  ]);
+});
 
 function makeHarness(options?: {
   dailyCap?: number;

@@ -3,8 +3,8 @@ import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import {
   type ApiError, DoctorResponseSchema, getUntrustedProviders, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
-  MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsProjectsResponseSchema, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus, type TriageKind,
-  type ProviderErrorKind, type ProviderId, ProviderIdSchema, type ProjectRoute, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
+  MeetingActionsRequestSchema, MeetingDetailResponseSchema, type MeetingHistoryDto, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsProjectsResponseSchema, MeetingsSyncResponseSchema, MeetingsSyncSchema, type NoteSyncStatus, type TriageKind,
+  type ProviderErrorKind, type ProviderId, ProviderIdSchema, type ProjectRoute, ProjectRouteSchema, ProvidersResponseSchema, RoutesResponseSchema, SecretsStatusSchema,
   VoiceDispatchRequestSchema, VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema, CategoriesResponseSchema, CategoryAssignSchema,
   CategoryCreateSchema, CategoryPatchSchema, ThreadCategorySchema, ThreadDetailResponseSchema, ThreadSendRequestSchema, ThreadSendResponseSchema,
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
@@ -12,12 +12,12 @@ import {
 } from "@pa/shared";
 import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
-  ProjectParentRequestSchema, ProjectParentResponseSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema,
+  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema,
 } from "@pa/shared";
-import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
+import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { getProjectKnownIds, indexLogEvents } from "../core/activityIndex";
+import { getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listInactiveMeetingTodoTexts } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityResponseSchema,
@@ -30,6 +30,7 @@ import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createRevisionSnapshots, createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
 import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
+import { createMeetingActionsAnalyzer, resolveMeetingNotePath } from "../core/meetingActions";
 import { type ParentSuggestionsService } from "../core/parentSuggestions";
 import { ProviderError } from "../core/providers";
 import { RegistryConflictError } from "../core/registry";
@@ -203,6 +204,7 @@ export function createApi(deps: ApiDeps) {
   }
 
   const meetingById = db.query<MeetingRow, [number]>(`SELECT ${MEETING_COLUMNS} FROM note_sync_state WHERE note_id = ?`);
+  const analyzeMeetingActions = createMeetingActionsAnalyzer(watcher.complete);
 
   const projectNames = (): ProjectNames => {
     return (id, root) => {
@@ -213,13 +215,30 @@ export function createApi(deps: ApiDeps) {
     };
   };
 
+  function meetingRoot(recordedRoot: string | null, route: ProjectRoute | undefined, roots: string[]): string | null {
+    const configuredRoot = route && settings.get().routes.routes.find(({ id }) => id === route.id)?.root_path;
+    const filedRoot = recordedRoot ?? configuredRoot ?? route?.root_path;
+    if (!filedRoot) return null;
+    try {
+      const lexical = normalizeLexical(filedRoot, homeDir);
+      if (!isPlainPath(lexical, "dir")) return null;
+      const root = resolveSafePath(filedRoot, filedRoot, roots, homeDir);
+      return recordedRoot !== null && root !== lexical ? null : root;
+    } catch {
+      return null;
+    }
+  }
+
   // Discovered projects can leave the catalog, so the root recorded at filing time wins over the route.
   function noteMarkdown(row: MeetingRow): string | null {
-    const route = row.routed_project_id ? watcher.registry.resolve(row.routed_project_id, row.routed_root)?.route : undefined;
-    const root = row.routed_root ?? (route ? expandHome(route.root_path, homeDir) : null);
-    if (!root || !row.note_output_path) return null;
+    if (!row.note_output_path) return null;
+    const legacy = row.routed_root === null && row.routed_project_id ? watcher.registry.resolve(row.routed_project_id) : undefined;
+    const roots = allowedRoots();
+    const root = meetingRoot(row.routed_root, legacy?.route, roots);
+    if (!root || (legacy && legacy.root !== root)) return null;
     try {
-      const path = resolveSafePath(row.note_output_path, root, allowedRoots(), homeDir);
+      const path = resolveMeetingNotePath(row.note_output_path, root, roots, homeDir);
+      if (!path) return null;
       const text = readText(path);
       if (text === undefined) return null;
       const bytes = Buffer.from(text);
@@ -317,18 +336,12 @@ export function createApi(deps: ApiDeps) {
     ]),
   });
 
-  const todoText = z.string().min(1).max(2000);
-  const TodoEditSchema = z.object({
+  const TodoEditRequestSchema = z.object({
     root: z.string(),
     session: EditSession,
     revision: z.string().max(64),
     file: z.string().min(1).optional(),
-    edit: z.discriminatedUnion("type", [
-      z.object({ type: z.literal("set"), line: z.number().int().positive(), current: z.string().min(1), done: z.boolean().optional(), text: todoText.optional() })
-        .refine((edit) => edit.done !== undefined || edit.text !== undefined),
-      z.object({ type: z.literal("delete"), line: z.number().int().positive(), current: z.string().min(1) }),
-      z.object({ type: z.literal("add"), text: todoText }),
-    ]),
+    edit: TodoEditSchema,
   });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
   const todoSessions = deps.todoSessions ?? createTodoSessions();
@@ -498,6 +511,58 @@ export function createApi(deps: ApiDeps) {
       return json(MeetingDetailResponseSchema.parse({ meeting: toMeeting(row, projectNames()), noteMarkdown: noteMarkdown(row),
         waiting: watcher.waiting(row.note_id) }));
     }],
+    ["POST", /^\/api\/meetings\/(\d+)\/actions$/, async (request, [id], server) => {
+      const { refresh } = MeetingActionsRequestSchema.parse(await readJson(request));
+      const noteId = noteIdParam(id);
+      const row = meetingById.get(noteId);
+      if (!row) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
+      const unfiled = () => new HttpError(404, "NOT_FOUND", "Meeting is not filed to an available project");
+      if (!row.routed_project_id || (row.status !== "done" && !row.note_output_path)) throw unfiled();
+      const roots = allowedRoots();
+      const recordedRoot = meetingRoot(row.routed_root, undefined, roots);
+      if (row.routed_root !== null && !recordedRoot) throw unfiled();
+      const match = watcher.registry.resolve(row.routed_project_id, row.routed_root, true);
+      const root = recordedRoot ?? meetingRoot(null, match?.route, roots);
+      if (!root || (!recordedRoot && match?.root !== root)) throw unfiled();
+      const catalogProject = match?.root === root ? match : undefined;
+      const route = catalogProject?.route ?? ProjectRouteSchema.parse({ id: row.routed_project_id, root_path: root, name: basename(root) });
+      const effectiveMap = catalogProject?.effectiveMap;
+      const rawMarkerCounts = new Map<string, number>();
+      const [project] = listTodos([{
+        root, projectId: route.id, name: route.name ?? route.id, todosPath: effectiveMap?.todo_target.path ?? route.todos_path,
+        todoFiles: effectiveMap ? [...new Set([effectiveMap.todo_target.path, ...effectiveMap.todos.map((item) => item.path)])] : undefined,
+        effectiveMap,
+      }], {
+        // Keep uncataloged projects visible as read-only until a verified write policy exists.
+        target: (project, relPath) => {
+          const target = todoTarget(project, roots, relPath);
+          return effectiveMap ? target : { ...target, redirected: true };
+        },
+        read: readTodos,
+        meeting: () => null,
+        onFileRead: (_listedPath, _revision, text) => {
+          for (const { marker } of parseTodoLines(text, "Todos file").tasks) {
+            if (marker?.id) rawMarkerCounts.set(marker.id, (rawMarkerCounts.get(marker.id) ?? 0) + 1);
+          }
+        },
+      });
+      const duplicateMarkerIds = new Set(
+        [...rawMarkerCounts.entries()].filter(([, count]) => count > 1).map(([markerId]) => markerId),
+      );
+      const storedItems = getLatestStoredEventForSource(db, route.id, "meeting", String(noteId))?.items;
+      const excludedTodoTexts = listInactiveMeetingTodoTexts(db, route.id, noteId);
+      server.timeout(request, 0);
+      try {
+        return json(await analyzeMeetingActions({
+          noteId, title: row.title, noteCreatedAt: sqliteUtcToIso(row.note_created_at), project: project!,
+          summaryPath: row.note_output_path ?? join(effectiveMap?.meetings.absPath ?? join(root, route.notes_dir), `openwhispr-${noteId}.md`),
+          allowedRoots: roots, homeDir, storedItems, excludedTodoTexts, duplicateMarkerIds, refresh, signal: request.signal,
+        }));
+      } catch (error) {
+        if (error instanceof ProviderError) throw new HttpError(503, "UNAVAILABLE", "Meeting action analysis is unavailable");
+        throw error;
+      }
+    }],
     ["POST", /^\/api\/meetings\/sync$/, async (request) => {
       const body = MeetingsSyncSchema.parse(await readJson(request));
       return json(MeetingsSyncResponseSchema.parse(await watcher.sync(body)));
@@ -617,7 +682,7 @@ export function createApi(deps: ApiDeps) {
       return result === "ok" ? json({ ok: true }) : json({ error: result }, 409);
     }],
     ["POST", /^\/api\/todos\/items$/, async (request) => {
-      const { root, session, revision, file: requestedFile, edit } = TodoEditSchema.parse(await readJson(request));
+      const { root, session, revision, file: requestedFile, edit } = TodoEditRequestSchema.parse(await readJson(request));
       const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
@@ -661,13 +726,28 @@ export function createApi(deps: ApiDeps) {
             }
           }
         }
+        const existingIds = getProjectKnownIds(db, project.projectId);
+        if (edit.type === "add" && edit.noteId !== undefined) {
+          const seen = new Set([resolved.path]);
+          for (const sibling of [resolved.freshMap.todo_target, ...resolved.freshMap.todos]) {
+            if (!sibling.valid || !sibling.absPath || seen.has(sibling.absPath)) continue;
+            seen.add(sibling.absPath);
+            try {
+              const file = readTodos(sibling.absPath);
+              if (!file) continue;
+              for (const { marker } of parseTodoLines(file.text).tasks) if (marker?.id) existingIds.add(marker.id);
+            } catch {
+              // Indexed IDs are still reserved when a sibling cannot be parsed.
+            }
+          }
+        }
         const adoptOptions = {
           projectRoot: project.root,
           projectId: project.projectId,
           allowedRoots: resolved.roots,
           relPath: resolved.relPath,
           homeDir,
-          existingIds: getProjectKnownIds(db, project.projectId),
+          existingIds,
           isIndexedOwner: watcher.writer.ownerMatcherFor(project.projectId, resolved.relPath),
         };
         let pendingStoredEventId: string | undefined;
@@ -700,7 +780,7 @@ export function createApi(deps: ApiDeps) {
               const storedEventId = crypto.randomUUID();
               const logItem: LogItem =
                 info.kind === "todo.add"
-                  ? { id: info.itemId, kind: "todo.add", file: resolved.relPath, text: info.text }
+                  ? { id: info.itemId, kind: "todo.add", file: resolved.relPath, text: info.text, noteId: info.noteId }
                   : info.kind === "todo.delete"
                     ? { id: info.itemId, kind: "todo.delete", file: resolved.relPath, text: info.text }
                     : { id: info.itemId, kind: "todo.set", file: resolved.relPath, text: info.text, done: info.done };

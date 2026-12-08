@@ -1,17 +1,20 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type ApiError, ApiErrorSchema, DoctorResponseSchema, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
-  MeetingDetailResponseSchema, ProvidersResponseSchema, RoutesResponseSchema, type SseEvent,
+  MeetingActionsResponseSchema, MeetingDetailResponseSchema, ProvidersResponseSchema, RoutesResponseSchema, type SseEvent, TodosResponseSchema,
 } from "@pa/shared";
 import { stringify } from "yaml";
 import { createEventHub } from "../src/api/events";
 import { createApi, MAX_BODY_BYTES, serveApi } from "../src/api/server";
 import { CACHE_FILE, createChatWishes, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
-import { type Complete, createProviderRunner } from "../src/core/providers";
+import { indexLogEvents } from "../src/core/activityIndex";
+import { readProjectLog } from "../src/core/activityLog";
+import { PA_CONFIG_FILE } from "../src/core/fileMap";
+import { type Complete, createProviderRunner, ProviderError } from "../src/core/providers";
 import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings } from "../src/core/settings";
 import { openState, setKv } from "../src/core/state";
@@ -39,7 +42,7 @@ function temp() {
   return dir;
 }
 
-function harness(wishes?: { complete: Complete; discoveryFails: () => boolean }) {
+function harness(wishes?: { complete: Complete; discoveryFails: () => boolean }, meetingComplete?: Complete) {
   const root = temp();
   const stateDir = join(root, "state");
   const configDir = join(root, "config");
@@ -60,7 +63,9 @@ function harness(wishes?: { complete: Complete; discoveryFails: () => boolean })
   const db = openState(stateDir);
   const providers = createProviderRunner({ db, config: () => settings.get().config });
   const read = createOpenWhisprReader({ config: () => settings.get().config.openwhispr, routes: () => settings.get().routes.routes });
-  const watcher = createOpenWhisprWatcher({ db, settings, read, providers, stateDir, homeDir: root, notify, micInUse: async () => [] });
+  const watcher = createOpenWhisprWatcher({ db, settings, read,
+    providers: meetingComplete ? { ...providers, complete: meetingComplete } : providers,
+    stateDir, homeDir: root, notify, micInUse: async () => [] });
   const secrets = createSecretsStore({ PA_TEST_MODE: "1", PA_TEST_SONIOX_API_KEY: "k", PA_TEST_T3_WEBHOOK_URL: "https://t3.example.test/hook" });
   const scripts: string[][] = [];
   const socket = join(stateDir, "pa.sock");
@@ -556,6 +561,216 @@ describe("pa.sock API", () => {
     expect(await (await h.send("POST", "/api/triage/t1/apply", { action: "dismiss" })).json()).toEqual({ status: "preexisting" });
     expect(existsSync(staged)).toBe(false);
     expect(h.seen).toContainEqual({ type: "inbox.updated", pendingCount: 0 });
+  });
+
+  test("a manually added meeting to-do is logged and included in actions alongside mapped files", async () => {
+    let addedId = "";
+    let calls = 0;
+    let providerPrompt = "";
+    const complete: Complete = async (task, prompt, schema, deadline, feature, signal) => {
+      expect([task, deadline, feature]).toEqual(["meeting_actions", Infinity, "meetings"]);
+      expect(signal).toBeInstanceOf(AbortSignal);
+      calls++;
+      providerPrompt = prompt;
+      return { data: schema.parse({ chunks: [{
+        category: "codebase", subcategory: "documentation", timing: "now", timingDetail: null,
+        title: "Update the release checklist", summary: "Document the release checks.",
+        todoIds: [addedId, "task-second"], todoTexts: [], prompt: "Update the checklist in docs/operations.md.", canExecuteDirectly: true,
+      }] }), providerId: "anthropic", model: "fixture" };
+    };
+    const h = harness(undefined, complete);
+    for (const dir of [".todos", ".meetings", "docs"]) mkdirSync(join(h.alpha, dir));
+    mkdirSync(join(h.alpha, ".personal-assistant"), { recursive: true });
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: {
+      todo_target: ".todos/release.md", todos: [".todos/secondary.md"],
+    } }));
+    const todoFile = join(h.alpha, ".todos", "release.md");
+    const summary = join(h.alpha, ".meetings", "openwhispr-42.md");
+    writeFileSync(todoFile, "- [x] Already checked <!-- pa id=done-item n=42 -->\n- [ ] Other meeting <!-- pa id=other-item n=43 -->\n");
+    writeFileSync(join(h.alpha, ".todos", "secondary.md"), "- [ ] List expected checks <!-- pa id=task-second n=42 -->\n");
+    writeFileSync(summary, "# Checklist planning\n\nAgree which checks run on release.\n");
+    writeFileSync(join(h.alpha, "docs", "operations.md"), "# Release checklist\n\nThe test host is test.example.test.\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, title, note_created_at, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, note_output_path, updated_at) VALUES (42, 'Release planning', '2026-12-01 10:00:00', 'done', 'sha', 1, 'alpha', ?, 1)`, [summary]);
+
+    const readProject = async () => TodosResponseSchema.parse(await (await h.call("/api/todos")).json()).projects[0]!;
+    const { revision } = await readProject();
+    const session = "meeting-edit-session";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    const add = (noteId: number) => h.send("POST", "/api/todos/items", {
+      root: h.alpha, revision, session, edit: { type: "add", text: "Document the release checks", noteId },
+    });
+    await expectError(await add(0), 400, "VALIDATION_ERROR");
+    expect((await add(42)).status).toBe(200);
+    const added = (await readProject()).items.find((item) => item.text === "Document the release checks");
+    expect(added).toMatchObject({ done: false, source: { noteId: 42, title: "Release planning", createdAt: "2026-12-01T10:00:00Z" } });
+    addedId = added!.id;
+    expect(readFileSync(todoFile, "utf8")).toContain(`- [ ] Document the release checks <!-- pa id=${addedId} n=42 -->`);
+    expect(readProjectLog(h.alpha, [h.root]).map(({ event }) => event)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "stored", source: expect.objectContaining({ kind: "app", session }), items: [
+        { kind: "todo.add", id: addedId, file: ".todos/release.md", text: "Document the release checks", noteId: 42 },
+      ] }),
+      expect.objectContaining({ type: "applied", itemId: addedId, source: expect.objectContaining({ kind: "app" }) }),
+    ]));
+
+    const path = "/api/meetings/42/actions";
+    const response = await h.call(path, { method: "POST" });
+    expect(response.status).toBe(200);
+    const result = MeetingActionsResponseSchema.parse(await response.json());
+    expect(result).toMatchObject({ noteId: 42, projectId: "alpha", projectName: "alpha", projectRoot: h.alpha,
+      docsUsed: ["docs/operations.md"], chunks: [{ todoIds: [addedId, "task-second"], todoTexts: ["Document the release checks", "List expected checks"] }],
+    });
+    expect(result.chunks[0]?.prompt).toContain(`pa:id=${addedId} in ".todos/release.md"`);
+    expect(result.chunks[0]?.prompt).toContain('pa:id=task-second in ".todos/secondary.md"');
+    expect(providerPrompt).toContain("test.example.test");
+    expect(providerPrompt).toContain("Checklist planning");
+    expect(providerPrompt).not.toContain("Other meeting");
+    expect(providerPrompt).not.toContain("done-item");
+    expect(await (await h.send("POST", path, {})).json()).toEqual(result);
+    expect(calls).toBe(1);
+    expect((await h.send("POST", path, { refresh: true })).status).toBe(200);
+    expect(calls).toBe(2);
+  });
+
+  test("meeting reads reject a filing root replaced by a symlink to another allowed project", async () => {
+    let calls = 0;
+    const h = harness(undefined, async () => {
+      calls++;
+      throw new ProviderError("cli_missing");
+    });
+    const other = join(h.root, "neighbor");
+    mkdirSync(join(h.alpha, ".meetings"));
+    mkdirSync(join(other, ".meetings"), { recursive: true });
+    const file = ".meetings/openwhispr-42.md";
+    writeFileSync(join(h.alpha, file), "# Filed notes");
+    writeFileSync(join(other, file), "# Neighbor notes");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, routed_root, note_output_path, updated_at) VALUES
+      (42, 'done', 'sha', 1, 'alpha', ?, ?, 1), (43, 'done', 'sha', 1, 'alpha', NULL, ?, 1)`,
+      [h.alpha, join(h.alpha, file), join(h.alpha, file)]);
+    const detail = async (id: number) => MeetingDetailResponseSchema.parse(await (await h.call(`/api/meetings/${id}`)).json());
+    expect((await detail(42)).noteMarkdown).toBe("# Filed notes");
+    expect((await detail(43)).noteMarkdown).toBe("# Filed notes");
+    renameSync(h.alpha, join(h.root, "former-alpha"));
+    symlinkSync(other, h.alpha);
+    for (const id of [42, 43]) {
+      expect((await detail(id)).noteMarkdown).toBeNull();
+      await expectError(await h.send("POST", `/api/meetings/${id}/actions`, {}), 404, "NOT_FOUND");
+    }
+    expect(calls).toBe(0);
+  });
+
+  test("actions use the mapped summary and exclude indexed completed and deleted to-dos", async () => {
+    let calls = 0;
+    const h = harness(undefined, async (_task, body, schema) => {
+      calls++;
+      expect(body).toContain("Schedule the remaining check");
+      expect(body.split("## Summary")[0]).toContain("Already verified");
+      expect(body.split("## Summary")[0]).toContain("Update the release notes");
+      expect(body.split("## Summary")[0]).toContain("Update the changelog");
+      expect(body.split("## Summary")[0]).toContain("Removed stamped task");
+      return { data: schema.parse({ chunks: [] }), providerId: "anthropic", model: "fixture" };
+    });
+    mkdirSync(join(h.alpha, ".personal-assistant"));
+    mkdirSync(join(h.alpha, "notes"));
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: { meetings: "notes" } }));
+    writeFileSync(join(h.alpha, "notes", "openwhispr-42.md"), "Schedule the remaining check.");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, routed_root, updated_at) VALUES (42, 'done', 'sha', 1, 'alpha', ?, 1)`, [h.alpha]);
+    const ts = "2026-12-01T10:00:00Z";
+    const file = ".todos/README.md";
+    const meeting = { kind: "meeting" as const, noteId: 42, occurredAt: ts };
+    const app = { kind: "app" as const, session: "fixture-session", occurredAt: ts };
+    indexLogEvents(h.db, "alpha", [
+      { v: 1, type: "stored", eventId: "meeting-stored", ts, source: meeting, items: [
+        { kind: "todo.add", id: "finished", file, text: "Already verified" },
+        { kind: "todo.add", id: "removed", file, text: "Update the release notes" },
+      ] },
+      { v: 1, type: "stored", eventId: "app-stored", ts, source: app, items: [
+        { kind: "todo.add", id: "removed-stamped", file, text: "Removed stamped task", noteId: 42 },
+      ] },
+      { v: 1, type: "applied", eventId: "finish", ts, source: meeting, kind: "todo.done", itemId: "finished", file },
+      { v: 1, type: "applied", eventId: "rename", ts, source: app, kind: "todo.set", itemId: "removed", file, text: "Update the changelog" },
+      { v: 1, type: "applied", eventId: "remove", ts, source: app, kind: "todo.delete", itemId: "removed", file },
+      { v: 1, type: "applied", eventId: "remove-stamped", ts, source: app, kind: "todo.delete", itemId: "removed-stamped", file },
+    ]);
+
+    const response = await h.send("POST", "/api/meetings/42/actions", {});
+    expect(response.status).toBe(200);
+    expect(MeetingActionsResponseSchema.parse(await response.json()).chunks).toEqual([]);
+    expect(calls).toBe(1);
+  });
+
+  test("actions suppress completion targets for cross-file duplicate PA IDs and uncataloged projects", async () => {
+    const prompts: string[] = [];
+    const h = harness(undefined, async (_task, body, schema) => {
+      prompts.push(body);
+      const refs = [...body.matchAll(/"ref":"([^"]+)"/g)].map((m) => m[1]!);
+      return {
+        data: schema.parse({
+          chunks: [{
+            category: "codebase",
+            subcategory: null,
+            timing: "now",
+            timingDetail: null,
+            title: "Run checks",
+            summary: "Verify items.",
+            todoIds: refs,
+            todoTexts: [],
+            prompt: "Run checks.",
+            canExecuteDirectly: true,
+          }],
+        }),
+        providerId: "anthropic",
+        model: "fixture",
+      };
+    });
+    mkdirSync(join(h.alpha, ".personal-assistant"));
+    mkdirSync(join(h.alpha, ".todos"));
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: ".todos/README.md", todos: [".todos/README.md", "secondary.md"] } }));
+    writeFileSync(join(h.alpha, ".todos", "README.md"), [
+      "- [ ] First copy <!-- pa id=repeat n=42 -->",
+      "- [ ] Second copy <!-- pa id=repeat n=42 -->",
+    ].join("\n"));
+    writeFileSync(join(h.alpha, "secondary.md"), "- [ ] Third copy <!-- pa id=repeat n=42 -->\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, routed_root, updated_at) VALUES (42, 'done', 'sha', 1, 'alpha', ?, 1)`, [h.alpha]);
+    const dupRes = MeetingActionsResponseSchema.parse(await (await h.send("POST", "/api/meetings/42/actions", {})).json());
+    expect(dupRes.chunks[0]?.todoIds).toEqual([]);
+    expect(dupRes.chunks[0]?.prompt).not.toContain("pa:id=repeat");
+
+    const orphan = join(h.root, "orphan");
+    mkdirSync(join(orphan, ".todos"), { recursive: true });
+    writeFileSync(join(orphan, ".todos", "README.md"), "- [ ] Orphan item <!-- pa id=orphan1 n=43 -->\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, routed_root, updated_at) VALUES (43, 'done', 'sha', 1, 'orphan', ?, 1)`, [orphan]);
+    const orphanRes = MeetingActionsResponseSchema.parse(await (await h.send("POST", "/api/meetings/43/actions", {})).json());
+    expect(orphanRes.chunks[0]?.todoIds).toEqual([]);
+    expect(orphanRes.chunks[0]?.todoTexts).toEqual(["Orphan item"]);
+    expect(orphanRes.chunks[0]?.prompt).not.toContain("pa:id=orphan1");
+    expect(prompts.length).toBe(2);
+  });
+
+  test("meeting actions validates requests and returns 404 for unfiled meetings and 503 without a provider", async () => {
+    let calls = 0;
+    const h = harness(undefined, async () => {
+      calls++;
+      throw new ProviderError("cli_missing");
+    });
+    const summary = join(h.alpha, ".meetings", "openwhispr-12.md");
+    mkdirSync(join(h.alpha, ".meetings"));
+    writeFileSync(summary, "- Review the rollout checklist\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, note_output_path, updated_at) VALUES (11, 'active', 'sha', 1, 'alpha', NULL, 1), (12, 'done', 'sha', 1, 'alpha', ?, 1)`, [summary]);
+    const actions = (id: number, body: unknown = {}) => h.send("POST", `/api/meetings/${id}/actions`, body);
+    await expectError(await actions(0), 404, "NOT_FOUND");
+    await expectError(await actions(99), 404, "NOT_FOUND");
+    await expectError(await actions(11), 404, "NOT_FOUND");
+    await expectError(await actions(12, { refresh: "yes" }), 400, "VALIDATION_ERROR");
+    await expectError(await actions(12, { extra: true }), 400, "VALIDATION_ERROR");
+    expect(calls).toBe(0);
+    await expectError(await actions(12), 503, "UNAVAILABLE");
+    expect(calls).toBe(1);
   });
 
   test("meetings projects exposes both sources and dry run validates the limit", async () => {

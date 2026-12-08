@@ -85,8 +85,8 @@ const legacySynthesis = {
 const synthesis = {
   summary_md: "## Summary\nPlanning",
   items: [
-    { kind: "todo.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: "Publish plan", status: null, requester: null, owner: null, due: null, date: null, event: null },
-    { kind: "progress.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, date: "2026-01-01", event: "Agreed on a plan" },
+    { kind: "todo.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: "Publish plan", status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, date: null, event: null },
+    { kind: "progress.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, date: "2026-01-01", event: "Agreed on a plan" },
   ],
 };
 

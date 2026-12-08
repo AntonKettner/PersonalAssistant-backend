@@ -715,7 +715,8 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     return { reason: "queued", ...none };
   }
 
-  return { poll, retry, sync, dryRun, readNote, projects, registry, locks, writer, waiting, pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain(), hasPendingWork: () => working.size > 0 || claimed.size > 0 };
+  return { poll, retry, sync, dryRun, readNote, projects, registry, locks, writer, waiting, complete: providers.complete,
+    pendingById: (id: string) => pendingById.get(id), resolveTriage, drain: () => queue.drain(), hasPendingWork: () => working.size > 0 || claimed.size > 0 };
 }
 
 export type OpenWhisprWatcher = ReturnType<typeof createOpenWhisprWatcher>;

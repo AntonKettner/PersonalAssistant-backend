@@ -43,11 +43,13 @@ export { parseTaskLine as taskLine };
 // Task lines of a todos file (top-level and nested); a trailing PA marker names the item id and/or meeting. Throws on an unclosed fence.
 export function parseTodos(source: string, meeting: (noteId: number) => TodoMeeting | null): TodoItem[] {
   const { tasks } = parseTodoLines(source, "Todos file");
-  const seenIds = new Set<string>();
+  const markerCounts = new Map<string, number>();
+  for (const { marker } of tasks) {
+    if (marker?.id) markerCounts.set(marker.id, (markerCounts.get(marker.id) ?? 0) + 1);
+  }
   return tasks.map((task) => {
     const markerId = task.marker?.id ?? null;
-    const id = markerId && !seenIds.has(markerId) ? markerId : `${task.line}:${task.text}`;
-    if (markerId) seenIds.add(markerId);
+    const id = markerId && markerCounts.get(markerId) === 1 ? markerId : `${task.line}:${task.text}`;
     const noteId = task.marker?.noteId ?? null;
     const found = noteId === null ? null : meeting(noteId);
     return {
@@ -71,9 +73,9 @@ type Project = {
 };
 
 // Reads every mapped todos file for each project; a file that can't be read is reported, never thrown.
-export function listTodos(projects: readonly Project[], deps: {
+export function listTodos<T extends Project>(projects: readonly T[], deps: {
   // The file to read and whether a symlink or write policy makes it read-only.
-  target: (project: Project, relPath?: string) => { path: string; redirected: boolean };
+  target: (project: T, relPath?: string) => { path: string; redirected: boolean };
   read: (path: string) => TodosFile | undefined;
   meeting: (noteId: number) => TodoMeeting | null;
   onFileRead?: (listedPath: string, revision: string, text: string) => void;

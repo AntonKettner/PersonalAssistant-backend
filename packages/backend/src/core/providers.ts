@@ -12,7 +12,7 @@ export class ProviderError extends Error {
   }
 }
 
-export type Complete = <T>(task: TaskKind, prompt: string, schema: z.ZodType<T>, deadlineMs: number, feature: UsageFeature) =>
+export type Complete = <T>(task: TaskKind, prompt: string, schema: z.ZodType<T>, deadlineMs: number, feature: UsageFeature, signal?: AbortSignal) =>
   Promise<{ data: T; providerId: ProviderId; model: string }>;
 
 export function resolveCli(cli: string, path?: string): string | null {
@@ -137,7 +137,7 @@ export function createProviderRunner(options: {
   notify?: Notify;
   signal?: AbortSignal;
 }) {
-  const { db, notify, signal, now = Date.now } = options;
+  const { db, notify, signal: shutdownSignal, now = Date.now } = options;
   const baseEnv = options.baseEnv ?? process.env;
   const searchPath = options.searchPath ?? (() => baseEnv.PATH);
   const cooldown = db.query<{ cooldown_until: number | null }, [ProviderId]>(
@@ -172,7 +172,8 @@ export function createProviderRunner(options: {
     return new ProviderError(kind, cooldownUntil ?? undefined, message);
   }
 
-  const completion = (readOnly: boolean): Complete => async (task, prompt, schema, deadlineMs, feature) => {
+  const completion = (readOnly: boolean): Complete => async (task, prompt, schema, deadlineMs, feature, requestSignal) => {
+    const signal = shutdownSignal && requestSignal ? AbortSignal.any([shutdownSignal, requestSignal]) : shutdownSignal ?? requestSignal;
     if (signal?.aborted) throw new ProviderError("cancelled");
     const config = options.config();
     const providers = task === "dictation_cleanup"

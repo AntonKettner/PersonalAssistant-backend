@@ -391,6 +391,40 @@ export function listOwnedItemsForSource(
   return rows.map(mapItemRow);
 }
 
+export function listInactiveMeetingTodoTexts(db: Database, projectId: string, noteId: number): string[] {
+  const rows = db
+    .query<{ text: string; original_text: string | null }, [string, string, number]>(
+      `SELECT DISTINCT i.text,
+         (SELECT item.value ->> 'text' FROM json_each(owner.payload_json, '$.items') item
+          WHERE item.value ->> 'kind' = 'todo.add' AND item.value ->> 'id' = i.item_id
+          LIMIT 1) AS original_text
+       FROM item_index i
+       LEFT JOIN activity_events owner ON owner.project_id = i.project_id AND owner.event_id = i.owner_event_id
+       LEFT JOIN item_tombstones tomb ON tomb.project_id = i.project_id AND tomb.item_id = i.item_id
+         AND tomb.source_kind = 'meeting' AND tomb.source_id = ?2 AND tomb.item_kind IN ('todo', 'todo.add')
+       WHERE i.project_id = ?1 AND i.kind = 'todo' AND (
+         tomb.item_id IS NOT NULL OR (
+           (i.deleted = 1 OR i.status = 'done') AND (
+             (i.source_kind = 'meeting' AND i.source_id = ?2)
+             OR (owner.source_kind = 'meeting' AND owner.source_id = ?2)
+             OR (owner.type = 'stored' AND owner.source_kind = 'app' AND EXISTS (
+               SELECT 1 FROM json_each(owner.payload_json, '$.items') item
+               WHERE item.value ->> 'kind' = 'todo.add' AND item.value ->> 'id' = i.item_id AND item.value ->> 'noteId' = ?3
+             ))
+           )
+         )
+       )`,
+    )
+    .all(projectId, String(noteId), noteId);
+  // Include original creation wording alongside current text so renamed-then-deleted tasks stay excluded.
+  const texts = new Set<string>();
+  for (const row of rows) {
+    if (row.text) texts.add(row.text);
+    if (row.original_text) texts.add(row.original_text);
+  }
+  return [...texts].sort();
+}
+
 export function getProjectKnownIds(db: Database, projectId: string): Set<string> {
   const rows = db
     .query<{ item_id: string }, [string]>("SELECT item_id FROM item_index WHERE project_id = ?")

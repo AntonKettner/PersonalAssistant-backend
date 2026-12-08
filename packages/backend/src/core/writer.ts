@@ -1705,7 +1705,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
             if (file) {
               const tasks = parseTodoLines(file.text, "Todos file").tasks;
               const match = tasks.find((t) => t.marker?.id === item.id);
-              if (item.kind === "todo.add" && match) {
+              if (item.kind === "todo.add" && match && (item.noteId === undefined || match.marker?.noteId === item.noteId)) {
                 committed = true;
                 observedText = match.text;
                 observedStatus = match.done ? "done" : "open";

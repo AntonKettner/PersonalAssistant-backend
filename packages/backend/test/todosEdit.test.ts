@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { adoptTodosText } from "../src/todos/adopt";
 import { listTodos, parseTodos, readTodos, todosRevision } from "../src/todos/todos";
 import { applyTodoEdit, createTodoSessions, listsAsEdited, TodoEditError, writeTodoEdit } from "../src/todos/todosEdit";
 
@@ -74,6 +75,31 @@ describe("todo edits", () => {
     expect(applyTodoEdit(file, { type: "add", text: "Call back" }).split("\n").slice(4, 7)).toEqual(["- [ ] Written by hand", "- [ ] Call back", "```"]);
     expect(applyTodoEdit("# Todos\n", { type: "add", text: "First" })).toBe("# Todos\n\n- [ ] First\n");
     expect(applyTodoEdit("", { type: "add", text: "First" })).toBe("- [ ] First\n");
+  });
+
+  test("adds a meeting to-do with a fresh marker that survives adoption and edits", () => {
+    const source = "- [ ] Existing <!-- pa id=existing n=9 -->\r\n- [ ] Unmarked\r\n";
+    const edit = { type: "add", text: "Review  the\nchecklist", noteId: Number.MAX_SAFE_INTEGER } as const;
+    const next = applyTodoEdit(source, edit);
+    const added = parseTodos(next, () => null).at(-1)!;
+    expect(added).toMatchObject({ text: "Review the checklist", source: { noteId: edit.noteId } });
+    expect(added.id).toMatch(/^[a-f0-9]{8}$/);
+    const marker = `<!-- pa id=${added.id} n=${edit.noteId} -->`;
+    expect(next).toBe(`${source}- [ ] Review the checklist ${marker}\r\n`);
+    expect(listsAsEdited(source, next, edit)).toBe(true);
+    expect(listsAsEdited(source, next, edit, added.id)).toBe(true);
+    expect(listsAsEdited(source, next.replace(added.id, "unexpected"), edit, added.id)).toBe(false);
+    for (const bad of [next.replace(marker, ""), next.replace(added.id, "existing"), next.replace(String(edit.noteId), "7")]) {
+      expect(listsAsEdited(source, bad, edit)).toBe(false);
+    }
+    const adopted = adoptTodosText(next);
+    expect(adopted.stamped).toBe(1);
+    expect(parseTodos(adopted.content, () => null).at(-1)).toEqual(added);
+    const done = applyTodoEdit(adopted.content, { type: "set", line: added.line, current: added.text, done: true, text: "Reviewed" });
+    expect(parseTodos(done, () => null).at(-1)).toEqual({ ...added, text: "Reviewed", done: true });
+    for (const noteId of [0, -2, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(code(() => applyTodoEdit(source, { ...edit, noteId }))).toBe("unsupported");
+    }
   });
 
   test("keeps CRLF line endings", () => {

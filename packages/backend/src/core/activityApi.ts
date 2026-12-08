@@ -450,7 +450,10 @@ export function createActivityApi(options: ActivityApiOptions) {
       const task = matches[0]!;
       if (item.kind === "todo.add") {
         const expectedText = appliedRow.text ?? item.text;
-        if (task.done || task.text !== expectedText) return { ok: false, reason: "changed_by_user" };
+        const noteId = item.noteId ?? (source.kind === "meeting" ? source.noteId : undefined);
+        if (task.done || task.text !== expectedText || (noteId !== undefined && task.marker?.noteId !== noteId)) {
+          return { ok: false, reason: "changed_by_user" };
+        }
         if (hasSurvivingChildrenForTask(parsed.lines, task)) return { ok: false, reason: "has_children" };
       } else {
         if (!task.done) return { ok: false, reason: "changed_by_user" };
