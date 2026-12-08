@@ -132,11 +132,12 @@ type AnalyzeMeetingActionsInput = {
   homeDir?: string;
   storedItems?: readonly LogItem[];
   excludedTodoTexts?: readonly string[];
+  duplicateMarkerIds?: ReadonlySet<string>;
   refresh?: boolean;
   signal?: AbortSignal;
 };
 
-function meetingTodos({ noteId, project, storedItems = [] }: AnalyzeMeetingActionsInput) {
+function meetingTodos({ noteId, project, storedItems = [], duplicateMarkerIds }: AnalyzeMeetingActionsInput) {
   const adds = new Map(storedItems.flatMap((item) => item.kind === "todo.add" ? [[item.id, item] as const] : []));
   const counts = new Map<string, number>();
   for (const item of project.items) counts.set(item.id, (counts.get(item.id) ?? 0) + 1);
@@ -145,7 +146,7 @@ function meetingTodos({ noteId, project, storedItems = [] }: AnalyzeMeetingActio
     const addition = adds.get(item.id);
     const metadata = addition?.text === item.text && addition.file === file ? addition : undefined;
     // The to-do reader uses a line:text fallback for legacy markers and duplicate IDs.
-    const id = item.id.includes(":") || counts.get(item.id) !== 1 ? null : item.id;
+    const id = item.id.includes(":") || counts.get(item.id) !== 1 || duplicateMarkerIds?.has(item.id) ? null : item.id;
     const writable = item.editable ?? project.editable;
     return {
       ref: (writable ? id : null) ?? `legacy:${index + 1}`,

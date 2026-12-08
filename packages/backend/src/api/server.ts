@@ -527,15 +527,28 @@ export function createApi(deps: ApiDeps) {
       const catalogProject = match?.root === root ? match : undefined;
       const route = catalogProject?.route ?? ProjectRouteSchema.parse({ id: row.routed_project_id, root_path: root, name: basename(root) });
       const effectiveMap = catalogProject?.effectiveMap;
+      const rawMarkerCounts = new Map<string, number>();
       const [project] = listTodos([{
         root, projectId: route.id, name: route.name ?? route.id, todosPath: effectiveMap?.todo_target.path ?? route.todos_path,
         todoFiles: effectiveMap ? [...new Set([effectiveMap.todo_target.path, ...effectiveMap.todos.map((item) => item.path)])] : undefined,
         effectiveMap,
       }], {
-        target: (project, relPath) => todoTarget(project, roots, relPath),
+        // Keep uncataloged projects visible as read-only until a verified write policy exists.
+        target: (project, relPath) => {
+          const target = todoTarget(project, roots, relPath);
+          return effectiveMap ? target : { ...target, redirected: true };
+        },
         read: readTodos,
         meeting: () => null,
+        onFileRead: (_listedPath, _revision, text) => {
+          for (const { marker } of parseTodoLines(text, "Todos file").tasks) {
+            if (marker?.id) rawMarkerCounts.set(marker.id, (rawMarkerCounts.get(marker.id) ?? 0) + 1);
+          }
+        },
       });
+      const duplicateMarkerIds = new Set(
+        [...rawMarkerCounts.entries()].filter(([, count]) => count > 1).map(([markerId]) => markerId),
+      );
       const storedItems = getLatestStoredEventForSource(db, route.id, "meeting", String(noteId))?.items;
       const excludedTodoTexts = listInactiveMeetingTodoTexts(db, route.id, noteId);
       server.timeout(request, 0);
@@ -543,7 +556,7 @@ export function createApi(deps: ApiDeps) {
         return json(await analyzeMeetingActions({
           noteId, title: row.title, noteCreatedAt: sqliteUtcToIso(row.note_created_at), project: project!,
           summaryPath: row.note_output_path ?? join(effectiveMap?.meetings.absPath ?? join(root, route.notes_dir), `openwhispr-${noteId}.md`),
-          allowedRoots: roots, homeDir, storedItems, excludedTodoTexts, refresh, signal: request.signal,
+          allowedRoots: roots, homeDir, storedItems, excludedTodoTexts, duplicateMarkerIds, refresh, signal: request.signal,
         }));
       } catch (error) {
         if (error instanceof ProviderError) throw new HttpError(503, "UNAVAILABLE", "Meeting action analysis is unavailable");

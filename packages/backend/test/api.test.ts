@@ -666,7 +666,8 @@ describe("pa.sock API", () => {
       calls++;
       expect(body).toContain("Schedule the remaining check");
       expect(body.split("## Summary")[0]).toContain("Already verified");
-      expect(body.split("## Summary")[0]).toContain("Removed from the list");
+      expect(body.split("## Summary")[0]).toContain("Update the release notes");
+      expect(body.split("## Summary")[0]).toContain("Update the changelog");
       expect(body.split("## Summary")[0]).toContain("Removed stamped task");
       return { data: schema.parse({ chunks: [] }), providerId: "anthropic", model: "fixture" };
     });
@@ -683,12 +684,13 @@ describe("pa.sock API", () => {
     indexLogEvents(h.db, "alpha", [
       { v: 1, type: "stored", eventId: "meeting-stored", ts, source: meeting, items: [
         { kind: "todo.add", id: "finished", file, text: "Already verified" },
-        { kind: "todo.add", id: "removed", file, text: "Removed from the list" },
+        { kind: "todo.add", id: "removed", file, text: "Update the release notes" },
       ] },
       { v: 1, type: "stored", eventId: "app-stored", ts, source: app, items: [
         { kind: "todo.add", id: "removed-stamped", file, text: "Removed stamped task", noteId: 42 },
       ] },
       { v: 1, type: "applied", eventId: "finish", ts, source: meeting, kind: "todo.done", itemId: "finished", file },
+      { v: 1, type: "applied", eventId: "rename", ts, source: app, kind: "todo.set", itemId: "removed", file, text: "Update the changelog" },
       { v: 1, type: "applied", eventId: "remove", ts, source: app, kind: "todo.delete", itemId: "removed", file },
       { v: 1, type: "applied", eventId: "remove-stamped", ts, source: app, kind: "todo.delete", itemId: "removed-stamped", file },
     ]);
@@ -697,6 +699,56 @@ describe("pa.sock API", () => {
     expect(response.status).toBe(200);
     expect(MeetingActionsResponseSchema.parse(await response.json()).chunks).toEqual([]);
     expect(calls).toBe(1);
+  });
+
+  test("actions suppress completion targets for cross-file duplicate PA IDs and uncataloged projects", async () => {
+    const prompts: string[] = [];
+    const h = harness(undefined, async (_task, body, schema) => {
+      prompts.push(body);
+      const refs = [...body.matchAll(/"ref":"([^"]+)"/g)].map((m) => m[1]!);
+      return {
+        data: schema.parse({
+          chunks: [{
+            category: "codebase",
+            subcategory: null,
+            timing: "now",
+            timingDetail: null,
+            title: "Run checks",
+            summary: "Verify items.",
+            todoIds: refs,
+            todoTexts: [],
+            prompt: "Run checks.",
+            canExecuteDirectly: true,
+          }],
+        }),
+        providerId: "anthropic",
+        model: "fixture",
+      };
+    });
+    mkdirSync(join(h.alpha, ".personal-assistant"));
+    mkdirSync(join(h.alpha, ".todos"));
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: ".todos/README.md", todos: [".todos/README.md", "secondary.md"] } }));
+    writeFileSync(join(h.alpha, ".todos", "README.md"), [
+      "- [ ] First copy <!-- pa id=repeat n=42 -->",
+      "- [ ] Second copy <!-- pa id=repeat n=42 -->",
+    ].join("\n"));
+    writeFileSync(join(h.alpha, "secondary.md"), "- [ ] Third copy <!-- pa id=repeat n=42 -->\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, routed_root, updated_at) VALUES (42, 'done', 'sha', 1, 'alpha', ?, 1)`, [h.alpha]);
+    const dupRes = MeetingActionsResponseSchema.parse(await (await h.send("POST", "/api/meetings/42/actions", {})).json());
+    expect(dupRes.chunks[0]?.todoIds).toEqual([]);
+    expect(dupRes.chunks[0]?.prompt).not.toContain("pa:id=repeat");
+
+    const orphan = join(h.root, "orphan");
+    mkdirSync(join(orphan, ".todos"), { recursive: true });
+    writeFileSync(join(orphan, ".todos", "README.md"), "- [ ] Orphan item <!-- pa id=orphan1 n=43 -->\n");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, routed_root, updated_at) VALUES (43, 'done', 'sha', 1, 'orphan', ?, 1)`, [orphan]);
+    const orphanRes = MeetingActionsResponseSchema.parse(await (await h.send("POST", "/api/meetings/43/actions", {})).json());
+    expect(orphanRes.chunks[0]?.todoIds).toEqual([]);
+    expect(orphanRes.chunks[0]?.todoTexts).toEqual(["Orphan item"]);
+    expect(orphanRes.chunks[0]?.prompt).not.toContain("pa:id=orphan1");
+    expect(prompts.length).toBe(2);
   });
 
   test("meeting actions validates requests and returns 404 for unfiled meetings and 503 without a provider", async () => {
