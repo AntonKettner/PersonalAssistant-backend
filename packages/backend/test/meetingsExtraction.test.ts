@@ -9,7 +9,7 @@ import { getIndexedItem, listOwnedItemsForSource } from "../src/core/activityInd
 import { LogItemSchema, readProjectLog } from "../src/core/activityLog";
 import { MeetingExtractionSchema, type ExtractedMeetingItem, type MeetingExtraction } from "../src/core/extractMeetings";
 import { PA_DIR } from "../src/core/fileMap";
-import { createProviderRunner, type Complete } from "../src/core/providers";
+import { createProviderRunner, providerSchemaJson, type Complete } from "../src/core/providers";
 import { loadSettings } from "../src/core/settings";
 import { openState } from "../src/core/state";
 import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
@@ -65,13 +65,20 @@ test("pre-upgrade replay output and to-do activity remain readable", () => {
   expect(LogItemSchema.parse(logItem)).toEqual(logItem);
 });
 
+test("the extraction provider schema closes root and nested objects", () => {
+  const json = providerSchemaJson(MeetingExtractionSchema);
+  expect(json.match(/"additionalProperties":false/g)).toHaveLength(2);
+  expect(json).not.toContain('"$schema"');
+});
+
 test("meeting sync writes responsibility and timing to the to-do and activity log", async () => {
   const h = makeHarness();
   const mine = "Run the smoke test once the build finishes";
   const waiting = "The release team will send the sign-off tomorrow";
   const alreadyTagged = "Waiting on the reviewer by Friday";
   const unassigned = "Wait for the acknowledgment";
-  h.addNote(41, { title: "Release planning", transcript: [mine, waiting, alreadyTagged, unassigned].join("\n") });
+  const unnamed = "Waiting on the final sign-off";
+  h.addNote(41, { title: "Release planning", transcript: [mine, waiting, alreadyTagged, unassigned, unnamed].join("\n") });
   let prompt = "";
   h.setHandler((_task, text): MeetingExtraction => {
     prompt = text;
@@ -80,6 +87,8 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
       mItem({ kind: "todo.add", quote: waiting, text: "Send the sign-off", owner: "release team", responsibility: "waiting_on", due: "tomorrow", timing: "Tomorrow" }),
       mItem({ kind: "todo.add", quote: alreadyTagged, text: alreadyTagged, owner: "reviewer", responsibility: "waiting_on", due: "friday", timing: "Friday" }),
       mItem({ kind: "todo.add", quote: unassigned, text: unassigned, responsibility: "waiting_on", timing: "today 13:30" }),
+      mItem({ kind: "todo.add", quote: unnamed, text: unnamed, owner: "release team", responsibility: "waiting_on",
+        timing: "after [stage 2] <!-- next build" }),
     ] };
   });
   expect((await h.watcher.sync({ dryRun: false, noteId: 41, forceResync: false })).processed).toEqual([41]);
@@ -92,6 +101,7 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
     ["[waiting on release team] Send the sign-off [due: tomorrow]", 41],
     [alreadyTagged, 41],
     ["[waiting on] Wait for the acknowledgment [when: today 13:30]", 41],
+    ["Waiting on the final sign-off (release team) [when: after (stage 2) next build]", 41],
   ]);
   const stored = readProjectLog(h.alphaRoot, [h.root]).find(({ event }) => event.type === "stored")?.event;
   expect(stored?.type === "stored" ? stored.items : []).toMatchObject([
@@ -99,6 +109,7 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
     { kind: "todo.add", responsibility: "waiting_on", timing: "Tomorrow" },
     { kind: "todo.add", responsibility: "waiting_on", timing: "Friday" },
     { kind: "todo.add", responsibility: "waiting_on", timing: "today 13:30" },
+    { kind: "todo.add", responsibility: "waiting_on", timing: "after (stage 2) next build" },
   ]);
 });
 

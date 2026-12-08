@@ -1,10 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ActionChunk } from "@pa/shared";
 import { createMeetingActionsAnalyzer, readProjectDocsContext } from "../src/core/meetingActions";
-import { type Complete } from "../src/core/providers";
+import { type Complete, providerSchemaJson } from "../src/core/providers";
 import { listTodos, readTodos } from "../src/todos/todos";
 
 const dirs: string[] = [];
@@ -66,12 +66,28 @@ test("missing, small, and redirected docs directories allow safe project-root re
   expect(readProjectDocsContext(root, [allowed]).docsUsed).toEqual(["README.md", "CLAUDE.md"]);
 });
 
+test("docs traversal skips private directories and stops at five levels and 200 entries", () => {
+  const { allowed, root } = fixture();
+  for (const dir of [".meetings", ".personal-assistant", ".todos", ".chat-wishes", "node_modules", "a/b/c/d/e", "a/b/c/d/e/f"]) {
+    const path = join(root, "docs", dir);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(join(path, "example.md"), dir);
+  }
+  expect(readProjectDocsContext(root, [allowed]).docsUsed).toEqual(["docs/a/b/c/d/e/example.md"]);
+
+  const crowded = join(root, "docs");
+  rmSync(crowded, { recursive: true });
+  mkdirSync(crowded);
+  for (let n = 0; n < 201; n++) writeFileSync(join(crowded, `${n}.md`), "a");
+  expect(readProjectDocsContext(root, [allowed]).docsUsed).toHaveLength(200);
+});
+
 function draft(category: ActionChunk["category"], title: string, todoIds: string[], fields: Partial<Omit<ActionChunk, "id">> = {}) {
   return { category, subcategory: null, timing: "now", timingDetail: null, title,
     summary: title, todoIds, todoTexts: [], prompt: `${title}. Verify the result.`, canExecuteDirectly: true, ...fields };
 }
 
-function meetingFixture() {
+function meetingFixture(redirectedFile?: string) {
   const { allowed, root } = fixture();
   const summaryPath = join(root, "openwhispr-42.md");
   const docs = join(root, "docs");
@@ -83,7 +99,7 @@ function meetingFixture() {
     input: () => ({
       noteId: 42, title: "Release planning", noteCreatedAt: "2026-12-01T10:00:00Z", summaryPath, allowedRoots: [allowed],
       project: listTodos([{ projectId: "release", name: "Release", root, todosPath: "todos.md", todoFiles: ["secondary.md"] }], {
-        target: (_project, file) => ({ path: join(root, file ?? "todos.md"), redirected: false }),
+        target: (_project, file) => ({ path: join(root, file ?? "todos.md"), redirected: file === redirectedFile }),
         read: readTodos,
         meeting: () => null,
       })[0]!,
@@ -207,4 +223,105 @@ test("actions fall back to a confined summary and handle legacy meeting stamps w
   symlinkSync(other, redirected);
   expect((await analyze({ ...h.input(), summaryPath: redirected, refresh: true })).chunks).toEqual([]);
   expect(prompt).not.toContain("Other project material.");
+});
+
+test("summary fallback accepts home and ancestor aliases, trims actions, and skips an empty source", async () => {
+  const h = meetingFixture();
+  const input = h.input();
+  const allowed = input.allowedRoots[0]!;
+  const homeDir = join(allowed, "home-alias");
+  symlinkSync(allowed, homeDir);
+  let calls = 0;
+  const analyze = createMeetingActionsAnalyzer(async (_task, body, schema) => {
+    calls++;
+    expect(body).toContain("Review the rollout.");
+    expect(providerSchemaJson(schema)).toContain('"additionalProperties":false');
+    expect(providerSchemaJson(schema).match(/"additionalProperties":false/g)).toHaveLength(2);
+    return { data: schema.parse({ chunks: [
+      draft("research", "Blank action", [], { todoTexts: [" ", "\t"] }),
+      draft("research", "Review rollout", [], { todoTexts: [" Review rollout ", "  "] }),
+    ] }), providerId: "anthropic", model: "fixture" };
+  });
+  const result = await analyze({ ...input, homeDir, summaryPath: "~/project/openwhispr-42.md" });
+  expect(result.chunks.map((chunk) => chunk.todoTexts)).toEqual([["Review rollout"]]);
+  symlinkSync(input.project.root, join(input.project.root, "loop"));
+  for (const summaryPath of ["~/project/loop/openwhispr-42.md", join(input.project.root, "missing.md")]) {
+    expect((await analyze({ ...input, homeDir, summaryPath, refresh: true })).chunks).toEqual([]);
+  }
+  expect(calls).toBe(1);
+});
+
+test("duplicate marker IDs and read-only items stay visible without completion targets", async () => {
+  const h = meetingFixture("secondary.md");
+  h.writeTodos([
+    "- [ ] Verify checks <!-- pa id=repeat n=42 -->",
+    "- [x] Copy for a different meeting <!-- pa id=repeat n=43 -->",
+    "- [ ] Update checklist <!-- pa id=unique n=42 -->",
+  ].join("\n"));
+  h.writeTodos("- [ ] Review references <!-- pa id=readonly n=42 -->", "secondary.md");
+  const analyze = createMeetingActionsAnalyzer(async (_task, body, schema) => {
+    expect(body).toContain("Review references");
+    expect(body).not.toContain("readonly");
+    return { data: schema.parse({ chunks: [draft("codebase", "Update checks", ["legacy:1", "unique", "legacy:3"])] }),
+      providerId: "anthropic", model: "fixture" };
+  });
+  const { chunks: [chunk] } = await analyze(h.input());
+  expect(chunk).toMatchObject({ todoIds: ["unique"], todoTexts: ["Verify checks", "Update checklist", "Review references"] });
+  expect(chunk?.prompt).toContain("pa:id=unique");
+  expect(chunk?.prompt).not.toContain("pa:id=repeat");
+  expect(chunk?.prompt).not.toContain("pa:id=readonly");
+});
+
+test("an older result cannot overwrite a refresh and cached actions expire after 15 minutes", async () => {
+  const h = meetingFixture();
+  let now = Date.now();
+  const clock = spyOn(Date, "now").mockImplementation(() => now);
+  const old = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  let calls = 0;
+  const analyze = createMeetingActionsAnalyzer(async (_task, _prompt, schema) => {
+    const call = ++calls;
+    if (call === 1) {
+      started.resolve();
+      await old.promise;
+    }
+    return { data: schema.parse({ chunks: [draft("research", `Review ${call}`, [], { todoTexts: ["Review rollout"] })] }),
+      providerId: "anthropic", model: "fixture" };
+  });
+  const pending = analyze(h.input());
+  try {
+    await started.promise;
+    const refreshed = await analyze({ ...h.input(), refresh: true });
+    old.resolve();
+    expect((await pending).chunks[0]?.title).toBe("Review 1");
+    expect(refreshed.chunks[0]?.title).toBe("Review 2");
+    now += 15 * 60 * 1000 - 1;
+    expect(await analyze(h.input())).toEqual(refreshed);
+    now++;
+    expect((await analyze(h.input())).chunks[0]?.title).toBe("Review 3");
+  } finally {
+    old.resolve();
+    clock.mockRestore();
+  }
+});
+
+test("aborting one overlapping request leaves the other result available in cache", async () => {
+  const h = meetingFixture();
+  const ready = Promise.withResolvers<void>();
+  const controller = new AbortController();
+  let calls = 0;
+  const analyze = createMeetingActionsAnalyzer(async (_task, _prompt, schema, _deadline, _feature, signal) => {
+    calls++;
+    await ready.promise;
+    expect(signal?.aborted).toBe(signal === controller.signal);
+    return { data: schema.parse({ chunks: [draft("research", "Review rollout", [], { todoTexts: ["Review rollout"] })] }),
+      providerId: "anthropic", model: "fixture" };
+  });
+  const first = analyze({ ...h.input(), signal: new AbortController().signal });
+  const second = analyze({ ...h.input(), signal: controller.signal });
+  controller.abort();
+  ready.resolve();
+  await expect(second).rejects.toMatchObject({ kind: "cancelled" });
+  expect(await analyze(h.input())).toEqual(await first);
+  expect(calls).toBe(2);
 });

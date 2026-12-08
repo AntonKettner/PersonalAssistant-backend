@@ -43,11 +43,13 @@ export { parseTaskLine as taskLine };
 // Task lines of a todos file (top-level and nested); a trailing PA marker names the item id and/or meeting. Throws on an unclosed fence.
 export function parseTodos(source: string, meeting: (noteId: number) => TodoMeeting | null): TodoItem[] {
   const { tasks } = parseTodoLines(source, "Todos file");
-  const seenIds = new Set<string>();
+  const markerCounts = new Map<string, number>();
+  for (const { marker } of tasks) {
+    if (marker?.id) markerCounts.set(marker.id, (markerCounts.get(marker.id) ?? 0) + 1);
+  }
   return tasks.map((task) => {
     const markerId = task.marker?.id ?? null;
-    const id = markerId && !seenIds.has(markerId) ? markerId : `${task.line}:${task.text}`;
-    if (markerId) seenIds.add(markerId);
+    const id = markerId && markerCounts.get(markerId) === 1 ? markerId : `${task.line}:${task.text}`;
     const noteId = task.marker?.noteId ?? null;
     const found = noteId === null ? null : meeting(noteId);
     return {

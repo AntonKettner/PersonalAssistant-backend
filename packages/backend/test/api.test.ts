@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -11,6 +11,7 @@ import { stringify } from "yaml";
 import { createEventHub } from "../src/api/events";
 import { createApi, MAX_BODY_BYTES, serveApi } from "../src/api/server";
 import { CACHE_FILE, createChatWishes, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
+import { indexLogEvents } from "../src/core/activityIndex";
 import { readProjectLog } from "../src/core/activityLog";
 import { PA_CONFIG_FILE } from "../src/core/fileMap";
 import { type Complete, createProviderRunner, ProviderError } from "../src/core/providers";
@@ -581,9 +582,9 @@ describe("pa.sock API", () => {
     for (const dir of [".todos", ".meetings", "docs"]) mkdirSync(join(h.alpha, dir));
     mkdirSync(join(h.alpha, ".personal-assistant"), { recursive: true });
     writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: {
-      todo_target: ".todos/README.md", todos: [".todos/README.md", ".todos/secondary.md"],
+      todo_target: ".todos/release.md", todos: [".todos/secondary.md"],
     } }));
-    const todoFile = join(h.alpha, ".todos", "README.md");
+    const todoFile = join(h.alpha, ".todos", "release.md");
     const summary = join(h.alpha, ".meetings", "openwhispr-42.md");
     writeFileSync(todoFile, "- [x] Already checked <!-- pa id=done-item n=42 -->\n- [ ] Other meeting <!-- pa id=other-item n=43 -->\n");
     writeFileSync(join(h.alpha, ".todos", "secondary.md"), "- [ ] List expected checks <!-- pa id=task-second n=42 -->\n");
@@ -607,7 +608,7 @@ describe("pa.sock API", () => {
     expect(readFileSync(todoFile, "utf8")).toContain(`- [ ] Document the release checks <!-- pa id=${addedId} n=42 -->`);
     expect(readProjectLog(h.alpha, [h.root]).map(({ event }) => event)).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "stored", source: expect.objectContaining({ kind: "app", session }), items: [
-        { kind: "todo.add", id: addedId, file: ".todos/README.md", text: "Document the release checks", noteId: 42 },
+        { kind: "todo.add", id: addedId, file: ".todos/release.md", text: "Document the release checks", noteId: 42 },
       ] }),
       expect.objectContaining({ type: "applied", itemId: addedId, source: expect.objectContaining({ kind: "app" }) }),
     ]));
@@ -619,7 +620,7 @@ describe("pa.sock API", () => {
     expect(result).toMatchObject({ noteId: 42, projectId: "alpha", projectName: "alpha", projectRoot: h.alpha,
       docsUsed: ["docs/operations.md"], chunks: [{ todoIds: [addedId, "task-second"], todoTexts: ["Document the release checks", "List expected checks"] }],
     });
-    expect(result.chunks[0]?.prompt).toContain(`pa:id=${addedId} in \".todos/README.md\"`);
+    expect(result.chunks[0]?.prompt).toContain(`pa:id=${addedId} in ".todos/release.md"`);
     expect(result.chunks[0]?.prompt).toContain('pa:id=task-second in ".todos/secondary.md"');
     expect(providerPrompt).toContain("test.example.test");
     expect(providerPrompt).toContain("Checklist planning");
@@ -629,6 +630,73 @@ describe("pa.sock API", () => {
     expect(calls).toBe(1);
     expect((await h.send("POST", path, { refresh: true })).status).toBe(200);
     expect(calls).toBe(2);
+  });
+
+  test("meeting reads reject a filing root replaced by a symlink to another allowed project", async () => {
+    let calls = 0;
+    const h = harness(undefined, async () => {
+      calls++;
+      throw new ProviderError("cli_missing");
+    });
+    const other = join(h.root, "neighbor");
+    mkdirSync(join(h.alpha, ".meetings"));
+    mkdirSync(join(other, ".meetings"), { recursive: true });
+    const file = ".meetings/openwhispr-42.md";
+    writeFileSync(join(h.alpha, file), "# Filed notes");
+    writeFileSync(join(other, file), "# Neighbor notes");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, routed_root, note_output_path, updated_at) VALUES
+      (42, 'done', 'sha', 1, 'alpha', ?, ?, 1), (43, 'done', 'sha', 1, 'alpha', NULL, ?, 1)`,
+      [h.alpha, join(h.alpha, file), join(h.alpha, file)]);
+    const detail = async (id: number) => MeetingDetailResponseSchema.parse(await (await h.call(`/api/meetings/${id}`)).json());
+    expect((await detail(42)).noteMarkdown).toBe("# Filed notes");
+    expect((await detail(43)).noteMarkdown).toBe("# Filed notes");
+    renameSync(h.alpha, join(h.root, "former-alpha"));
+    symlinkSync(other, h.alpha);
+    for (const id of [42, 43]) {
+      expect((await detail(id)).noteMarkdown).toBeNull();
+      await expectError(await h.send("POST", `/api/meetings/${id}/actions`, {}), 404, "NOT_FOUND");
+    }
+    expect(calls).toBe(0);
+  });
+
+  test("actions use the mapped summary and exclude indexed completed and deleted to-dos", async () => {
+    let calls = 0;
+    const h = harness(undefined, async (_task, body, schema) => {
+      calls++;
+      expect(body).toContain("Schedule the remaining check");
+      expect(body.split("## Summary")[0]).toContain("Already verified");
+      expect(body.split("## Summary")[0]).toContain("Removed from the list");
+      expect(body.split("## Summary")[0]).toContain("Removed stamped task");
+      return { data: schema.parse({ chunks: [] }), providerId: "anthropic", model: "fixture" };
+    });
+    mkdirSync(join(h.alpha, ".personal-assistant"));
+    mkdirSync(join(h.alpha, "notes"));
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: { meetings: "notes" } }));
+    writeFileSync(join(h.alpha, "notes", "openwhispr-42.md"), "Schedule the remaining check.");
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at,
+      routed_project_id, routed_root, updated_at) VALUES (42, 'done', 'sha', 1, 'alpha', ?, 1)`, [h.alpha]);
+    const ts = "2026-12-01T10:00:00Z";
+    const file = ".todos/README.md";
+    const meeting = { kind: "meeting" as const, noteId: 42, occurredAt: ts };
+    const app = { kind: "app" as const, session: "fixture-session", occurredAt: ts };
+    indexLogEvents(h.db, "alpha", [
+      { v: 1, type: "stored", eventId: "meeting-stored", ts, source: meeting, items: [
+        { kind: "todo.add", id: "finished", file, text: "Already verified" },
+        { kind: "todo.add", id: "removed", file, text: "Removed from the list" },
+      ] },
+      { v: 1, type: "stored", eventId: "app-stored", ts, source: app, items: [
+        { kind: "todo.add", id: "removed-stamped", file, text: "Removed stamped task", noteId: 42 },
+      ] },
+      { v: 1, type: "applied", eventId: "finish", ts, source: meeting, kind: "todo.done", itemId: "finished", file },
+      { v: 1, type: "applied", eventId: "remove", ts, source: app, kind: "todo.delete", itemId: "removed", file },
+      { v: 1, type: "applied", eventId: "remove-stamped", ts, source: app, kind: "todo.delete", itemId: "removed-stamped", file },
+    ]);
+
+    const response = await h.send("POST", "/api/meetings/42/actions", {});
+    expect(response.status).toBe(200);
+    expect(MeetingActionsResponseSchema.parse(await response.json()).chunks).toEqual([]);
+    expect(calls).toBe(1);
   });
 
   test("meeting actions validates requests and returns 404 for unfiled meetings and 503 without a provider", async () => {

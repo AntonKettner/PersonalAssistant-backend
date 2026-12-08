@@ -30,12 +30,12 @@ export const ExtractedMeetingItemSchema = z.object({
   timing: z.string().nullable(),
   date: z.string().nullable(),
   event: z.string().nullable(),
-});
+}).strict();
 
 export const MeetingExtractionSchema = z.object({
   summary_md: z.string().min(1).max(32000),
   items: z.array(ExtractedMeetingItemSchema).max(100),
-});
+}).strict();
 
 export type ExtractedMeetingItem = z.infer<typeof ExtractedMeetingItemSchema>;
 export type MeetingExtraction = z.infer<typeof MeetingExtractionSchema>;
@@ -328,13 +328,13 @@ export function validateAndConvertMeetingExtraction(params: {
       }
       const owner = item.owner ? toSingleLine(item.owner, 80) : "";
       const due = item.due ? toSingleLine(item.due, 80) : "";
-      const timing = item.timing ? toSingleLine(item.timing, 120) : "";
+      const timing = toSingleLine((item.timing ?? "").replaceAll("<!--", " ").replaceAll("[", "(").replaceAll("]", ")"), 120);
+      const ownerMissing = owner !== "" && !includesPhrase(cleanText, owner);
+      const appendWaitingTag = item.responsibility === "waiting_on" && !includesPhrase(cleanText, "waiting on");
       const parts: string[] = [];
-      if (item.responsibility === "waiting_on" && !includesPhrase(cleanText, "waiting on")) {
-        parts.push(owner && !includesPhrase(cleanText, owner) ? `[waiting on ${owner}]` : "[waiting on]");
-      }
+      if (appendWaitingTag) parts.push(ownerMissing ? `[waiting on ${owner}]` : "[waiting on]");
       parts.push(cleanText);
-      if (item.responsibility !== "waiting_on" && owner && !includesPhrase(cleanText, owner)) parts.push(`(${owner})`);
+      if (!appendWaitingTag && ownerMissing) parts.push(`(${owner})`);
       if (due && !includesPhrase(parts.join(" "), due)) parts.push(`[due: ${due}]`);
       if (timing && !includesPhrase(parts.join(" "), timing)) parts.push(`[when: ${timing}]`);
       items.push({

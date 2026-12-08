@@ -37,6 +37,15 @@ describe("todos", () => {
     expect(() => parseTodos("- [ ] Real\n```\n- [ ] Example\n", meeting)).toThrow();
   });
 
+  test("every task sharing a raw marker ID receives a fallback ID", () => {
+    const items = parseTodos([
+      "- [ ] Original <!-- pa id=repeat n=52 -->",
+      "- [x] Copy <!-- pa id=repeat n=9 -->",
+      "- [ ] Unique <!-- pa id=unique n=52 -->",
+    ].join("\n"), meeting);
+    expect(items.map((item) => item.id)).toEqual(["1:Original", "2:Copy", "unique"]);
+  });
+
   test("reports missing and unreadable files instead of throwing", () => {
     const projects = [
       { projectId: "a", name: "A", root: "/r/a", todosPath: ".todos/README.md" },

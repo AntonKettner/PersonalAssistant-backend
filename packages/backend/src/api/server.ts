@@ -14,10 +14,10 @@ import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
   ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema,
 } from "@pa/shared";
-import { expandHome, getConfiguredRoots } from "@pa/shared/paths";
+import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents } from "../core/activityIndex";
+import { getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listInactiveMeetingTodoTexts } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityResponseSchema,
@@ -30,7 +30,7 @@ import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createRevisionSnapshots, createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
 import { projectSummaries } from "../core/catalog";
 import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
-import { createMeetingActionsAnalyzer } from "../core/meetingActions";
+import { createMeetingActionsAnalyzer, resolveMeetingNotePath } from "../core/meetingActions";
 import { type ParentSuggestionsService } from "../core/parentSuggestions";
 import { ProviderError } from "../core/providers";
 import { RegistryConflictError } from "../core/registry";
@@ -215,13 +215,30 @@ export function createApi(deps: ApiDeps) {
     };
   };
 
+  function meetingRoot(recordedRoot: string | null, route: ProjectRoute | undefined, roots: string[]): string | null {
+    const configuredRoot = route && settings.get().routes.routes.find(({ id }) => id === route.id)?.root_path;
+    const filedRoot = recordedRoot ?? configuredRoot ?? route?.root_path;
+    if (!filedRoot) return null;
+    try {
+      const lexical = normalizeLexical(filedRoot, homeDir);
+      if (!isPlainPath(lexical, "dir")) return null;
+      const root = resolveSafePath(filedRoot, filedRoot, roots, homeDir);
+      return recordedRoot !== null && root !== lexical ? null : root;
+    } catch {
+      return null;
+    }
+  }
+
   // Discovered projects can leave the catalog, so the root recorded at filing time wins over the route.
   function noteMarkdown(row: MeetingRow): string | null {
-    const route = row.routed_project_id ? watcher.registry.resolve(row.routed_project_id, row.routed_root)?.route : undefined;
-    const root = row.routed_root ?? (route ? expandHome(route.root_path, homeDir) : null);
-    if (!root || !row.note_output_path) return null;
+    if (!row.note_output_path) return null;
+    const legacy = row.routed_root === null && row.routed_project_id ? watcher.registry.resolve(row.routed_project_id) : undefined;
+    const roots = allowedRoots();
+    const root = meetingRoot(row.routed_root, legacy?.route, roots);
+    if (!root || (legacy && legacy.root !== root)) return null;
     try {
-      const path = resolveSafePath(row.note_output_path, root, allowedRoots(), homeDir);
+      const path = resolveMeetingNotePath(row.note_output_path, root, roots, homeDir);
+      if (!path) return null;
       const text = readText(path);
       if (text === undefined) return null;
       const bytes = Buffer.from(text);
@@ -501,35 +518,32 @@ export function createApi(deps: ApiDeps) {
       if (!row) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
       const unfiled = () => new HttpError(404, "NOT_FOUND", "Meeting is not filed to an available project");
       if (!row.routed_project_id || (row.status !== "done" && !row.note_output_path)) throw unfiled();
-      const match = watcher.registry.resolve(row.routed_project_id, row.routed_root, true);
-      const filedRoot = row.routed_root ?? match?.root;
-      if (!filedRoot) throw unfiled();
       const roots = allowedRoots();
-      let root: string;
-      try {
-        root = resolveSafePath(filedRoot, filedRoot, roots, homeDir);
-      } catch {
-        throw unfiled();
-      }
-      if (!isDirectory(root)) throw unfiled();
+      const recordedRoot = meetingRoot(row.routed_root, undefined, roots);
+      if (row.routed_root !== null && !recordedRoot) throw unfiled();
+      const match = watcher.registry.resolve(row.routed_project_id, row.routed_root, true);
+      const root = recordedRoot ?? meetingRoot(null, match?.route, roots);
+      if (!root || (!recordedRoot && match?.root !== root)) throw unfiled();
       const catalogProject = match?.root === root ? match : undefined;
       const route = catalogProject?.route ?? ProjectRouteSchema.parse({ id: row.routed_project_id, root_path: root, name: basename(root) });
       const effectiveMap = catalogProject?.effectiveMap;
       const [project] = listTodos([{
-        root, projectId: route.id, name: route.name ?? route.id, todosPath: route.todos_path,
-        todoFiles: effectiveMap?.todos.map((item) => item.path), effectiveMap,
+        root, projectId: route.id, name: route.name ?? route.id, todosPath: effectiveMap?.todo_target.path ?? route.todos_path,
+        todoFiles: effectiveMap ? [...new Set([effectiveMap.todo_target.path, ...effectiveMap.todos.map((item) => item.path)])] : undefined,
+        effectiveMap,
       }], {
         target: (project, relPath) => todoTarget(project, roots, relPath),
         read: readTodos,
         meeting: () => null,
       });
       const storedItems = getLatestStoredEventForSource(db, route.id, "meeting", String(noteId))?.items;
+      const excludedTodoTexts = listInactiveMeetingTodoTexts(db, route.id, noteId);
       server.timeout(request, 0);
       try {
         return json(await analyzeMeetingActions({
           noteId, title: row.title, noteCreatedAt: sqliteUtcToIso(row.note_created_at), project: project!,
-          summaryPath: row.note_output_path ?? join(root, route.notes_dir, `openwhispr-${noteId}.md`),
-          allowedRoots: roots, homeDir, storedItems, refresh, signal: request.signal,
+          summaryPath: row.note_output_path ?? join(effectiveMap?.meetings.absPath ?? join(root, route.notes_dir), `openwhispr-${noteId}.md`),
+          allowedRoots: roots, homeDir, storedItems, excludedTodoTexts, refresh, signal: request.signal,
         }));
       } catch (error) {
         if (error instanceof ProviderError) throw new HttpError(503, "UNAVAILABLE", "Meeting action analysis is unavailable");
