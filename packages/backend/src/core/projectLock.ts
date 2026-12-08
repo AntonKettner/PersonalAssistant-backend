@@ -32,6 +32,16 @@ export function createProjectLocks() {
   const file = new KeyedLock();
   return {
     withProject: <T>(projectId: string, work: () => Promise<T> | T) => project.run(projectId, work),
+    // Acquires multiple project locks in deterministic lexicographical order to prevent cross-project deadlocks.
+    withProjects: <T>(projectIds: readonly string[], work: () => Promise<T> | T): Promise<T> => {
+      const ordered = [...new Set(projectIds)].sort();
+      const runAt = (index: number): Promise<T> => {
+        const id = ordered[index];
+        if (id === undefined) return Promise.resolve().then(() => work());
+        return project.run(id, () => runAt(index + 1));
+      };
+      return runAt(0);
+    },
     withFile: <T>(absPath: string, work: () => Promise<T> | T) => file.run(absPath, work),
     drain: async () => {
       await project.drain();

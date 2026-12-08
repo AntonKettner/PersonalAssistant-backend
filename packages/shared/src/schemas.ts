@@ -5,6 +5,7 @@ import {
   PROVIDER_ERROR_KINDS,
   PROVIDER_IDS,
   type ProviderId,
+  ROUTE_SOURCES,
   TRIAGE_STATUSES,
 } from "./sql";
 
@@ -902,6 +903,7 @@ export const ApiErrorSchema = z.object({
 export type ApiError = z.infer<typeof ApiErrorSchema>;
 
 export const NoteSyncStatusSchema = z.enum(NOTE_SYNC_STATUSES);
+export const RouteSourceSchema = z.enum(ROUTE_SOURCES);
 export const TriageStatusSchema = z.enum(TRIAGE_STATUSES);
 export const DownloadStatusSchema = z.enum(DOWNLOAD_STATUSES);
 
@@ -1022,11 +1024,47 @@ export const MeetingHistoryDtoSchema = z.object({
   projectName: z.string().nullable(),
   projectRoot: z.string().nullable(),
   noteOutputPath: z.string().nullable(),
+  routeSource: RouteSourceSchema.nullable().default(null),
   attempts: z.number().int().nonnegative(),
   lastError: z.string().nullable(),
   updatedAt: z.number().int(),
 });
 export type MeetingHistoryDto = z.infer<typeof MeetingHistoryDtoSchema>;
+
+const ReassignProjectLabelSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .refine(
+    (v) => !v.includes("/") && !v.includes("\\") && !v.includes("\0") && !v.startsWith("."),
+    "Project name must not contain slashes, null bytes, or start with '.'",
+  );
+
+export const MeetingReassignRequestSchema = z.discriminatedUnion("action", [
+  z.object({
+    action: z.literal("assign"),
+    projectId: z.string().min(1),
+  }),
+  z.object({
+    action: z.literal("create_project"),
+    slug: ReassignProjectLabelSchema,
+    name: ReassignProjectLabelSchema.optional(),
+    parent: z.enum(["privat", "projects"]).default("privat"),
+    git_init: z.boolean().default(false),
+  }),
+  z.object({
+    action: z.literal("confirm"),
+  }),
+]);
+export type MeetingReassignRequest = z.infer<typeof MeetingReassignRequestSchema>;
+
+export const MeetingReassignResponseSchema = z.object({
+  ok: z.literal(true),
+  meeting: MeetingHistoryDtoSchema,
+  warning: z.string().optional(),
+});
+export type MeetingReassignResponse = z.infer<typeof MeetingReassignResponseSchema>;
 
 export const InboxResponseSchema = z.object({
   triage: z.array(TriageItemDtoSchema),

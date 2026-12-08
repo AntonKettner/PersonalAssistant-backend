@@ -22,8 +22,12 @@ import {
   meetingClassificationSchema,
   MeetingDetailResponseSchema,
   MeetingsSyncResponseSchema,
+  MeetingHistoryDtoSchema,
+  MeetingReassignRequestSchema,
+  MeetingReassignResponseSchema,
   MIGRATIONS,
   NOTE_SYNC_STATUSES,
+  ROUTE_SOURCES,
   PROVIDER_ERROR_KINDS,
   ProvidersResponseSchema,
   RoutesFileSchema,
@@ -603,6 +607,59 @@ describe("packages/shared contracts", () => {
           )
           .run(),
       ).toThrow();
+
+      for (const source of [...ROUTE_SOURCES, null]) {
+        expect(() =>
+          db
+            .query(
+              `INSERT OR REPLACE INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, route_source, updated_at)
+               VALUES (2, 'done', 'abc', 100, ?, 100)`,
+            )
+            .run(source),
+        ).not.toThrow();
+      }
+      expect(() =>
+        db
+          .query(
+            `INSERT OR REPLACE INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, route_source, updated_at)
+             VALUES (2, 'done', 'abc', 100, 'auto', 100)`,
+          )
+          .run(),
+      ).toThrow();
+
+      expect(MeetingReassignRequestSchema.parse({ action: "assign", projectId: "alpha" })).toEqual({
+        action: "assign",
+        projectId: "alpha",
+      });
+      expect(MeetingReassignRequestSchema.parse({ action: "create_project", slug: "delta", name: "Delta" })).toMatchObject({
+        action: "create_project",
+        slug: "delta",
+        name: "Delta",
+        parent: "privat",
+        git_init: false,
+      });
+      expect(MeetingReassignRequestSchema.parse({ action: "confirm" })).toEqual({ action: "confirm" });
+      expect(() => MeetingReassignRequestSchema.parse({ action: "create_project", slug: "../escape" })).toThrow();
+      expect(() => MeetingReassignRequestSchema.parse({ action: "create_project", slug: ".hidden" })).toThrow();
+      expect(
+        MeetingReassignResponseSchema.parse({
+          ok: true,
+          meeting: MeetingHistoryDtoSchema.parse({
+            noteId: 1,
+            title: "Sync",
+            noteCreatedAt: null,
+            status: "done",
+            routedProjectId: "alpha",
+            projectName: "Alpha",
+            projectRoot: "/tmp/alpha",
+            noteOutputPath: "/tmp/alpha/.meetings/openwhispr-1.md",
+            routeSource: "user",
+            attempts: 0,
+            lastError: null,
+            updatedAt: 100,
+          }),
+        }).meeting.routeSource,
+      ).toBe("user");
 
       for (const status of DOWNLOAD_STATUSES) {
         expect(() =>

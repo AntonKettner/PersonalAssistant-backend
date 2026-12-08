@@ -102,13 +102,14 @@ export async function scaffoldProject(options: {
   registry: ProjectRegistry;
   noteId: number;
   name: string;
+  slug?: string;
   parent: "privat" | "projects";
   unique?: boolean;
   homeDir?: string;
 }) {
   const { settings, registry, noteId, homeDir } = options;
   let name = options.name.normalize("NFC");
-  const baseId = slugify(name, "project");
+  const baseId = slugify((options.slug ?? name).normalize("NFC"), "project");
   let routeId = baseId;
   let scaffolded: string | undefined;
   const saved = await settings.updateRoutes((validate) => {
@@ -217,7 +218,7 @@ export async function removeAutoProject(settings: SettingsStore, registry: Proje
   });
 }
 
-function initGit(root: string): boolean {
+export function initGit(root: string): boolean {
   try {
     return Bun.spawnSync({ cmd: ["git", "init", "-b", "main"], cwd: root, env: buildChildEnv(),
       stdout: "ignore", stderr: "ignore", timeout: 3000, killSignal: "SIGKILL" }).success;
