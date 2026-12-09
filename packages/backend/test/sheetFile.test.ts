@@ -26,6 +26,10 @@ describe("inFileStyle", () => {
     expect(inFileStyle(old, "a\nB\nc\nd\n")).toBe("a\r\nB\nc\r\nd\n");
   });
 
+  test("an unchanged line between two edits keeps its own ending in a mixed file", () => {
+    expect(inFileStyle("a\r\nb\nc\r\nd\r\n", "A\nb\nc\nD\n")).toBe("A\r\nb\nc\r\nD\r\n");
+  });
+
   test("keeps a missing final newline and writes LF for a new file", () => {
     expect(inFileStyle("a\r\nb\r\n", "a\nb")).toBe("a\r\nb");
     expect(inFileStyle(null, "# Chat wishes\n\n- ⬜ x\n")).toBe("# Chat wishes\n\n- ⬜ x\n");
@@ -97,6 +101,12 @@ describe("diffSheetItems", () => {
     expect(diffSheetItems(before, [row("real", "done", "dup"), row("copy", "open", "dup")])).toEqual([
       { type: "set", before: before[0]!, after: row("real", "done", "dup"), id: null },
     ]);
+  });
+
+  test("deleting every copy of a duplicated id logs it once; a re-added row keeps its id", () => {
+    const before = [row("a", "open", "dup"), row("b", "open", "dup")];
+    expect(diffSheetItems(before, []).map((change) => change.id)).toEqual(["dup", null]);
+    expect(diffSheetItems([], [row("back", "done", "kept")])).toEqual([{ type: "add", after: row("back", "done", "kept"), id: "kept" }]);
   });
 
   test("unchanged rows produce nothing", () => {

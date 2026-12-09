@@ -12,7 +12,7 @@ const BOM = "\uFEFF";
 const splitLines = (text: string) => (text ? text.split(/(?<=\n)/) : []);
 const withoutEnding = (line: string) => line.replace(/\r?\n$/, "");
 
-// Gives the app's `\n` text the file's own BOM and line endings; unchanged leading and trailing lines keep their exact bytes.
+// Gives the app's `\n` text the file's own BOM and line endings; a line kept from the old file keeps its own ending.
 export function inFileStyle(existing: string | null, sent: string): string {
   const old = existing ?? "";
   const hadBom = old.startsWith(BOM);
@@ -31,7 +31,15 @@ export function inFileStyle(existing: string | null, sent: string): string {
   ) {
     tail++;
   }
-  const middle = newLines.slice(head, newLines.length - tail).map((line) => (line.endsWith("\n") ? `${line.slice(0, -1)}${eol}` : line));
+  const oldEndings = new Map<string, string[]>();
+  for (const line of oldLines.slice(head, oldLines.length - tail)) {
+    if (line.endsWith("\n")) oldEndings.set(withoutEnding(line), [...(oldEndings.get(withoutEnding(line)) ?? []), line.endsWith("\r\n") ? "\r\n" : "\n"]);
+  }
+  const middle = newLines.slice(head, newLines.length - tail).map((line) => {
+    if (!line.endsWith("\n")) return line;
+    const body = line.slice(0, -1);
+    return `${body}${oldEndings.get(body)?.shift() ?? eol}`;
+  });
   const out = [...oldLines.slice(0, head), ...middle, ...oldLines.slice(oldLines.length - tail)].join("");
   return hadBom && out ? `${BOM}${out}` : out;
 }
@@ -78,9 +86,9 @@ export function prepareSheetText(existing: string | null, sent: string, parse: (
 }
 
 export type SheetItem = { id: string | null; text: string; status: string; note?: string | null };
-// `id` is the PA id to log the change under: null when the item is unmarked or its id still lives on another line.
+// `id` is the PA id to log the change under: null when unmarked, already logged, or still on another line.
 export type SheetChange<T> =
-  | { type: "add"; after: T; id: null }
+  | { type: "add"; after: T; id: string | null }
   | { type: "delete"; before: T; id: string | null }
   | { type: "set"; before: T; after: T; id: string | null };
 
@@ -114,13 +122,17 @@ export function diffSheetItems<T extends SheetItem>(before: readonly T[], after:
   after.forEach((item, index) => {
     if (!pairOf.has(index) && item.id === null) pair(index, unmarked.shift());
   });
-  const changes: SheetChange<T>[] = before.flatMap((item, at) =>
-    taken.has(at) ? [] : [{ type: "delete" as const, before: item, id: item.id && !afterIds.has(item.id) ? item.id : null }],
-  );
+  const deleted = new Set<string>();
+  const changes: SheetChange<T>[] = before.flatMap((item, at) => {
+    if (taken.has(at)) return [];
+    const id = item.id && !afterIds.has(item.id) && !deleted.has(item.id) ? item.id : null;
+    if (id) deleted.add(id);
+    return [{ type: "delete" as const, before: item, id }];
+  });
   after.forEach((item, index) => {
     const at = pairOf.get(index);
     if (at === undefined) {
-      changes.push({ type: "add", after: item, id: null });
+      changes.push({ type: "add", after: item, id: item.id && !beforeIds.has(item.id) && afterIds.get(item.id) === 1 ? item.id : null });
       return;
     }
     const prev = before[at]!;

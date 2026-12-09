@@ -29,7 +29,7 @@ export function todoFileChanges(before: string, after: string): TodoEditAppliedI
     const { task } = change.after;
     const noteId = task.marker?.noteId ? task.marker.noteId : undefined;
     if (change.type === "add") {
-      return { itemId: generateItemId(), kind: "todo.add", text: task.text, status: task.status, done: task.done, ...(noteId === undefined ? {} : { noteId }) };
+      return { itemId: change.id ?? generateItemId(), kind: "todo.add", text: task.text, status: task.status, done: task.done, ...(noteId === undefined ? {} : { noteId }) };
     }
     const statusChanged = change.before.status !== task.status;
     return {
@@ -79,7 +79,11 @@ export function writeTodosFile(
     planned = null;
     const nextRevision = todosRevision(listed, next);
     options?.snapshots?.record(listed, nextRevision, next);
-    if (changes.length > 0) options?.onApplied?.(changes);
+    try {
+      if (changes.length > 0) options?.onApplied?.(changes);
+    } catch {
+      // The file is written; the writer sweep settles a stored event whose applied entry is missing.
+    }
     return { ok: true, revision: nextRevision };
   } catch (error) {
     if (planned) {

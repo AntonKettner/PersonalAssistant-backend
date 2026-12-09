@@ -345,8 +345,6 @@ export function createApi(deps: ApiDeps) {
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
   const todoSessions = deps.todoSessions ?? createTodoSessions();
   const revisionSnapshots = createRevisionSnapshots();
-  // A sheet saves often, so it keeps one pre-edit history copy per session and file, like the wishes lease does.
-  const sheetBackups = new Set<string>();
   // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
   function todoTarget(
     project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap },
@@ -759,7 +757,6 @@ export function createApi(deps: ApiDeps) {
       const { session } = z.object({ session: EditSession }).parse(await readJson(request));
       if (action === "end") {
         todoSessions.end(session);
-        for (const key of sheetBackups) if (key.startsWith(`${session}\0`)) sheetBackups.delete(key);
         if (!todoSessions.hasActive()) void watcher.writer.sweepAll().catch(() => {});
         return json({ ok: true });
       }
@@ -932,10 +929,8 @@ export function createApi(deps: ApiDeps) {
                 prepare: () => {
                   const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
                   ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
-                  const backupKey = `${session}\0${resolved.path}`;
-                  if (sheetBackups.has(backupKey)) return;
-                  backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir);
-                  sheetBackups.add(backupKey);
+                  todoSessions.backupOnce(session, resolved.path, () =>
+                    backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir));
                 },
                 beforeWrite: assertGitIgnored,
               }

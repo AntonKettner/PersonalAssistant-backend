@@ -1397,7 +1397,7 @@ export function createChatWishes(options: {
       });
       if (content === existing) return { ok: true, revision: hash(content) };
       const events = existing === null ? [] : wishFileChanges(existing, content).flatMap((change) => {
-        if (!change.id) return [];
+        if (!change.id || change.type === "add") return [];
         if (change.type === "delete") return wishEditEvents(session, target.relPath, change.id, { deleted: true });
         const { before, after } = change;
         const patch = {
