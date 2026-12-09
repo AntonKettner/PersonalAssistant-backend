@@ -152,7 +152,11 @@ async function main() {
       settings = loadSettings(dirs, () => {
         log("settings.invalid");
         events.notify({ type: "hud.alert", message: "Settings file is invalid; keeping the last valid settings", level: "warning" });
-      }, events.notify);
+      }, (event) => {
+        events.notify(event);
+        // Any route change (PUT /api/routes, triage or reassign creating a project) changes which projects list to-dos.
+        if (event.type === "routes.updated") events.workChanged(["todos", "wishes"]);
+      });
     } catch {
       log("config_invalid");
       process.exitCode = EXIT_CONFIG;

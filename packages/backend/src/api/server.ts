@@ -442,7 +442,6 @@ export function createApi(deps: ApiDeps) {
         beforeWrite: (candidate) => watcher.registry.stageRoutes(previous, candidate.routes.routes, candidate),
         onRollback: () => watcher.registry.clearPendingRoutes(),
       }));
-      events.workChanged(["todos", "wishes"]);
       return json(await routesResponse());
     }],
     ["GET", /^\/api\/secrets\/status$/, () => json(SecretsStatusSchema.parse(secrets.status()))],
@@ -713,6 +712,10 @@ export function createApi(deps: ApiDeps) {
       const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
+      // A snooze only hides the to-do for a while: it is no user edit, so it neither logs nor takes ownership.
+      const snoozeOnly = edit.type === "set" && edit.snoozedUntil !== undefined && edit.done === undefined
+        && edit.status === undefined && edit.text === undefined && edit.note === undefined
+        && edit.linkedWishIds === undefined && edit.wishCoverage === undefined;
       const result = await watcher.locks.withProject(project.projectId, () => {
         const checkWritable = () => {
           try {
@@ -807,6 +810,7 @@ export function createApi(deps: ApiDeps) {
             adopt: adoptOptions,
             snapshots: revisionSnapshots,
             beforeWriteLog: (info) => {
+              if (snoozeOnly) return;
               const storedEventId = crypto.randomUUID();
               const logItem: LogItem =
                 info.kind === "todo.add"
@@ -834,6 +838,7 @@ export function createApi(deps: ApiDeps) {
               pendingStoredEventId = storedEventId;
             },
             onWriteAborted: (info) => {
+              if (snoozeOnly) return;
               if (!pendingStoredEventId) return;
               const skippedEvent: ActivityEvent = {
                 v: 1,
@@ -851,6 +856,7 @@ export function createApi(deps: ApiDeps) {
               indexLogEvents(db, project.projectId, [skippedEvent]);
             },
             onApplied: (info) => {
+              if (snoozeOnly) return;
               const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
               const appliedEvent: ActivityEvent = {
                 v: 1,
@@ -871,6 +877,7 @@ export function createApi(deps: ApiDeps) {
           },
         );
       });
+      if (result === "ok" && snoozeOnly) events.workChanged(["todos"]);
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],

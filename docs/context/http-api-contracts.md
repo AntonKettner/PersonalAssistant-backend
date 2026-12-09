@@ -28,7 +28,7 @@
 - **Providers, automations & usage:**
   - `GET /api/providers`, `POST /api/providers/:id/reset`, `GET/PUT /api/automations/settings`.
   - `GET/PUT /api/usage/settings`, `GET /api/usage/(limits|history|activity|features|rates)`.
-- **Change events:** `work.changed` (`scopes`: `todos | wishes | activity | threads`) goes out through `events.workChanged(scopes)` in `packages/backend/src/api/events.ts`, which merges a burst and sends one notice 100 ms after it settles. Sources: every activity-log append (`onLogAppended` in `core/activityLog.ts`, wired in `main.ts`), wish edits, `PUT /api/routes`, project add/remove/parent changes, and a started thread once the thread index has been re-read (`onStarted` in `threads/service.ts`).
+- **Change events:** `work.changed` (`scopes`: `todos | wishes | activity | threads`) goes out through `events.workChanged(scopes)` in `packages/backend/src/api/events.ts`, which merges a burst and sends one notice 100 ms after it settles. Sources: every activity-log append (`onLogAppended` in `core/activityLog.ts`, wired in `main.ts`), wish edits, snooze-only to-do edits, every `routes.updated` (PUT /api/routes, triage or reassign creating a project), project add/remove/parent changes, and a started or unconfirmed thread once an index read begun after the start finishes (`onStarted` in `threads/service.ts`).
 - **Limits & errors:** 1 MB body cap (`413 PAYLOAD_TOO_LARGE`); Zod failures return `400 VALIDATION_ERROR`; registry conflicts return `409 CONFLICT`.
 
 ## CLI & Cross-Repo Checklist
