@@ -20,15 +20,20 @@ describe("todos", () => {
       "- [ ]  ",
     ].join("\n"), meeting);
     expect(items).toEqual([
-      { id: "2:Deploy to Testing by 2026-12-02", line: 2, text: "Deploy to Testing by 2026-12-02", done: false,
+      { id: "2:Deploy to Testing by 2026-12-02", line: 2, text: "Deploy to Testing by 2026-12-02", status: "open", done: false,
+        note: null, linkedWishIds: [], wishCoverage: "full",
         source: { noteId: 52, title: "Weekly NMC", createdAt: "2026-12-01T10:01:21Z" } },
-      { id: "3:Rotate keys", line: 3, text: "Rotate keys", done: true,
+      { id: "3:Rotate keys", line: 3, text: "Rotate keys", status: "done", done: true,
+        note: null, linkedWishIds: [], wishCoverage: "full",
         source: { noteId: 52, title: "Weekly NMC", createdAt: "2026-12-01T10:01:21Z" } },
-      { id: "4:Written by hand", line: 4, text: "Written by hand", done: false, source: null },
-      { id: "5:indented, which the pipeline never writes", line: 5, text: "indented, which the pipeline never writes", done: false, source: null },
+      { id: "4:Written by hand", line: 4, text: "Written by hand", status: "open", done: false,
+        note: null, linkedWishIds: [], wishCoverage: "full", source: null },
+      { id: "5:indented, which the pipeline never writes", line: 5, text: "indented, which the pipeline never writes", status: "open", done: false,
+        note: null, linkedWishIds: [], wishCoverage: "full", source: null },
       { id: "6:Corrupt marker <!-- pa:n99999999999999999999 -->", line: 6, text: "Corrupt marker <!-- pa:n99999999999999999999 -->",
-        done: false, source: null },
-      { id: "7:From a meeting PA no longer knows", line: 7, text: "From a meeting PA no longer knows", done: false,
+        status: "open", done: false, note: null, linkedWishIds: [], wishCoverage: "full", source: null },
+      { id: "7:From a meeting PA no longer knows", line: 7, text: "From a meeting PA no longer knows", status: "open", done: false,
+        note: null, linkedWishIds: [], wishCoverage: "full",
         source: { noteId: 9, title: null, createdAt: null } },
     ]);
   });

@@ -1,7 +1,13 @@
 import { type Database } from "bun:sqlite";
 import { z } from "zod";
 import { getIndexedItem } from "./activityIndex";
-import { normalizeQuote, type LogItem, type SourceRef, type WishStatusValue, WishStatusValueSchema } from "./activityLog";
+import {
+  ActiveWishStatusSchema,
+  normalizeQuote,
+  type ActiveWishStatus,
+  type LogItem,
+  type SourceRef,
+} from "./activityLog";
 import { type DigestLookup } from "./digest";
 import { sortEntriesChronologically, type InboxEntry } from "./inbox";
 import { generateItemId } from "./markers";
@@ -16,10 +22,12 @@ export const ExtractedThreadItemSchema = z.object({
   file: z.string().nullable(),
   heading: z.string().nullable(),
   text: z.string().nullable(),
-  status: WishStatusValueSchema.nullable(),
+  status: ActiveWishStatusSchema.nullable(),
   requester: z.string().nullable(),
   owner: z.string().nullable(),
   due: z.string().nullable(),
+  wish_ids: z.array(z.string().min(1)).nullable(),
+  coverage: z.enum(["full", "partial"]).nullable(),
 });
 
 export const ThreadExtractionSchema = z.object({
@@ -66,8 +74,9 @@ export function buildThreadExtractionPrompt(digestText: string, entries: readonl
     "Return ONLY JSON matching the schema with an `items` array. If the entries add no new wishes, status changes, details, or to-dos, return `{\"items\": []}`.",
     "",
     "## Item definitions",
-    "- **Wish** (`wish.add`, `wish.status`, `wish.detail`): an outcome someone wants, judged by looking at a result. Threads mostly yield wishes. `requester` is usually `user` (or a named participant).",
+    "- **Wish** (`wish.add`, `wish.status`, `wish.detail`): an outcome someone wants, judged by looking at a result. Threads mostly yield wishes. `requester` is usually `user` (or a named participant). Valid statuses are `open`, `partly`, and `done` only.",
     "- **To-do** (`todo.add`, `todo.done`): one concrete action by one person, ticked after doing it. Emit a to-do only when the entry states a clear concrete action item, not a general product wish.",
+    "- **Linking to-dos to wishes**: when a `todo.add` directly addresses one or more existing wishes in `<project_digest>` (or a wish added in this batch via local `ref`), set `wish_ids` to those wish IDs and `coverage` to `\"full\"` (completing this to-do finishes the wish) or `\"partial\"` (this to-do only covers part of the wish). Otherwise set both `wish_ids` and `coverage` to `null` (and always `null` for non-`todo.add` items).",
     "- **No progress items**: threads emit wishes and to-dos only, never progress/timeline entries.",
     "- **One statement -> one item**: never emit both a wish and a to-do for the same statement.",
     "",
@@ -115,7 +124,7 @@ export function validateAndConvertThreadExtraction(params: {
   const normalizedEntryBody = new Map(chronologicalEntries.map((e) => [e.entryId, normalizeQuote(e.text)]));
 
   const localRefMap = new Map<string, { id: string; kind: "wish" | "todo"; file: string }>();
-  const effectiveWishStatus = new Map<string, WishStatusValue>(lookup.wishStatusById);
+  const effectiveWishStatus = new Map<string, ActiveWishStatus>(lookup.wishStatusById);
   const effectiveTodoDone = new Map<string, boolean>(lookup.todoDoneById);
   const effectiveLastStatusTs = new Map<string, number>();
   const itemsByEntryId = new Map<string, LogItem[]>();
@@ -222,6 +231,17 @@ export function validateAndConvertThreadExtraction(params: {
       if (item.due?.trim() && !text.includes(item.due.trim())) {
         parts.push(`[due: ${item.due.trim()}]`);
       }
+      const linkedWishIds: string[] = [];
+      const seenWishIds = new Set<string>();
+      for (const rawWishId of item.wish_ids ?? []) {
+        const trimmed = rawWishId.trim();
+        if (!trimmed) continue;
+        const local = localRefMap.get(trimmed);
+        const resolvedWishId = local ? (local.kind === "wish" ? local.id : null) : trimmed;
+        if (!resolvedWishId || !effectiveWishStatus.has(resolvedWishId) || seenWishIds.has(resolvedWishId)) continue;
+        seenWishIds.add(resolvedWishId);
+        linkedWishIds.push(resolvedWishId);
+      }
       pushItem({
         id,
         kind: "todo.add",
@@ -230,6 +250,9 @@ export function validateAndConvertThreadExtraction(params: {
         text: parts.join(" "),
         owner: item.owner?.trim() || null,
         due: item.due?.trim() || null,
+        ...(linkedWishIds.length > 0
+          ? { wishIds: linkedWishIds, wishCoverage: item.coverage === "partial" ? "partial" : "full" }
+          : {}),
         quote: item.quote.trim(),
       });
       continue;

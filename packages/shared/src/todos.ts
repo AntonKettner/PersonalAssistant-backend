@@ -1,5 +1,11 @@
 import { z } from "zod";
 
+export const TodoStatusSchema = z.enum(["open", "partly", "done"]);
+export type TodoStatus = z.infer<typeof TodoStatusSchema>;
+
+export const WishCoverageSchema = z.enum(["full", "partial"]);
+export type WishCoverage = z.infer<typeof WishCoverageSchema>;
+
 export const TodoSourceSchema = z.object({
   noteId: z.number().int(),
   title: z.string().nullable(),
@@ -10,7 +16,11 @@ export const TodoItemSchema = z.object({
   id: z.string(),
   line: z.number().int(),
   text: z.string(),
+  status: TodoStatusSchema,
   done: z.boolean(),
+  note: z.string().nullable(),
+  linkedWishIds: z.array(z.string()),
+  wishCoverage: WishCoverageSchema,
   source: TodoSourceSchema.nullable(),
   file: z.string().optional(),
   editable: z.boolean().optional(),

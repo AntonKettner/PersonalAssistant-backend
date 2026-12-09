@@ -658,8 +658,8 @@ export function toSingleLine(text: string, max = 300): string {
     prev = clean;
     clean = clean
       .replace(/^#+\s*/, "")
-      .replace(/^[-*+]\s+(?:\[[ xX]\]\s*)?/, "")
-      .replace(/^\[[ xX]\]\s*/, "")
+      .replace(/^[-*+]\s+(?:\[[ /xX]\]\s*)?/, "")
+      .replace(/^\[[ /xX]\]\s*/, "")
       .trim();
   }
   return clean.slice(0, max).trim();
@@ -1092,12 +1092,41 @@ export type MeetingDetailResponse = z.infer<typeof MeetingDetailResponseSchema>;
 
 export const TodoResponsibilitySchema = z.enum(["mine", "waiting_on"]);
 
+const WishIdTokenSchema = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
 const todoEditText = z.string().min(1).max(2000);
+const todoNoteText = z.string().max(2000).nullable();
 export const TodoEditSchema = z.discriminatedUnion("type", [
-  z.object({ type: z.literal("set"), line: z.int().positive(), current: z.string().min(1), done: z.boolean().optional(), text: todoEditText.optional() })
-    .refine((edit) => edit.done !== undefined || edit.text !== undefined),
+  z
+    .object({
+      type: z.literal("set"),
+      line: z.int().positive(),
+      current: z.string().min(1),
+      done: z.boolean().optional(),
+      status: z.enum(["open", "partly", "done"]).optional(),
+      text: todoEditText.optional(),
+      note: todoNoteText.optional(),
+      linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
+      wishCoverage: z.enum(["full", "partial"]).optional(),
+    })
+    .refine(
+      (edit) =>
+        edit.done !== undefined ||
+        edit.status !== undefined ||
+        edit.text !== undefined ||
+        edit.note !== undefined ||
+        edit.linkedWishIds !== undefined ||
+        edit.wishCoverage !== undefined,
+    ),
   z.object({ type: z.literal("delete"), line: z.int().positive(), current: z.string().min(1) }),
-  z.object({ type: z.literal("add"), text: todoEditText, noteId: z.int().positive().optional() }),
+  z.object({
+    type: z.literal("add"),
+    text: todoEditText,
+    status: z.enum(["open", "partly", "done"]).optional(),
+    note: todoNoteText.optional(),
+    noteId: z.int().positive().optional(),
+    linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
+    wishCoverage: z.enum(["full", "partial"]).optional(),
+  }),
 ]);
 export type TodoEdit = z.infer<typeof TodoEditSchema>;
 

@@ -76,9 +76,11 @@ const taskSignature = (task: {
   text: string;
   indent: string;
   bullet: string;
-  done: boolean;
-  marker: { id: string | null; noteId: number | null } | null;
-}) => `${task.indent}\0${task.bullet}\0${task.done ? 1 : 0}\0${task.marker?.id ?? ""}\0${task.marker?.noteId ?? ""}\0${task.text}`;
+  status: string;
+  note: string | null;
+  marker: { id: string | null; noteId: number | null; wishIds: readonly string[]; wishCoverage: string } | null;
+}) =>
+  `${task.indent}\0${task.bullet}\0${task.status}\0${task.marker?.id ?? ""}\0${task.marker?.noteId ?? ""}\0${task.marker?.wishIds.join(",") ?? ""}\0${task.marker?.wishCoverage ?? "full"}\0${task.note ?? ""}\0${task.text}`;
 
 // True when a task item has surviving non-blank sub-bullets or continuation lines not also being removed.
 function hasSurvivingChildren(lines: readonly string[], task: { line: number; endLine: number }, removeSet: ReadonlySet<number>): boolean {
@@ -288,7 +290,7 @@ export function applyItemsToTodoFile(
       if (
         only &&
         only.text === rem.expectedText &&
-        (rem.expectedStatus === undefined || rem.expectedStatus === null || (only.done ? "done" : "open") === rem.expectedStatus)
+        (rem.expectedStatus === undefined || rem.expectedStatus === null || only.status === rem.expectedStatus)
       ) {
         removeIndexes.push(only.index);
         indexToRemId.set(only.index, rem.itemId);
@@ -324,7 +326,7 @@ export function applyItemsToTodoFile(
           file: item.file,
           status: "applied",
           text: existing.text,
-          itemStatus: existing.done ? "done" : "open",
+          itemStatus: existing.status,
         });
         continue;
       }
@@ -333,7 +335,14 @@ export function applyItemsToTodoFile(
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "invalid_text" });
         continue;
       }
-      const lineText = `- [ ] ${cleanText} ${formatPaMarker(item.id, noteId)}`;
+      const addStatus = item.status ?? "open";
+      const box = addStatus === "done" ? "x" : addStatus === "partly" ? "/" : " ";
+      const marker = formatPaMarker(item.id, {
+        noteId,
+        wishIds: item.wishIds,
+        wishCoverage: item.wishCoverage,
+      });
+      const lineText = `- [${box}] ${cleanText} ${marker}`;
       // Extracted to-dos with heading === null land under `## New` when the file already has headings (§3); empty/headingless files append directly.
       const hasHeadings = parseTodoLines(content, "Todos file").headingSignatures.length > 0;
       const targetHeading =
@@ -346,7 +355,7 @@ export function applyItemsToTodoFile(
         continue;
       }
       content = hasBom && next && !next.startsWith("\uFEFF") ? `\uFEFF${next}` : next;
-      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: cleanText, itemStatus: "open" });
+      results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: cleanText, itemStatus: addStatus });
       continue;
     }
 
@@ -405,6 +414,7 @@ export function applyItemsToTodoFile(
           line: target.line,
           current: target.text,
           done: item.done,
+          status: item.status,
           text: item.text,
         });
         if (Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) {
@@ -413,14 +423,19 @@ export function applyItemsToTodoFile(
         }
         content = next;
         const nextText = item.text !== undefined ? item.text.replace(/\s+/g, " ").trim() : target.text;
-        const nextDone = item.done !== undefined ? item.done : target.done;
+        const nextStatus =
+          item.status !== undefined
+            ? item.status
+            : item.done !== undefined
+              ? (item.done ? "done" : "open")
+              : target.status;
         results.push({
           itemId: item.id,
           kind: item.kind,
           file: item.file,
           status: "applied",
           text: nextText,
-          itemStatus: nextDone ? "done" : "open",
+          itemStatus: nextStatus,
         });
       } catch (error) {
         const reason = error instanceof TodoEditError ? error.code : "edit_failed";
@@ -486,14 +501,14 @@ export function applyItemsToWishFile(
   const findWishById = (md: string, id: string) => {
     const lines = splitLinesPreservingEndings(md);
     const parsed = parseWishes(md);
-    const matches: { line: number; textMd: string; status: string; detailMd: string | null }[] = [];
+    const matches: { line: number; textMd: string; status: string; detailMd: string | null; note: string | null }[] = [];
     for (const section of parsed.sections) {
       for (const wish of section.wishes) {
         if (wish.id !== id) continue;
         const rawLine = (lines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
         const trailing = parseTrailingMarker(rawLine);
         if (trailing.marker?.id === id) {
-          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status, detailMd: wish.detailMd });
+          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status, detailMd: wish.detailMd, note: wish.note });
         }
       }
     }
@@ -503,7 +518,7 @@ export function applyItemsToWishFile(
   const stripSourceLink = (textMd: string) =>
     textMd.replace(/\s*\(\[[^\]]*\]\(<(?:pa-meeting:\/\/\d+|https?:\/\/[^>]+|t3-thread:\/\/[^>]+)>\)\)\s*$/, "").trim();
 
-  // First process any requested removals (only removing wishes whose marker ID, text, status match AND have no detail sub-bullets).
+  // First process any requested removals (only removing wishes whose marker ID, text, status match AND have no detail sub-bullets or notes).
   if (options?.removeIds && options.removeIds.length > 0) {
     for (const rem of options.removeIds) {
       if (options.deferAll || options.deferredItemIds?.has(rem.itemId)) continue;
@@ -513,8 +528,8 @@ export function applyItemsToWishFile(
         continue;
       }
       const target = matches[0]!;
-      // Never delete a wish that carries detail sub-bullets (protects user/thread details from deletion).
-      if (target.detailMd && target.detailMd.trim().length > 0) {
+      // Never delete a wish that carries detail sub-bullets or a note (protects user/thread details and notes from deletion).
+      if ((target.detailMd && target.detailMd.trim().length > 0) || target.note) {
         skippedRemoveIds.push(rem.itemId);
         continue;
       }
@@ -566,13 +581,13 @@ export function applyItemsToWishFile(
         });
         continue;
       }
-      const status = item.status ?? "open";
+      const status = item.status === "reopened" ? "open" : (item.status ?? "open");
       const cleanText = item.text.replace(/\s+/g, " ").trim();
       if (!cleanText || cleanText.includes("<!--")) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "invalid_text" });
         continue;
       }
-      const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : status === "reopened" ? "🔁" : "⬜";
+      const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : "⬜";
       const hasSourceLink = /(?:pa-meeting:\/\/\d+|t3-thread:\/\/|app\.t3\.codes\/threads\/)/.test(cleanText);
       const withSource = sourceLinkSuffix && !hasSourceLink ? `${cleanText}${sourceLinkSuffix}` : cleanText;
       const lineText = `- ${statusEmoji} ${withSource} ${formatPaMarker(item.id, noteId)}`;
@@ -617,12 +632,14 @@ export function applyItemsToWishFile(
         continue;
       }
       const target = matches[0]!;
+      const normalizedStatus = item.status === "reopened" ? "open" : item.status;
       if (item.kind === "wish.status") {
-        if (target.status === item.status) {
-          results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.textMd, itemStatus: item.status });
+        const expectedFrom = item.from === "reopened" ? "open" : item.from;
+        if (target.status === normalizedStatus) {
+          results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.textMd, itemStatus: normalizedStatus });
           continue;
         }
-        if (item.from && target.status !== item.from) {
+        if (expectedFrom && target.status !== expectedFrom) {
           results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "changed_since_digest" });
           continue;
         }
@@ -632,7 +649,7 @@ export function applyItemsToWishFile(
           type: "set",
           line: target.line,
           textMd: target.textMd,
-          status: item.status,
+          status: normalizedStatus,
           text: item.kind === "wish.set" ? item.text : undefined,
         });
         results.push({
@@ -641,7 +658,7 @@ export function applyItemsToWishFile(
           file: item.file,
           status: "applied",
           text: item.kind === "wish.set" && item.text !== undefined ? item.text.replace(/\s+/g, " ").trim() : target.textMd,
-          itemStatus: item.status ?? target.status,
+          itemStatus: normalizedStatus ?? target.status,
         });
       } catch (error) {
         const reason = error instanceof WishEditError ? error.code : "edit_failed";

@@ -1,4 +1,4 @@
-import { type TodoEdit } from "@pa/shared";
+import { type TodoEdit, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { formatPaMarker, generateItemId } from "../core/markers";
@@ -15,11 +15,31 @@ export class TodoEditError extends Error {
   }
 }
 
+const statusToBox = (status: TodoStatus): " " | "/" | "x" =>
+  status === "done" ? "x" : status === "partly" ? "/" : " ";
+
+const dedupeIds = (ids: readonly string[] | undefined): string[] => {
+  if (!ids || ids.length === 0) return [];
+  return [...new Set(ids)];
+};
+
 // A to-do is one task line; PA markers belong to the pipeline, so typed text can never start a comment.
 function oneLine(text: string): string {
   const value = text.replace(/\s+/g, " ").trim();
   if (!value || value.includes("<!--")) throw new TodoEditError("unsupported");
   return value;
+}
+
+function oneLineNote(note: string): string {
+  const value = note.replace(/\s+/g, " ").trim();
+  if (value.includes("<!--")) throw new TodoEditError("unsupported");
+  return value;
+}
+
+function resolveNextStatus(edit: { status?: TodoStatus; done?: boolean }, fallback: TodoStatus): TodoStatus {
+  if (edit.status !== undefined) return edit.status;
+  if (edit.done !== undefined) return edit.done ? "done" : "open";
+  return fallback;
 }
 
 // Applies one edit to a todos file; the task it names must still be on its line with the same text.
@@ -39,51 +59,158 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
     throw error;
   }
   const byIndex = new Map(tasks.map((item) => [item.index, item]));
+  const allocateId = () => {
+    const used = new Set(reservedIds);
+    for (const { marker } of tasks) if (marker?.id) used.add(marker.id);
+    return generateItemId(used);
+  };
+
   if (edit.type === "add") {
-    let line = `- [ ] ${oneLine(edit.text)}`;
+    const status: TodoStatus = edit.status ?? "open";
+    const box = statusToBox(status);
+    let line = `- [${box}] ${oneLine(edit.text)}`;
     let addedId: string | undefined;
+    const wishIds = dedupeIds(edit.linkedWishIds);
+    const wishCoverage: WishCoverage = wishIds.length > 0 ? (edit.wishCoverage ?? "full") : "full";
     if (edit.noteId !== undefined) {
       if (!Number.isSafeInteger(edit.noteId) || edit.noteId <= 0) throw new TodoEditError("unsupported");
-      const used = new Set(reservedIds);
-      for (const { marker } of tasks) if (marker?.id) used.add(marker.id);
-      addedId = generateItemId(used);
-      line += ` ${formatPaMarker(addedId, edit.noteId)}`;
     }
+    if (edit.noteId !== undefined || wishIds.length > 0) {
+      addedId = allocateId();
+      line += ` ${formatPaMarker(addedId, { noteId: edit.noteId, wishIds, wishCoverage })}`;
+    }
+    const noteText = typeof edit.note === "string" ? oneLineNote(edit.note) : "";
+    const insertedLines = noteText ? [line, `  - Note: ${noteText}`] : [line];
     const last = tasks.reduce((max, task) => Math.max(max, (task.outerEndLine ?? task.endLine) - 1), -1);
     if (last < 0) {
       const gap = !source || /(?:^|\n)\r?\n$/.test(source) ? "" : source.endsWith("\n") ? newline : newline + newline;
-      return { content: `${source}${gap}${line}${newline}`, addedId };
+      return { content: `${source}${gap}${insertedLines.join(newline)}${newline}`, addedId };
     }
-    if (lineEnding(lines[last] ?? "")) lines.splice(last + 1, 0, line + newline);
-    else lines.splice(last, 1, `${lines[last]}${newline}`, line);
+    if (lineEnding(lines[last] ?? "")) {
+      lines.splice(last + 1, 0, ...insertedLines.map((l) => `${l}${newline}`));
+    } else {
+      lines.splice(last, 1, `${lines[last]}${newline}`, ...insertedLines.map((l, idx) => (idx < insertedLines.length - 1 ? `${l}${newline}` : l)));
+    }
     return { content: lines.join(""), addedId };
   }
+
   const index = edit.line - 1;
   const original = lines[index] ?? "";
   const found = byIndex.get(index);
   if (!found || found.text !== edit.current) throw new TodoEditError("stale");
   if (edit.type === "delete") {
-    lines.splice(index, 1);
+    // Remove a sole direct `- Note:` sub-bullet alongside its task; tasks with subtasks or other children still fail structural check.
+    if (
+      found.noteLine !== null &&
+      found.endLine === found.noteLine &&
+      found.noteLine > found.line &&
+      lines.slice(found.line, found.noteLine - 1).every((l) => l.trim().length === 0)
+    ) {
+      lines.splice(index, found.noteLine - found.line + 1);
+    } else {
+      lines.splice(index, 1);
+    }
     return { content: lines.join("") };
   }
-  const box = edit.done === undefined ? found.box : edit.done ? "x" : " ";
-  if (edit.text === undefined) {
-    lines[index] = original.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ xX]\]/, `$1[${box}]`);
-    return { content: lines.join("") };
+
+  const nextStatus = resolveNextStatus(edit, found.status);
+  const box = statusToBox(nextStatus);
+  const prevWishIds = found.marker?.wishIds ?? [];
+  const nextWishIds = edit.linkedWishIds !== undefined ? dedupeIds(edit.linkedWishIds) : prevWishIds;
+  const nextWishCoverage: WishCoverage =
+    nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? found.marker?.wishCoverage ?? "full");
+  const linksChanged =
+    !Bun.deepEquals(prevWishIds, nextWishIds) || (found.marker?.wishCoverage ?? "full") !== nextWishCoverage;
+
+  let addedId: string | undefined;
+  let nextMarkerRaw: string | null = found.marker?.raw ?? null;
+  let markerChanged = false;
+  if (linksChanged) {
+    if (found.marker?.id) {
+      nextMarkerRaw = formatPaMarker(found.marker.id, {
+        noteId: found.marker.noteId,
+        wishIds: nextWishIds,
+        wishCoverage: nextWishCoverage,
+        extraTokens: found.marker.extraTokens,
+      });
+      markerChanged = nextMarkerRaw !== found.marker.raw;
+    } else if (nextWishIds.length > 0) {
+      addedId = allocateId();
+      nextMarkerRaw = formatPaMarker(addedId, {
+        noteId: found.marker?.noteId ?? null,
+        wishIds: nextWishIds,
+        wishCoverage: nextWishCoverage,
+      });
+      markerChanged = true;
+    }
   }
-  const nextText = oneLine(edit.text);
+
   const hasBreakContext = Boolean(found.hasHardBreak || found.hasContinuationLine);
-  if (found.marker) {
-    const bsMatch = hasBreakContext && /(?:^|[^\\])(?:\\\\)*\\$/.test(nextText) ? /([ \t]*\\)$/.exec(nextText) : null;
-    const spaceBreak = !bsMatch && found.hasHardBreak && / {2,}$/.test(found.trailingSpaces) ? found.trailingSpaces : "";
-    const body = bsMatch ? nextText.slice(0, -bsMatch[1]!.length) : nextText;
-    const hardBreak = bsMatch ? bsMatch[1]! : spaceBreak;
-    lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${body}${found.leadingSpaces}${found.marker.raw}${hardBreak}${found.ending}`;
-  } else {
-    const spaceBreak = found.hasHardBreak ? (/ {2,}$/.exec(found.bodyBeforeMarker)?.[0] ?? "") : "";
-    lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${nextText}${spaceBreak}${found.ending}`;
+  if (edit.text === undefined && !markerChanged) {
+    if (nextStatus !== found.status) {
+      lines[index] = original.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX]\]/, `$1[${box}]`);
+    }
+  } else if (edit.text === undefined && markerChanged && nextMarkerRaw) {
+    if (found.marker) {
+      lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${found.bodyBeforeMarker}${found.leadingSpaces}${nextMarkerRaw}${found.trailingSpaces}${found.ending}`;
+    } else {
+      const body = found.bodyBeforeMarker;
+      let hardBreak = "";
+      let baseBody = body.replace(/[ \t]+$/, "");
+      if (found.hasHardBreak) {
+        const spaceBreak = / {2,}$/.exec(body);
+        const backslashBreak = !spaceBreak && /([ \t]*\\)$/.exec(body);
+        if (spaceBreak) {
+          hardBreak = spaceBreak[0];
+          baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
+        } else if (backslashBreak) {
+          hardBreak = backslashBreak[1]!;
+          baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
+        }
+      }
+      lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${baseBody} ${nextMarkerRaw}${hardBreak}${found.ending}`;
+    }
+  } else if (edit.text !== undefined) {
+    const nextText = oneLine(edit.text);
+    if (nextMarkerRaw) {
+      const bsMatch = hasBreakContext && /(?:^|[^\\])(?:\\\\)*\\$/.test(nextText) ? /([ \t]*\\)$/.exec(nextText) : null;
+      const spaceBreak = !bsMatch && found.hasHardBreak && / {2,}$/.test(found.trailingSpaces) ? found.trailingSpaces : "";
+      const body = bsMatch ? nextText.slice(0, -bsMatch[1]!.length) : nextText;
+      const hardBreak = bsMatch ? bsMatch[1]! : spaceBreak;
+      const sep = found.marker ? found.leadingSpaces : " ";
+      lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${body}${sep}${nextMarkerRaw}${hardBreak}${found.ending}`;
+    } else {
+      const spaceBreak = found.hasHardBreak ? (/ {2,}$/.exec(found.bodyBeforeMarker)?.[0] ?? "") : "";
+      lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${nextText}${spaceBreak}${found.ending}`;
+    }
   }
-  return { content: lines.join("") };
+
+  if (edit.note !== undefined) {
+    const nextNote = edit.note === null ? "" : oneLineNote(edit.note);
+    if (nextNote === "") {
+      if (found.noteLine !== null) {
+        lines.splice(found.noteLine - 1, 1);
+      }
+    } else if (found.noteLine !== null) {
+      const prevLine = lines[found.noteLine - 1] ?? "";
+      const prevEnding = lineEnding(prevLine);
+      const prefixMatch = /^([ \t]*[-*+])[ \t]+Note:[ \t]+.*$/i.exec(prevLine.slice(0, prevLine.length - prevEnding.length));
+      const notePrefix = prefixMatch?.[1] ?? `${found.indent}  -`;
+      lines[found.noteLine - 1] = `${notePrefix} Note: ${nextNote}${prevEnding}`;
+    } else {
+      const insertAt = found.firstBlockEndLine;
+      const prevIdx = insertAt - 1;
+      const noteLineText = `${found.indent}  - Note: ${nextNote}`;
+      if (prevIdx >= 0 && prevIdx < lines.length && !lineEnding(lines[prevIdx] ?? "")) {
+        lines[prevIdx] = `${lines[prevIdx]}${newline}`;
+        lines.splice(insertAt, 0, noteLineText);
+      } else {
+        lines.splice(insertAt, 0, `${noteLineText}${newline}`);
+      }
+    }
+  }
+
+  return { content: lines.join(""), addedId };
 }
 
 // An editor's lease lasts this long after its last sign of use, so a left-open editor stops counting as open.
@@ -118,7 +245,16 @@ export function createTodoSessions(now: () => number = Date.now) {
   };
 }
 
-export type SnapshotTask = { id: string | null; text: string; done: boolean; uniqueTextDone: boolean };
+export type SnapshotTask = {
+  id: string | null;
+  text: string;
+  status: TodoStatus;
+  done: boolean;
+  note: string | null;
+  linkedWishIds: string[];
+  wishCoverage: WishCoverage;
+  uniqueTextDone: boolean;
+};
 
 // Bounded cache of recently served file revisions -> line-to-item snapshots and multi-file secondary texts.
 export function createRevisionSnapshots(maxEntries = 128) {
@@ -130,16 +266,20 @@ export function createRevisionSnapshots(maxEntries = 128) {
         const { tasks } = parseTodoLines(text, "Todos file");
         const counts = new Map<string, number>();
         for (const task of tasks) {
-          const tdKey = `${task.done ? 1 : 0}\0${task.text}`;
+          const tdKey = `${task.status}\0${task.text}`;
           counts.set(tdKey, (counts.get(tdKey) ?? 0) + 1);
         }
         const byLine = new Map<number, SnapshotTask>();
         for (const task of tasks) {
-          const tdKey = `${task.done ? 1 : 0}\0${task.text}`;
+          const tdKey = `${task.status}\0${task.text}`;
           byLine.set(task.line, {
             id: task.marker?.id ?? null,
             text: task.text,
+            status: task.status,
             done: task.done,
+            note: task.note,
+            linkedWishIds: task.marker?.wishIds ?? [],
+            wishCoverage: task.marker?.wishCoverage ?? "full",
             uniqueTextDone: (counts.get(tdKey) ?? 0) === 1,
           });
         }
@@ -198,26 +338,72 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
     parsed.tasks.map((task) => ({
       line: task.line,
       row: {
+        status: task.status,
         done: task.done,
         indent: task.indent,
         bullet: task.bullet,
         itemId: task.marker?.id ?? null,
         noteId: task.marker?.noteId ?? null,
+        wishIds: task.marker?.wishIds ?? [],
+        wishCoverage: task.marker?.wishCoverage ?? "full",
+        note: task.note,
         text: task.text,
       },
     }));
   const [old, next] = [mapRows(oldParsed), mapRows(nextParsed)];
   const expected = old.map(({ row }) => row);
   if (edit.type === "add") {
-    const itemId = edit.noteId === undefined ? null : addedId ?? next.at(-1)?.row.itemId;
-    if (edit.noteId !== undefined && (!itemId || expected.some((row) => row.itemId === itemId))) return false;
-    expected.push({ done: false, indent: "", bullet: "-", itemId: itemId ?? null, noteId: edit.noteId ?? null, text: typed(edit.text) });
+    const wishIds = dedupeIds(edit.linkedWishIds);
+    const needsMarker = edit.noteId !== undefined || wishIds.length > 0;
+    const itemId = !needsMarker ? null : addedId ?? next.at(-1)?.row.itemId;
+    if (needsMarker && (!itemId || expected.some((row) => row.itemId === itemId))) return false;
+    const status: TodoStatus = edit.status ?? "open";
+    const note = typeof edit.note === "string" && typed(edit.note) ? typed(edit.note) : null;
+    expected.push({
+      status,
+      done: status === "done",
+      indent: "",
+      bullet: "-",
+      itemId: itemId ?? null,
+      noteId: edit.noteId ?? null,
+      wishIds,
+      wishCoverage: wishIds.length > 0 ? (edit.wishCoverage ?? "full") : "full",
+      note,
+      text: typed(edit.text),
+    });
   } else {
     const at = old.findIndex(({ line }) => line === edit.line);
     const row = expected[at];
     if (!row) return false;
-    if (edit.type === "delete") expected.splice(at, 1);
-    else expected[at] = { ...row, done: edit.done ?? row.done, text: edit.text === undefined ? row.text : typed(edit.text) };
+    if (edit.type === "delete") {
+      expected.splice(at, 1);
+    } else {
+      const nextStatus = resolveNextStatus(edit, row.status);
+      const nextWishIds = edit.linkedWishIds !== undefined ? dedupeIds(edit.linkedWishIds) : row.wishIds;
+      const nextWishCoverage: WishCoverage =
+        nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? row.wishCoverage);
+      const stampedId =
+        row.itemId === null && nextWishIds.length > 0 ? (addedId ?? next[at]?.row.itemId ?? null) : row.itemId;
+      if (row.itemId === null && nextWishIds.length > 0 && (!stampedId || expected.some((r, idx) => idx !== at && r.itemId === stampedId))) {
+        return false;
+      }
+      const nextNote =
+        edit.note === undefined
+          ? row.note
+          : edit.note === null || !typed(edit.note)
+            ? null
+            : typed(edit.note);
+      expected[at] = {
+        ...row,
+        status: nextStatus,
+        done: nextStatus === "done",
+        itemId: stampedId,
+        wishIds: nextWishIds,
+        wishCoverage: nextWishCoverage,
+        note: nextNote,
+        text: edit.text === undefined ? row.text : typed(edit.text),
+      };
+    }
   }
   return Bun.deepEquals(expected, next.map(({ row }) => row));
 }
@@ -237,6 +423,7 @@ export type TodoEditAppliedInfo = {
   itemId: string;
   kind: "todo.add" | "todo.set" | "todo.delete";
   text: string;
+  status?: TodoStatus;
   done?: boolean;
   noteId?: number;
 };
@@ -276,22 +463,33 @@ export function writeTodoEdit(
         const parsed = parseTodoLines(file.text, "Todos file");
         const directMatches = parsed.tasks.filter((t) => {
           if (!t.marker?.id) return false;
-          return t.text === edit.current && todoItemRevision(listed, t.marker.id, t.done, t.text) === revision;
+          return (
+            t.text === edit.current &&
+            todoItemRevision(listed, t.marker.id, t.status, t.text, t.note, t.marker.wishIds, t.marker.wishCoverage) === revision
+          );
         });
         if (directMatches.length === 1) resolvedLine = directMatches[0]!.line;
       } catch {
         return "stale";
       }
-      // 2. Fallback: look up `(listed, revision, edit.line)` in recorded snapshots and resolve by stable marker ID (or unique text+done in both snapshot and live file if unmarked).
+      // 2. Fallback: look up `(listed, revision, edit.line)` in recorded snapshots and resolve by stable marker ID (or unique text+status if unmarked).
       if (resolvedLine === null && options?.snapshots) {
         const snap = options.snapshots.lookup(listed, revision, edit.line);
         if (snap && snap.text === edit.current) {
           try {
             const parsed = parseTodoLines(file.text, "Todos file");
             const matches = snap.id
-              ? parsed.tasks.filter((t) => t.marker?.id === snap.id && t.text === snap.text && t.done === snap.done)
+              ? parsed.tasks.filter(
+                  (t) =>
+                    t.marker?.id === snap.id &&
+                    t.text === snap.text &&
+                    t.status === snap.status &&
+                    t.note === snap.note &&
+                    Bun.deepEquals(t.marker.wishIds, snap.linkedWishIds) &&
+                    t.marker.wishCoverage === snap.wishCoverage,
+                )
               : snap.uniqueTextDone
-                ? parsed.tasks.filter((t) => t.text === snap.text && t.done === snap.done)
+                ? parsed.tasks.filter((t) => t.text === snap.text && t.status === snap.status && t.note === snap.note)
                 : [];
             if (matches.length === 1) resolvedLine = matches[0]!.line;
           } catch {
@@ -312,7 +510,10 @@ export function writeTodoEdit(
   try {
     const beforeTasks = parseTodoLines(file.text, "Todos file").tasks;
     const targetBefore = effectiveEdit.type === "add" ? undefined : beforeTasks.find((t) => t.line === effectiveEdit.line);
-    const reservedIds = effectiveEdit.type === "add" && effectiveEdit.noteId !== undefined
+    const needsReservedIds =
+      (effectiveEdit.type === "add" && (effectiveEdit.noteId !== undefined || (effectiveEdit.linkedWishIds?.length ?? 0) > 0)) ||
+      (effectiveEdit.type === "set" && (effectiveEdit.linkedWishIds?.length ?? 0) > 0);
+    const reservedIds = needsReservedIds
       ? new Set([...(options?.adopt?.existingIds ?? []), ...(options?.adopt?.otherFileIds ?? [])])
       : undefined;
     const { content: edited, addedId } = editTodoText(file.text, effectiveEdit, reservedIds);
@@ -333,16 +534,30 @@ export function writeTodoEdit(
       }
     }
     const afterTasks = parseTodoLines(next, "Todos file").tasks;
-    const addedMarker = effectiveEdit.type === "add" ? afterTasks.at(-1)?.marker : undefined;
-    if (effectiveEdit.type === "add" && effectiveEdit.noteId !== undefined &&
-      (!addedMarker || addedMarker.id !== addedId || addedMarker.noteId !== effectiveEdit.noteId)) return "unsupported";
+    const addedTask = effectiveEdit.type === "add" ? afterTasks.at(-1) : undefined;
+    const addedMarker = addedTask?.marker;
+    if (
+      effectiveEdit.type === "add" &&
+      effectiveEdit.noteId !== undefined &&
+      (!addedMarker || addedMarker.id !== addedId || addedMarker.noteId !== effectiveEdit.noteId)
+    ) {
+      return "unsupported";
+    }
+    const updatedTask = effectiveEdit.type === "set" ? afterTasks.find((t) => t.line === effectiveEdit.line) : undefined;
+    const prevSetStatus = targetBefore?.status ?? "open";
+    const nextSetStatus =
+      effectiveEdit.type === "set"
+        ? (updatedTask?.status ?? resolveNextStatus(effectiveEdit, prevSetStatus))
+        : prevSetStatus;
+    const setStatusChanged = effectiveEdit.type === "set" && nextSetStatus !== prevSetStatus;
     const plannedInfo: TodoEditAppliedInfo =
       effectiveEdit.type === "add"
         ? {
             itemId: addedMarker?.id ?? generateItemId(options?.adopt?.existingIds),
             kind: "todo.add",
             text: typed(effectiveEdit.text),
-            done: false,
+            status: addedTask?.status ?? effectiveEdit.status ?? "open",
+            done: (addedTask?.status ?? effectiveEdit.status ?? "open") === "done",
             ...(effectiveEdit.noteId === undefined ? {} : { noteId: effectiveEdit.noteId }),
           }
         : effectiveEdit.type === "delete"
@@ -353,14 +568,14 @@ export function writeTodoEdit(
             }
           : {
               itemId:
-                afterTasks.find((t) => t.line === effectiveEdit.line)?.marker?.id ??
+                updatedTask?.marker?.id ??
                 targetBefore?.marker?.id ??
                 generateItemId(options?.adopt?.existingIds),
               kind: "todo.set",
               text:
-                afterTasks.find((t) => t.line === effectiveEdit.line)?.text ??
+                updatedTask?.text ??
                 (effectiveEdit.text !== undefined ? typed(effectiveEdit.text) : effectiveEdit.current),
-              done: afterTasks.find((t) => t.line === effectiveEdit.line)?.done ?? effectiveEdit.done,
+              ...(setStatusChanged ? { status: nextSetStatus, done: nextSetStatus === "done" } : {}),
             };
 
     options?.prepare?.();

@@ -54,6 +54,8 @@ function mItem(partial: Partial<ExtractedMeetingItem> & { kind: ExtractedMeeting
     event: null,
     responsibility: null,
     timing: null,
+    wish_ids: null,
+    coverage: null,
     quote: "synthetic quote",
     ...partial,
   };

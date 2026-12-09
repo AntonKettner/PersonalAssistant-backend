@@ -10,14 +10,14 @@
 
 ## Shared Contracts & SQLite Schema (`packages/shared/`)
 - **DTOs & Zod schemas:** `packages/shared/src/schemas.ts`, `packages/shared/src/todos.ts`, `packages/shared/src/threads.ts`, re-exported from `packages/shared/src/index.ts`.
-- **Database migrations:** `packages/shared/src/sql.ts` holds `STATE_DB_OPEN_PRAGMAS` and ordered `MIGRATIONS` (currently through migration 13: `project_parent_suggestions`), applied by `packages/backend/src/core/state.ts`.
+- **Database migrations:** `packages/shared/src/sql.ts` holds `STATE_DB_OPEN_PRAGMAS` and ordered `MIGRATIONS` (currently through migration 15: Activity feed `occurred_at` + pagination indexes), applied by `packages/backend/src/core/state.ts`.
 - **Child env hygiene:** `packages/shared/src/env.ts` (`buildChildEnv`, `buildProviderEnv`) sanitizes env for every spawned process.
 
 ## HTTP Route Families (`packages/backend/src/api/server.ts`)
 - **Health, config & SSE:** `GET /api/health`, `GET /api/doctor`, `GET/PUT /api/config`, `GET/PUT /api/routes`, `GET /api/secrets/status`, `POST /api/onboarding/complete`, `GET /api/events` (SSE via `packages/backend/src/api/events.ts`).
 - **Meetings & triage:** `GET /api/inbox`, `GET /api/history`, `GET /api/meetings/projects`, `GET /api/meetings/:noteId`, `POST /api/meetings/sync`, `POST /api/meetings/dry-run`, `POST /api/meetings/:noteId/retry`, `POST /api/triage/:id/apply`.
 - **Wishes & project tree:**
-  - `GET /api/chat-wishes`, `POST /api/chat-wishes/fold`, `POST /api/chat-wishes/edit/(begin|touch|end)`, `POST /api/chat-wishes/wishes`, `POST /api/chat-wishes/projects`, `POST /api/chat-wishes/projects/remove`.
+  - `GET /api/chat-wishes`, `POST /api/chat-wishes/fold`, `POST /api/chat-wishes/edit/(begin|touch|end)`, `POST /api/chat-wishes/wishes` (alias `POST /api/chat-wishes/items`), `POST /api/chat-wishes/projects`, `POST /api/chat-wishes/projects/remove`.
   - `POST /api/projects/parent`, `GET/POST /api/projects/parent-suggestions`.
 - **To-Dos & Activity:**
   - `GET /api/todos`, `POST /api/todos/edit/(begin|touch|end)`, `POST /api/todos/items`.

@@ -247,7 +247,7 @@ export function buildProjectDigest(params: {
     }
 
     out.push("");
-    out.push("## Open / partly / reopened wishes");
+    out.push("## Open / partly wishes");
     if (openWishes.length === 0) {
       out.push("(none)");
     } else {

@@ -85,8 +85,8 @@ const legacySynthesis = {
 const synthesis = {
   summary_md: "## Summary\nPlanning",
   items: [
-    { kind: "todo.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: "Publish plan", status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, date: null, event: null },
-    { kind: "progress.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, date: "2026-01-01", event: "Agreed on a plan" },
+    { kind: "todo.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: "Publish plan", status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, wish_ids: null, coverage: null, date: null, event: null },
+    { kind: "progress.add", quote: "synthetic meeting", ref: null, id: null, file: null, heading: null, text: null, status: null, requester: null, owner: null, due: null, responsibility: null, timing: null, wish_ids: null, coverage: null, date: "2026-01-01", event: "Agreed on a plan" },
   ],
 };
 
@@ -201,7 +201,7 @@ test("settings precedence, personal seeding, and state migrations on reopen", ()
   openState(dirs.stateDir).close();
   const db = openState(dirs.stateDir);
   cleanups.push(() => db.close());
-  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }, { version: 14 }]);
+  expect(db.query("SELECT version FROM schema_migrations").all()).toEqual([{ version: 1 }, { version: 2 }, { version: 3 }, { version: 4 }, { version: 5 }, { version: 6 }, { version: 7 }, { version: 8 }, { version: 9 }, { version: 10 }, { version: 11 }, { version: 12 }, { version: 13 }, { version: 14 }, { version: 15 }]);
   expect(db.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "wal" });
   expect(db.query("PRAGMA foreign_keys").get()).toEqual({ foreign_keys: 1 });
 });

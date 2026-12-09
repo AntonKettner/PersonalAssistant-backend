@@ -5,7 +5,12 @@ import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { getLastStatusTsExcludingSource, isItemSolelyOwnedBySource, listOwnedItemsForSource } from "./activityIndex";
-import { normalizeQuote, type LogItem, type WishStatusValue, WishStatusValueSchema } from "./activityLog";
+import {
+  ActiveWishStatusSchema,
+  normalizeQuote,
+  type ActiveWishStatus,
+  type LogItem,
+} from "./activityLog";
 import { type DigestLookup } from "./digest";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
 import { generateItemId, parseTrailingMarker } from "./markers";
@@ -22,12 +27,14 @@ export const ExtractedMeetingItemSchema = z.object({
   file: z.string().nullable(),
   heading: z.string().nullable(),
   text: z.string().nullable(),
-  status: WishStatusValueSchema.nullable(),
+  status: ActiveWishStatusSchema.nullable(),
   requester: z.string().nullable(),
   owner: z.string().nullable(),
   due: z.string().nullable(),
   responsibility: TodoResponsibilitySchema.nullable(),
   timing: z.string().nullable(),
+  wish_ids: z.array(z.string().min(1)).nullable(),
+  coverage: z.enum(["full", "partial"]).nullable(),
   date: z.string().nullable(),
   event: z.string().nullable(),
 }).strict();
@@ -112,7 +119,7 @@ export function classifyMeetingOwnedItems(params: {
           uniqueInFile &&
           !hasChildLines &&
           task.text === indexed.text &&
-          (indexed.status === null || (task.done ? "done" : "open") === indexed.status);
+          (indexed.status === null || task.status === indexed.status);
         if (matchesIndexed && decision.writable) uneditedItemIds.add(id);
         else editedSurvivorIds.add(id);
       }
@@ -128,7 +135,7 @@ export function classifyMeetingOwnedItems(params: {
       const rawLines = splitLinesPreservingEndings(md);
       const model = parseWishes(md);
       const idCounts = new Map<string, number>();
-      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null }[] = [];
+      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null }[] = [];
       for (const section of model.sections) {
         for (const wish of section.wishes) {
           const rawLine = (rawLines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
@@ -141,6 +148,7 @@ export function classifyMeetingOwnedItems(params: {
               textMd: wish.textMd,
               status: wish.status,
               detailMd: wish.detailMd,
+              note: wish.note,
             });
           }
         }
@@ -154,8 +162,8 @@ export function classifyMeetingOwnedItems(params: {
           indexed !== undefined &&
           (wish.textMd === indexed.text || stripWishSourceLink(wish.textMd) === indexed.text);
         const solelyOwned = isItemSolelyOwnedBySource(db, projectId, wish.id, "meeting", String(noteId));
-        // Never classify a wish with detail sub-bullets as unedited (prevents deleting user/thread details).
-        const hasDetails = Boolean(wish.detailMd && wish.detailMd.trim().length > 0);
+        // Never classify a wish with detail sub-bullets or a note as unedited (prevents deleting user/thread details or notes).
+        const hasDetails = Boolean((wish.detailMd && wish.detailMd.trim().length > 0) || wish.note);
         const matchesIndexed =
           solelyOwned &&
           indexed !== undefined &&
@@ -198,7 +206,8 @@ export function buildMeetingExtractionPrompt(params: {
     `- For a new to-do, use responsibility \`mine\` for work the user${selfLabel ? ` (speaker ${JSON.stringify(toSingleLine(selfLabel))})` : ""} owns and \`waiting_on\` when the user needs another party to act. Set owner to that party when stated. Use null if ownership is unclear.`,
     "- Set timing to a short stated time or trigger, such as `now`, `today 13:30`, `this week`, or `once the reply arrives`. Use due for a deadline and use null for unstated fields. Leave responsibility and timing null for all other item kinds.",
     "- Keep the to-do text focused on the action. Record the owner, deadline, and timing in their own fields.",
-    "- **Wish** (`wish.add`, `wish.status`, `wish.detail`): an outcome someone wants (`requester`: `user` or a named participant), judged by looking at a result.",
+    "- **Linking to-dos to wishes**: when a `todo.add` directly addresses one or more existing wishes in `<project_digest>` (or a wish added in this call via local `ref`), set `wish_ids` to those wish IDs and `coverage` to `\"full\"` (completing this to-do finishes the wish) or `\"partial\"` (this to-do only covers part of the wish). Otherwise set both `wish_ids` and `coverage` to `null` (and always `null` for non-`todo.add` items).",
+    "- **Wish** (`wish.add`, `wish.status`, `wish.detail`): an outcome someone wants (`requester`: `user` or a named participant), judged by looking at a result. Valid statuses are `open`, `partly`, and `done` only.",
     "- **Progress** (`progress.add`): something that happened (decided, shipped, learned). A status change (`todo.done` or `wish.status: done`) is NOT also progress.",
     "- **One statement -> one item**: never emit both a wish and a to-do, or both a status change and a progress entry, for the same statement.",
     "",
@@ -271,7 +280,7 @@ export function validateAndConvertMeetingExtraction(params: {
   const sourceId = String(noteId);
 
   const localRefMap = new Map<string, { id: string; kind: "wish" | "todo"; file: string }>();
-  const effectiveWishStatus = new Map<string, WishStatusValue>(lookup.wishStatusById);
+  const effectiveWishStatus = new Map<string, ActiveWishStatus>(lookup.wishStatusById);
   const effectiveTodoDone = new Map<string, boolean>(lookup.todoDoneById);
   const effectiveLastStatusTs = new Map<string, number>();
 
@@ -337,6 +346,17 @@ export function validateAndConvertMeetingExtraction(params: {
       if (!appendWaitingTag && ownerMissing) parts.push(`(${owner})`);
       if (due && !includesPhrase(parts.join(" "), due)) parts.push(`[due: ${due}]`);
       if (timing && !includesPhrase(parts.join(" "), timing)) parts.push(`[when: ${timing}]`);
+      const linkedWishIds: string[] = [];
+      const seenWishIds = new Set<string>();
+      for (const rawWishId of item.wish_ids ?? []) {
+        const trimmed = rawWishId.trim();
+        if (!trimmed) continue;
+        const local = localRefMap.get(trimmed);
+        const resolvedWishId = local ? (local.kind === "wish" ? local.id : null) : trimmed;
+        if (!resolvedWishId || !effectiveWishStatus.has(resolvedWishId) || seenWishIds.has(resolvedWishId)) continue;
+        seenWishIds.add(resolvedWishId);
+        linkedWishIds.push(resolvedWishId);
+      }
       items.push({
         id,
         kind: "todo.add",
@@ -347,6 +367,9 @@ export function validateAndConvertMeetingExtraction(params: {
         due: due || null,
         responsibility: item.responsibility,
         timing: timing || null,
+        ...(linkedWishIds.length > 0
+          ? { wishIds: linkedWishIds, wishCoverage: item.coverage === "partial" ? "partial" : "full" }
+          : {}),
         quote: item.quote.trim(),
       });
       continue;

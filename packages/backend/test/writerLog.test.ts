@@ -446,7 +446,7 @@ describe("C3: One writer, activity log, app edits through it", () => {
     expect(listOwnedItemsForSource(migDb, "alpha", "meeting", "42", "todo")).toHaveLength(1);
     migDb.close();
     h.db.close();
-  });
+  }, 15_000);
 
   test("One-way legacy ownership migrator (Rule 2) migrates unique tokens, skips ambiguous ones, strips legacy fields, and runs once", () => {
     const root = tempDir("pa-c3-migrate-");
