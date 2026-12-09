@@ -16,8 +16,8 @@ const refusal = (existing: string | null, text: string) => {
 
 describe("inFileStyle", () => {
   test("keeps the file's CRLF endings and BOM for the app's LF text", () => {
-    const old = "﻿# Todos\r\n\r\n- [ ] one\r\n- [ ] two\r\n";
-    expect(inFileStyle(old, "# Todos\n\n- [x] one\n- [ ] two\n- [ ] three\n")).toBe("﻿# Todos\r\n\r\n- [x] one\r\n- [ ] two\r\n- [ ] three\r\n");
+    const old = "\uFEFF# Todos\r\n\r\n- [ ] one\r\n- [ ] two\r\n";
+    expect(inFileStyle(old, "# Todos\n\n- [x] one\n- [ ] two\n- [ ] three\n")).toBe("\uFEFF# Todos\r\n\r\n- [x] one\r\n- [ ] two\r\n- [ ] three\r\n");
     expect(inFileStyle(old, "# Todos\n\n- [ ] one\n- [ ] two\n")).toBe(old);
   });
 
@@ -29,11 +29,11 @@ describe("inFileStyle", () => {
   test("keeps a missing final newline and writes LF for a new file", () => {
     expect(inFileStyle("a\r\nb\r\n", "a\nb")).toBe("a\r\nb");
     expect(inFileStyle(null, "# Chat wishes\n\n- ⬜ x\n")).toBe("# Chat wishes\n\n- ⬜ x\n");
-    expect(inFileStyle("﻿x\n", "")).toBe("");
+    expect(inFileStyle("\uFEFFx\n", "")).toBe("");
   });
 
   test("a client BOM or CRLF is normalized to the file's own style", () => {
-    expect(inFileStyle("a\nb\n", "﻿a\r\nc\r\n")).toBe("a\nc\n");
+    expect(inFileStyle("a\nb\n", "\uFEFFa\r\nc\r\n")).toBe("a\nc\n");
   });
 });
 
@@ -148,3 +148,21 @@ describe("prepareSheetText", () => {
     })).toThrow(new SheetWriteError("unparseable"));
   });
 });
+
+describe("wish rows use the parser's raw marker id", () => {
+  const head = "# Chat wishes\n\n## A\n\n";
+
+  test("a marker on a continuation line still names the wish", () => {
+    const before = `${head}- ⬜ Support offline mode\n  when traveling <!-- pa id=wish0001 -->\n`;
+    expect(wishFileChanges(before, head)).toEqual([
+      { type: "delete", before: { id: "wish0001", text: "Support offline mode\nwhen traveling", status: "open" }, id: "wish0001" },
+    ]);
+  });
+
+  test("a copied wish id is never logged as one wish", () => {
+    const before = `${head}- ⬜ copy <!-- pa id=wish0001 -->\n- ⬜ real <!-- pa id=wish0001 -->\n`;
+    expect(wishFileChanges(before, `${head}- ✅ copy <!-- pa id=wish0001 -->\n- ⬜ real <!-- pa id=wish0001 -->\n`).map((change) => change.id)).toEqual([null]);
+    expect(wishFileChanges(before, `${head}- ⬜ real <!-- pa id=wish0001 -->\n`).map((change) => change.id)).toEqual([null]);
+  });
+});
+

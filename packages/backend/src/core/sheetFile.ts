@@ -8,7 +8,7 @@ export class SheetWriteError extends Error {
   }
 }
 
-const BOM = "﻿";
+const BOM = "\uFEFF";
 const splitLines = (text: string) => (text ? text.split(/(?<=\n)/) : []);
 const withoutEnding = (line: string) => line.replace(/\r?\n$/, "");
 

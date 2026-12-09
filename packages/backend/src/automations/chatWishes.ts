@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
-import { indexLogEvents, syncProjectLogToIndex } from "../core/activityIndex";
+import { derivedWishFrom, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
 import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
@@ -155,7 +155,7 @@ function makeInboxEntry(kind: "user" | "final", row: T3ThreadRow, text: string, 
 // Output never follows a symlink, so a planted link can't send writes outside the project.
 function ownDir(path: string): string {
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat && !stat.isDirectory()) throw new Error(`${path} is not a plain directory`);
+  if (stat && !stat.isDirectory()) throw new PathSafetyError(`${path} is not a plain directory`);
   return path;
 }
 
@@ -842,6 +842,22 @@ export function createChatWishes(options: {
     return changed ? { ...list, sections } : list;
   }
 
+  function markDerivedWishes(projectId: string, list: WishList): WishList {
+    const derived = listDerivedItems(db, projectId);
+    // A marker id pasted onto a second line is the user's copy, so neither line is marked.
+    const markerIds = list.sections.flatMap((section) => section.wishes.flatMap((wish) => (wish.markerId ? [wish.markerId] : [])));
+    const copied = new Set(markerIds.filter((id, index) => markerIds.indexOf(id) !== index));
+    const sections = list.sections.map((section) => ({
+      ...section,
+      wishes: section.wishes.map((wish) => {
+        const { markerId, ...rest } = wish;
+        const from = markerId && copied.has(markerId) ? null : derivedWishFrom(derived, wish.id, wish);
+        return from ? { ...rest, derivedFrom: from } : rest;
+      }),
+    }));
+    return { ...list, sections };
+  }
+
   type ScannedLinkedTodo = LinkedTodoSummary & { wishIds: string[] };
 
   function scanProjectLinkedTodos(projectId: string, map: EffectiveMap): ScannedLinkedTodo[] {
@@ -1035,7 +1051,7 @@ export function createChatWishes(options: {
     const rawList: WishList = wishesAbs
       ? readList(wishesAbs)
       : { state: "unreadable", updatedAt: null, revision: null, ...emptyWishes() };
-    let list = rawList.state === "ready" ? enrichWishSources(ctx.projectId, rawList) : rawList;
+    let list = rawList.state === "ready" ? markDerivedWishes(ctx.projectId, enrichWishSources(ctx.projectId, rawList)) : rawList;
     if (list.state === "ready") {
       const scope = opts?.todosForScope
         ? opts.todosForScope(ctx.projectId, ctx.map)
@@ -1236,11 +1252,21 @@ export function createChatWishes(options: {
   }
 
   // Writes an app edit's wishes text, keeps one pre-edit copy per lease, then logs the edit's events.
-  function commitWishes(root: string, target: NonNullable<ReturnType<typeof wishesTarget>>, lease: Lease, existing: string | null, content: string, events: ActivityEvent[]): "ok" | "stale" {
+  function commitWishes(root: string, target: NonNullable<ReturnType<typeof wishesTarget>>, lease: Lease, existing: string | null, content: string, events: ActivityEvent[]): "ok" | "stale" | "unsupported" {
+    try {
+      return commitWishesUnsafe(root, target, lease, existing, content, events);
+    } catch (error) {
+      if (error instanceof PathSafetyError) return "unsupported";
+      throw error;
+    }
+  }
+
+  function commitWishesUnsafe(root: string, target: NonNullable<ReturnType<typeof wishesTarget>>, lease: Lease, existing: string | null, content: string, events: ActivityEvent[]): "ok" | "stale" {
     const { ctx, path, relPath, canonicalRoot } = target;
     const tempName = atomicTempName();
     const validate = () => {
       if (wishesTarget(root)?.path !== path) throw new PathSafetyError("Wishes path changed while writing");
+      if (target.policy === "pa_folder") assertGitIgnored(path);
     };
     const recordAppWishEvents = () => {
       if (events.length === 0) return;
@@ -1375,12 +1401,13 @@ export function createChatWishes(options: {
         if (change.type === "delete") return wishEditEvents(session, target.relPath, change.id, { deleted: true });
         const { before, after } = change;
         const patch = {
-          ...(before.text !== after.text ? { text: after.text } : {}),
+          ...(before.text !== after.text ? { text: after.text.replace(/\s+/g, " ").trim() } : {}),
           ...(before.status !== after.status && after.status !== "none" ? { status: after.status } : {}),
         };
         return Object.keys(patch).length === 0 ? [] : wishEditEvents(session, target.relPath, change.id, patch);
       });
       const result = commitWishes(root, target, lease, existing, content, events);
+      if (result === "unsupported") return { ok: false, error: "unsupported", reason: "not_editable" };
       return result === "ok" ? { ok: true, revision: hash(content) } : { ok: false, error: result };
     } catch (error) {
       if (error instanceof SheetWriteError) return { ok: false, error: "unsupported", reason: error.reason };

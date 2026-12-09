@@ -27,7 +27,7 @@ export function todoFileChanges(before: string, after: string): TodoEditAppliedI
       return { itemId: change.id ?? generateItemId(), kind: "todo.delete", text: change.before.text };
     }
     const { task } = change.after;
-    const noteId = task.marker?.noteId ?? undefined;
+    const noteId = task.marker?.noteId ? task.marker.noteId : undefined;
     if (change.type === "add") {
       return { itemId: generateItemId(), kind: "todo.add", text: task.text, status: task.status, done: task.done, ...(noteId === undefined ? {} : { noteId }) };
     }

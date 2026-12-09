@@ -12,12 +12,12 @@ import {
 } from "@pa/shared";
 import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
-  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema,
+  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listInactiveMeetingTodoTexts } from "../core/activityIndex";
+import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityCursorError,
@@ -345,6 +345,8 @@ export function createApi(deps: ApiDeps) {
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
   const todoSessions = deps.todoSessions ?? createTodoSessions();
   const revisionSnapshots = createRevisionSnapshots();
+  // A sheet saves often, so it keeps one pre-edit history copy per session and file, like the wishes lease does.
+  const sheetBackups = new Set<string>();
   // As for the meeting pipeline, a todos path that fails confinement or write policy is read-only or skipped.
   function todoTarget(
     project: { projectId: string; root: string; todosPath: string; effectiveMap?: EffectiveMap },
@@ -393,6 +395,30 @@ export function createApi(deps: ApiDeps) {
     if (info.kind === "todo.delete") return { id: info.itemId, kind: "todo.delete", file, text: info.text };
     return { id: info.itemId, kind: "todo.set", file, text: info.text, done: info.done, ...(info.status ? { status: info.status } : {}) };
   }
+  // Counts each raw pa marker id per listed to-do file, before parsing makes copied ids unique.
+  function countRawMarkers(counts: Map<string, Map<string, number>>, listedPath: string, text: string): void {
+    const perFile = new Map<string, number>();
+    for (const { marker } of parseTodoLines(text, "Todos file").tasks) {
+      if (marker?.id) perFile.set(marker.id, (perFile.get(marker.id) ?? 0) + 1);
+    }
+    counts.set(listedPath, perFile);
+  }
+
+  function markDerivedTodos(project: TodosProject, rawMarkers: ReadonlyMap<string, ReadonlyMap<string, number>>): TodosProject {
+    const derived = listDerivedItems(db, project.projectId);
+    if (derived.size === 0) return project;
+    // A marker copied onto a second row, in any of the project's files, is the user's doing, so no copy is marked.
+    const files = new Set([project.path, ...project.items.map((item) => (item.file ? join(project.root, item.file) : project.path))]);
+    const copies = (id: string) => [...files].reduce((sum, path) => sum + (rawMarkers.get(path)?.get(id) ?? 0), 0);
+    return {
+      ...project,
+      items: project.items.map((item) => {
+        const from = copies(item.id) !== 1 ? null : derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
+        return from ? { ...item, derivedFrom: from } : item;
+      }),
+    };
+  }
+
   function todoProjects(fresh = false) {
     const seen = new Set<string>();
     const registryById = new Map(watcher.registry.list(fresh).map((entry) => [entry.id, entry]));
@@ -710,6 +736,7 @@ export function createApi(deps: ApiDeps) {
     }],
     ["GET", /^\/api\/todos$/, () => {
       const roots = allowedRoots();
+      const rawMarkers = new Map<string, Map<string, number>>();
       return json(TodosResponseSchema.parse({
         version: 1,
         observedAt: new Date().toISOString(),
@@ -720,15 +747,19 @@ export function createApi(deps: ApiDeps) {
             const row = meetingById.get(noteId);
             return row ? { title: row.title, createdAt: sqliteUtcToIso(row.note_created_at) } : null;
           },
-          onFileRead: (listedPath, revision, text) => revisionSnapshots.record(listedPath, revision, text),
+          onFileRead: (listedPath, revision, text) => {
+            revisionSnapshots.record(listedPath, revision, text);
+            countRawMarkers(rawMarkers, listedPath, text);
+          },
           onMultiFileRead: (primaryPath, primaryRev, secTexts) => revisionSnapshots.recordSecondaryTexts(primaryPath, primaryRev, secTexts),
-        }),
+        }).map((project) => markDerivedTodos(project, rawMarkers)),
       }));
     }],
     ["POST", /^\/api\/todos\/edit\/(begin|touch|end)$/, async (request, [action = ""]) => {
       const { session } = z.object({ session: EditSession }).parse(await readJson(request));
       if (action === "end") {
         todoSessions.end(session);
+        for (const key of sheetBackups) if (key.startsWith(`${session}\0`)) sheetBackups.delete(key);
         if (!todoSessions.hasActive()) void watcher.writer.sweepAll().catch(() => {});
         return json({ ok: true });
       }
@@ -901,7 +932,10 @@ export function createApi(deps: ApiDeps) {
                 prepare: () => {
                   const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
                   ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
+                  const backupKey = `${session}\0${resolved.path}`;
+                  if (sheetBackups.has(backupKey)) return;
                   backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir);
+                  sheetBackups.add(backupKey);
                 },
                 beforeWrite: assertGitIgnored,
               }

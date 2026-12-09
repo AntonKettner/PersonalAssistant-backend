@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1045,4 +1045,26 @@ describe("whole-file sheet writes", () => {
     const stale = await send({ text: `${text}- ⬜ second\n` });
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
   });
+
+  test("a todos sheet keeps one history copy per session for a .personal-assistant file", async () => {
+    const h = harness();
+    Bun.spawnSync(["git", "init", "-q", h.alpha]);
+    mkdirSync(join(h.alpha, ".personal-assistant"), { recursive: true });
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: ".personal-assistant/todos.md" } }));
+    const file = join(h.alpha, ".personal-assistant", "todos.md");
+    writeFileSync(file, "- [ ] A\n");
+    const revision = async () => ((await (await h.call("/api/todos")).json()) as { projects: { revision: string }[] }).projects[0]!.revision;
+    const save = async (session: string, text: string) =>
+      (await h.send("POST", "/api/todos/file", { root: realpathSync(h.alpha), session, revision: await revision(), text })).status;
+    const batches = () => readdirSync(join(h.alpha, ".personal-assistant", "history")).length;
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: "sheet-pa-1" })).status).toBe(200);
+    expect(await save("sheet-pa-1", "- [x] A\n")).toBe(200);
+    expect(await save("sheet-pa-1", "- [x] A\n- [ ] B\n")).toBe(200);
+    expect([readFileSync(file, "utf8"), batches()]).toEqual(["- [x] A\n- [ ] B\n", 1]);
+    expect((await h.send("POST", "/api/todos/edit/end", { session: "sheet-pa-1" })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: "sheet-pa-2" })).status).toBe(200);
+    expect(await save("sheet-pa-2", "- [x] A\n")).toBe(200);
+    expect(batches()).toBe(2);
+  });
 });
+

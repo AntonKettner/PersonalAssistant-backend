@@ -530,14 +530,9 @@ export const applyWishEdit = applyOne;
 
 type WishRow = { id: string | null; text: string; status: WishStatus };
 
-// Wishes of a file as diff rows; only an id the line's own trailing marker carries counts as a PA id.
-function wishRows(markdown: string): WishRow[] {
-  const lines = markdown.split(/\r?\n/);
-  return parseWishes(markdown).sections.flatMap((section) => section.wishes).map((wish) => {
-    const markerId = parseTrailingMarker(lines[wish.line - 1] ?? "").marker?.id;
-    return { id: markerId && markerId === wish.id ? markerId : null, text: wish.textMd, status: wish.status };
-  });
-}
+// Wishes of a file as diff rows, keyed by the parser's raw marker id so copied ids stay visible to the diff.
+const wishRows = (markdown: string): WishRow[] =>
+  parseWishes(markdown).sections.flatMap((section) => section.wishes).map((wish) => ({ id: wish.markerId ?? null, text: wish.textMd, status: wish.status }));
 
 // What a whole-file write did to each wish, for the activity log.
 export const wishFileChanges = (before: string, after: string) => diffSheetItems(wishRows(before), wishRows(after));
