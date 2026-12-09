@@ -93,4 +93,14 @@ describe("derived items", () => {
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace("  - Follow the OS setting\n", "  - Follow the OS setting\n  - Note: mine\n")))).toBeNull();
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace("(<t3://thread/t-1>)", "(<https://example.com>)")))).toBeNull();
   });
+
+  test("a headline that starts with an emoji reads back as written, and a meeting's current title wins over the logged one", () => {
+    const db = openState(mkdtempSync(join(dir, "state-")));
+    db.run("INSERT INTO note_sync_state (note_id, title, status, transcript_sha256, last_seen_change_at, attempts, updated_at) VALUES (7, 'Renamed sync', 'done', 'x', 0, 0, 0)");
+    indexLogEvents(db, "alpha", [
+      { v: 1, eventId: "e-emoji", type: "stored", ts: at, source: meeting, items: [{ id: wishId, kind: "wish.add", file: wishesFile, text: "✅ Show a checkmark" }] },
+    ]);
+    const file = applyItemsToWishFile("", [{ id: wishId, kind: "wish.add", file: wishesFile, text: "✅ Show a checkmark" }], { source: meeting }).content;
+    expect(derivedWishFrom(listDerivedItems(db, "alpha"), wishId, wishOf(file))).toEqual({ kind: "meeting", title: "Renamed sync" });
+  });
 });

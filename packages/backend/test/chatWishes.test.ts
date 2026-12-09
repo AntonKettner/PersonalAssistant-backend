@@ -725,6 +725,23 @@ describe("chat wishes editing", () => {
     return t.wishes.editWish(root, session, revision, edit);
   };
 
+  test("a wish PA wrote keeps its AI mark through a status change and loses it when the headline is reworded", async () => {
+    const t = setup({ reply: (prompt) => [wishAddItem(prompt, "Show a checkmark in the export")] });
+    const edit = editor(t);
+    write(t.root, "# Chat wishes\n");
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "show a checkmark" }]);
+    await t.wishes.capture();
+    t.age(3 * 60_000);
+    await t.wishes.fold();
+    const wish = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap((section) => section.wishes)[0]!;
+    expect(wish().derivedFrom).toEqual({ kind: "thread", title: "Thread new" });
+    expect(edit(t.root, { type: "set", line: wish().line, textMd: wish().textMd, status: "done" })).toBe("ok");
+    expect(wish().derivedFrom?.kind).toBe("thread");
+    expect(edit(t.root, { type: "set", line: wish().line, textMd: wish().textMd, text: "Show a tick in the export" })).toBe("ok");
+    expect(wish().derivedFrom).toBeUndefined();
+  });
+
   test("an edit pauses merging until every editor is done, and incoming messages keep queueing", async () => {
     const t = setup({ reply: () => "# Chat wishes\n\n## Meetings\n\n- ⬜ record meetings\n- 🟡 name speakers\n- ⬜ new wish\n" });
     const edit = editor(t);

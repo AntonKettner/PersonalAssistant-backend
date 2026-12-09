@@ -10,6 +10,7 @@ import {
   type StoredEvent,
   wishSourceLinkSuffix,
 } from "./activityLog";
+import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTrailingMarker, sanitizeWishIds } from "./markers";
 
 export const TIMELINE_CLEAR_SENTINEL = "__timeline_clear__";
@@ -407,41 +408,56 @@ export function getIndexedItem(db: Database, projectId: string, itemId: string):
 }
 
 export type DerivedFrom = { kind: "meeting" | "thread"; title: string | null };
+type Creator = DerivedFrom & { noteId: number | null };
 type WrittenTodo = { kind: "todo"; text: string; wishIds: readonly string[]; coverage: string; from: DerivedFrom };
-type WrittenWish = { kind: "wish"; text: string; linkSuffix: string; from: DerivedFrom };
+type WrittenWish = { kind: "wish"; headlines: readonly string[]; from: DerivedFrom };
 export type DerivedItem = WrittenTodo | WrittenWish;
 export type DerivedItems = ReadonlyMap<string, DerivedItem>;
 export type DerivedTodoCheck = { text: string; note: string | null; wishIds: readonly string[]; coverage: string };
+type WrittenRecord = Omit<WrittenTodo, "from"> | Omit<WrittenWish, "from">;
+type Written = { creator: Creator; items: ReadonlyMap<string, WrittenRecord> };
 
-// Stored events never change, so each one is parsed once per process.
-const writtenByEvent = new Map<string, ReadonlyMap<string, WrittenTodo | WrittenWish>>();
+// The headline the parser reads back from a line the writer adds, with and without its source link.
+function writtenHeadlines(text: string, linkSuffix: string): string[] {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return [`${clean}${linkSuffix}`, clean].flatMap((body) => {
+    const [wish] = parseWishes(`- ⬜ ${body} <!-- pa id=headline -->\n`).sections.flatMap((section) => section.wishes);
+    return wish ? [parseTrailingMarker(wish.textMd).text] : [];
+  });
+}
 
-function writtenItems(eventKey: string, payloadJson: string): ReadonlyMap<string, WrittenTodo | WrittenWish> {
-  const cached = writtenByEvent.get(eventKey);
-  if (cached) return cached;
-  const items = new Map<string, WrittenTodo | WrittenWish>();
+// Stored events never change, so each one is parsed once per database.
+const writtenByDb = new WeakMap<Database, Map<string, Written | null>>();
+
+function writtenItems(db: Database, eventKey: string, payloadJson: string): Written | null {
+  let cache = writtenByDb.get(db);
+  if (!cache) writtenByDb.set(db, (cache = new Map()));
+  const cached = cache.get(eventKey);
+  if (cached !== undefined) return cached;
+  let written: Written | null = null;
   try {
     const parsed = StoredEventSchema.safeParse(JSON.parse(payloadJson));
     const source = parsed.success ? parsed.data.source : null;
     if (parsed.success && (source?.kind === "meeting" || source?.kind === "thread")) {
-      const from: DerivedFrom = { kind: source.kind, title: source.title ?? null };
+      const items = new Map<string, WrittenRecord>();
       for (const item of parsed.data.items) {
         if (item.kind === "todo.add") {
-          items.set(item.id, { kind: "todo", text: item.text, wishIds: sanitizeWishIds(item.wishIds), coverage: item.wishCoverage ?? "full", from });
+          items.set(item.id, { kind: "todo", text: item.text, wishIds: sanitizeWishIds(item.wishIds), coverage: item.wishCoverage ?? "full" });
         } else if (item.kind === "wish.add") {
-          items.set(item.id, { kind: "wish", text: item.text, linkSuffix: wishSourceLinkSuffix(source), from });
+          items.set(item.id, { kind: "wish", headlines: writtenHeadlines(item.text, wishSourceLinkSuffix(source)) });
         }
       }
+      written = { creator: { kind: source.kind, title: source.title ?? null, noteId: source.kind === "meeting" ? source.noteId : null }, items };
     }
   } catch {
     // A malformed payload marks nothing.
   }
-  if (writtenByEvent.size >= 5000) writtenByEvent.clear();
-  writtenByEvent.set(eventKey, items);
-  return items;
+  if (cache.size >= 5000) cache.clear();
+  cache.set(eventKey, written);
+  return written;
 }
 
-// Live to-dos and wishes a meeting or thread extraction created, with the wording and links PA wrote.
+// Live to-dos and wishes a meeting or thread extraction created, with the wording and links PA wrote and the creator's current title.
 export function listDerivedItems(db: Database, projectId: string): DerivedItems {
   const rows = db
     .query<{ item_id: string; event_id: string; payload_json: string }, [string]>(
@@ -451,11 +467,21 @@ export function listDerivedItems(db: Database, projectId: string): DerivedItems 
          AND e.type = 'stored' AND e.source_kind IN ('meeting', 'thread')`,
     )
     .all(projectId);
+  const meetingTitle = db.query<{ title: string | null }, [number]>("SELECT title FROM note_sync_state WHERE note_id = ?");
+  const froms = new Map<string, DerivedFrom>();
   const derived = new Map<string, DerivedItem>();
   for (const row of rows) {
-    const written = writtenItems(`${projectId}\0${row.event_id}`, row.payload_json).get(row.item_id);
-    if (!written) continue;
-    derived.set(row.item_id, written);
+    const written = writtenItems(db, `${projectId}\0${row.event_id}`, row.payload_json);
+    const item = written?.items.get(row.item_id);
+    if (!written || !item) continue;
+    let from = froms.get(row.event_id);
+    if (!from) {
+      const { noteId, ...logged } = written.creator;
+      const current = noteId === null ? null : meetingTitle.get(noteId)?.title?.trim();
+      from = current ? { ...logged, title: current } : logged;
+      froms.set(row.event_id, from);
+    }
+    derived.set(row.item_id, { ...item, from });
   }
   return derived;
 }
@@ -476,7 +502,7 @@ export function derivedWishFrom(items: DerivedItems, itemId: string, current: { 
   const item = items.get(itemId);
   if (item?.kind !== "wish" || current.note?.trim()) return null;
   const headline = oneLine(parseTrailingMarker(current.textMd).text);
-  return headline === oneLine(item.text) || headline === oneLine(`${item.text}${item.linkSuffix}`) ? item.from : null;
+  return item.headlines.some((written) => oneLine(written) === headline) ? item.from : null;
 }
 
 export function listOwnedItemsForSource(
