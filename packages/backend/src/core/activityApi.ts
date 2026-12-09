@@ -129,16 +129,21 @@ export type ActivityCursor = {
   occurredAt: string;
   ts: string;
   eventId: string;
+  projectId?: string;
 };
 
 const CursorPayloadSchema = z.object({
   o: z.string().min(1),
   t: z.string().min(1),
   e: z.string().min(1),
+  p: z.string().min(1).optional(),
 });
 
 export function encodeActivityCursor(cursor: ActivityCursor): string {
-  return Buffer.from(JSON.stringify({ o: cursor.occurredAt, t: cursor.ts, e: cursor.eventId }), "utf8").toString("base64url");
+  const payload = cursor.projectId
+    ? { o: cursor.occurredAt, t: cursor.ts, e: cursor.eventId, p: cursor.projectId }
+    : { o: cursor.occurredAt, t: cursor.ts, e: cursor.eventId };
+  return Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
 }
 
 export function decodeActivityCursor(raw: string): ActivityCursor | null {
@@ -146,7 +151,12 @@ export function decodeActivityCursor(raw: string): ActivityCursor | null {
   try {
     const parsed = CursorPayloadSchema.safeParse(JSON.parse(Buffer.from(raw, "base64url").toString("utf8")));
     if (!parsed.success) return null;
-    return { occurredAt: parsed.data.o, ts: parsed.data.t, eventId: parsed.data.e };
+    return {
+      occurredAt: parsed.data.o,
+      ts: parsed.data.t,
+      eventId: parsed.data.e,
+      ...(parsed.data.p ? { projectId: parsed.data.p } : {}),
+    };
   } catch {
     return null;
   }
@@ -628,8 +638,9 @@ export function createActivityApi(options: ActivityApiOptions) {
       const task = matches[0]!;
       if (item.kind === "todo.add") {
         const expectedText = appliedRow.text ?? item.text;
+        const expectedStatus = item.status ?? "open";
         const noteId = item.noteId ?? (source.kind === "meeting" ? source.noteId : undefined);
-        if (task.done || task.text !== expectedText || (noteId !== undefined && task.marker?.noteId !== noteId)) {
+        if (task.status !== expectedStatus || task.text !== expectedText || (noteId !== undefined && task.marker?.noteId !== noteId)) {
           return { ok: false, reason: "changed_by_user" };
         }
         if (hasSurvivingChildrenForTask(cached.parsed.lines, task)) return { ok: false, reason: "has_children" };
@@ -700,21 +711,22 @@ export function createActivityApi(options: ActivityApiOptions) {
     const idSet = new Set(rawIds);
     const normalizedRoots = rawRoots.map((root) => canonicalizePath(root, homeDir));
 
-    for (const entry of allEntries) {
-      if (idSet.has(entry.id)) {
-        matchedIds.add(entry.id);
-        continue;
-      }
-      if (normalizedRoots.length === 0) continue;
-      const entryCanonical = canonicalizePath(entry.root, homeDir);
-      for (const filterRoot of normalizedRoots) {
-        if (
-          sameRoot(entry.root, filterRoot) ||
-          sameRoot(entryCanonical, filterRoot) ||
-          (includeSubprojects && isExactWithin(entryCanonical, filterRoot))
-        ) {
+    const entryCanonicals = allEntries.map((entry) => ({ entry, canonical: canonicalizePath(entry.root, homeDir) }));
+    for (const { entry } of entryCanonicals) {
+      if (idSet.has(entry.id)) matchedIds.add(entry.id);
+    }
+    // Match exact registered roots first so detached children (`parentOverride = ""`) stay excluded; fall back to path containment only for unmatched directories.
+    for (const filterRoot of normalizedRoots) {
+      let matchedExact = false;
+      for (const { entry, canonical } of entryCanonicals) {
+        if (sameRoot(entry.root, filterRoot) || sameRoot(canonical, filterRoot)) {
           matchedIds.add(entry.id);
-          break;
+          matchedExact = true;
+        }
+      }
+      if (!matchedExact && includeSubprojects) {
+        for (const { entry, canonical } of entryCanonicals) {
+          if (isExactWithin(canonical, filterRoot)) matchedIds.add(entry.id);
         }
       }
     }
@@ -784,26 +796,27 @@ export function createActivityApi(options: ActivityApiOptions) {
     let sqlCursor: ActivityCursor | null = initialCursor;
     const batchSize = limit + 1;
 
-    // Fetch keyset-paginated stored rows until limit + 1 valid groups are collected or SQL is exhausted.
+    // Fetch keyset-paginated stored rows using partial feed indexes until limit + 1 valid groups are collected or SQL is exhausted.
     while (validCandidates.length < limit + 1) {
       const clauses: string[] = ["type = 'stored'", "migrated = 0", "source_kind IN ('meeting', 'thread')"];
       const bindings: (string | number)[] = [];
       if (filterProjectIds) {
-        clauses.push(`project_id IN (${filterProjectIds.map(() => "?").join(", ")})`);
-        bindings.push(...filterProjectIds);
+        if (filterProjectIds.length === 1) {
+          clauses.push("project_id = ?");
+          bindings.push(filterProjectIds[0]!);
+        } else {
+          clauses.push(`project_id IN (${filterProjectIds.map(() => "?").join(", ")})`);
+          bindings.push(...filterProjectIds);
+        }
       }
       if (sqlCursor) {
-        clauses.push(
-          "(COALESCE(occurred_at, ts) < ? OR (COALESCE(occurred_at, ts) = ? AND ts < ?) OR (COALESCE(occurred_at, ts) = ? AND ts = ? AND event_id < ?))",
-        );
-        bindings.push(
-          sqlCursor.occurredAt,
-          sqlCursor.occurredAt,
-          sqlCursor.ts,
-          sqlCursor.occurredAt,
-          sqlCursor.ts,
-          sqlCursor.eventId,
-        );
+        if (sqlCursor.projectId) {
+          clauses.push("(occurred_at, ts, event_id, project_id) < (?, ?, ?, ?)");
+          bindings.push(sqlCursor.occurredAt, sqlCursor.ts, sqlCursor.eventId, sqlCursor.projectId);
+        } else {
+          clauses.push("(occurred_at, ts, event_id) < (?, ?, ?)");
+          bindings.push(sqlCursor.occurredAt, sqlCursor.ts, sqlCursor.eventId);
+        }
       }
       bindings.push(batchSize);
 
@@ -812,18 +825,18 @@ export function createActivityApi(options: ActivityApiOptions) {
           { project_id: string; event_id: string; ts: string; occurred_at: string | null; payload_json: string },
           (string | number)[]
         >(
-          `SELECT project_id, event_id, ts, COALESCE(occurred_at, ts) AS occurred_at, payload_json
+          `SELECT project_id, event_id, ts, occurred_at, payload_json
            FROM activity_events
            WHERE ${clauses.join(" AND ")}
-           ORDER BY COALESCE(occurred_at, ts) DESC, ts DESC, event_id DESC
+           ORDER BY occurred_at DESC, ts DESC, event_id DESC, project_id DESC
            LIMIT ?`,
         )
         .all(...bindings);
 
       if (storedRows.length === 0) break;
       for (const row of storedRows) {
-        const occurredAt = row.occurred_at ?? row.ts;
-        sqlCursor = { occurredAt, ts: row.ts, eventId: row.event_id };
+        const occurredAt = row.occurred_at || row.ts;
+        sqlCursor = { occurredAt, ts: row.ts, eventId: row.event_id, projectId: row.project_id };
         if (!projectById.has(row.project_id)) continue;
         let stored: StoredEvent;
         try {
@@ -1028,7 +1041,7 @@ export function createActivityApi(options: ActivityApiOptions) {
 
     const last = pageCandidates.at(-1);
     const nextCursor = hasMore && last
-      ? encodeActivityCursor({ occurredAt: last.occurredAt, ts: last.ts, eventId: last.eventId })
+      ? encodeActivityCursor({ occurredAt: last.occurredAt, ts: last.ts, eventId: last.eventId, projectId: last.projectId })
       : null;
 
     return { version: 1, observedAt, groups, hasMore, nextCursor };

@@ -144,7 +144,7 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
             continue;
           }
           const rawSub = splitLines[sLine - 1] ?? "";
-          if (NOTE_SUB_BULLET.test(rawSub)) {
+          if (NOTE_SUB_BULLET.exec(rawSub)?.[2]?.trim()) {
             noteLine = sLine;
             break;
           }

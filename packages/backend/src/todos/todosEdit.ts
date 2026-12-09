@@ -99,7 +99,17 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   const found = byIndex.get(index);
   if (!found || found.text !== edit.current) throw new TodoEditError("stale");
   if (edit.type === "delete") {
-    lines.splice(index, 1);
+    // Remove a sole direct `- Note:` sub-bullet alongside its task; tasks with subtasks or other children still fail structural check.
+    if (
+      found.noteLine !== null &&
+      found.endLine === found.noteLine &&
+      found.noteLine > found.line &&
+      lines.slice(found.line, found.noteLine - 1).every((l) => l.trim().length === 0)
+    ) {
+      lines.splice(index, found.noteLine - found.line + 1);
+    } else {
+      lines.splice(index, 1);
+    }
     return { content: lines.join("") };
   }
 
@@ -534,6 +544,12 @@ export function writeTodoEdit(
       return "unsupported";
     }
     const updatedTask = effectiveEdit.type === "set" ? afterTasks.find((t) => t.line === effectiveEdit.line) : undefined;
+    const prevSetStatus = targetBefore?.status ?? "open";
+    const nextSetStatus =
+      effectiveEdit.type === "set"
+        ? (updatedTask?.status ?? resolveNextStatus(effectiveEdit, prevSetStatus))
+        : prevSetStatus;
+    const setStatusChanged = effectiveEdit.type === "set" && nextSetStatus !== prevSetStatus;
     const plannedInfo: TodoEditAppliedInfo =
       effectiveEdit.type === "add"
         ? {
@@ -559,8 +575,7 @@ export function writeTodoEdit(
               text:
                 updatedTask?.text ??
                 (effectiveEdit.text !== undefined ? typed(effectiveEdit.text) : effectiveEdit.current),
-              status: updatedTask?.status ?? resolveNextStatus(effectiveEdit, targetBefore?.status ?? "open"),
-              done: (updatedTask?.status ?? resolveNextStatus(effectiveEdit, targetBefore?.status ?? "open")) === "done",
+              ...(setStatusChanged ? { status: nextSetStatus, done: nextSetStatus === "done" } : {}),
             };
 
     options?.prepare?.();

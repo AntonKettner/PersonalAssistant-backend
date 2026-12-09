@@ -9,8 +9,8 @@ import { createApi } from "../src/api/server";
 import { createChatWishes, type ChatWishesResponse } from "../src/automations/chatWishes";
 import { applyWishEdit } from "../src/automations/wishesEdit";
 import { computeDerivedWishStatus, computeEffectiveWishStatus, parseWishes } from "../src/automations/wishesMarkdown";
-import { ActivityResponseSchema, decodeActivityCursor } from "../src/core/activityApi";
-import { syncProjectLogToIndex } from "../src/core/activityIndex";
+import { ActivityResponseSchema, ActivityUndoResponseSchema, decodeActivityCursor } from "../src/core/activityApi";
+import { getIndexedItem, indexLogEvents, syncProjectLogToIndex } from "../src/core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type SourceRef } from "../src/core/activityLog";
 import {
   buildMeetingExtractionPrompt,
@@ -738,6 +738,435 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
       expect(unknownProj.groups).toEqual([]);
       expect(unknownProj.hasMore).toBe(false);
       expect(unknownProj.nextCursor).toBeNull();
+    } finally {
+      env.db.close();
+    }
+  }, 15_000);
+
+  test("R1 M1 + Minor 1: partial feed indexes avoid temp B-tree, cursor ties break on project_id, and empty occurredAt falls back to ts", async () => {
+    const env = makeFullApiEnv("pa-thr13-m1-");
+    try {
+      const planDetails = (sql: string) =>
+        env.db
+          .query<{ detail: string }, []>(`EXPLAIN QUERY PLAN ${sql}`)
+          .all()
+          .map((row) => row.detail)
+          .join(" | ");
+
+      const unfilteredPlan = planDetails(
+        `SELECT project_id, event_id, ts, occurred_at, payload_json FROM activity_events
+         WHERE type = 'stored' AND migrated = 0 AND source_kind IN ('meeting', 'thread')
+         ORDER BY occurred_at DESC, ts DESC, event_id DESC, project_id DESC LIMIT 31`,
+      );
+      expect(unfilteredPlan).toContain("idx_activity_events_feed");
+      expect(unfilteredPlan).not.toContain("TEMP B-TREE");
+
+      const unfilteredCursorPlan = planDetails(
+        `SELECT project_id, event_id, ts, occurred_at, payload_json FROM activity_events
+         WHERE type = 'stored' AND migrated = 0 AND source_kind IN ('meeting', 'thread')
+           AND (occurred_at, ts, event_id, project_id) < ('2026-12-01T10:00:00.000Z', '2026-12-01T10:00:00.000Z', 'ev-1', 'suite')
+         ORDER BY occurred_at DESC, ts DESC, event_id DESC, project_id DESC LIMIT 31`,
+      );
+      expect(unfilteredCursorPlan).toContain("idx_activity_events_feed");
+      expect(unfilteredCursorPlan).not.toContain("TEMP B-TREE");
+
+      const singleProjPlan = planDetails(
+        `SELECT project_id, event_id, ts, occurred_at, payload_json FROM activity_events
+         WHERE type = 'stored' AND migrated = 0 AND source_kind IN ('meeting', 'thread') AND project_id = 'suite'
+         ORDER BY occurred_at DESC, ts DESC, event_id DESC, project_id DESC LIMIT 31`,
+      );
+      expect(singleProjPlan).toContain("idx_activity_events_project_feed");
+      expect(singleProjPlan).not.toContain("TEMP B-TREE");
+
+      const singleProjCursorPlan = planDetails(
+        `SELECT project_id, event_id, ts, occurred_at, payload_json FROM activity_events
+         WHERE type = 'stored' AND migrated = 0 AND source_kind IN ('meeting', 'thread') AND project_id = 'suite'
+           AND (occurred_at, ts, event_id, project_id) < ('2026-12-01T10:00:00.000Z', '2026-12-01T10:00:00.000Z', 'ev-1', 'suite')
+         ORDER BY occurred_at DESC, ts DESC, event_id DESC, project_id DESC LIMIT 31`,
+      );
+      expect(singleProjCursorPlan).toContain("idx_activity_events_project_feed");
+      expect(singleProjCursorPlan).not.toContain("TEMP B-TREE");
+
+      // Seed identical (occurred_at, ts, event_id) across two projects + one event with empty occurredAt: "".
+      const allowed = [env.privat, env.projects];
+      const tiedTs = "2026-12-01T12:00:00.000Z";
+      const tiedSource: SourceRef = { kind: "meeting", noteId: 501, title: "Shared sync", occurredAt: tiedTs };
+      for (const [projectId, projectRoot, itemId] of [
+        ["suite", env.parentDir, "tied-a"],
+        ["gamma", env.otherDir, "tied-b"],
+      ] as const) {
+        appendLogEvents(
+          projectRoot,
+          projectId,
+          allowed,
+          [
+            {
+              v: 1,
+              eventId: "shared-ev-id",
+              type: "stored",
+              ts: tiedTs,
+              source: tiedSource,
+              items: [{ id: itemId, kind: "todo.add", file: ".todos/README.md", text: `Tied ${projectId}`, quote: `tied ${projectId}` }],
+            },
+            {
+              v: 1,
+              eventId: `shared-ev-app-${projectId}`,
+              type: "applied",
+              ts: tiedTs,
+              storedEventId: "shared-ev-id",
+              source: tiedSource,
+              itemId,
+              kind: "todo.add",
+              file: ".todos/README.md",
+              text: `Tied ${projectId}`,
+            },
+          ],
+          env.root,
+        );
+      }
+
+      // Empty occurredAt: "" must fall back to event.ts instead of storing empty string.
+      const fallbackTs = "2026-12-01T11:00:00.000Z";
+      const emptyOccurredSource: SourceRef = { kind: "meeting", noteId: 502, title: "Empty occurredAt", occurredAt: "" };
+      appendLogEvents(
+        env.childDir,
+        "subapp",
+        allowed,
+        [
+          {
+            v: 1,
+            eventId: "empty-occ-ev",
+            type: "stored",
+            ts: fallbackTs,
+            source: emptyOccurredSource,
+            items: [{ id: "empty-occ-1", kind: "todo.add", file: ".todos/README.md", text: "Fallback task", quote: "fallback" }],
+          },
+        ],
+        env.root,
+      );
+
+      const p1 = ActivityResponseSchema.parse(await (await env.call("/api/activity?limit=1")).json());
+      expect(p1.groups).toHaveLength(1);
+      expect(p1.hasMore).toBe(true);
+      expect(decodeActivityCursor(p1.nextCursor!)?.projectId).toBe(p1.groups[0]!.projectId);
+
+      const p2 = ActivityResponseSchema.parse(
+        await (await env.call(`/api/activity?limit=1&cursor=${encodeURIComponent(p1.nextCursor!)}`)).json(),
+      );
+      expect(p2.groups).toHaveLength(1);
+      expect(p2.groups[0]!.projectId).not.toBe(p1.groups[0]!.projectId);
+      expect(new Set([p1.groups[0]!.projectId, p2.groups[0]!.projectId])).toEqual(new Set(["suite", "gamma"]));
+
+      const p3 = ActivityResponseSchema.parse(
+        await (await env.call(`/api/activity?limit=1&cursor=${encodeURIComponent(p2.nextCursor!)}`)).json(),
+      );
+      expect(p3.groups).toHaveLength(1);
+      expect(p3.groups[0]!.projectId).toBe("subapp");
+      expect(p3.hasMore).toBe(false);
+
+      const occRow = env.db
+        .query<{ occurred_at: string | null }, [string, string]>(
+          "SELECT occurred_at FROM activity_events WHERE project_id = ? AND event_id = ?",
+        )
+        .get("subapp", "empty-occ-ev");
+      expect(occRow?.occurred_at).toBe(fallbackTs);
+    } finally {
+      env.db.close();
+    }
+  }, 15_000);
+
+  test("R1 M2: deleting a to-do with a sole Note sub-bullet succeeds cleanly while subtasks still fail with 422 unsupported", async () => {
+    const env = makeFullApiEnv("pa-thr11-m2-");
+    try {
+      const file = join(env.otherDir, ".todos/README.md");
+      writeFileSync(
+        file,
+        [
+          "# Todos",
+          "",
+          "- [ ] Task with note <!-- pa id=t-noted -->",
+          "  - Note: Remove me with task",
+          "- [ ] Task with subtask <!-- pa id=t-sub -->",
+          "  - Note: Keep me safe",
+          "  - [ ] Nested child <!-- pa id=t-nested -->",
+          "- [ ] Untouched survivor <!-- pa id=t-keep -->",
+          "",
+        ].join("\n"),
+      );
+
+      // Direct writeTodoEdit deletes a noted task + its sole note line cleanly.
+      const standaloneDir = tempDir("pa-thr11-m2-unit-");
+      const standaloneFile = join(standaloneDir, "todos.md");
+      const standaloneInitial = "- [ ] Solo noted <!-- pa id=t1111111 -->\n  - Note: Gone together\n- [ ] Keep <!-- pa id=t2222222 -->\n";
+      writeFileSync(standaloneFile, standaloneInitial);
+      expect(
+        writeTodoEdit(
+          standaloneFile,
+          standaloneFile,
+          todosRevision(standaloneFile, standaloneInitial),
+          { type: "delete", line: 1, current: "Solo noted" },
+          () => {},
+        ),
+      ).toBe("ok");
+      expect(readFileSync(standaloneFile, "utf8")).toBe("- [ ] Keep <!-- pa id=t2222222 -->\n");
+
+      // HTTP POST /api/todos/items deletes noted task cleanly, leaving untouched lines intact.
+      const session = "m2-delete-session";
+      expect((await env.call("/api/todos/edit/begin", "POST", { session })).status).toBe(200);
+      const todos1 = TodosResponseSchema.parse(await (await env.call("/api/todos")).json());
+      const gamma1 = todos1.projects.find((p) => p.projectId === "gamma")!;
+      const delNoted = await env.call("/api/todos/items", "POST", {
+        root: env.otherDir,
+        session,
+        revision: gamma1.revision!,
+        file: ".todos/README.md",
+        edit: { type: "delete", line: 3, current: "Task with note" },
+      });
+      expect(delNoted.status).toBe(200);
+      const afterNoted = readFileSync(file, "utf8");
+      expect(afterNoted).not.toContain("Task with note");
+      expect(afterNoted).not.toContain("Remove me with task");
+      expect(afterNoted).toContain("- [ ] Untouched survivor <!-- pa id=t-keep -->");
+
+      // Deleting a task that also has a nested subtask is still refused with 422 unsupported.
+      const todos2 = TodosResponseSchema.parse(await (await env.call("/api/todos")).json());
+      const gamma2 = todos2.projects.find((p) => p.projectId === "gamma")!;
+      const delSub = await env.call("/api/todos/items", "POST", {
+        root: env.otherDir,
+        session,
+        revision: gamma2.revision!,
+        file: ".todos/README.md",
+        edit: { type: "delete", line: 3, current: "Task with subtask" },
+      });
+      expect(delSub.status).toBe(422);
+      expect(readFileSync(file, "utf8")).toContain("Task with subtask");
+    } finally {
+      env.db.close();
+    }
+  }, 15_000);
+
+  test("R1 M3: non-status to-do edits preserve manual wish overrides and todo.add indexes non-open status", async () => {
+    const env = makeFullApiEnv("pa-thr11-m3-");
+    try {
+      // 1. Set manual wish status override to open (while linked to-dos derive partly).
+      const wishSession = "m3-wish-session";
+      expect((await env.call("/api/chat-wishes/edit/begin", "POST", { root: env.parentDir, session: wishSession })).status).toBe(200);
+      const wishes1 = (await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse;
+      const suite1 = wishes1.projects.find((p) => p.projectId === "suite")!;
+      expect(
+        (
+          await env.call("/api/chat-wishes/items", "POST", {
+            root: env.parentDir,
+            session: wishSession,
+            revision: suite1.list.revision,
+            edit: { type: "set", line: 5, textMd: "Unified search", status: "open" },
+          })
+        ).status,
+      ).toBe(200);
+
+      const wishesAfterOverride = (await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse;
+      const wishOverride = wishesAfterOverride.projects.find((p) => p.projectId === "suite")!.list.sections[0]!.wishes.find((w) => w.id === "w-search")!;
+      expect(wishOverride.derivedStatus).toBe("partly");
+      expect(wishOverride.effectiveStatus).toBe("open");
+
+      // 2. Wait briefly then perform a non-status edit (text + note) on the linked to-do.
+      await Bun.sleep(15);
+      const todoSession = "m3-todo-session";
+      expect((await env.call("/api/todos/edit/begin", "POST", { session: todoSession })).status).toBe(200);
+      const todos1 = TodosResponseSchema.parse(await (await env.call("/api/todos")).json());
+      const subapp1 = todos1.projects.find((p) => p.projectId === "subapp")!;
+      const editNonStatus = await env.call("/api/todos/items", "POST", {
+        root: env.childDir,
+        session: todoSession,
+        revision: subapp1.revision!,
+        file: ".todos/README.md",
+        edit: { type: "set", line: 3, current: "Wire search UI", text: "Wire search UI v2", note: "Updated note only" },
+      });
+      expect(editNonStatus.status).toBe(200);
+      expect(getIndexedItem(env.db, "subapp", "t-child")?.lastStatusTs).toBeNull();
+
+      // Manual wish override must still win!
+      const wishesAfterNonStatus = (await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse;
+      const wishAfterNonStatus = wishesAfterNonStatus.projects.find((p) => p.projectId === "suite")!.list.sections[0]!.wishes.find((w) => w.id === "w-search")!;
+      expect(wishAfterNonStatus.effectiveStatus).toBe("open");
+
+      // 3. Direct todo.add with status="partly" indexes status="partly" (and updates on ON CONFLICT replay).
+      const src: SourceRef = { kind: "app", occurredAt: "2026-12-01T10:00:00.000Z" };
+      indexLogEvents(env.db, "gamma", [
+        {
+          v: 1,
+          eventId: "m3-add-1",
+          type: "stored",
+          ts: "2026-12-01T10:00:00.000Z",
+          source: src,
+          items: [{ id: "t-partly-1", kind: "todo.add", file: ".todos/README.md", text: "Started task", status: "partly" }],
+        },
+      ]);
+      expect(getIndexedItem(env.db, "gamma", "t-partly-1")?.status).toBe("partly");
+      indexLogEvents(env.db, "gamma", [
+        {
+          v: 1,
+          eventId: "m3-add-2",
+          type: "stored",
+          ts: "2026-12-01T10:01:00.000Z",
+          source: src,
+          items: [{ id: "t-partly-1", kind: "todo.add", file: ".todos/README.md", text: "Started task", status: "done" }],
+        },
+      ]);
+      expect(getIndexedItem(env.db, "gamma", "t-partly-1")?.status).toBe("done");
+    } finally {
+      env.db.close();
+    }
+  }, 15_000);
+
+  test("R1 M4: todo.add undo refuses to delete a user-started partly to-do with changed_by_user", async () => {
+    const env = makeFullApiEnv("pa-thr11-m4-");
+    try {
+      const allowed = [env.privat, env.projects];
+      const ts = "2026-12-01T14:00:00.000Z";
+      const source: SourceRef = { kind: "meeting", noteId: 777, title: "Planning", occurredAt: ts };
+      const todoFile = join(env.otherDir, ".todos/README.md");
+      // Put the task on disk already changed by the user to `[/]` (partly).
+      writeFileSync(todoFile, "# Todos\n\n- [/] Draft architecture <!-- pa id=t-undo-m4 n=777 -->\n");
+      appendLogEvents(
+        env.otherDir,
+        "gamma",
+        allowed,
+        [
+          {
+            v: 1,
+            eventId: "m4-stored",
+            type: "stored",
+            ts,
+            source,
+            items: [{ id: "t-undo-m4", kind: "todo.add", file: ".todos/README.md", text: "Draft architecture", noteId: 777 }],
+          },
+          {
+            v: 1,
+            eventId: "m4-applied",
+            type: "applied",
+            ts,
+            storedEventId: "m4-stored",
+            source,
+            itemId: "t-undo-m4",
+            kind: "todo.add",
+            file: ".todos/README.md",
+            text: "Draft architecture",
+          },
+        ],
+        env.root,
+      );
+
+      const act = ActivityResponseSchema.parse(await (await env.call("/api/activity?projectId=gamma")).json());
+      const item = act.groups[0]?.items.find((i) => i.itemId === "t-undo-m4");
+      expect(item?.canUndo).toBe(false);
+      expect(item?.undoRefusalReason).toBe("changed_by_user");
+
+      const undoRes = await env.call("/api/activity/undo", "POST", {
+        projectId: "gamma",
+        storedEventId: "m4-stored",
+        itemIds: ["t-undo-m4"],
+      });
+      const undoBody = ActivityUndoResponseSchema.parse(await undoRes.json());
+      expect(undoBody.ok).toBe(false);
+      expect(undoBody.refused).toEqual([{ itemId: "t-undo-m4", kind: "todo.add", reason: "changed_by_user" }]);
+      expect(readFileSync(todoFile, "utf8")).toContain("- [/] Draft architecture <!-- pa id=t-undo-m4 n=777 -->");
+    } finally {
+      env.db.close();
+    }
+  }, 15_000);
+
+  test("R1 Minors 2, 3 & 4: reopened normalization in index, whitespace-only wish notes, and detached subproject root filtering", async () => {
+    const env = makeFullApiEnv("pa-thr11-minors-");
+    try {
+      // Minor 2: legacy "reopened" in wish.add, wish.status, and undone is normalized to "open".
+      const src: SourceRef = { kind: "meeting", noteId: 808, title: "Retro", occurredAt: "2026-12-01T15:00:00.000Z" };
+      indexLogEvents(env.db, "gamma", [
+        {
+          v: 1,
+          eventId: "min2-add",
+          type: "stored",
+          ts: "2026-12-01T15:00:00.000Z",
+          source: src,
+          items: [{ id: "w-leg-1", kind: "wish.add", file: ".chat-wishes/wishes.md", heading: "Core", text: "Legacy wish", status: "reopened" }],
+        },
+      ]);
+      expect(getIndexedItem(env.db, "gamma", "w-leg-1")?.status).toBe("open");
+
+      indexLogEvents(env.db, "gamma", [
+        {
+          v: 1,
+          eventId: "min2-status",
+          type: "applied",
+          ts: "2026-12-01T15:01:00.000Z",
+          storedEventId: "min2-add",
+          source: src,
+          itemId: "w-leg-1",
+          kind: "wish.status",
+          file: ".chat-wishes/wishes.md",
+          status: "reopened",
+        },
+      ]);
+      expect(getIndexedItem(env.db, "gamma", "w-leg-1")?.status).toBe("open");
+
+      indexLogEvents(env.db, "gamma", [
+        {
+          v: 1,
+          eventId: "min2-undone",
+          type: "undone",
+          ts: "2026-12-01T15:02:00.000Z",
+          targetEventId: "min2-add",
+          source: { kind: "app", occurredAt: "2026-12-01T15:02:00.000Z" },
+          itemId: "w-leg-1",
+          itemKind: "wish.status",
+          restoredStatus: "reopened",
+        },
+      ]);
+      expect(getIndexedItem(env.db, "gamma", "w-leg-1")?.status).toBe("open");
+
+      // Minor 3: whitespace-only `- Note:   ` is ignored by both parser and wishesEdit.
+      const wsWishMd = "## Core\n\n- ⬜ Whitespace note wish <!-- pa id=w-ws -->\n  - Note:   \n  - Extra detail\n";
+      expect(parseWishes(wsWishMd).sections[0]?.wishes[0]?.note).toBeNull();
+      const editedWsWish = applyWishEdit(wsWishMd, { type: "set", line: 3, textMd: "Whitespace note wish", note: "Real note" });
+      expect(editedWsWish).toContain("- ⬜ Whitespace note wish <!-- pa id=w-ws -->\n  - Note: Real note\n  - Note:   \n");
+      expect(parseWishes(editedWsWish).sections[0]?.wishes[0]?.note).toBe("Real note");
+
+      // Minor 4: detaching subapp (`parentOverride = ""`) excludes it from `projectRoot=<suiteDir>`, while unregistered parent folder still falls back to `isExactWithin`.
+      const allowed = [env.privat, env.projects];
+      for (const [projectId, projectRoot, ts, idx] of [
+        ["suite", env.parentDir, "2026-12-01T16:00:00.000Z", 1],
+        ["subapp", env.childDir, "2026-12-01T16:01:00.000Z", 2],
+      ] as const) {
+        const source: SourceRef = { kind: "meeting", noteId: 900 + idx, title: `M ${projectId}`, occurredAt: ts };
+        appendLogEvents(
+          projectRoot,
+          projectId,
+          allowed,
+          [
+            {
+              v: 1,
+              eventId: `min4-${projectId}`,
+              type: "stored",
+              ts,
+              source,
+              items: [{ id: `min4-item-${projectId}`, kind: "todo.add", file: ".todos/README.md", text: `Task ${projectId}` }],
+            },
+          ],
+          env.root,
+        );
+      }
+
+      expect((await env.call("/api/projects/parent", "POST", { projectId: "subapp", parentId: null })).status).toBe(200);
+      const suiteRootOnly = ActivityResponseSchema.parse(
+        await (await env.call(`/api/activity?projectRoot=${encodeURIComponent(env.parentDir)}`)).json(),
+      );
+      expect(suiteRootOnly.groups.map((g) => g.projectId)).toEqual(["suite"]);
+
+      // Unregistered parent folder (`privat`) still falls back to path containment and returns both.
+      const privatFolder = ActivityResponseSchema.parse(
+        await (await env.call(`/api/activity?projectRoot=${encodeURIComponent(env.privat)}`)).json(),
+      );
+      expect(new Set(privatFolder.groups.map((g) => g.projectId))).toEqual(new Set(["suite", "subapp"]));
     } finally {
       env.db.close();
     }

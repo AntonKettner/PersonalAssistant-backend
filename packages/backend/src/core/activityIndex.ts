@@ -54,9 +54,13 @@ const mapItemRow = (row: ItemIndexRow): IndexedItem => ({
   deleted: row.deleted === 1,
 });
 
+const normalizeWishStatus = (status: string | null | undefined): string | null =>
+  status === "reopened" ? "open" : (status ?? null);
+
 function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent, nowMs: number, preserveTrimmed = false): void {
   const sourceKind = event.source.kind;
   const sourceId = sourceIdOf(event.source);
+  const occurredAt = event.source.occurredAt || event.ts;
   const migrated = "migrated" in event && event.migrated ? 1 : 0;
   const storedEventId =
     "storedEventId" in event
@@ -82,7 +86,7 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
       projectId,
       event.eventId,
       event.ts,
-      event.source.occurredAt,
+      occurredAt,
       event.type,
       storedEventId,
       sourceKind,
@@ -115,20 +119,23 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
     }
     for (const item of event.items) {
       if (item.kind === "todo.add") {
+        const todoStatus = item.status ?? "open";
         db.run(
           `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
-           VALUES (?, ?, 'todo', ?, ?, 'open', ?, ?, ?, ?, 0, ?)
+           VALUES (?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 0, ?)
            ON CONFLICT(project_id, item_id) DO UPDATE SET
              file_rel = excluded.file_rel,
              text = excluded.text,
+             status = excluded.status,
              source_kind = excluded.source_kind,
              source_id = excluded.source_id,
              owner_event_id = excluded.owner_event_id,
              deleted = 0,
              updated_at = excluded.updated_at`,
-          [projectId, item.id, item.file, item.text, sourceKind, sourceId, event.eventId, event.source.occurredAt, nowMs],
+          [projectId, item.id, item.file, item.text, todoStatus, sourceKind, sourceId, event.eventId, occurredAt, nowMs],
         );
       } else if (item.kind === "wish.add") {
+        const wishStatus = normalizeWishStatus(item.status) ?? "open";
         db.run(
           `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
            VALUES (?, ?, 'wish', ?, ?, ?, ?, ?, ?, ?, 0, ?)
@@ -141,7 +148,7 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
              owner_event_id = excluded.owner_event_id,
              deleted = 0,
              updated_at = excluded.updated_at`,
-          [projectId, item.id, item.file, item.text, item.status ?? "open", sourceKind, sourceId, event.eventId, event.source.occurredAt, nowMs],
+          [projectId, item.id, item.file, item.text, wishStatus, sourceKind, sourceId, event.eventId, occurredAt, nowMs],
         );
       } else if (item.kind === "progress.add") {
         db.run(
@@ -155,7 +162,7 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
              owner_event_id = excluded.owner_event_id,
              deleted = 0,
              updated_at = excluded.updated_at`,
-          [projectId, item.id, item.file, `${item.date} — ${item.event}`, sourceKind, sourceId, event.eventId, event.source.occurredAt, nowMs],
+          [projectId, item.id, item.file, `${item.date} — ${item.event}`, sourceKind, sourceId, event.eventId, occurredAt, nowMs],
         );
       }
     }
@@ -168,14 +175,14 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
       if (existing) {
         db.run(
           `UPDATE item_index SET status = 'done', last_status_ts = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
-          [event.source.occurredAt, nowMs, projectId, event.itemId],
+          [occurredAt, nowMs, projectId, event.itemId],
         );
       } else {
         // Completing an adopted human-authored item must NEVER assign ownership to the completing meeting/thread.
         db.run(
           `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
            VALUES (?, ?, 'todo', ?, ?, 'done', 'file', 'adopted', ?, ?, 0, ?)`,
-          [projectId, event.itemId, event.file, event.text ?? "", event.eventId, event.source.occurredAt, nowMs],
+          [projectId, event.itemId, event.file, event.text ?? "", event.eventId, occurredAt, nowMs],
         );
       }
     } else if (event.kind === "todo.set") {
@@ -184,16 +191,17 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
         // An app edit turns a meeting/thread-owned item into a human-edited survivor so reroute/resync never deletes it.
         const nextSourceKind = sourceKind === "app" ? "app" : existing.sourceKind;
         const nextSourceId = sourceKind === "app" ? sourceId : existing.sourceId;
+        const statusChanged = event.status !== undefined && event.status !== existing.status;
         db.run(
-          `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), source_kind = ?, source_id = ?, last_status_ts = CASE WHEN ? IS NOT NULL THEN ? ELSE last_status_ts END, updated_at = ?
+          `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), source_kind = ?, source_id = ?, last_status_ts = CASE WHEN ? = 1 THEN ? ELSE last_status_ts END, updated_at = ?
            WHERE project_id = ? AND item_id = ?`,
-          [event.text ?? null, event.status ?? null, nextSourceKind, nextSourceId, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
+          [event.text ?? null, event.status ?? null, nextSourceKind, nextSourceId, statusChanged ? 1 : 0, occurredAt, nowMs, projectId, event.itemId],
         );
       } else if (event.text !== undefined) {
         db.run(
           `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
            VALUES (?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-          [projectId, event.itemId, event.file, event.text, event.status ?? "open", sourceKind, sourceId, event.eventId, event.status ? event.source.occurredAt : null, nowMs],
+          [projectId, event.itemId, event.file, event.text, event.status ?? "open", sourceKind, sourceId, event.eventId, event.status ? occurredAt : null, nowMs],
         );
       }
     } else if (event.kind === "todo.delete" || event.kind === "wish.delete") {
@@ -226,13 +234,14 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
       }
     } else if (event.kind === "wish.status" || event.kind === "wish.set") {
       const existing = getIndexedItem(db, projectId, event.itemId);
+      const nextWishStatus = normalizeWishStatus(event.status);
       if (existing) {
         const nextSourceKind = sourceKind === "app" ? "app" : (existing.sourceKind ?? sourceKind);
         const nextSourceId = sourceKind === "app" ? sourceId : (existing.sourceId ?? sourceId);
         db.run(
           `UPDATE item_index SET text = COALESCE(?, text), status = COALESCE(?, status), source_kind = ?, source_id = ?, last_status_ts = CASE WHEN ? IS NOT NULL THEN ? ELSE last_status_ts END, updated_at = ?
            WHERE project_id = ? AND item_id = ?`,
-          [event.text ?? null, event.status ?? null, nextSourceKind, nextSourceId, event.status ?? null, event.source.occurredAt, nowMs, projectId, event.itemId],
+          [event.text ?? null, nextWishStatus, nextSourceKind, nextSourceId, nextWishStatus, occurredAt, nowMs, projectId, event.itemId],
         );
       } else {
         // Updating an adopted human-authored wish must NEVER assign ownership to the updating meeting/thread.
@@ -246,11 +255,11 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
             event.itemId,
             event.file,
             event.text ?? "",
-            event.status ?? "open",
+            nextWishStatus ?? "open",
             initialSourceKind,
             initialSourceId,
             event.eventId,
-            event.status ? event.source.occurredAt : null,
+            nextWishStatus ? occurredAt : null,
             nowMs,
           ],
         );
@@ -283,9 +292,10 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
       );
     } else if (kind === "wish.status" && event.restoredStatus) {
       const prevStatusTs = latestActiveStatusTs(db, projectId, event.itemId);
+      const restored = normalizeWishStatus(event.restoredStatus) ?? "open";
       db.run(
         `UPDATE item_index SET status = ?, last_status_ts = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
-        [event.restoredStatus, prevStatusTs, nowMs, projectId, event.itemId],
+        [restored, prevStatusTs, nowMs, projectId, event.itemId],
       );
     }
     const useEventSource = sourceKind !== "app" && sourceKind !== "file";

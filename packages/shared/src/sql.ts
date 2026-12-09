@@ -443,17 +443,19 @@ export const MIGRATIONS: readonly SqlMigration[] = [
     sql: `ALTER TABLE note_sync_state ADD COLUMN route_source TEXT CHECK(route_source IS NULL OR route_source IN (${sqlInList(ROUTE_SOURCES)}));`,
   },
   {
-    // Activity feed sort key and indexes for cursor pagination, multi-project filtering, and fast undo lookups (THR-13).
+    // Activity feed sort key and partial indexes for cursor pagination, multi-project filtering, and fast undo lookups (THR-13).
     version: 15,
     sql: `
       ALTER TABLE activity_events ADD COLUMN occurred_at TEXT;
       UPDATE activity_events
-        SET occurred_at = COALESCE(json_extract(payload_json, '$.source.occurredAt'), ts)
-        WHERE occurred_at IS NULL;
+        SET occurred_at = COALESCE(NULLIF(json_extract(payload_json, '$.source.occurredAt'), ''), ts)
+        WHERE occurred_at IS NULL OR occurred_at = '';
       CREATE INDEX IF NOT EXISTS idx_activity_events_feed
-        ON activity_events(type, migrated, source_kind, occurred_at DESC, ts DESC, event_id DESC);
+        ON activity_events(occurred_at DESC, ts DESC, event_id DESC, project_id DESC)
+        WHERE type = 'stored' AND migrated = 0 AND source_kind IN ('meeting', 'thread');
       CREATE INDEX IF NOT EXISTS idx_activity_events_project_feed
-        ON activity_events(project_id, type, migrated, source_kind, occurred_at DESC, ts DESC, event_id DESC);
+        ON activity_events(project_id, occurred_at DESC, ts DESC, event_id DESC)
+        WHERE type = 'stored' AND migrated = 0 AND source_kind IN ('meeting', 'thread');
       CREATE INDEX IF NOT EXISTS idx_activity_events_item_type_ts
         ON activity_events(project_id, item_id, type, ts DESC);
     `,
