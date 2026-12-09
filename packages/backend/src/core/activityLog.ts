@@ -36,6 +36,14 @@ export const SourceRefSchema = z.discriminatedUnion("kind", [
 ]);
 export type SourceRef = z.infer<typeof SourceRefSchema>;
 
+// The source link the writer appends to a wish it adds, so readers can tell PA's wording from the user's.
+export function wishSourceLinkSuffix(source: SourceRef | undefined): string {
+  const label = (title: string | null | undefined, fallback: string) => (title ?? "").replace(/[\[\]\r\n]+/g, " ").trim() || fallback;
+  if (source?.kind === "thread") return source.link && !/[\s<>]/.test(source.link) ? ` ([${label(source.title, "source")}](<${source.link}>))` : "";
+  if (source?.kind === "meeting") return ` ([${label(source.title, "meeting")}](<pa-meeting://${source.noteId}>))`;
+  return "";
+}
+
 export const ActiveWishStatusSchema = z.enum(["open", "partly", "done"]);
 export type ActiveWishStatus = z.infer<typeof ActiveWishStatusSchema>;
 // Retains legacy "reopened" for parsing historical JSONL logs; new writes emit only 3 active statuses.

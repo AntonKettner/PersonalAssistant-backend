@@ -30,6 +30,7 @@ import {
   type LogItem,
   type SourceRef,
   type StoredEvent,
+  wishSourceLinkSuffix,
 } from "./activityLog";
 import {
   backupToPaHistory,
@@ -548,19 +549,7 @@ export function applyItemsToWishFile(
     }
   }
 
-  const sourceLinkSuffix = (() => {
-    if (options?.source?.kind === "thread") {
-      const link = options.source.link;
-      if (link && !/[\s<>]/.test(link)) {
-        const label = (options.source.title ?? "").replace(/[\[\]\r\n]+/g, " ").trim() || "source";
-        return ` ([${label}](<${link}>))`;
-      }
-    } else if (options?.source?.kind === "meeting") {
-      const label = (options.source.title ?? "").replace(/[\[\]\r\n]+/g, " ").trim() || "meeting";
-      return ` ([${label}](<pa-meeting://${options.source.noteId}>))`;
-    }
-    return "";
-  })();
+  const sourceLinkSuffix = wishSourceLinkSuffix(options?.source);
 
   for (const item of items) {
     if (options?.deferAll || options?.deferredItemIds?.has(item.id)) {

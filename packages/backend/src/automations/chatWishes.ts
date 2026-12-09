@@ -847,7 +847,7 @@ export function createChatWishes(options: {
     const sections = list.sections.map((section) => ({
       ...section,
       wishes: section.wishes.map((wish) => {
-        const from = derivedFromOf(derived, wish.id, { text: wish.textMd, note: wish.note });
+        const from = derivedFromOf(derived, wish.id, { kind: "wish", text: wish.textMd, note: wish.note, details: (wish.subItems ?? []).map((sub) => sub.text) });
         return from ? { ...wish, derivedFrom: from } : wish;
       }),
     }));

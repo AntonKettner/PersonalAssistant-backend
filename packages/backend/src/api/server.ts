@@ -371,7 +371,7 @@ export function createApi(deps: ApiDeps) {
     return {
       ...project,
       items: project.items.map((item) => {
-        const from = derivedFromOf(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds });
+        const from = derivedFromOf(derived, item.id, { kind: "todo", text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
         return from ? { ...item, derivedFrom: from } : item;
       }),
     };
