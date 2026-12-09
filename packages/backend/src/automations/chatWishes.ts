@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
-import { indexLogEvents, syncProjectLogToIndex } from "../core/activityIndex";
+import { derivedWishFrom, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
 import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
@@ -841,6 +841,22 @@ export function createChatWishes(options: {
     return changed ? { ...list, sections } : list;
   }
 
+  function markDerivedWishes(projectId: string, list: WishList): WishList {
+    const derived = listDerivedItems(db, projectId);
+    // A marker id pasted onto a second line is the user's copy, so neither line is marked.
+    const markerIds = list.sections.flatMap((section) => section.wishes.flatMap((wish) => (wish.markerId ? [wish.markerId] : [])));
+    const copied = new Set(markerIds.filter((id, index) => markerIds.indexOf(id) !== index));
+    const sections = list.sections.map((section) => ({
+      ...section,
+      wishes: section.wishes.map((wish) => {
+        const { markerId, ...rest } = wish;
+        const from = markerId && copied.has(markerId) ? null : derivedWishFrom(derived, wish.id, wish);
+        return from ? { ...rest, derivedFrom: from } : rest;
+      }),
+    }));
+    return { ...list, sections };
+  }
+
   type ScannedLinkedTodo = LinkedTodoSummary & { wishIds: string[] };
 
   function scanProjectLinkedTodos(projectId: string, map: EffectiveMap): ScannedLinkedTodo[] {
@@ -1034,7 +1050,7 @@ export function createChatWishes(options: {
     const rawList: WishList = wishesAbs
       ? readList(wishesAbs)
       : { state: "unreadable", updatedAt: null, revision: null, ...emptyWishes() };
-    let list = rawList.state === "ready" ? enrichWishSources(ctx.projectId, rawList) : rawList;
+    let list = rawList.state === "ready" ? markDerivedWishes(ctx.projectId, enrichWishSources(ctx.projectId, rawList)) : rawList;
     if (list.state === "ready") {
       const scope = opts?.todosForScope
         ? opts.todosForScope(ctx.projectId, ctx.map)

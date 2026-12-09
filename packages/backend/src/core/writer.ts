@@ -30,6 +30,7 @@ import {
   type LogItem,
   type SourceRef,
   type StoredEvent,
+  wishHeadlineWithSource,
 } from "./activityLog";
 import {
   backupToPaHistory,
@@ -548,19 +549,6 @@ export function applyItemsToWishFile(
     }
   }
 
-  const sourceLinkSuffix = (() => {
-    if (options?.source?.kind === "thread") {
-      const link = options.source.link;
-      if (link && !/[\s<>]/.test(link)) {
-        const label = (options.source.title ?? "").replace(/[\[\]\r\n]+/g, " ").trim() || "source";
-        return ` ([${label}](<${link}>))`;
-      }
-    } else if (options?.source?.kind === "meeting") {
-      const label = (options.source.title ?? "").replace(/[\[\]\r\n]+/g, " ").trim() || "meeting";
-      return ` ([${label}](<pa-meeting://${options.source.noteId}>))`;
-    }
-    return "";
-  })();
 
   for (const item of items) {
     if (options?.deferAll || options?.deferredItemIds?.has(item.id)) {
@@ -588,8 +576,7 @@ export function applyItemsToWishFile(
         continue;
       }
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : "⬜";
-      const hasSourceLink = /(?:pa-meeting:\/\/\d+|t3-thread:\/\/|app\.t3\.codes\/threads\/)/.test(cleanText);
-      const withSource = sourceLinkSuffix && !hasSourceLink ? `${cleanText}${sourceLinkSuffix}` : cleanText;
+      const withSource = wishHeadlineWithSource(cleanText, options?.source);
       const lineText = `- ${statusEmoji} ${withSource} ${formatPaMarker(item.id, noteId)}`;
       const lines = splitLinesPreservingEndings(content);
       const heading = item.heading ?? "New";
