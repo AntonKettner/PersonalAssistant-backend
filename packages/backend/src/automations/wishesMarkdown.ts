@@ -39,7 +39,7 @@ export type Wish = {
   review: Review | null;
   source: Source | null;
   sources: Source[];
-  derivedFrom?: "meeting" | "thread";
+  derivedFrom?: { kind: "meeting" | "thread"; title: string | null };
   line: number;
 };
 type Section = { id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };

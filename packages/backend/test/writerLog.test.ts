@@ -962,9 +962,9 @@ describe("AI-derived marker on GET /api/todos", () => {
       adopt: true,
       items: [{ id: "meet0001", kind: "todo.add", file: ".todos/README.md", text: "Share the  slides" }],
     });
-    type Listed = { projects: { root: string; revision: string; items: { id: string; line: number; text: string; derivedFrom?: string }[] }[] };
+    type Listed = { projects: { root: string; revision: string; items: { id: string; line: number; text: string; derivedFrom?: { kind: string } }[] }[] };
     const list = async () => ((await (await h.call("/api/todos")).json()) as Listed).projects[0]!;
-    const derivedOf = async () => Object.fromEntries((await list()).items.map((item) => [item.id, item.derivedFrom ?? null]));
+    const derivedOf = async () => Object.fromEntries((await list()).items.map((item) => [item.id, item.derivedFrom?.kind ?? null]));
     expect(await derivedOf()).toEqual({ hand0001: null, meet0001: "meeting" });
 
     const session = "derived-editor";
