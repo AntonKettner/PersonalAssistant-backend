@@ -225,7 +225,7 @@ function monthFileName(ts: string): string {
 
 let logAppended: (() => void) | null = null;
 
-// One listener hears every appended batch, so the app learns of writes from any writer (app edits, extraction, undo).
+// One listener hears every appended batch from any writer (app edits, extraction, undo); main.ts debounces it.
 export function onLogAppended(listener: (() => void) | null): void {
   logAppended = listener;
 }

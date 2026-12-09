@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { adoptTodosText } from "../src/todos/adopt";
 import { listTodos, parseTodos, readTodos, todosRevision } from "../src/todos/todos";
-import { applyTodoEdit, createTodoSessions, listsAsEdited, TodoEditError, writeTodoEdit } from "../src/todos/todosEdit";
+import { applyTodoEdit, createRevisionSnapshots, createTodoSessions, listsAsEdited, TodoEditError, writeTodoEdit } from "../src/todos/todosEdit";
 
 const file = [
   "# Todos",
@@ -361,5 +361,36 @@ describe("snooze marker token", () => {
     const set = applyTodoEdit(marked, { type: "set", line: 1, current: "Call Ana", snoozedUntil: "2026-12-10T09:00:00Z" });
     const done = applyTodoEdit(set, { type: "set", line: 1, current: "Call Ana", done: true, text: "Call Ana back" });
     expect(done.split("\r\n")[0]).toBe("- [x] Call Ana back  <!-- pa id=abcd1234 n=7 future=x snooze=2026-12-10T09:00:00Z -->");
+  });
+});
+
+describe("snooze keeps every byte but its token", () => {
+  test("an [X] box, zero-padded note id, wish order and cov=full survive set and clear", () => {
+    const line = "- [X] Ship it\\  <!-- pa n=007 id=abcd1234 w=b,a cov=full -->\n";
+    const set = applyTodoEdit(line, { type: "set", line: 1, current: "Ship it\\", snoozedUntil: "2026-12-10T09:00:00Z" });
+    expect(set).toBe("- [X] Ship it\\  <!-- pa n=007 id=abcd1234 w=b,a cov=full snooze=2026-12-10T09:00:00Z -->\n");
+    expect(applyTodoEdit(set, { type: "set", line: 1, current: "Ship it\\", snoozedUntil: null })).toBe(line);
+  });
+
+  test("a legacy pa:n marker gets an id so it can hold the snooze", () => {
+    const next = applyTodoEdit("- [ ] Old <!-- pa:n52 -->\n", { type: "set", line: 1, current: "Old", snoozedUntil: "2026-12-10T09:00:00Z" });
+    expect(next).toMatch(/^- \[ \] Old <!-- pa id=[0-9a-f]{8} n=52 snooze=2026-12-10T09:00:00Z -->\n$/);
+  });
+
+  test("an edit against the revision from before a snooze change is stale", () => {
+    const dir = mkdtempSync(join(tmpdir(), "pa-snooze-"));
+    const path = join(dir, "todos.md");
+    const ok = () => {};
+    writeFileSync(path, "- [ ] Call <!-- pa id=abcd1234 -->\n");
+    const snapshots = createRevisionSnapshots();
+    const first = readFileSync(path, "utf8");
+    snapshots.record(path, todosRevision(path, first), first);
+    const oldRevision = todosRevision(path, first);
+    const snooze = { type: "set", line: 1, current: "Call", snoozedUntil: "2026-12-10T09:00:00Z" } as const;
+    expect(writeTodoEdit(path, path, oldRevision, snooze, ok, { snapshots })).toBe("ok");
+    const clear = { type: "set", line: 1, current: "Call", snoozedUntil: null } as const;
+    expect(writeTodoEdit(path, path, oldRevision, clear, ok, { snapshots })).toBe("stale");
+    expect(readFileSync(path, "utf8")).toContain("snooze=2026-12-10T09:00:00Z");
+    rmSync(dir, { recursive: true, force: true });
   });
 });

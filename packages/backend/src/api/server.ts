@@ -442,6 +442,7 @@ export function createApi(deps: ApiDeps) {
         beforeWrite: (candidate) => watcher.registry.stageRoutes(previous, candidate.routes.routes, candidate),
         onRollback: () => watcher.registry.clearPendingRoutes(),
       }));
+      events.workChanged(["todos", "wishes"]);
       return json(await routesResponse());
     }],
     ["GET", /^\/api\/secrets\/status$/, () => json(SecretsStatusSchema.parse(secrets.status()))],
@@ -647,9 +648,7 @@ export function createApi(deps: ApiDeps) {
     ["GET", /^\/api\/threads$/, async () => json(ThreadsResponseSchema.parse(await threadCall(() => threadsService().list())))],
     ["POST", /^\/api\/threads$/, async (request) => {
       const { root, text } = ThreadStartRequestSchema.parse(await readJson(request));
-      const started = ThreadSendResponseSchema.parse(await threadCall(() => threadsService().startThread(root, text)));
-      events.notify({ type: "work.changed", scopes: ["threads"] });
-      return json(started);
+      return json(ThreadSendResponseSchema.parse(await threadCall(() => threadsService().startThread(root, text))));
     }],
     ["PUT", /^\/api\/threads\/voice-target$/, async (request) => {
       const { threadId } = VoiceTargetRequestSchema.parse(await readJson(request));
@@ -900,20 +899,23 @@ export function createApi(deps: ApiDeps) {
       const registryEntry = watcher.registry.list(true).find((entry) => sameRoot(entry.root, root));
       const lockKey = registryEntry ? registryEntry.id : `root:${root}`;
       const result = await watcher.locks.withProject(lockKey, () => automation.editWish(root, session, revision, edit));
-      if (result === "ok") return json({ ok: true });
+      if (result === "ok") {
+        events.workChanged(["wishes", "todos"]);
+        return json({ ok: true });
+      }
       return json({ error: result }, result === "unknown_root" ? 404 : result === "unsupported" ? 422 : 409);
     }],
     ["POST", /^\/api\/chat-wishes\/projects$/, async (request) => {
       const automation = chatWishesDeps();
       const { name, root } = z.object({ name: z.string().max(80), root: z.string().min(1).max(4096) }).parse(await readJson(request));
       const result = automation.addProject(name, root);
-      if (result === "ok") events.notify({ type: "work.changed", scopes: ["todos", "wishes"] });
+      if (result === "ok") events.workChanged(["todos", "wishes"]);
       return result === "ok" ? json({ ok: true }, 201) : json({ error: result }, result === "exists" ? 409 : 400);
     }],
     ["POST", /^\/api\/chat-wishes\/projects\/remove$/, async (request) => {
       const { root } = z.object({ root: z.string() }).parse(await readJson(request));
       if (!chatWishesDeps().removeProject(root)) return json({ error: "unknown_root" }, 404);
-      events.notify({ type: "work.changed", scopes: ["todos", "wishes"] });
+      events.workChanged(["todos", "wishes"]);
       return json({ ok: true });
     }],
     ["POST", /^\/api\/projects\/parent$/, async (request) => {
@@ -925,7 +927,7 @@ export function createApi(deps: ApiDeps) {
       }
       const updated = watcher.registry.list(true).find((entry) => entry.id === projectId);
       deps.parentSuggestions?.reconcileManualParent(projectId, updated?.parent ?? null);
-      events.notify({ type: "work.changed", scopes: ["todos", "wishes"] });
+      events.workChanged(["todos", "wishes"]);
       return json(ProjectParentResponseSchema.parse({
         ok: true,
         projectId,
@@ -947,7 +949,7 @@ export function createApi(deps: ApiDeps) {
         const status = result.code === "cycle" || result.code === "conflict" ? 409 : 404;
         return json({ error: result.code, reason: result.reason }, status);
       }
-      if (action === "accept") events.notify({ type: "work.changed", scopes: ["todos", "wishes"] });
+      if (action === "accept") events.workChanged(["todos", "wishes"]);
       return json(ParentSuggestionActionResponseSchema.parse(result));
     }],
     ["GET", /^\/api\/activity$/, (request) => {

@@ -40,6 +40,13 @@ function oneLineNote(note: string): string {
 const snoozeToken = (until: string | null): string | null =>
   until === null ? null : new Date(until).toISOString().replace(/\.\d{3}Z$/, "Z");
 
+// Replaces only the marker's `snooze=` token, so every other byte of the marker stays as written.
+function spliceSnooze(raw: string, until: string | null): string {
+  const tokens = raw.slice("<!-- pa ".length, -" -->".length).split(" ").filter((token) => !token.startsWith("snooze="));
+  if (until) tokens.push(`snooze=${until}`);
+  return `<!-- pa ${tokens.join(" ")} -->`;
+}
+
 function resolveNextStatus(edit: { status?: TodoStatus; done?: boolean }, fallback: TodoStatus): TodoStatus {
   if (edit.status !== undefined) return edit.status;
   if (edit.done !== undefined) return edit.done ? "done" : "open";
@@ -132,7 +139,10 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   let addedId: string | undefined;
   let nextMarkerRaw: string | null = found.marker?.raw ?? null;
   let markerChanged = false;
-  if (linksChanged || extraChanged) {
+  if (!linksChanged && extraChanged && found.marker?.id) {
+    nextMarkerRaw = spliceSnooze(found.marker.raw, edit.snoozedUntil === undefined ? null : snoozeToken(edit.snoozedUntil));
+    markerChanged = nextMarkerRaw !== found.marker.raw;
+  } else if (linksChanged || extraChanged) {
     if (found.marker?.id) {
       nextMarkerRaw = formatPaMarker(found.marker.id, {
         noteId: found.marker.noteId,
@@ -160,7 +170,9 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
     }
   } else if (edit.text === undefined && markerChanged && nextMarkerRaw) {
     if (found.marker) {
-      lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${found.bodyBeforeMarker}${found.leadingSpaces}${nextMarkerRaw}${found.trailingSpaces}${found.ending}`;
+      const at = original.lastIndexOf(found.marker.raw);
+      const swapped = `${original.slice(0, at)}${nextMarkerRaw}${original.slice(at + found.marker.raw.length)}`;
+      lines[index] = nextStatus === found.status ? swapped : swapped.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX]\]/, `$1[${box}]`);
     } else {
       const body = found.bodyBeforeMarker;
       let hardBreak = "";
@@ -262,6 +274,7 @@ export type SnapshotTask = {
   linkedWishIds: string[];
   wishCoverage: WishCoverage;
   uniqueTextDone: boolean;
+  snoozedUntil: string | null;
 };
 
 // Bounded cache of recently served file revisions -> line-to-item snapshots and multi-file secondary texts.
@@ -289,6 +302,7 @@ export function createRevisionSnapshots(maxEntries = 128) {
             linkedWishIds: task.marker?.wishIds ?? [],
             wishCoverage: task.marker?.wishCoverage ?? "full",
             uniqueTextDone: (counts.get(tdKey) ?? 0) === 1,
+            snoozedUntil: markerSnooze(task.marker),
           });
         }
         const key = `${listedPath}\0${revision}`;
@@ -477,7 +491,7 @@ export function writeTodoEdit(
           if (!t.marker?.id) return false;
           return (
             t.text === edit.current &&
-            todoItemRevision(listed, t.marker.id, t.status, t.text, t.note, t.marker.wishIds, t.marker.wishCoverage) === revision
+            todoItemRevision(listed, t.marker.id, t.status, t.text, t.note, t.marker.wishIds, t.marker.wishCoverage, markerSnooze(t.marker)) === revision
           );
         });
         if (directMatches.length === 1) resolvedLine = directMatches[0]!.line;
@@ -498,10 +512,17 @@ export function writeTodoEdit(
                     t.status === snap.status &&
                     t.note === snap.note &&
                     Bun.deepEquals(t.marker.wishIds, snap.linkedWishIds) &&
-                    t.marker.wishCoverage === snap.wishCoverage,
+                    t.marker.wishCoverage === snap.wishCoverage &&
+                    markerSnooze(t.marker) === snap.snoozedUntil,
                 )
               : snap.uniqueTextDone
-                ? parsed.tasks.filter((t) => t.text === snap.text && t.status === snap.status && t.note === snap.note)
+                ? parsed.tasks.filter(
+                    (t) =>
+                      t.text === snap.text &&
+                      t.status === snap.status &&
+                      t.note === snap.note &&
+                      markerSnooze(t.marker) === snap.snoozedUntil,
+                  )
                 : [];
             if (matches.length === 1) resolvedLine = matches[0]!.line;
           } catch {

@@ -117,7 +117,7 @@ async function main() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let server: ReturnType<typeof serveApi> | undefined;
   const events = createEventHub();
-  onLogAppended(() => events.notify({ type: "work.changed", scopes: ["todos", "wishes", "activity"] }));
+  onLogAppended(() => events.workChanged(["todos", "wishes", "activity"]));
   try {
     privateDir(dirs.stateDir);
     const lockPath = join(dirs.stateDir, "backend.lock");
@@ -204,7 +204,10 @@ async function main() {
       baseDir: () => { const dir = threadsConfig()?.t3_base_dir; return dir ? expandHome(dir, dirs.homeDir) : undefined; },
       model: threadsConfig,
     });
-    const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null, projects });
+    const threads = createThreadService({
+      db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null, projects,
+      onStarted: () => events.workChanged(["threads"]),
+    });
     threads.start(shutdown.signal);
     // Registry projects bound to a T3 project, named by their T3 title.
     const discoverChatWishes: WishesDiscovery = () => {
@@ -279,6 +282,7 @@ async function main() {
     await watcher.drain();
   } finally {
     clearTimeout(timer);
+    onLogAppended(null);
     events.close();
     if (server) {
       await server.stop(true);

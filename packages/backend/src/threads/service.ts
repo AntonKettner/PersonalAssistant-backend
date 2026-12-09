@@ -42,6 +42,8 @@ export function createThreadService(options: {
   homeDir?: string;
   available: () => boolean;
   projects?: () => readonly CatalogProject[];
+  /** Runs once the index a started thread lands in has been re-read, so listeners see it. */
+  onStarted?: () => void;
   now?: () => number;
   ttlMs?: number;
 }) {
@@ -325,7 +327,7 @@ export function createThreadService(options: {
     try {
       const projectId = await ensureBound(root);
       const ack = await t3.start(projectId, text);
-      void refresh();
+      void refresh().finally(() => options.onStarted?.());
       return { status: "queued", threadId: ack.threadId, message: "Thread started" };
     } catch (error) {
       if (error instanceof T3Error && error.submitted) return { status: "unknown", threadId: null, message: UNKNOWN_NOTICE };
