@@ -35,10 +35,13 @@ export type Wish = {
   textMd: string;
   detailMd: string | null;
   subItems?: WishSubItem[];
+  // The authenticated pa marker id on the line, before duplicate ids are made unique.
+  markerId?: string;
   note: string | null;
   review: Review | null;
   source: Source | null;
   sources: Source[];
+  derivedFrom?: { kind: "meeting" | "thread"; title: string | null };
   line: number;
 };
 type Section = { id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };
@@ -441,6 +444,7 @@ export function parseWishes(markdown: string): WishesModel {
       textMd,
       detailMd,
       subItems,
+      ...(markerId ? { markerId } : {}),
       note,
       review,
       source: primarySource,
