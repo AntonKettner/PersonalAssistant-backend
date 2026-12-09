@@ -1,6 +1,6 @@
 import { generateItemId } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
-import { assertSheetText, diffSheetItems, inFileStyle, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
+import { diffSheetItems, prepareSheetText, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
 import { parseTodoLines, type ParsedTask } from "./parser";
 import { readTodos, todosRevision } from "./todos";
 import { type RevisionSnapshots, type TodoEditAppliedInfo } from "./todosEdit";
@@ -24,16 +24,16 @@ export function todoFileChanges(before: string, after: string): TodoEditAppliedI
   }
   return diffSheetItems(rows(old), rows(parseTodoLines(after, "Todos file").tasks)).map((change): TodoEditAppliedInfo => {
     if (change.type === "delete") {
-      return { itemId: change.before.id ?? generateItemId(), kind: "todo.delete", text: change.before.text };
+      return { itemId: change.id ?? generateItemId(), kind: "todo.delete", text: change.before.text };
     }
     const { task } = change.after;
     const noteId = task.marker?.noteId ?? undefined;
     if (change.type === "add") {
-      return { itemId: change.after.id ?? generateItemId(), kind: "todo.add", text: task.text, status: task.status, done: task.done, ...(noteId === undefined ? {} : { noteId }) };
+      return { itemId: generateItemId(), kind: "todo.add", text: task.text, status: task.status, done: task.done, ...(noteId === undefined ? {} : { noteId }) };
     }
     const statusChanged = change.before.status !== task.status;
     return {
-      itemId: change.after.id ?? change.before.id ?? generateItemId(),
+      itemId: change.id ?? generateItemId(),
       kind: "todo.set",
       text: task.text,
       ...(statusChanged ? { status: task.status, done: task.done } : {}),
@@ -67,13 +67,7 @@ export function writeTodosFile(
   if (!file.editable) return { ok: false, error: "unsupported", reason: "not_editable" };
   let planned: TodoEditAppliedInfo[] | null = null;
   try {
-    const next = inFileStyle(file.text, sent);
-    assertSheetText(file.text, next);
-    try {
-      parseTodoLines(next, "Todos file");
-    } catch {
-      throw new SheetWriteError("unparseable");
-    }
+    const next = prepareSheetText(file.text, sent, (text) => parseTodoLines(text, "Todos file"));
     if (next === file.text) return { ok: true, revision };
     const changes = todoFileChanges(file.text, next);
     options?.prepare?.();

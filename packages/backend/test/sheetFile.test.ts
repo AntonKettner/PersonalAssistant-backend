@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { wishFileChanges } from "../src/automations/wishesEdit";
-import { assertSheetText, diffSheetItems, inFileStyle, SheetWriteError } from "../src/core/sheetFile";
+import { assertSheetText, diffSheetItems, inFileStyle, prepareSheetText, SheetWriteError } from "../src/core/sheetFile";
 import { MAX_BYTES } from "../src/todos/todos";
 import { todoFileChanges } from "../src/todos/todosFile";
 
@@ -54,7 +54,14 @@ describe("assertSheetText", () => {
     expect(refusal(old, "- [ ] one <!-- pa:n7 -->\n")).toBe("new_marker");
     expect(refusal(old, `${old}- [ ] copy ${marker}\n`)).toBe("duplicate_marker");
     expect(refusal(old, "- [ ] one <!-- pa id=abcd1234\n")).toBe("new_marker");
+    expect(refusal(old, "- [ ] one <!-- pa\n- [ ] x -->\n")).toBe("new_marker");
     expect(refusal(null, "- [ ] x <!-- pa id=abcd1234 -->\n")).toBe("new_marker");
+  });
+
+  test("an unclosed PA comment already in the file stays line-bounded and never blocks a save", () => {
+    const messy = `- [ ] note about \`<!-- pa\`\n- [ ] ship ${marker}\n`;
+    expect(refusal(messy, `- [ ] note about \`<!-- pa\`\n- [x] ship ${marker}\n`)).toBeNull();
+    expect(refusal(messy, `- [ ] ship ${marker}\n`)).toBeNull();
   });
 
   test("refuses oversized and malformed text", () => {
@@ -72,15 +79,24 @@ describe("diffSheetItems", () => {
     const before = [row("a", "open", "id-a"), row("b"), row("c")];
     const after = [row("c"), row("A!", "done", "id-a"), row("b2")];
     expect(diffSheetItems(before, after)).toEqual([
-      { type: "set", before: before[0]!, after: after[1]! },
-      { type: "set", before: before[1]!, after: after[2]! },
+      { type: "set", before: before[0]!, after: after[1]!, id: "id-a" },
+      { type: "set", before: before[1]!, after: after[2]!, id: null },
     ]);
   });
 
-  test("a marked row whose marker is gone is deleted, not paired by order", () => {
+  test("a marked row whose marker is gone is deleted, never paired with an unmarked row", () => {
     const before = [row("a", "open", "id-a")];
-    const after = [row("new")];
-    expect(diffSheetItems(before, after)).toEqual([{ type: "delete", before: before[0]! }, { type: "add", after: after[0]! }]);
+    for (const after of [[row("new")], [row("a")], [row("a", "done")]]) {
+      expect(diffSheetItems(before, after)).toEqual([{ type: "delete", before: before[0]!, id: "id-a" }, { type: "add", after: after[0]!, id: null }]);
+    }
+  });
+
+  test("dropping one copy of a duplicated id logs no delete under the surviving id", () => {
+    const before = [row("real", "open", "dup"), row("copy", "open", "dup")];
+    expect(diffSheetItems(before, [row("real", "open", "dup")])).toEqual([{ type: "delete", before: before[1]!, id: null }]);
+    expect(diffSheetItems(before, [row("real", "done", "dup"), row("copy", "open", "dup")])).toEqual([
+      { type: "set", before: before[0]!, after: row("real", "done", "dup"), id: null },
+    ]);
   });
 
   test("unchanged rows produce nothing", () => {
@@ -105,8 +121,30 @@ describe("file change bookkeeping", () => {
     const before = "# Chat wishes\n\n## A\n\n- ⬜ first <!-- pa id=wish0001 -->\n- ⬜ second\n";
     const after = "# Chat wishes\n\n## A\n\n- ✅ first <!-- pa id=wish0001 -->\n";
     expect(wishFileChanges(before, after)).toEqual([
-      { type: "delete", before: { id: null, text: "second", status: "open" } },
-      { type: "set", before: { id: "wish0001", text: "first", status: "open" }, after: { id: "wish0001", text: "first", status: "done" } },
+      { type: "delete", before: { id: null, text: "second", status: "open" }, id: null },
+      { type: "set", before: { id: "wish0001", text: "first", status: "open" }, after: { id: "wish0001", text: "first", status: "done" }, id: "wish0001" },
     ]);
+  });
+});
+
+describe("prepareSheetText", () => {
+  const prepare = (existing: string | null, sent: string) => {
+    try {
+      return prepareSheetText(existing, sent, () => {});
+    } catch (error) {
+      if (error instanceof SheetWriteError) return error.reason;
+      throw error;
+    }
+  };
+
+  test("checks the app's own text before restyling, so a lone CR can't turn into CRLF", () => {
+    expect(prepare("- [ ] one\n", "- [x] one\r\r\n")).toBe("malformed_text");
+    expect(prepare("- [ ] one\n", "- [ ] one\r\r\n")).toBe("malformed_text");
+  });
+
+  test("a parser failure is refused as unparseable", () => {
+    expect(() => prepareSheetText(null, "x\n", () => {
+      throw new Error("bad");
+    })).toThrow(new SheetWriteError("unparseable"));
   });
 });

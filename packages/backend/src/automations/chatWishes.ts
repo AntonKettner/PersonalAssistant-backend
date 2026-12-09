@@ -42,14 +42,14 @@ import {
   type InboxEntry,
 } from "../core/inbox";
 import { parseTrailingMarker } from "../core/markers";
-import { assertSheetText, inFileStyle, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
+import { prepareSheetText, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
 import { createProjectLocks } from "../core/projectLock";
 import { type ProviderRunner, ProviderError } from "../core/providers";
 import { type FileMapEntry, type ProjectRegistry, type RegistryEntry } from "../core/registry";
 import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, PathSafetyError, readText, resolveSafePath, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
 import { createProjectWriter, type ProjectWriter } from "../core/writer";
-import { parseTodoLines } from "../todos/parser";
+import { fencedLines, parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { applyWishEdit, type WishEdit, WishEditError, wishFileChanges } from "./wishesEdit";
 import {
@@ -1239,6 +1239,9 @@ export function createChatWishes(options: {
   function commitWishes(root: string, target: NonNullable<ReturnType<typeof wishesTarget>>, lease: Lease, existing: string | null, content: string, events: ActivityEvent[]): "ok" | "stale" {
     const { ctx, path, relPath, canonicalRoot } = target;
     const tempName = atomicTempName();
+    const validate = () => {
+      if (wishesTarget(root)?.path !== path) throw new PathSafetyError("Wishes path changed while writing");
+    };
     const recordAppWishEvents = () => {
       if (events.length === 0) return;
       try {
@@ -1261,7 +1264,7 @@ export function createChatWishes(options: {
         }
       }
       try {
-        atomicWrite(path, content, { tempName, expected: existing, beforeWrite: assertGitIgnored });
+        atomicWrite(path, content, { tempName, expected: existing, validate, beforeWrite: assertGitIgnored });
       } catch (error) {
         if (error instanceof WriteConflictError) return "stale";
         throw error;
@@ -1282,7 +1285,7 @@ export function createChatWishes(options: {
       }
     }
     try {
-      atomicWrite(path, content, { tempName, expected: existing });
+      atomicWrite(path, content, { tempName, expected: existing, validate });
     } catch (error) {
       if (error instanceof WriteConflictError) return "stale";
       throw error;
@@ -1346,34 +1349,44 @@ export function createChatWishes(options: {
   function writeWishesFile(root: string, session: string, revision: string | null, text: string):
     | { ok: true; revision: string }
     | { ok: false; error: "unknown_root" | "not_editing" | "stale" }
-    | { ok: false; error: "unsupported"; reason: SheetRefusal | "not_editable" } {
+    | { ok: false; error: "unsupported"; reason: SheetRefusal | "not_editable" | "unreadable" } {
     if (!known(root)) return { ok: false, error: "unknown_root" };
     const lease = liveLease(root, session);
     if (!lease) return { ok: false, error: "not_editing" };
     const target = wishesTarget(root);
     if (!target) return { ok: false, error: "unsupported", reason: "not_editable" };
-    const existing = readText(ownFile(target.path)) ?? null;
-    if ((existing === null ? null : hash(existing)) !== revision) return { ok: false, error: "stale" };
-    const content = inFileStyle(existing, text);
+    let file: ReturnType<typeof readTodos>;
     try {
-      assertSheetText(existing, content);
+      file = readTodos(ownFile(target.path));
+    } catch {
+      return { ok: false, error: "unsupported", reason: "unreadable" };
+    }
+    const existing = file?.text ?? null;
+    if ((existing === null ? null : hash(existing)) !== revision) return { ok: false, error: "stale" };
+    if (file && !file.editable) return { ok: false, error: "unsupported", reason: "not_editable" };
+    try {
+      const content = prepareSheetText(existing, text, (next) => {
+        fencedLines(splitLinesPreservingEndings(next), "Wishes file");
+        parseWishes(next);
+      });
+      if (content === existing) return { ok: true, revision: hash(content) };
+      const events = existing === null ? [] : wishFileChanges(existing, content).flatMap((change) => {
+        if (!change.id) return [];
+        if (change.type === "delete") return wishEditEvents(session, target.relPath, change.id, { deleted: true });
+        const { before, after } = change;
+        const patch = {
+          ...(before.text !== after.text ? { text: after.text } : {}),
+          ...(before.status !== after.status && after.status !== "none" ? { status: after.status } : {}),
+        };
+        return Object.keys(patch).length === 0 ? [] : wishEditEvents(session, target.relPath, change.id, patch);
+      });
+      const result = commitWishes(root, target, lease, existing, content, events);
+      return result === "ok" ? { ok: true, revision: hash(content) } : { ok: false, error: result };
     } catch (error) {
       if (error instanceof SheetWriteError) return { ok: false, error: "unsupported", reason: error.reason };
+      if (error instanceof PathSafetyError) return { ok: false, error: "unsupported", reason: "not_editable" };
       throw error;
     }
-    if (content === existing) return { ok: true, revision: hash(content) };
-    const events = existing === null ? [] : wishFileChanges(existing, content).flatMap((change) => {
-      if (change.type === "delete") return change.before.id ? wishEditEvents(session, target.relPath, change.before.id, { deleted: true }) : [];
-      const id = change.type === "set" && change.after.id === change.before.id ? change.after.id : null;
-      if (change.type !== "set" || !id) return [];
-      const { before, after } = change;
-      return before.text === after.text && before.status === after.status ? [] : wishEditEvents(session, target.relPath, id, {
-        ...(before.text !== after.text ? { text: after.text } : {}),
-        ...(before.status !== after.status && after.status !== "none" ? { status: after.status } : {}),
-      });
-    });
-    const result = commitWishes(root, target, lease, existing, content, events);
-    return result === "ok" ? { ok: true, revision: hash(content) } : { ok: false, error: result };
   }
 
   function addProject(name: string, rawRoot: string): "ok" | "invalid_root" | "exists" {

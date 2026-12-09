@@ -1024,4 +1024,25 @@ describe("whole-file sheet writes", () => {
     expect(await (await h.send("POST", "/api/todos/edit/end", { session })).json()).toEqual({ ok: true });
     expect((await send({ revision: next })).status).toBe(409);
   });
+
+  test("wishes file write over HTTP creates the list, refuses an open fence and needs the lease", async () => {
+    const h = harness({ complete: async () => { throw new Error("no merge"); }, discoveryFails: () => false });
+    const root = realpathSync(h.alpha);
+    const session = "sheet-wishes-1";
+    const text = "# Chat wishes\n\n## Wishes\n\n- ⬜ first\n";
+    const send = (body: object) => h.send("POST", "/api/chat-wishes/file", { root, session, revision: null, text, ...body });
+    expect([(await send({})).status, existsSync(join(h.alpha, WISHES_DIR, WISHES_FILE))]).toEqual([409, false]);
+    expect((await send({ root: join(h.root, "nowhere") })).status).toBe(404);
+    expect((await h.send("POST", "/api/chat-wishes/edit/begin", { root, session })).status).toBe(200);
+    const fence = await send({ text: `${text}\n\`\`\`\nopen\n` });
+    expect([fence.status, await fence.json()]).toEqual([422, { error: "unsupported", reason: "unparseable" }]);
+    const created = await send({});
+    expect(created.status).toBe(200);
+    const { revision } = (await created.json()) as { revision: string };
+    expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).toBe(text);
+    const listed = (await (await h.call("/api/chat-wishes")).json()) as { projects: { root: string; list: { revision: string } }[] };
+    expect(listed.projects.find((project) => project.root === root)?.list.revision).toBe(revision);
+    const stale = await send({ text: `${text}- ⬜ second\n` });
+    expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
+  });
 });

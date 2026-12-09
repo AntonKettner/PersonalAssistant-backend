@@ -38,13 +38,15 @@ export function inFileStyle(existing: string | null, sent: string): string {
 
 const PA_COMMENT_START = /<!--[ \t]*pa(?![\w-])/gi;
 
-// Every PA comment in `text` (also malformed ones); null when one is never closed.
-function paComments(text: string): Map<string, number> | null {
+// Every PA comment in `text` (also malformed ones); an unclosed one runs to its line's end.
+function paComments(text: string): Map<string, number> {
   const counts = new Map<string, number>();
   for (const match of text.matchAll(PA_COMMENT_START)) {
-    const end = text.indexOf("-->", match.index + match[0].length);
-    if (end < 0) return null;
-    const comment = text.slice(match.index, end + 3);
+    const from = match.index + match[0].length;
+    const lineEnd = text.slice(from).search(/\r?\n/);
+    const close = text.indexOf("-->", from);
+    const end = close >= 0 && (lineEnd < 0 || close < from + lineEnd) ? close + 3 : lineEnd < 0 ? text.length : from + lineEnd;
+    const comment = text.slice(match.index, end);
     counts.set(comment, (counts.get(comment) ?? 0) + 1);
   }
   return counts;
@@ -54,23 +56,35 @@ function paComments(text: string): Map<string, number> | null {
 export function assertSheetText(existing: string | null, text: string): void {
   if (Buffer.byteLength(text) > MAX_BYTES) throw new SheetWriteError("too_large");
   if (!editableText(text)) throw new SheetWriteError("malformed_text");
-  const before = paComments(existing ?? "") ?? new Map<string, number>();
-  const after = paComments(text);
-  if (!after) throw new SheetWriteError("new_marker");
-  for (const [comment, count] of after) {
+  const before = paComments(existing ?? "");
+  for (const [comment, count] of paComments(text)) {
     const had = before.get(comment) ?? 0;
     if (had === 0) throw new SheetWriteError("new_marker");
     if (count > had) throw new SheetWriteError("duplicate_marker");
   }
 }
 
-export type SheetItem = { id: string | null; text: string; status: string; note?: string | null };
-export type SheetChange<T> =
-  | { type: "add"; after: T }
-  | { type: "delete"; before: T }
-  | { type: "set"; before: T; after: T };
+// The one way both sheet writes turn the app's text into file content: validate, restyle, re-check, parse.
+export function prepareSheetText(existing: string | null, sent: string, parse: (text: string) => void): string {
+  if (!editableText(sent)) throw new SheetWriteError("malformed_text");
+  const next = inFileStyle(existing, sent);
+  assertSheetText(existing, next);
+  try {
+    parse(next);
+  } catch {
+    throw new SheetWriteError("unparseable");
+  }
+  return next;
+}
 
-// Pairs items by unique PA id, then equal text, then order among unmarked ones; a wrong pair only mislabels a log entry.
+export type SheetItem = { id: string | null; text: string; status: string; note?: string | null };
+// `id` is the PA id to log the change under: null when the item is unmarked or its id still lives on another line.
+export type SheetChange<T> =
+  | { type: "add"; after: T; id: null }
+  | { type: "delete"; before: T; id: string | null }
+  | { type: "set"; before: T; after: T; id: string | null };
+
+// Pairs items only with the same PA id (or both unmarked): by unique id, then id and text, then order; a wrong pair only mislabels a log entry.
 export function diffSheetItems<T extends SheetItem>(before: readonly T[], after: readonly T[]): SheetChange<T>[] {
   const count = (items: readonly T[]) => {
     const counts = new Map<string, number>();
@@ -78,51 +92,40 @@ export function diffSheetItems<T extends SheetItem>(before: readonly T[], after:
     return counts;
   };
   const [beforeIds, afterIds] = [count(before), count(after)];
-  const unique = (id: string | null): id is string => id !== null && beforeIds.get(id) === 1 && afterIds.get(id) === 1;
+  const key = (item: T) => `${item.id ?? ""}\0${item.text}`;
   const pairOf = new Map<number, number>();
   const taken = new Set<number>();
-  const byId = new Map(before.flatMap((item, index) => (unique(item.id) ? [[item.id, index] as const] : [])));
-  after.forEach((item, index) => {
-    const match = unique(item.id) ? byId.get(item.id) : undefined;
-    if (match !== undefined) {
-      pairOf.set(index, match);
-      taken.add(match);
-    }
+  const pair = (index: number, match: number | undefined) => {
+    if (match === undefined) return;
+    pairOf.set(index, match);
+    taken.add(match);
+  };
+  const unique = (id: string | null): id is string => id !== null && beforeIds.get(id) === 1 && afterIds.get(id) === 1;
+  const byId = new Map(before.flatMap((item, at) => (unique(item.id) ? [[item.id, at] as const] : [])));
+  after.forEach((item, index) => pair(index, unique(item.id) ? byId.get(item.id) : undefined));
+  const byKey = new Map<string, number[]>();
+  before.forEach((item, at) => {
+    if (!taken.has(at)) byKey.set(key(item), [...(byKey.get(key(item)) ?? []), at]);
   });
-  const free = () => before.flatMap((item, index) => (taken.has(index) || unique(item.id) ? [] : [index]));
-  const byText = new Map<string, number[]>();
-  for (const at of free()) {
-    const text = before[at]!.text;
-    byText.set(text, [...(byText.get(text) ?? []), at]);
-  }
   after.forEach((item, index) => {
-    if (pairOf.has(index) || unique(item.id)) return;
-    const match = byText.get(item.text)?.shift();
-    if (match !== undefined) {
-      pairOf.set(index, match);
-      taken.add(match);
-    }
+    if (!pairOf.has(index)) pair(index, byKey.get(key(item))?.shift());
   });
-  // A marked item whose marker is gone was deleted, so only unmarked items pair by order.
-  const leftBefore = free().filter((at) => before[at]!.id === null);
+  const unmarked = before.flatMap((item, at) => (taken.has(at) || item.id !== null ? [] : [at]));
   after.forEach((item, index) => {
-    if (pairOf.has(index) || unique(item.id)) return;
-    const match = leftBefore.shift();
-    if (match !== undefined) {
-      pairOf.set(index, match);
-      taken.add(match);
-    }
+    if (!pairOf.has(index) && item.id === null) pair(index, unmarked.shift());
   });
-  const changes: SheetChange<T>[] = before.flatMap((item, index) => (taken.has(index) ? [] : [{ type: "delete" as const, before: item }]));
+  const changes: SheetChange<T>[] = before.flatMap((item, at) =>
+    taken.has(at) ? [] : [{ type: "delete" as const, before: item, id: item.id && !afterIds.has(item.id) ? item.id : null }],
+  );
   after.forEach((item, index) => {
     const at = pairOf.get(index);
     if (at === undefined) {
-      changes.push({ type: "add", after: item });
+      changes.push({ type: "add", after: item, id: null });
       return;
     }
     const prev = before[at]!;
     if (prev.text !== item.text || prev.status !== item.status || (prev.note ?? null) !== (item.note ?? null)) {
-      changes.push({ type: "set", before: prev, after: item });
+      changes.push({ type: "set", before: prev, after: item, id: unique(item.id) ? item.id : null });
     }
   });
   return changes;

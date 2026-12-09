@@ -873,8 +873,8 @@ export function createApi(deps: ApiDeps) {
       const { root, session, revision, text, file: requestedFile } = TodosFileRequestSchema.parse(await readJson(request));
       const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
-      if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
       const result = await watcher.locks.withProject(project.projectId, () => {
+        if (!todoSessions.renew(session)) return { ok: false, error: "not_editing" } as const;
         const resolved = todoWriteTarget(project, requestedFile);
         if (resolved === "unknown_file") return { ok: false, error: "unknown_file" } as const;
         if (resolved === null) return { ok: false, error: "unsupported", reason: "not_editable" } as const;
@@ -933,7 +933,7 @@ export function createApi(deps: ApiDeps) {
       });
       if (result.ok) return json({ revision: result.revision });
       if (result.error === "unknown_file") return json({ error: "unknown_file" }, 404);
-      return result.error === "stale" ? json({ error: "stale" }, 409) : json({ error: "unsupported", reason: result.reason }, 422);
+      return result.error === "unsupported" ? json({ error: "unsupported", reason: result.reason }, 422) : json({ error: result.error }, 409);
     }],
     ["GET", /^\/api\/chat-wishes$/, () => {
       return json(chatWishesDeps().snapshot());
