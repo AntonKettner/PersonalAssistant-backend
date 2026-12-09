@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
-import { indexLogEvents, syncProjectLogToIndex } from "../core/activityIndex";
+import { derivedFromOf, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
 import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
@@ -841,6 +841,19 @@ export function createChatWishes(options: {
     return changed ? { ...list, sections } : list;
   }
 
+  function markDerivedWishes(projectId: string, list: WishList): WishList {
+    const derived = listDerivedItems(db, projectId);
+    if (derived.size === 0) return list;
+    const sections = list.sections.map((section) => ({
+      ...section,
+      wishes: section.wishes.map((wish) => {
+        const from = derivedFromOf(derived, wish.id, { text: wish.textMd, note: wish.note });
+        return from ? { ...wish, derivedFrom: from } : wish;
+      }),
+    }));
+    return { ...list, sections };
+  }
+
   type ScannedLinkedTodo = LinkedTodoSummary & { wishIds: string[] };
 
   function scanProjectLinkedTodos(projectId: string, map: EffectiveMap): ScannedLinkedTodo[] {
@@ -1034,7 +1047,7 @@ export function createChatWishes(options: {
     const rawList: WishList = wishesAbs
       ? readList(wishesAbs)
       : { state: "unreadable", updatedAt: null, revision: null, ...emptyWishes() };
-    let list = rawList.state === "ready" ? enrichWishSources(ctx.projectId, rawList) : rawList;
+    let list = rawList.state === "ready" ? markDerivedWishes(ctx.projectId, enrichWishSources(ctx.projectId, rawList)) : rawList;
     if (list.state === "ready") {
       const scope = opts?.todosForScope
         ? opts.todosForScope(ctx.projectId, ctx.map)

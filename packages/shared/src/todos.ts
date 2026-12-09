@@ -22,6 +22,8 @@ export const TodoItemSchema = z.object({
   linkedWishIds: z.array(z.string()),
   wishCoverage: WishCoverageSchema,
   source: TodoSourceSchema.nullable(),
+  // Set while the wording is still what a meeting or thread extraction wrote; any app edit clears it.
+  derivedFrom: z.enum(["meeting", "thread"]).optional(),
   file: z.string().optional(),
   editable: z.boolean().optional(),
   itemRevision: z.string().optional(),

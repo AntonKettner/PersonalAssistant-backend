@@ -12,12 +12,12 @@ import {
 } from "@pa/shared";
 import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
-  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema,
+  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listInactiveMeetingTodoTexts } from "../core/activityIndex";
+import { derivedFromOf, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityCursorError,
@@ -365,6 +365,18 @@ export function createApi(deps: ApiDeps) {
     const path = resolveSafePath(join(project.root, targetRel), project.root, roots, homeDir);
     return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), targetRel) };
   }
+  function markDerivedTodos(project: TodosProject): TodosProject {
+    const derived = listDerivedItems(db, project.projectId);
+    if (derived.size === 0) return project;
+    return {
+      ...project,
+      items: project.items.map((item) => {
+        const from = derivedFromOf(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds });
+        return from ? { ...item, derivedFrom: from } : item;
+      }),
+    };
+  }
+
   function todoProjects(fresh = false) {
     const seen = new Set<string>();
     const registryById = new Map(watcher.registry.list(fresh).map((entry) => [entry.id, entry]));
@@ -694,7 +706,7 @@ export function createApi(deps: ApiDeps) {
           },
           onFileRead: (listedPath, revision, text) => revisionSnapshots.record(listedPath, revision, text),
           onMultiFileRead: (primaryPath, primaryRev, secTexts) => revisionSnapshots.recordSecondaryTexts(primaryPath, primaryRev, secTexts),
-        }),
+        }).map(markDerivedTodos),
       }));
     }],
     ["POST", /^\/api\/todos\/edit\/(begin|touch|end)$/, async (request, [action = ""]) => {

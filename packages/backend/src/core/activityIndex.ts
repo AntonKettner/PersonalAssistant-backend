@@ -404,6 +404,69 @@ export function getIndexedItem(db: Database, projectId: string, itemId: string):
   return row ? mapItemRow(row) : null;
 }
 
+export type DerivedFrom = "meeting" | "thread";
+type Written = { text: string; wishIds: readonly string[] };
+export type DerivedItems = ReadonlyMap<string, Written & { from: DerivedFrom }>;
+
+// Stored events never change, so each one is parsed once per process.
+const writtenByEvent = new Map<string, ReadonlyMap<string, Written>>();
+
+function writtenItems(eventKey: string, payloadJson: string): ReadonlyMap<string, Written> {
+  const cached = writtenByEvent.get(eventKey);
+  if (cached) return cached;
+  const items = new Map<string, Written>();
+  try {
+    const parsed = StoredEventSchema.safeParse(JSON.parse(payloadJson));
+    for (const item of parsed.success ? parsed.data.items : []) {
+      if (item.kind === "todo.add") items.set(item.id, { text: item.text, wishIds: item.wishIds ?? [] });
+      else if (item.kind === "wish.add") items.set(item.id, { text: item.text, wishIds: [] });
+    }
+  } catch {
+    // A malformed payload marks nothing.
+  }
+  if (writtenByEvent.size >= 5000) writtenByEvent.clear();
+  writtenByEvent.set(eventKey, items);
+  return items;
+}
+
+// Live to-dos and wishes a meeting or thread extraction created, with the wording and links it wrote.
+export function listDerivedItems(db: Database, projectId: string): DerivedItems {
+  const rows = db
+    .query<{ item_id: string; event_id: string; source_kind: DerivedFrom; payload_json: string }, [string]>(
+      `SELECT i.item_id, e.event_id, e.source_kind, e.payload_json FROM item_index i
+       JOIN activity_events e ON e.project_id = i.project_id AND e.event_id = i.owner_event_id
+       WHERE i.project_id = ? AND i.deleted = 0 AND i.kind IN ('todo', 'wish')
+         AND e.type = 'stored' AND e.source_kind IN ('meeting', 'thread')`,
+    )
+    .all(projectId);
+  const derived = new Map<string, Written & { from: DerivedFrom }>();
+  for (const row of rows) {
+    const written = writtenItems(`${projectId}\0${row.event_id}`, row.payload_json).get(row.item_id);
+    if (written) derived.set(row.item_id, { ...written, from: row.source_kind });
+  }
+  return derived;
+}
+
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+const withoutSourceLink = (text: string) =>
+  text.replace(/\s*\(\[[^\]]*\]\(<(?:pa-meeting:\/\/\d+|https?:\/\/[^>]+|t3-thread:\/\/[^>]+)>\)\)\s*$/, "");
+const sameIds = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && [...a].sort().join("\0") === [...b].sort().join("\0");
+
+// PA's until the user rewords it, adds a note or changes its wish links; a status change alone keeps it PA's.
+export function derivedFromOf(
+  items: DerivedItems,
+  itemId: string,
+  current: { text: string; note?: string | null; wishIds?: readonly string[] },
+): DerivedFrom | null {
+  const item = items.get(itemId);
+  if (!item || current.note?.trim()) return null;
+  if (current.wishIds && !sameIds(current.wishIds, item.wishIds)) return null;
+  const written = oneLine(item.text);
+  const reads = oneLine(current.text) === written || oneLine(withoutSourceLink(current.text)) === written;
+  return reads ? item.from : null;
+}
+
 export function listOwnedItemsForSource(
   db: Database,
   projectId: string,

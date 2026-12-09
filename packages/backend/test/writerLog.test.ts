@@ -950,3 +950,36 @@ describe("C3: One writer, activity log, app edits through it", () => {
     }
   });
 });
+
+describe("AI-derived marker on GET /api/todos", () => {
+  test("a meeting to-do stays derived through a tick and loses it on a rewording", async () => {
+    const h = makeEnv("pa-derived-");
+    mkdirSync(join(h.alpha, ".todos"), { recursive: true });
+    writeFileSync(join(h.alpha, ".todos", "README.md"), "- [ ] Typed by hand <!-- pa id=hand0001 -->\n");
+    await h.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "meeting", noteId: 3, title: "Planning", occurredAt: new Date().toISOString() },
+      adopt: true,
+      items: [{ id: "meet0001", kind: "todo.add", file: ".todos/README.md", text: "Share the  slides" }],
+    });
+    type Listed = { projects: { root: string; revision: string; items: { id: string; line: number; text: string; derivedFrom?: string }[] }[] };
+    const list = async () => ((await (await h.call("/api/todos")).json()) as Listed).projects[0]!;
+    const derivedOf = async () => Object.fromEntries((await list()).items.map((item) => [item.id, item.derivedFrom ?? null]));
+    expect(await derivedOf()).toEqual({ hand0001: null, meet0001: "meeting" });
+
+    const session = "derived-editor";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    const edit = async (change: Record<string, unknown>) => {
+      const project = await list();
+      const item = project.items.find((entry) => entry.id === "meet0001")!;
+      const res = await h.send("POST", "/api/todos/items", {
+        root: project.root, session, revision: project.revision, edit: { type: "set", line: item.line, current: item.text, ...change },
+      });
+      expect(res.status).toBe(200);
+    };
+    await edit({ done: true });
+    expect((await derivedOf()).meet0001).toBe("meeting");
+    await edit({ text: "Share the final slides" });
+    expect((await derivedOf()).meet0001).toBeNull();
+  });
+});
