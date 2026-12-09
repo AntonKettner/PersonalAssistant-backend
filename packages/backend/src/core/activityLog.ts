@@ -223,6 +223,13 @@ function monthFileName(ts: string): string {
   return `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}.jsonl`;
 }
 
+let logAppended: (() => void) | null = null;
+
+// One listener hears every appended batch, so the app learns of writes from any writer (app edits, extraction, undo).
+export function onLogAppended(listener: (() => void) | null): void {
+  logAppended = listener;
+}
+
 // Appends activity events to <project>/.personal-assistant/log/YYYY-MM.jsonl under full confinement and Git-ignore checks.
 export function appendLogEvents(
   projectRoot: string,
@@ -278,6 +285,7 @@ export function appendLogEvents(
       closeSync(fd);
     }
   }
+  logAppended?.();
 }
 
 export type LogFileCursor = {

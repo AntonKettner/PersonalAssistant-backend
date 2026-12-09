@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { type TodoItem, type TodosProject, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { readRegularFile } from "../core/safety";
+import { markerSnooze } from "../core/markers";
 import { parseTaskLine, parseTodoLines } from "./parser";
 
 export const MAX_BYTES = 1024 * 1024;
@@ -66,7 +67,9 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
     const id = markerId && markerCounts.get(markerId) === 1 ? markerId : `${task.line}:${task.text}`;
     const noteId = task.marker?.noteId ?? null;
     const found = noteId === null ? null : meeting(noteId);
+    const snoozedUntil = markerSnooze(task.marker);
     return {
+      ...(snoozedUntil ? { snoozedUntil } : {}),
       id,
       line: task.line,
       text: task.text,

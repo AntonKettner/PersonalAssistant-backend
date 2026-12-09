@@ -183,3 +183,17 @@ export function stripPaMarkerFromLine(line: string): string {
   const parsed = parseTrailingMarker(body);
   return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}${ending}`;
 }
+
+const SNOOZE_TOKEN = "snooze=";
+
+// The ISO time in a marker's `snooze=` token until which the to-do stays off Home, or null.
+export function markerSnooze(marker: PaMarker | null | undefined): string | null {
+  const value = marker?.extraTokens.find((token) => token.startsWith(SNOOZE_TOKEN))?.slice(SNOOZE_TOKEN.length);
+  return value && !Number.isNaN(Date.parse(value)) ? value : null;
+}
+
+// Extra tokens with the `snooze=` token replaced by `until`, or removed when `until` is null.
+export function withSnoozeToken(tokens: readonly string[], until: string | null): string[] {
+  const rest = tokens.filter((token) => !token.startsWith(SNOOZE_TOKEN));
+  return until ? [...rest, `${SNOOZE_TOKEN}${until}`] : rest;
+}

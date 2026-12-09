@@ -4,6 +4,7 @@ import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots, isPlainPath } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
+import { onLogAppended } from "./core/activityLog";
 import { createChatWishes, type ManualProjects, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "./automations/chatWishes";
 import { PA_DIR } from "./core/fileMap";
 import { createApi, serveApi, VERSION } from "./api/server";
@@ -116,6 +117,7 @@ async function main() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let server: ReturnType<typeof serveApi> | undefined;
   const events = createEventHub();
+  onLogAppended(() => events.notify({ type: "work.changed", scopes: ["todos", "wishes", "activity"] }));
   try {
     privateDir(dirs.stateDir);
     const lockPath = join(dirs.stateDir, "backend.lock");

@@ -1,7 +1,7 @@
 import { type TodoEdit, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
-import { formatPaMarker, generateItemId } from "../core/markers";
+import { formatPaMarker, generateItemId, markerSnooze, withSnoozeToken } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { adoptTodosText, rollbackPreAdoptionSnapshot, type IndexedOwnerMatch } from "./adopt";
 import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
@@ -35,6 +35,10 @@ function oneLineNote(note: string): string {
   if (value.includes("<!--")) throw new TodoEditError("unsupported");
   return value;
 }
+
+// Second precision keeps the marker token short; the schema already checked it is an ISO time.
+const snoozeToken = (until: string | null): string | null =>
+  until === null ? null : new Date(until).toISOString().replace(/\.\d{3}Z$/, "Z");
 
 function resolveNextStatus(edit: { status?: TodoStatus; done?: boolean }, fallback: TodoStatus): TodoStatus {
   if (edit.status !== undefined) return edit.status;
@@ -119,27 +123,31 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   const nextWishIds = edit.linkedWishIds !== undefined ? dedupeIds(edit.linkedWishIds) : prevWishIds;
   const nextWishCoverage: WishCoverage =
     nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? found.marker?.wishCoverage ?? "full");
+  const prevExtra = found.marker?.extraTokens ?? [];
+  const nextExtra = edit.snoozedUntil !== undefined ? withSnoozeToken(prevExtra, snoozeToken(edit.snoozedUntil)) : prevExtra;
   const linksChanged =
     !Bun.deepEquals(prevWishIds, nextWishIds) || (found.marker?.wishCoverage ?? "full") !== nextWishCoverage;
+  const extraChanged = !Bun.deepEquals([...prevExtra], nextExtra);
 
   let addedId: string | undefined;
   let nextMarkerRaw: string | null = found.marker?.raw ?? null;
   let markerChanged = false;
-  if (linksChanged) {
+  if (linksChanged || extraChanged) {
     if (found.marker?.id) {
       nextMarkerRaw = formatPaMarker(found.marker.id, {
         noteId: found.marker.noteId,
         wishIds: nextWishIds,
         wishCoverage: nextWishCoverage,
-        extraTokens: found.marker.extraTokens,
+        extraTokens: nextExtra,
       });
       markerChanged = nextMarkerRaw !== found.marker.raw;
-    } else if (nextWishIds.length > 0) {
+    } else if (nextWishIds.length > 0 || nextExtra.length > 0) {
       addedId = allocateId();
       nextMarkerRaw = formatPaMarker(addedId, {
         noteId: found.marker?.noteId ?? null,
         wishIds: nextWishIds,
         wishCoverage: nextWishCoverage,
+        extraTokens: nextExtra,
       });
       markerChanged = true;
     }
@@ -346,6 +354,7 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
         noteId: task.marker?.noteId ?? null,
         wishIds: task.marker?.wishIds ?? [],
         wishCoverage: task.marker?.wishCoverage ?? "full",
+        snoozedUntil: markerSnooze(task.marker),
         note: task.note,
         text: task.text,
       },
@@ -368,6 +377,7 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
       noteId: edit.noteId ?? null,
       wishIds,
       wishCoverage: wishIds.length > 0 ? (edit.wishCoverage ?? "full") : "full",
+      snoozedUntil: null,
       note,
       text: typed(edit.text),
     });
@@ -382,9 +392,10 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
       const nextWishIds = edit.linkedWishIds !== undefined ? dedupeIds(edit.linkedWishIds) : row.wishIds;
       const nextWishCoverage: WishCoverage =
         nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? row.wishCoverage);
-      const stampedId =
-        row.itemId === null && nextWishIds.length > 0 ? (addedId ?? next[at]?.row.itemId ?? null) : row.itemId;
-      if (row.itemId === null && nextWishIds.length > 0 && (!stampedId || expected.some((r, idx) => idx !== at && r.itemId === stampedId))) {
+      const nextSnooze = edit.snoozedUntil === undefined ? row.snoozedUntil : snoozeToken(edit.snoozedUntil);
+      const stamps = row.itemId === null && (nextWishIds.length > 0 || nextSnooze !== null);
+      const stampedId = stamps ? (addedId ?? next[at]?.row.itemId ?? null) : row.itemId;
+      if (stamps && (!stampedId || expected.some((r, idx) => idx !== at && r.itemId === stampedId))) {
         return false;
       }
       const nextNote =
@@ -400,6 +411,7 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
         itemId: stampedId,
         wishIds: nextWishIds,
         wishCoverage: nextWishCoverage,
+        snoozedUntil: nextSnooze,
         note: nextNote,
         text: edit.text === undefined ? row.text : typed(edit.text),
       };
@@ -512,7 +524,7 @@ export function writeTodoEdit(
     const targetBefore = effectiveEdit.type === "add" ? undefined : beforeTasks.find((t) => t.line === effectiveEdit.line);
     const needsReservedIds =
       (effectiveEdit.type === "add" && (effectiveEdit.noteId !== undefined || (effectiveEdit.linkedWishIds?.length ?? 0) > 0)) ||
-      (effectiveEdit.type === "set" && (effectiveEdit.linkedWishIds?.length ?? 0) > 0);
+      (effectiveEdit.type === "set" && ((effectiveEdit.linkedWishIds?.length ?? 0) > 0 || Boolean(effectiveEdit.snoozedUntil)));
     const reservedIds = needsReservedIds
       ? new Set([...(options?.adopt?.existingIds ?? []), ...(options?.adopt?.otherFileIds ?? [])])
       : undefined;

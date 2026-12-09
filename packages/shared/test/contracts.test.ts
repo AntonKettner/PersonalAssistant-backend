@@ -35,6 +35,7 @@ import {
   sanitizeSynthesis,
   SecretsSchema,
   SseEventSchema,
+  TodoEditSchema,
   STATE_DB_OPEN_PRAGMAS,
   StdinSecretsFrameSchema,
   SynthesisOutputSchema,
@@ -464,6 +465,11 @@ describe("packages/shared contracts", () => {
     expect(() =>
       SseEventSchema.parse({ type: "meeting.updated", noteId: 54, status: "done", sorting: false }),
     ).not.toThrow();
+    expect(() => SseEventSchema.parse({ type: "work.changed", scopes: ["todos", "threads"] })).not.toThrow();
+    expect(() => SseEventSchema.parse({ type: "work.changed", scopes: [] })).toThrow();
+    expect(() => TodoEditSchema.parse({ type: "set", line: 1, current: "x", snoozedUntil: "2026-12-10T09:00:00Z" })).not.toThrow();
+    expect(() => TodoEditSchema.parse({ type: "set", line: 1, current: "x", snoozedUntil: null })).not.toThrow();
+    expect(() => TodoEditSchema.parse({ type: "set", line: 1, current: "x", snoozedUntil: "tomorrow" })).toThrow();
     expect(() =>
       VoiceLaunchConsumeResponseSchema.parse({
         argv: ["claude", "--model", "claude-opus-5-5", "--", "hello"],

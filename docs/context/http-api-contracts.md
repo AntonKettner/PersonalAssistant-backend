@@ -28,6 +28,7 @@
 - **Providers, automations & usage:**
   - `GET /api/providers`, `POST /api/providers/:id/reset`, `GET/PUT /api/automations/settings`.
   - `GET/PUT /api/usage/settings`, `GET /api/usage/(limits|history|activity|features|rates)`.
+- **Change events:** `work.changed` (`scopes`: `todos | wishes | activity | threads`) fires after every activity-log append (`onLogAppended` in `packages/backend/src/core/activityLog.ts`, wired in `main.ts`), on thread start, and on project add/remove/parent changes, so the app refetches without polling.
 - **Limits & errors:** 1 MB body cap (`413 PAYLOAD_TOO_LARGE`); Zod failures return `400 VALIDATION_ERROR`; registry conflicts return `409 CONFLICT`.
 
 ## CLI & Cross-Repo Checklist

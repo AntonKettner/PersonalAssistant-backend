@@ -334,3 +334,32 @@ describe("todo edits", () => {
     expect(sessions.renew("s1")).toBe(false);
   });
 });
+
+describe("snooze marker token", () => {
+  const marked = "- [ ] Call Ana  <!-- pa id=abcd1234 n=7 future=x -->\r\n- [ ] Plain one\n";
+
+  test("sets, replaces and clears snooze= while every other byte stays", () => {
+    const set = applyTodoEdit(marked, { type: "set", line: 1, current: "Call Ana", snoozedUntil: "2026-12-10T09:00:00.000Z" });
+    expect(set).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 future=x snooze=2026-12-10T09:00:00Z -->\r\n- [ ] Plain one\n");
+    const moved = applyTodoEdit(set, { type: "set", line: 1, current: "Call Ana", snoozedUntil: "2026-12-11T10:30:00Z" });
+    expect(moved).toContain("future=x snooze=2026-12-11T10:30:00Z -->\r\n");
+    expect(applyTodoEdit(moved, { type: "set", line: 1, current: "Call Ana", snoozedUntil: null })).toBe(marked);
+    expect(listsAsEdited(marked, set, { type: "set", line: 1, current: "Call Ana", snoozedUntil: "2026-12-10T09:00:00Z" })).toBe(true);
+  });
+
+  test("stamps an id on an unmarked task and lists snoozedUntil", () => {
+    const edit = { type: "set", line: 2, current: "Plain one", snoozedUntil: "2026-12-10T09:00:00Z" } as const;
+    const next = applyTodoEdit(marked, edit);
+    expect(next).toMatch(/^- \[ \] Plain one <!-- pa id=[0-9a-f]{8} snooze=2026-12-10T09:00:00Z -->\n$/m);
+    expect(listsAsEdited(marked, next, edit)).toBe(true);
+    const items = parseTodos(next, () => null);
+    expect(items.map((item) => item.snoozedUntil ?? null)).toEqual([null, "2026-12-10T09:00:00Z"]);
+    expect(applyTodoEdit(marked, { type: "set", line: 2, current: "Plain one", snoozedUntil: null })).toBe(marked);
+  });
+
+  test("keeps the snooze when the text or status changes", () => {
+    const set = applyTodoEdit(marked, { type: "set", line: 1, current: "Call Ana", snoozedUntil: "2026-12-10T09:00:00Z" });
+    const done = applyTodoEdit(set, { type: "set", line: 1, current: "Call Ana", done: true, text: "Call Ana back" });
+    expect(done.split("\r\n")[0]).toBe("- [x] Call Ana back  <!-- pa id=abcd1234 n=7 future=x snooze=2026-12-10T09:00:00Z -->");
+  });
+});
