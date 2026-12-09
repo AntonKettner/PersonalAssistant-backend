@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -979,3 +979,92 @@ describe("pa-backend startup", () => {
     expect(await new Response(invalid.stderr).text()).toContain("config_invalid");
   }, 15000);
 });
+
+describe("whole-file sheet writes", () => {
+  test("todos file write is revision-guarded, keeps CRLF and logs item changes", async () => {
+    const h = harness();
+    mkdirSync(join(h.alpha, ".todos"));
+    const file = join(h.alpha, ".todos", "README.md");
+    writeFileSync(file, "- [ ] Ship it <!-- pa id=ship0001 -->\r\n- [ ] Old task\r\n");
+    const list = async () => (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    const { root, revision } = (await list()).projects[0]!;
+    const session = "sheet-session-1";
+    const text = "- [x] Ship it <!-- pa id=ship0001 -->\n- [ ] New task\n";
+    const send = (body: object) => h.send("POST", "/api/todos/file", { root, session, revision, text, ...body });
+    expect([(await send({})).status, readFileSync(file, "utf8")]).toEqual([409, "- [ ] Ship it <!-- pa id=ship0001 -->\r\n- [ ] Old task\r\n"]);
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    expect((await send({ root: "/elsewhere" })).status).toBe(404);
+    const unknown = await send({ file: ".todos/other.md" });
+    expect([unknown.status, await unknown.json()]).toEqual([404, { error: "unknown_file" }]);
+    const minted = await send({ text: `${text}- [ ] Sneaky <!-- pa id=abcd9999 -->\n` });
+    expect([minted.status, await minted.json()]).toEqual([422, { error: "unsupported", reason: "new_marker" }]);
+    const fence = await send({ text: `${text}\`\`\`\nopen fence\n` });
+    expect([fence.status, await fence.json()]).toEqual([422, { error: "unsupported", reason: "unparseable" }]);
+    const stale = await send({ revision: "0".repeat(16) });
+    expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
+    expect(readFileSync(file, "utf8")).toBe("- [ ] Ship it <!-- pa id=ship0001 -->\r\n- [ ] Old task\r\n");
+
+    const ok = await send({});
+    expect(ok.status).toBe(200);
+    const written = readFileSync(file, "utf8");
+    expect(written).toBe("- [x] Ship it <!-- pa id=ship0001 -->\r\n- [ ] New task\r\n");
+    const next = (await list()).projects[0]!.revision;
+    expect(await ok.json()).toEqual({ revision: next });
+    const again = await send({ revision: next });
+    expect([again.status, await again.json()]).toEqual([200, { revision: next }]);
+
+    const events = readProjectLog(h.alpha, [h.root]).map(({ event }) => event);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "stored", source: expect.objectContaining({ kind: "app", session }), items: [
+        { id: "ship0001", kind: "todo.set", file: ".todos/README.md", text: "Ship it", done: true, status: "done" },
+        { id: expect.any(String), kind: "todo.set", file: ".todos/README.md", text: "New task" },
+      ] }),
+      expect.objectContaining({ type: "applied", itemId: "ship0001", kind: "todo.set", status: "done" }),
+    ]));
+    expect(await (await h.send("POST", "/api/todos/edit/end", { session })).json()).toEqual({ ok: true });
+    expect((await send({ revision: next })).status).toBe(409);
+  });
+
+  test("wishes file write over HTTP creates the list, refuses an open fence and needs the lease", async () => {
+    const h = harness({ complete: async () => { throw new Error("no merge"); }, discoveryFails: () => false });
+    const root = realpathSync(h.alpha);
+    const session = "sheet-wishes-1";
+    const text = "# Chat wishes\n\n## Wishes\n\n- ⬜ first\n";
+    const send = (body: object) => h.send("POST", "/api/chat-wishes/file", { root, session, revision: null, text, ...body });
+    expect([(await send({})).status, existsSync(join(h.alpha, WISHES_DIR, WISHES_FILE))]).toEqual([409, false]);
+    expect((await send({ root: join(h.root, "nowhere") })).status).toBe(404);
+    expect((await h.send("POST", "/api/chat-wishes/edit/begin", { root, session })).status).toBe(200);
+    const fence = await send({ text: `${text}\n\`\`\`\nopen\n` });
+    expect([fence.status, await fence.json()]).toEqual([422, { error: "unsupported", reason: "unparseable" }]);
+    const created = await send({});
+    expect(created.status).toBe(200);
+    const { revision } = (await created.json()) as { revision: string };
+    expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).toBe(text);
+    const listed = (await (await h.call("/api/chat-wishes")).json()) as { projects: { root: string; list: { revision: string } }[] };
+    expect(listed.projects.find((project) => project.root === root)?.list.revision).toBe(revision);
+    const stale = await send({ text: `${text}- ⬜ second\n` });
+    expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
+  });
+
+  test("a todos sheet keeps one history copy per session for a .personal-assistant file", async () => {
+    const h = harness();
+    Bun.spawnSync(["git", "init", "-q", h.alpha]);
+    mkdirSync(join(h.alpha, ".personal-assistant"), { recursive: true });
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: ".personal-assistant/todos.md" } }));
+    const file = join(h.alpha, ".personal-assistant", "todos.md");
+    writeFileSync(file, "- [ ] A\n");
+    const revision = async () => ((await (await h.call("/api/todos")).json()) as { projects: { revision: string }[] }).projects[0]!.revision;
+    const save = async (session: string, text: string) =>
+      (await h.send("POST", "/api/todos/file", { root: realpathSync(h.alpha), session, revision: await revision(), text })).status;
+    const batches = () => readdirSync(join(h.alpha, ".personal-assistant", "history")).length;
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: "sheet-pa-1" })).status).toBe(200);
+    expect(await save("sheet-pa-1", "- [x] A\n")).toBe(200);
+    expect(await save("sheet-pa-1", "- [x] A\n- [ ] B\n")).toBe(200);
+    expect([readFileSync(file, "utf8"), batches()]).toEqual(["- [x] A\n- [ ] B\n", 1]);
+    expect((await h.send("POST", "/api/todos/edit/end", { session: "sheet-pa-1" })).status).toBe(200);
+    expect((await h.send("POST", "/api/todos/edit/begin", { session: "sheet-pa-2" })).status).toBe(200);
+    expect(await save("sheet-pa-2", "- [x] A\n")).toBe(200);
+    expect(batches()).toBe(2);
+  }, 30_000);
+});
+

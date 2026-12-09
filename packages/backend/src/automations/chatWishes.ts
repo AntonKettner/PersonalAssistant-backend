@@ -42,15 +42,16 @@ import {
   type InboxEntry,
 } from "../core/inbox";
 import { parseTrailingMarker } from "../core/markers";
+import { prepareSheetText, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
 import { createProjectLocks } from "../core/projectLock";
 import { type ProviderRunner, ProviderError } from "../core/providers";
 import { type FileMapEntry, type ProjectRegistry, type RegistryEntry } from "../core/registry";
 import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, PathSafetyError, readText, resolveSafePath, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
 import { createProjectWriter, type ProjectWriter } from "../core/writer";
-import { parseTodoLines } from "../todos/parser";
+import { fencedLines, parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
-import { applyWishEdit, type WishEdit, WishEditError } from "./wishesEdit";
+import { applyWishEdit, type WishEdit, WishEditError, wishFileChanges } from "./wishesEdit";
 import {
   computeDerivedWishStatus,
   computeEffectiveWishStatus,
@@ -154,7 +155,7 @@ function makeInboxEntry(kind: "user" | "final", row: T3ThreadRow, text: string, 
 // Output never follows a symlink, so a planted link can't send writes outside the project.
 function ownDir(path: string): string {
   const stat = lstatSync(path, { throwIfNoEntry: false });
-  if (stat && !stat.isDirectory()) throw new Error(`${path} is not a plain directory`);
+  if (stat && !stat.isDirectory()) throw new PathSafetyError(`${path} is not a plain directory`);
   return path;
 }
 
@@ -1228,20 +1229,113 @@ export function createChatWishes(options: {
     return "ok";
   }
 
+  // The writable wishes file of a known project, or null when its map or write policy refuses app writes.
+  function wishesTarget(root: string) {
+    const ctx = resolveProject(root);
+    if (!ctx || ctx.map.configError) return null;
+    const isAllowed = (rel: string) => (registry ? registry.isFileWriteAllowed(ctx.projectId, rel) : true);
+    const decision = classifyListWrite(ctx.map.wishes, isAllowed);
+    if (!decision.writable) return null;
+    const canonicalRoot = canonicalizePath(root, homeDir);
+    if (inspectPathSegments(canonicalRoot, decision.relPath) !== "ok") return null;
+    return { ctx, path: decision.absPath, relPath: decision.relPath, policy: decision.policy, canonicalRoot };
+  }
+
+  // Activity events of an app edit to a PA-marked wish: a delete tombstones it, a status or text change is applied.
+  function wishEditEvents(session: string, relPath: string, itemId: string, change: { deleted: true } | { text?: string; status?: string }): ActivityEvent[] {
+    const ts = new Date(now()).toISOString();
+    const source = { kind: "app" as const, session, occurredAt: ts };
+    if ("deleted" in change) {
+      return [{ v: 1, eventId: randomUUID(), type: "undone", ts, source, itemId, itemKind: "wish", file: relPath, reason: "deleted_by_user" }];
+    }
+    return [{ v: 1, eventId: randomUUID(), type: "applied", ts, source, itemId, kind: "wish.set", file: relPath, ...change }];
+  }
+
+  // Writes an app edit's wishes text, keeps one pre-edit copy per lease, then logs the edit's events.
+  function commitWishes(root: string, target: NonNullable<ReturnType<typeof wishesTarget>>, lease: Lease, existing: string | null, content: string, events: ActivityEvent[]): "ok" | "stale" | "unsupported" {
+    try {
+      return commitWishesUnsafe(root, target, lease, existing, content, events);
+    } catch (error) {
+      if (error instanceof PathSafetyError) return "unsupported";
+      throw error;
+    }
+  }
+
+  function commitWishesUnsafe(root: string, target: NonNullable<ReturnType<typeof wishesTarget>>, lease: Lease, existing: string | null, content: string, events: ActivityEvent[]): "ok" | "stale" {
+    const { ctx, path, relPath, canonicalRoot } = target;
+    const tempName = atomicTempName();
+    const validate = () => {
+      if (wishesTarget(root)?.path !== path) throw new PathSafetyError("Wishes path changed while writing");
+      if (target.policy === "pa_folder") assertGitIgnored(path);
+    };
+    const recordAppWishEvents = () => {
+      if (events.length === 0) return;
+      try {
+        appendLogEvents(canonicalRoot, ctx.projectId, ctx.allowed, events, homeDir);
+      } catch {
+        // Best-effort JSONL append; SQLite index still records the human status/tombstone immediately.
+      }
+      indexLogEvents(db, ctx.projectId, events, now());
+    };
+
+    if (target.policy === "pa_folder") {
+      const paDir = ensurePersonalAssistantDir(canonicalRoot, ctx.projectId, ctx.allowed, homeDir);
+      ensureDirGitIgnored(path, tempName, paDir);
+      if (existing !== null && !lease.snapshotted) {
+        try {
+          backupToPaHistory(canonicalRoot, ctx.projectId, ctx.allowed, [path], homeDir);
+          lease.snapshotted = true;
+        } catch {
+          log("chat_wishes.history");
+        }
+      }
+      try {
+        atomicWrite(path, content, { tempName, expected: existing, validate, beforeWrite: assertGitIgnored });
+      } catch (error) {
+        if (error instanceof WriteConflictError) return "stale";
+        throw error;
+      }
+      recordAppWishEvents();
+      return "ok";
+    }
+    const dir = ownDir(dirname(path));
+    mkdirSync(dir, { recursive: true });
+    if (relPath === `${WISHES_DIR}/${WISHES_FILE}`) excludeFromGit(root, WISHES_DIR);
+    // Back up custom referenced wishes files into .personal-assistant/history/ BEFORE atomicWrite mutates disk.
+    if (existing !== null && !lease.snapshotted && relPath !== `${WISHES_DIR}/${WISHES_FILE}`) {
+      try {
+        backupToPaHistory(canonicalRoot, ctx.projectId, ctx.allowed, [path], homeDir);
+        lease.snapshotted = true;
+      } catch {
+        log("chat_wishes.history");
+      }
+    }
+    try {
+      atomicWrite(path, content, { tempName, expected: existing, validate });
+    } catch (error) {
+      if (error instanceof WriteConflictError) return "stale";
+      throw error;
+    }
+    try {
+      if (existing !== null && !lease.snapshotted && relPath === `${WISHES_DIR}/${WISHES_FILE}`) {
+        keepLegacyHistory(dir, existing);
+        lease.snapshotted = true;
+      }
+    } catch {
+      log("chat_wishes.history");
+    }
+    recordAppWishEvents();
+    return "ok";
+  }
+
   // Edits need a live lease of their own, so an edit that arrives after its editor ended can't pause extraction again.
   function editWish(root: string, session: string, revision: string | null, edit: WishEdit): "ok" | "unknown_root" | "not_editing" | "stale" | "unsupported" {
     if (!known(root)) return "unknown_root";
     const lease = liveLease(root, session);
     if (!lease) return "not_editing";
-    const ctx = resolveProject(root);
-    if (!ctx || ctx.map.configError) return "unsupported";
-    const isAllowed = (rel: string) => (registry ? registry.isFileWriteAllowed(ctx.projectId, rel) : true);
-    const decision = classifyListWrite(ctx.map.wishes, isAllowed);
-    if (!decision.writable) return "unsupported";
-    const path = decision.absPath;
-    const canonicalRoot = canonicalizePath(root, homeDir);
-    if (inspectPathSegments(canonicalRoot, decision.relPath) !== "ok") return "unsupported";
-    const existing = readText(ownFile(path)) ?? null;
+    const target = wishesTarget(root);
+    if (!target) return "unsupported";
+    const existing = readText(ownFile(target.path)) ?? null;
     if ((existing === null ? null : hash(existing)) !== revision) return "stale";
 
     // Capture authenticated PA marker ID (if any) before applying edit so human status changes & deletes are logged/tombstoned.
@@ -1263,95 +1357,63 @@ export function createChatWishes(options: {
       throw error;
     }
     const content = edit.type === "set_sub" || edit.type === "delete_sub" ? next : next.endsWith("\n") ? next : `${next}\n`;
-    const tempName = atomicTempName();
-    const recordAppWishEvent = () => {
-      if (!targetMarkerId) return;
-      const ts = new Date(now()).toISOString();
-      const events: ActivityEvent[] = [];
-      if (edit.type === "delete") {
-        events.push({
-          v: 1,
-          eventId: randomUUID(),
-          type: "undone",
-          ts,
-          source: { kind: "app", session, occurredAt: ts },
-          itemId: targetMarkerId,
-          itemKind: "wish",
-          file: decision.relPath,
-          reason: "deleted_by_user",
-        });
-      } else if (edit.type === "set" && (edit.status !== undefined || edit.text !== undefined)) {
-        const normalizedStatus = edit.status === "reopened" ? "open" : edit.status;
-        events.push({
-          v: 1,
-          eventId: randomUUID(),
-          type: "applied",
-          ts,
-          source: { kind: "app", session, occurredAt: ts },
-          itemId: targetMarkerId,
-          kind: "wish.set",
-          file: decision.relPath,
-          ...(edit.text !== undefined ? { text: edit.text.replace(/\s+/g, " ").trim() } : {}),
-          ...(normalizedStatus !== undefined ? { status: normalizedStatus } : {}),
-        });
-      }
-      if (events.length === 0) return;
-      try {
-        appendLogEvents(canonicalRoot, ctx.projectId, ctx.allowed, events, homeDir);
-      } catch {
-        // Best-effort JSONL append; SQLite index still records the human status/tombstone immediately.
-      }
-      indexLogEvents(db, ctx.projectId, events, now());
-    };
+    const normalizedStatus = edit.type === "set" && edit.status === "reopened" ? "open" : edit.type === "set" ? edit.status : undefined;
+    const events = !targetMarkerId
+      ? []
+      : edit.type === "delete"
+        ? wishEditEvents(session, target.relPath, targetMarkerId, { deleted: true })
+        : edit.type === "set" && (edit.status !== undefined || edit.text !== undefined)
+          ? wishEditEvents(session, target.relPath, targetMarkerId, {
+            ...(edit.text !== undefined ? { text: edit.text.replace(/\s+/g, " ").trim() } : {}),
+            ...(normalizedStatus !== undefined ? { status: normalizedStatus } : {}),
+          })
+          : [];
+    return commitWishes(root, target, lease, existing, content, events);
+  }
 
-    if (decision.policy === "pa_folder") {
-      const paDir = ensurePersonalAssistantDir(canonicalRoot, ctx.projectId, ctx.allowed, homeDir);
-      ensureDirGitIgnored(path, tempName, paDir);
-      if (existing !== null && !lease.snapshotted) {
-        try {
-          backupToPaHistory(canonicalRoot, ctx.projectId, ctx.allowed, [path], homeDir);
-          lease.snapshotted = true;
-        } catch {
-          log("chat_wishes.history");
-        }
-      }
-      try {
-        atomicWrite(path, content, { tempName, expected: existing, beforeWrite: assertGitIgnored });
-      } catch (error) {
-        if (error instanceof WriteConflictError) return "stale";
-        throw error;
-      }
-      recordAppWishEvent();
-      return "ok";
-    }
-    const dir = ownDir(dirname(path));
-    mkdirSync(dir, { recursive: true });
-    if (decision.relPath === `${WISHES_DIR}/${WISHES_FILE}`) excludeFromGit(root, WISHES_DIR);
-    // Back up custom referenced wishes files into .personal-assistant/history/ BEFORE atomicWrite mutates disk.
-    if (existing !== null && !lease.snapshotted && decision.relPath !== `${WISHES_DIR}/${WISHES_FILE}`) {
-      try {
-        backupToPaHistory(canonicalRoot, ctx.projectId, ctx.allowed, [path], homeDir);
-        lease.snapshotted = true;
-      } catch {
-        log("chat_wishes.history");
-      }
-    }
+  // Replaces the whole wishes file with the app's text under the same lease and revision guard as item edits.
+  function writeWishesFile(root: string, session: string, revision: string | null, text: string):
+    | { ok: true; revision: string }
+    | { ok: false; error: "unknown_root" | "not_editing" | "stale" }
+    | { ok: false; error: "unsupported"; reason: SheetRefusal | "not_editable" | "unreadable" } {
+    if (!known(root)) return { ok: false, error: "unknown_root" };
+    const lease = liveLease(root, session);
+    if (!lease) return { ok: false, error: "not_editing" };
+    const target = wishesTarget(root);
+    if (!target) return { ok: false, error: "unsupported", reason: "not_editable" };
+    let file: ReturnType<typeof readTodos>;
     try {
-      atomicWrite(path, content, { tempName, expected: existing });
+      file = readTodos(ownFile(target.path));
+    } catch {
+      return { ok: false, error: "unsupported", reason: "unreadable" };
+    }
+    const existing = file?.text ?? null;
+    if ((existing === null ? null : hash(existing)) !== revision) return { ok: false, error: "stale" };
+    if (file && !file.editable) return { ok: false, error: "unsupported", reason: "not_editable" };
+    try {
+      const content = prepareSheetText(existing, text, (next) => {
+        fencedLines(splitLinesPreservingEndings(next), "Wishes file");
+        parseWishes(next);
+      });
+      if (content === existing) return { ok: true, revision: hash(content) };
+      const events = existing === null ? [] : wishFileChanges(existing, content).flatMap((change) => {
+        if (!change.id || change.type === "add") return [];
+        if (change.type === "delete") return wishEditEvents(session, target.relPath, change.id, { deleted: true });
+        const { before, after } = change;
+        const patch = {
+          ...(before.text !== after.text ? { text: after.text.replace(/\s+/g, " ").trim() } : {}),
+          ...(before.status !== after.status && after.status !== "none" ? { status: after.status } : {}),
+        };
+        return Object.keys(patch).length === 0 ? [] : wishEditEvents(session, target.relPath, change.id, patch);
+      });
+      const result = commitWishes(root, target, lease, existing, content, events);
+      if (result === "unsupported") return { ok: false, error: "unsupported", reason: "not_editable" };
+      return result === "ok" ? { ok: true, revision: hash(content) } : { ok: false, error: result };
     } catch (error) {
-      if (error instanceof WriteConflictError) return "stale";
+      if (error instanceof SheetWriteError) return { ok: false, error: "unsupported", reason: error.reason };
+      if (error instanceof PathSafetyError) return { ok: false, error: "unsupported", reason: "not_editable" };
       throw error;
     }
-    try {
-      if (existing !== null && !lease.snapshotted && decision.relPath === `${WISHES_DIR}/${WISHES_FILE}`) {
-        keepLegacyHistory(dir, existing);
-        lease.snapshotted = true;
-      }
-    } catch {
-      log("chat_wishes.history");
-    }
-    recordAppWishEvent();
-    return "ok";
   }
 
   function addProject(name: string, rawRoot: string): "ok" | "invalid_root" | "exists" {
@@ -1380,6 +1442,7 @@ export function createChatWishes(options: {
     touchEdit,
     endEdit,
     editWish,
+    writeWishesFile,
     addProject,
     removeProject,
     isEditing: editing,

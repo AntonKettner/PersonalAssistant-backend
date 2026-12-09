@@ -218,22 +218,29 @@ const EDIT_LEASE_MS = 5 * 60_000;
 
 // Edit sessions of the To-dos view: begin opens a lease, touch and edits renew a live one, end releases it.
 export function createTodoSessions(now: () => number = Date.now) {
-  const leases = new Map<string, number>();
+  const leases = new Map<string, { until: number; backedUp: Set<string> }>();
   const prune = () => {
-    for (const [id, until] of leases) if (until <= now()) leases.delete(id);
+    for (const [id, lease] of leases) if (lease.until <= now()) leases.delete(id);
   };
   return {
     begin(session: string): "ok" | "exists" {
       prune();
       if (leases.has(session)) return "exists";
-      leases.set(session, now() + EDIT_LEASE_MS);
+      leases.set(session, { until: now() + EDIT_LEASE_MS, backedUp: new Set() });
       return "ok";
     },
     renew(session: string): boolean {
-      const until = leases.get(session);
-      if (until === undefined || until <= now()) return false;
-      leases.set(session, now() + EDIT_LEASE_MS);
+      const lease = leases.get(session);
+      if (lease === undefined || lease.until <= now()) return false;
+      lease.until = now() + EDIT_LEASE_MS;
       return true;
+    },
+    // Runs `backup` once per live session and file, so a sheet keeps one pre-edit copy per editing session.
+    backupOnce(session: string, path: string, backup: () => void) {
+      const lease = leases.get(session);
+      if (lease?.backedUp.has(path)) return;
+      backup();
+      lease?.backedUp.add(path);
     },
     end(session: string) {
       leases.delete(session);

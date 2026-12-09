@@ -28,7 +28,8 @@ import {
 } from "../core/activityApi";
 import { parseTodoLines } from "../todos/parser";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
-import { createRevisionSnapshots, createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
+import { createRevisionSnapshots, createTodoSessions, type TodoEditAppliedInfo, writeTodoEdit } from "../todos/todosEdit";
+import { writeTodosFile } from "../todos/todosFile";
 import { projectSummaries, sameRoot } from "../core/catalog";
 import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
 import { createMeetingActionsAnalyzer, resolveMeetingNotePath } from "../core/meetingActions";
@@ -338,6 +339,9 @@ export function createApi(deps: ApiDeps) {
     file: z.string().min(1).optional(),
     edit: TodoEditSchema,
   });
+  const SheetText = z.string().max(MAX_BODY_BYTES);
+  const WishesFileRequestSchema = z.object({ root: z.string(), session: EditSession, revision: z.string().max(64).nullable(), text: SheetText });
+  const TodosFileRequestSchema = z.object({ root: z.string(), session: EditSession, revision: z.string().max(64), text: SheetText, file: z.string().min(1).optional() });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
   const todoSessions = deps.todoSessions ?? createTodoSessions();
   const revisionSnapshots = createRevisionSnapshots();
@@ -364,6 +368,30 @@ export function createApi(deps: ApiDeps) {
     }
     const path = resolveSafePath(join(project.root, targetRel), project.root, roots, homeDir);
     return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), targetRel) };
+  }
+  // The writable todos file an app edit targets: `file` as items list it, or the project's own file.
+  function todoWriteTarget(project: { projectId: string; root: string }, requestedFile: string | undefined) {
+    try {
+      const roots = allowedRoots();
+      const freshMap = watcher.registry.effectiveMap(project.projectId, true);
+      if (!freshMap || freshMap.configError) return null;
+      const entry = requestedFile
+        ? freshMap.todos.find((item) => item.path === requestedFile) ?? (freshMap.todo_target.path === requestedFile ? freshMap.todo_target : null)
+        : freshMap.todo_target;
+      if (!entry) return "unknown_file" as const;
+      const decision = classifyListWrite(entry, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
+      if (!decision.writable) return null;
+      return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, entry.path), policy: decision.policy, roots, freshMap };
+    } catch {
+      return null;
+    }
+  }
+  function todoLogItem(info: TodoEditAppliedInfo, file: string): LogItem {
+    if (info.kind === "todo.add") {
+      return { id: info.itemId, kind: "todo.add", file, text: info.text, ...(info.status && info.status !== "open" ? { status: info.status } : {}), noteId: info.noteId };
+    }
+    if (info.kind === "todo.delete") return { id: info.itemId, kind: "todo.delete", file, text: info.text };
+    return { id: info.itemId, kind: "todo.set", file, text: info.text, done: info.done, ...(info.status ? { status: info.status } : {}) };
   }
   // Counts each raw pa marker id per listed to-do file, before parsing makes copied ids unique.
   function countRawMarkers(counts: Map<string, Map<string, number>>, listedPath: string, text: string): void {
@@ -742,20 +770,8 @@ export function createApi(deps: ApiDeps) {
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
       const result = await watcher.locks.withProject(project.projectId, () => {
         const checkWritable = () => {
-          try {
-            const roots = allowedRoots();
-            const freshMap = watcher.registry.effectiveMap(project.projectId, true);
-            if (!freshMap || freshMap.configError) return null;
-            const entry = requestedFile
-              ? freshMap.todos.find((item) => item.path === requestedFile) ?? (freshMap.todo_target.path === requestedFile ? freshMap.todo_target : null)
-              : freshMap.todo_target;
-            if (!entry) return null;
-            const decision = classifyListWrite(entry, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
-            if (!decision.writable) return null;
-            return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, entry.path), policy: decision.policy, roots, freshMap };
-          } catch {
-            return null;
-          }
+          const target = todoWriteTarget(project, requestedFile);
+          return target === "unknown_file" ? null : target;
         };
         const resolved = checkWritable();
         if (resolved === null) return "unsupported" as const;
@@ -835,27 +851,7 @@ export function createApi(deps: ApiDeps) {
             snapshots: revisionSnapshots,
             beforeWriteLog: (info) => {
               const storedEventId = crypto.randomUUID();
-              const logItem: LogItem =
-                info.kind === "todo.add"
-                  ? {
-                      id: info.itemId,
-                      kind: "todo.add",
-                      file: resolved.relPath,
-                      text: info.text,
-                      ...(info.status && info.status !== "open" ? { status: info.status } : {}),
-                      noteId: info.noteId,
-                    }
-                  : info.kind === "todo.delete"
-                    ? { id: info.itemId, kind: "todo.delete", file: resolved.relPath, text: info.text }
-                    : {
-                        id: info.itemId,
-                        kind: "todo.set",
-                        file: resolved.relPath,
-                        text: info.text,
-                        done: info.done,
-                        ...(info.status ? { status: info.status } : {}),
-                      };
-              const storedEvent: ActivityEvent = { v: 1, eventId: storedEventId, type: "stored", ts, source, items: [logItem] };
+              const storedEvent: ActivityEvent = { v: 1, eventId: storedEventId, type: "stored", ts, source, items: [todoLogItem(info, resolved.relPath)] };
               appendLogEvents(project.root, project.projectId, resolved.roots, [storedEvent], homeDir);
               indexLogEvents(db, project.projectId, [storedEvent]);
               pendingStoredEventId = storedEventId;
@@ -901,6 +897,73 @@ export function createApi(deps: ApiDeps) {
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],
+    ["POST", /^\/api\/todos\/file$/, async (request) => {
+      const { root, session, revision, text, file: requestedFile } = TodosFileRequestSchema.parse(await readJson(request));
+      const project = todoProjects(true).find((item) => item.root === root);
+      if (!project) return json({ error: "unknown_root" }, 404);
+      const result = await watcher.locks.withProject(project.projectId, () => {
+        if (!todoSessions.renew(session)) return { ok: false, error: "not_editing" } as const;
+        const resolved = todoWriteTarget(project, requestedFile);
+        if (resolved === "unknown_file") return { ok: false, error: "unknown_file" } as const;
+        if (resolved === null) return { ok: false, error: "unsupported", reason: "not_editable" } as const;
+        const ts = new Date().toISOString();
+        const source = { kind: "app" as const, session, occurredAt: ts };
+        let storedEventId: string | undefined;
+        const record = (events: ActivityEvent[]) => {
+          appendLogEvents(project.root, project.projectId, resolved.roots, events, homeDir);
+          indexLogEvents(db, project.projectId, events);
+        };
+        return writeTodosFile(
+          resolved.path,
+          resolved.listed,
+          revision,
+          text,
+          () => {
+            const again = todoWriteTarget(project, requestedFile);
+            if (!again || again === "unknown_file" || again.path !== resolved.path) throw new PathSafetyError("Todos path changed while writing");
+            if (again.policy === "pa_folder") assertGitIgnored(resolved.path);
+          },
+          {
+            ...(resolved.policy === "pa_folder"
+              ? {
+                prepare: () => {
+                  const paDir = ensurePersonalAssistantDir(project.root, project.projectId, resolved.roots, homeDir);
+                  ensureDirGitIgnored(resolved.path, atomicTempName(), paDir);
+                  todoSessions.backupOnce(session, resolved.path, () =>
+                    backupToPaHistory(project.root, project.projectId, resolved.roots, [resolved.path], homeDir));
+                },
+                beforeWrite: assertGitIgnored,
+              }
+              : {}),
+            snapshots: revisionSnapshots,
+            beforeWriteLog: (infos) => {
+              const eventId = crypto.randomUUID();
+              record([{ v: 1, eventId, type: "stored", ts, source, items: infos.map((info) => todoLogItem(info, resolved.relPath)) }]);
+              storedEventId = eventId;
+            },
+            onWriteAborted: (infos) => {
+              if (!storedEventId) return;
+              record(infos.map((info) => ({
+                v: 1, eventId: crypto.randomUUID(), type: "skipped", ts, storedEventId, source,
+                itemId: info.itemId, kind: info.kind, file: resolved.relPath, reason: "write_aborted",
+              })));
+            },
+            onApplied: (infos) => {
+              record(infos.map((info) => {
+                const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
+                return {
+                  v: 1, eventId: crypto.randomUUID(), type: "applied", ts, storedEventId, source,
+                  itemId: info.itemId, kind: info.kind, file: resolved.relPath, text: info.text, ...(status !== undefined ? { status } : {}),
+                };
+              }));
+            },
+          },
+        );
+      });
+      if (result.ok) return json({ revision: result.revision });
+      if (result.error === "unknown_file") return json({ error: "unknown_file" }, 404);
+      return result.error === "unsupported" ? json({ error: "unsupported", reason: result.reason }, 422) : json({ error: result.error }, 409);
+    }],
     ["GET", /^\/api\/chat-wishes$/, () => {
       return json(chatWishesDeps().snapshot());
     }],
@@ -928,6 +991,16 @@ export function createApi(deps: ApiDeps) {
       const result = await watcher.locks.withProject(lockKey, () => automation.editWish(root, session, revision, edit));
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unknown_root" ? 404 : result === "unsupported" ? 422 : 409);
+    }],
+    ["POST", /^\/api\/chat-wishes\/file$/, async (request) => {
+      const automation = chatWishesDeps();
+      const { root, session, revision, text } = WishesFileRequestSchema.parse(await readJson(request));
+      const registryEntry = watcher.registry.list(true).find((entry) => sameRoot(entry.root, root));
+      const lockKey = registryEntry ? registryEntry.id : `root:${root}`;
+      const result = await watcher.locks.withProject(lockKey, () => automation.writeWishesFile(root, session, revision, text));
+      if (result.ok) return json({ revision: result.revision });
+      if (result.error === "unsupported") return json({ error: "unsupported", reason: result.reason }, 422);
+      return json({ error: result.error }, result.error === "unknown_root" ? 404 : 409);
     }],
     ["POST", /^\/api\/chat-wishes\/projects$/, async (request) => {
       const automation = chatWishesDeps();
