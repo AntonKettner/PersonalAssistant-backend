@@ -1130,6 +1130,57 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
 ]);
 export type TodoEdit = z.infer<typeof TodoEditSchema>;
 
+const wishEditStatusSchema = z
+  .enum(["open", "partly", "done", "reopened"])
+  .transform((value): "open" | "partly" | "done" => (value === "reopened" ? "open" : value));
+const wishEditText = z.string().min(1).max(2000);
+const wishEditNote = z.string().max(2000).nullable();
+
+export const WishSubItemSchema = z.object({
+  line: z.int().positive(),
+  text: z.string(),
+});
+export type WishSubItem = z.infer<typeof WishSubItemSchema>;
+
+export const WishEditSchema = z.discriminatedUnion("type", [
+  z.object({
+    type: z.literal("set"),
+    line: z.int().positive(),
+    textMd: z.string(),
+    status: wishEditStatusSchema.optional(),
+    text: wishEditText.optional(),
+    note: wishEditNote.optional(),
+  }),
+  z.object({
+    type: z.literal("delete"),
+    line: z.int().positive(),
+    textMd: z.string(),
+  }),
+  z.object({
+    type: z.literal("add"),
+    sectionLine: z.int().nonnegative().nullable(),
+    status: wishEditStatusSchema,
+    text: wishEditText,
+    note: wishEditNote.optional(),
+  }),
+  z.object({
+    type: z.literal("set_sub"),
+    line: z.int().positive(),
+    textMd: z.string(),
+    subLine: z.int().positive(),
+    current: z.string().min(1),
+    text: wishEditText,
+  }),
+  z.object({
+    type: z.literal("delete_sub"),
+    line: z.int().positive(),
+    textMd: z.string(),
+    subLine: z.int().positive(),
+    current: z.string().min(1),
+  }),
+]);
+export type WishEditDto = z.infer<typeof WishEditSchema>;
+
 export const ActionCategorySchema = z.enum(["codebase", "server", "infra", "research", "people"]);
 export const ActionTimingBucketSchema = z.enum(["now", "later"]);
 export const ActionChunkSchema = z.object({

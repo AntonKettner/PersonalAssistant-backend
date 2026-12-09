@@ -12,7 +12,7 @@ import {
 } from "@pa/shared";
 import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
-  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema,
+  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical } from "@pa/shared/paths";
 import { z } from "zod";
@@ -29,7 +29,7 @@ import {
 import { parseTodoLines } from "../todos/parser";
 import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
 import { createRevisionSnapshots, createTodoSessions, writeTodoEdit } from "../todos/todosEdit";
-import { projectSummaries } from "../core/catalog";
+import { projectSummaries, sameRoot } from "../core/catalog";
 import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type EffectiveMap } from "../core/fileMap";
 import { createMeetingActionsAnalyzer, resolveMeetingNotePath } from "../core/meetingActions";
 import { type ParentSuggestionsService } from "../core/parentSuggestions";
@@ -323,34 +323,12 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
-  const editStatus = z
-    .enum(["open", "partly", "done", "reopened"])
-    .transform((value): "open" | "partly" | "done" => (value === "reopened" ? "open" : value));
-  const wishText = z.string().min(1).max(2000);
-  const wishNote = z.string().max(2000).nullable();
   const EditSession = z.string().regex(/^[\w-]{8,64}$/);
   const ChatWishEditSchema = z.object({
     root: z.string(),
     session: EditSession,
     revision: z.string().max(64).nullable(),
-    edit: z.discriminatedUnion("type", [
-      z.object({
-        type: z.literal("set"),
-        line: z.number().int().positive(),
-        textMd: z.string(),
-        status: editStatus.optional(),
-        text: wishText.optional(),
-        note: wishNote.optional(),
-      }),
-      z.object({ type: z.literal("delete"), line: z.number().int().positive(), textMd: z.string() }),
-      z.object({
-        type: z.literal("add"),
-        sectionLine: z.number().int().nonnegative().nullable(),
-        status: editStatus,
-        text: wishText,
-        note: wishNote.optional(),
-      }),
-    ]),
+    edit: WishEditSchema,
   });
 
   const TodoEditRequestSchema = z.object({
@@ -917,7 +895,9 @@ export function createApi(deps: ApiDeps) {
     ["POST", /^\/api\/chat-wishes\/(?:wishes|items)$/, async (request) => {
       const automation = chatWishesDeps();
       const { root, session, revision, edit } = ChatWishEditSchema.parse(await readJson(request));
-      const result = automation.editWish(root, session, revision, edit);
+      const registryEntry = watcher.registry.list(true).find((entry) => sameRoot(entry.root, root));
+      const lockKey = registryEntry ? registryEntry.id : `root:${root}`;
+      const result = await watcher.locks.withProject(lockKey, () => automation.editWish(root, session, revision, edit));
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unknown_root" ? 404 : result === "unsupported" ? 422 : 409);
     }],

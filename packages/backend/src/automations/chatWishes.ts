@@ -1246,7 +1246,7 @@ export function createChatWishes(options: {
       if (error instanceof WishEditError) return error.code;
       throw error;
     }
-    const content = next.endsWith("\n") ? next : `${next}\n`;
+    const content = edit.type === "set_sub" || edit.type === "delete_sub" ? next : next.endsWith("\n") ? next : `${next}\n`;
     const tempName = atomicTempName();
     const recordAppWishEvent = () => {
       if (!targetMarkerId) return;

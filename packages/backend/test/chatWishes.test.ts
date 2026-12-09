@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
-import { type WishEdit } from "../src/automations/wishesEdit";
+import { applyWishEdit, type WishEdit, WishEditError } from "../src/automations/wishesEdit";
 import { buildThreadExtractionPrompt, type ExtractedThreadItem } from "../src/core/extractThreads";
 import { type Complete, ProviderError } from "../src/core/providers";
 import * as safety from "../src/core/safety";
@@ -952,6 +952,113 @@ describe("chat wishes editing", () => {
     await run;
     expect(t.wishes.snapshot().syncing).toBe(false);
     expect(t.wishes.beginEdit("/nowhere", "session-1")).toBe("unknown_root");
+  });
+
+  test("set_sub and delete_sub edit/splice a single sub-bullet byte-preservingly and enforce stale/unsupported guards", () => {
+    const errorCode = (fn: () => void): string | null => {
+      try {
+        fn();
+        return null;
+      } catch (error) {
+        return error instanceof WishEditError ? error.code : "other";
+      }
+    };
+    const crlfBom = [
+      "\uFEFF## Core",
+      "",
+      "- ⬜ Ship sub-point editing <!-- pa id=w2000001 -->",
+      "\t+ Tab plus detail",
+      "  - First detail",
+      "  * Star detail <!-- pa id=sub20001 -->",
+      "  - Note: Keep this note",
+      "  - Change: both",
+      "  - Council: Opus / Sol r1 9/9",
+      "  - Multi-line detail",
+      "    second line",
+      "  - Parent detail",
+      "    - Grandchild detail",
+      "  1. Ordered detail",
+      "",
+      "- 🟡 Untouched sibling wish",
+      "  - Sibling detail",
+    ].join("\r\n");
+
+    // set_sub keeps exact indentation, `* ` marker, trailing PA comment, CRLF, BOM, and every other line byte-identical.
+    const edited = applyWishEdit(crlfBom, {
+      type: "set_sub",
+      line: 3,
+      textMd: "Ship sub-point editing",
+      subLine: 6,
+      current: "Star detail",
+      text: "Updated star detail",
+    });
+    const beforeLines = crlfBom.split(/(?<=\n)/);
+    const afterLines = edited.split(/(?<=\n)/);
+    expect(afterLines).toHaveLength(beforeLines.length);
+    for (let i = 0; i < beforeLines.length; i++) {
+      if (i === 5) {
+        expect(afterLines[i]).toBe("  * Updated star detail <!-- pa id=sub20001 -->\r\n");
+      } else {
+        expect(afterLines[i]).toBe(beforeLines[i]);
+      }
+    }
+
+    // Tab + `+ ` marker preservation without trailing newline on file.
+    const editedTab = applyWishEdit(crlfBom, {
+      type: "set_sub",
+      line: 3,
+      textMd: "Ship sub-point editing",
+      subLine: 4,
+      current: "Tab plus detail",
+      text: "Updated tab detail",
+    });
+    expect(editedTab.split(/(?<=\n)/)[3]).toBe("\t+ Updated tab detail\r\n");
+
+    // delete_sub splices ONLY the single line and leaves every remaining line byte-identical.
+    const deleted = applyWishEdit(edited, {
+      type: "delete_sub",
+      line: 3,
+      textMd: "Ship sub-point editing",
+      subLine: 5,
+      current: "First detail",
+    });
+    const expectedAfterDelete = [...afterLines.slice(0, 4), ...afterLines.slice(5)].join("");
+    expect(deleted).toBe(expectedAfterDelete);
+
+    // Stale guards.
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Wrong parent", subLine: 5, current: "First detail", text: "x" }))).toBe("stale");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 5, current: "Wrong current", text: "x" }))).toBe("stale");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 17, current: "Sibling detail", text: "x" }))).toBe("stale");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "delete_sub", line: 3, textMd: "Ship sub-point editing", subLine: 3, current: "Ship sub-point editing" }))).toBe("stale");
+    expect(errorCode(() => applyWishEdit("- ⬜ Loose\n  - One\n\n  - Two\n", { type: "delete_sub", line: 1, textMd: "Loose", subLine: 3, current: "Two" }))).toBe("stale");
+
+    // Unsupported guards: Note, Change, Council, multi-line, nested, ordered, empty/whitespace, HTML comment, block-breaking, marker swallowing.
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 7, current: "Note: Keep this note", text: "x" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "delete_sub", line: 3, textMd: "Ship sub-point editing", subLine: 8, current: "Change: both" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "delete_sub", line: 3, textMd: "Ship sub-point editing", subLine: 9, current: "Council: Opus / Sol r1 9/9" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 10, current: "Multi-line detail", text: "x" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "delete_sub", line: 3, textMd: "Ship sub-point editing", subLine: 11, current: "second line" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 12, current: "Parent detail", text: "x" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "delete_sub", line: 3, textMd: "Ship sub-point editing", subLine: 13, current: "Grandchild detail" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 14, current: "Ordered detail", text: "x" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 5, current: "First detail", text: "" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 5, current: "First detail", text: "   \t  " }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 5, current: "First detail", text: "Injected <!-- pa id=x -->" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 5, current: "First detail", text: "```" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 5, current: "First detail", text: "Note: hijacked" }))).toBe("unsupported");
+    expect(errorCode(() => applyWishEdit(crlfBom, { type: "set_sub", line: 3, textMd: "Ship sub-point editing", subLine: 6, current: "Star detail", text: "Fix <!DOCTYPE x" }))).toBe("unsupported");
+
+    // Via chatWishes.editWish: revision check, live lease, and no trailing-newline mutation on untouched lines.
+    const t = setup();
+    const edit = editor(t);
+    const noFinalNl = "## Core\n\n- ⬜ Wish\n  - First\n  - Second";
+    write(t.root, noFinalNl);
+    const staleRev = t.project()?.list.revision ?? null;
+    expect(edit(t.root, { type: "set_sub", line: 3, textMd: "Wish", subLine: 4, current: "First", text: "First v2" })).toBe("ok");
+    expect(read(t.root)).toBe("## Core\n\n- ⬜ Wish\n  - First v2\n  - Second");
+    expect(t.wishes.editWish(t.root, "session-1", staleRev, { type: "delete_sub", line: 3, textMd: "Wish", subLine: 5, current: "Second" })).toBe("stale");
+    expect(edit(t.root, { type: "delete_sub", line: 3, textMd: "Wish", subLine: 5, current: "Second" })).toBe("ok");
+    expect(read(t.root)).toBe("## Core\n\n- ⬜ Wish\n  - First v2\n");
   });
 });
 
