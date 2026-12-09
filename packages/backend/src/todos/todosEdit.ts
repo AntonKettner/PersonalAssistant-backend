@@ -188,7 +188,13 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
           baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
         }
       }
-      lines[index] = `${found.bom}${found.indent}${found.bullet} [${box}] ${baseBody} ${nextMarkerRaw}${hardBreak}${found.ending}`;
+      // Stamping a marker keeps the line's own box, bullet and trailing whitespace; only the marker is new.
+      const trailing = hardBreak ? "" : (/[ \t]+$/.exec(body)?.[0] ?? "");
+      const tail = `${body}${found.ending}`;
+      const stamped = original.endsWith(tail)
+        ? `${original.slice(0, original.length - tail.length)}${baseBody} ${nextMarkerRaw}${hardBreak || trailing}${found.ending}`
+        : `${found.bom}${found.indent}${found.bullet} [${box}] ${baseBody} ${nextMarkerRaw}${hardBreak}${found.ending}`;
+      lines[index] = nextStatus === found.status ? stamped : stamped.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX]\]/, `$1[${box}]`);
     }
   } else if (edit.text !== undefined) {
     const nextText = oneLine(edit.text);

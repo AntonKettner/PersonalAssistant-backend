@@ -394,3 +394,9 @@ describe("snooze keeps every byte but its token", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 });
+
+test("stamping a marker for a first snooze keeps the box and trailing whitespace", () => {
+  const line = "- [X] Plain \t\n";
+  const next = applyTodoEdit(line, { type: "set", line: 1, current: "Plain", snoozedUntil: "2026-12-10T09:00:00Z" });
+  expect(next).toMatch(/^- \[X\] Plain <!-- pa id=[0-9a-f]{8} snooze=2026-12-10T09:00:00Z --> \t\n$/);
+});
