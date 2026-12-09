@@ -82,7 +82,7 @@ export function writeTodosFile(
     try {
       if (changes.length > 0) options?.onApplied?.(changes);
     } catch {
-      // The file is written; the writer sweep settles a stored event whose applied entry is missing.
+      // The file is written; a missing applied entry only leaves the log for the sweep to settle.
     }
     return { ok: true, revision: nextRevision };
   } catch (error) {

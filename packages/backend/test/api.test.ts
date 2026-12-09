@@ -1065,6 +1065,6 @@ describe("whole-file sheet writes", () => {
     expect((await h.send("POST", "/api/todos/edit/begin", { session: "sheet-pa-2" })).status).toBe(200);
     expect(await save("sheet-pa-2", "- [x] A\n")).toBe(200);
     expect(batches()).toBe(2);
-   }, 30_000);
+  }, 30_000);
 });
 
