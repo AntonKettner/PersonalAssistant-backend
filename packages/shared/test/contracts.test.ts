@@ -43,6 +43,8 @@ import {
   TRIAGE_STATUSES,
   TriageApplySchema,
   VoiceLaunchConsumeResponseSchema,
+  WishEditSchema,
+  WishSubItemSchema,
 } from "../src";
 import {
   assertConfinedPath,
@@ -528,6 +530,70 @@ describe("packages/shared contracts", () => {
         checks: [{ id: "soniox", label: "Soniox", ok: true, detail: "Ready", latencyMs: 42 }],
       }),
     ).not.toThrow();
+
+    expect(
+      WishSubItemSchema.parse({ line: 4, text: "Detail bullet" }),
+    ).toEqual({ line: 4, text: "Detail bullet" });
+    expect(
+      WishEditSchema.parse({
+        type: "set_sub",
+        line: 3,
+        textMd: "Parent wish",
+        subLine: 4,
+        current: "Old detail",
+        text: "New detail",
+      }),
+    ).toEqual({
+      type: "set_sub",
+      line: 3,
+      textMd: "Parent wish",
+      subLine: 4,
+      current: "Old detail",
+      text: "New detail",
+    });
+    expect(
+      WishEditSchema.parse({
+        type: "delete_sub",
+        line: 3,
+        textMd: "Parent wish",
+        subLine: 4,
+        current: "Old detail",
+      }),
+    ).toEqual({
+      type: "delete_sub",
+      line: 3,
+      textMd: "Parent wish",
+      subLine: 4,
+      current: "Old detail",
+    });
+    expect(() =>
+      WishEditSchema.parse({
+        type: "set_sub",
+        line: 3,
+        textMd: "Parent wish",
+        subLine: 4,
+        current: "Old detail",
+        text: "",
+      }),
+    ).toThrow();
+    expect(() =>
+      WishEditSchema.parse({
+        type: "delete_sub",
+        line: 3,
+        textMd: "Parent wish",
+        subLine: 0,
+        current: "Old detail",
+      }),
+    ).toThrow();
+    expect(() =>
+      WishEditSchema.parse({
+        type: "delete_sub",
+        line: 3,
+        textMd: "Parent wish",
+        subLine: 4,
+        current: "",
+      }),
+    ).toThrow();
   });
 
   test("buildProviderEnv sanitizes secrets and manages PA_TALKBACK_SUPPRESS", () => {

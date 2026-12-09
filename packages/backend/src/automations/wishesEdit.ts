@@ -1,13 +1,23 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPaMarkerComment, parseTrailingMarker } from "../core/markers";
-import { parseWishes, type ActiveWishStatus, type WishStatus } from "./wishesMarkdown";
+import {
+  collectHtmlComments,
+  inspectWishSubBullets,
+  parseWishes,
+  type ActiveWishStatus,
+  type HtmlCommentSpan,
+  type SubBulletInspection,
+  type WishStatus,
+} from "./wishesMarkdown";
 
 export type EditStatus = ActiveWishStatus;
 export type InputEditStatus = EditStatus | "reopened";
 export type WishEdit =
   | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null }
   | { type: "delete"; line: number; textMd: string }
-  | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null };
+  | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null }
+  | { type: "set_sub"; line: number; textMd: string; subLine: number; current: string; text: string }
+  | { type: "delete_sub"; line: number; textMd: string; subLine: number; current: string };
 
 export class WishEditError extends Error {
   constructor(readonly code: "stale" | "unsupported") {
@@ -112,11 +122,13 @@ function mapTextNodeChars(decoded: string, rawLine: string, startCol: number, en
 
 type EmphasisSpan = { start: number; end: number; delimLen: number };
 
-// Line range [start, end), first-block end line, direct Note line, HTML comment spans, statusText char map, and AST emphasis spans.
+// Line range [start, end), first-block end line, direct Note line, sub-bullet map, HTML comment spans, statusText char map, and AST emphasis spans.
 function itemMeta(markdown: string, line: number, rawLine?: string): {
   range: [number, number];
   firstBlockEndLine: number;
   noteLine: number | null;
+  subBullets: Map<number, SubBulletInspection>;
+  directSubHtmlSpans: Map<number, HtmlCommentSpan[]>;
   htmlEndCols: { endCol: number; value: string }[];
   statusChars: StatusChar[];
   emphasisSpans: EmphasisSpan[];
@@ -134,19 +146,29 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
       let stopped = false;
       const first = item.children[0];
       const firstBlockEndLine = first?.position?.end?.line ?? line;
+      const childBlocks = item.children.slice(1);
+      const { subBullets } = inspectWishSubBullets(childBlocks, splitLines);
+      const directSubHtmlSpans = new Map<number, HtmlCommentSpan[]>();
       let noteLine: number | null = null;
-      for (const child of item.children.slice(1)) {
-        if (child.type !== "list" || noteLine !== null) continue;
+      for (const child of childBlocks) {
+        if (child.type !== "list") continue;
         for (const sub of child.children) {
           const sLine = sub.position?.start.line;
           const eLine = sub.position?.end.line;
-          if (sLine === undefined || eLine !== sLine || sub.children.length !== 1 || sub.children[0]?.type !== "paragraph") {
+          const subFirst = sub.children[0];
+          if (sLine === undefined || eLine !== sLine || sub.children.length !== 1 || subFirst?.type !== "paragraph") {
             continue;
           }
-          const rawSub = splitLines[sLine - 1] ?? "";
-          if (NOTE_SUB_BULLET.exec(rawSub)?.[2]?.trim()) {
-            noteLine = sLine;
-            break;
+          if (!child.ordered && subFirst.position?.start.line === sLine && subFirst.position?.end.line === sLine) {
+            const spans: HtmlCommentSpan[] = [];
+            collectHtmlComments(subFirst.children, spans);
+            directSubHtmlSpans.set(sLine, spans);
+          }
+          if (noteLine === null) {
+            const rawSub = splitLines[sLine - 1] ?? "";
+            if (NOTE_SUB_BULLET.exec(rawSub)?.[2]?.trim()) {
+              noteLine = sLine;
+            }
           }
         }
       }
@@ -200,7 +222,7 @@ function itemMeta(markdown: string, line: number, rawLine?: string): {
         }
       };
       if (first?.type === "paragraph") collect(first.children, true);
-      return { range: [line - 1, item.position.end.line], firstBlockEndLine, noteLine, htmlEndCols, statusChars, emphasisSpans };
+      return { range: [line - 1, item.position.end.line], firstBlockEndLine, noteLine, subBullets, directSubHtmlSpans, htmlEndCols, statusChars, emphasisSpans };
     }
   }
   return null;
@@ -377,6 +399,43 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const lineBom = edit.line === 1 && original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const rawLineBody = bodyOf(lineBom ? original.slice(1) : original);
   const meta = itemMeta(markdown, edit.line, rawLineBody);
+  if (edit.type === "set_sub" || edit.type === "delete_sub") {
+    if (!meta) throw new WishEditError("unsupported");
+    const { range, subBullets } = meta;
+    if (edit.subLine <= edit.line || edit.subLine > range[1]) throw new WishEditError("stale");
+    const target = subBullets.get(edit.subLine);
+    if (!target) {
+      const rawSub = bodyOf(lines[edit.subLine - 1] ?? "");
+      throw new WishEditError(/^\s*$/.test(rawSub) ? "stale" : "unsupported");
+    }
+    if (target.status === "unsupported") throw new WishEditError("unsupported");
+    if (target.item.text !== edit.current) throw new WishEditError("stale");
+    if (edit.type === "delete_sub") {
+      lines.splice(edit.subLine - 1, 1);
+      return restoreBom(lines.join(""));
+    }
+    const nextText = oneLine(edit.text);
+    const subOriginal = lines[edit.subLine - 1] ?? "";
+    const subEnding = endingOf(subOriginal);
+    const { prefix, parsed } = target.item;
+    const marker = parsed.marker ? `${parsed.leadingSpaces}${parsed.marker.raw}` : "";
+    const nextSubBody = `${prefix}${nextText}${marker}`;
+    lines[edit.subLine - 1] = `${nextSubBody}${subEnding}`;
+    const out = lines.join("");
+    const afterMeta = itemMeta(out, edit.line);
+    const afterEntry = afterMeta?.subBullets.get(edit.subLine);
+    const afterSpans = afterMeta?.directSubHtmlSpans.get(edit.subLine);
+    if (afterEntry?.status !== "editable" || !afterSpans) throw new WishEditError("unsupported");
+    if (parsed.marker) {
+      const markerIdx = nextSubBody.lastIndexOf(parsed.marker.raw);
+      const expectedEndCol = markerIdx >= 0 ? markerIdx + parsed.marker.raw.length + 1 : -1;
+      const stillHtml = afterSpans.some(
+        (span) => span.line === edit.subLine && span.value === parsed.marker!.raw && span.endCol === expectedEndCol,
+      );
+      if (!stillHtml) throw new WishEditError("unsupported");
+    }
+    return out;
+  }
   const match = BULLET.exec(rawLineBody);
   if (!meta || !match) throw new WishEditError("unsupported");
   const { range, firstBlockEndLine, noteLine, htmlEndCols, statusChars, emphasisSpans } = meta;

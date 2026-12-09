@@ -201,7 +201,7 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
         db.run(
           `INSERT INTO item_index (project_id, item_id, kind, file_rel, text, status, source_kind, source_id, owner_event_id, last_status_ts, deleted, updated_at)
            VALUES (?, ?, 'todo', ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
-          [projectId, event.itemId, event.file, event.text, event.status ?? "open", sourceKind, sourceId, event.eventId, event.status ? occurredAt : null, nowMs],
+          [projectId, event.itemId, event.file, event.text, event.status ?? null, sourceKind, sourceId, event.eventId, event.status ? occurredAt : null, nowMs],
         );
       }
     } else if (event.kind === "todo.delete" || event.kind === "wish.delete") {

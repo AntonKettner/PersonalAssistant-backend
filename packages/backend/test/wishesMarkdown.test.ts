@@ -233,3 +233,38 @@ test("tab-indented children keep their nesting, and review lines with bare links
   const linked = read("- ✅ Wish\n  - Council: Sol r1 9 (see https://example.test/report)");
   expect([linked?.review, linked?.detailMd]).toEqual([null, "- Council: Sol r1 9 (see https://example.test/report)"]);
 });
+
+test("subItems exposes plain single-line editable sub-bullets and excludes review, Note, multi-line, nested, and ordered items", () => {
+  const md = [
+    "## Core",
+    "",
+    "- ⬜ Keyboard navigation <!-- pa id=w1000001 -->",
+    "\t- Tab-indented detail",
+    "  - Support Cmd+K quick switcher",
+    "  * Preserve marker on edit <!-- pa id=sub10001 -->",
+    "  + Keep literal `<!-- pa id=fake1001 -->` text",
+    "  - Note: Check shortcut conflicts",
+    "  - Change: app UI",
+    "  - Council: Opus / Sol r1 9/9",
+    "  - Multi-line detail",
+    "    continued on next line",
+    "  - Parent with nested child",
+    "    - Grandchild item",
+    "  1. Ordered step stays excluded",
+    "- ✅ Plain wish without sub-bullets",
+  ].join("\n");
+  const wishes = parseWishes(md).sections[0]?.wishes ?? [];
+  expect(wishes[0]?.subItems).toEqual([
+    { line: 4, text: "Tab-indented detail" },
+    { line: 5, text: "Support Cmd+K quick switcher" },
+    { line: 6, text: "Preserve marker on edit" },
+    { line: 7, text: "Keep literal `<!-- pa id=fake1001 -->` text" },
+  ]);
+  expect(wishes[0]?.note).toBe("Check shortcut conflicts");
+  expect(wishes[0]?.review?.change).toBe("app");
+  // detailMd remains backwards-compatible with all non-review/non-note details.
+  expect(wishes[0]?.detailMd).toContain("- Support Cmd+K quick switcher");
+  expect(wishes[0]?.detailMd).toContain("Multi-line detail");
+  expect(wishes[0]?.detailMd).toContain("Grandchild item");
+  expect(wishes[1]?.subItems).toEqual([]);
+});

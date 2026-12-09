@@ -1,6 +1,8 @@
-import { type TodoStatus, type WishCoverage } from "@pa/shared";
+import { type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, parseTrailingMarker } from "../core/markers";
+import { isPaMarkerComment, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
+
+export type { WishSubItem } from "@pa/shared";
 
 type Block = ReturnType<typeof fromMarkdown>["children"][number];
 type Paragraph = Extract<Block, { type: "paragraph" }>;
@@ -32,6 +34,7 @@ export type Wish = {
   waitingOnUser: boolean;
   textMd: string;
   detailMd: string | null;
+  subItems?: WishSubItem[];
   note: string | null;
   review: Review | null;
   source: Source | null;
@@ -169,7 +172,20 @@ const CHANGES = new Map<string, Change>([
 const SCORE = /^(?:10(?:\.0)?|\d(?:\.\d)?|[–—-])$/;
 const ROUND = /^r([1-9]\d*)\s+(.+)$/i;
 const MEMBER = /^\p{L}[\p{L}\p{N} .-]*$/u;
+export const SUB_BULLET = /^([ \t]+[-*+][ \t]+)(.*)$/;
 const NOTE_SUB_BULLET = /^[ \t]+[-*+][ \t]+Note:[ \t]+(.+)$/i;
+
+export type HtmlCommentSpan = { line: number; endCol: number; value: string };
+
+export function collectHtmlComments(nodes: Inline[], out: HtmlCommentSpan[]): void {
+  for (const node of nodes) {
+    if (node.type === "html" && node.position?.start?.line !== undefined && node.position?.end?.column !== undefined) {
+      out.push({ line: node.position.start.line, endCol: node.position.end.column, value: node.value });
+    } else if ("children" in node) {
+      collectHtmlComments(node.children, out);
+    }
+  }
+}
 
 // Reads exactly `Opus / Sol / Gemini r1 6/5/5 · r2 9.5/9.5/– (note)` or `none`; any other shape stays a detail.
 export function parseCouncil(value: string): Council | "none" | null {
@@ -250,6 +266,87 @@ function reviewAndNoteOf(
   return { review: hasReview ? review : null, note, lines };
 }
 
+export type ParsedSubBullet = {
+  line: number;
+  text: string;
+  prefix: string;
+  parsed: ParsedTrailingMarker;
+};
+
+export type SubBulletInspection =
+  | { status: "editable"; item: ParsedSubBullet }
+  | { status: "unsupported" };
+
+// Inspects a wish's direct child lists for review/note lines and plain single-line editable sub-bullets.
+export function inspectWishSubBullets(
+  details: Item["children"],
+  rawLines: readonly string[],
+): {
+  review: Review | null;
+  note: string | null;
+  lines: Set<number>;
+  subBullets: Map<number, SubBulletInspection>;
+  subItems: WishSubItem[];
+} {
+  const { review, note, lines } = reviewAndNoteOf(details, rawLines);
+  const subBullets = new Map<number, SubBulletInspection>();
+  const subItems: WishSubItem[] = [];
+  for (const block of details) {
+    if (block.type !== "list") continue;
+    for (const item of block.children) {
+      const startLine = item.position?.start.line;
+      const endLine = item.position?.end.line;
+      if (startLine === undefined || endLine === undefined) continue;
+      if (block.ordered) {
+        subBullets.set(startLine, { status: "unsupported" });
+        continue;
+      }
+      const [first] = item.children;
+      if (
+        startLine !== endLine ||
+        item.children.length !== 1 ||
+        first?.type !== "paragraph" ||
+        first.position?.start.line !== startLine ||
+        first.position?.end.line !== startLine
+      ) {
+        subBullets.set(startLine, { status: "unsupported" });
+        continue;
+      }
+      const rawLine = rawLines[startLine - 1] ?? "";
+      if (lines.has(startLine) || Boolean(NOTE_SUB_BULLET.exec(rawLine)?.[1]?.trim())) {
+        subBullets.set(startLine, { status: "unsupported" });
+        continue;
+      }
+      const match = SUB_BULLET.exec(rawLine);
+      if (!match) {
+        subBullets.set(startLine, { status: "unsupported" });
+        continue;
+      }
+      const [, prefix = "", rest = ""] = match;
+      let parsed = parseTrailingMarker(rest);
+      if (parsed.marker) {
+        const htmlComments: HtmlCommentSpan[] = [];
+        collectHtmlComments(first.children, htmlComments);
+        const markerIdx = rawLine.lastIndexOf(parsed.marker.raw);
+        const expectedEndCol = markerIdx >= 0 ? markerIdx + parsed.marker.raw.length + 1 : -1;
+        const authenticated = htmlComments.some(
+          (span) => span.line === startLine && span.value === parsed.marker!.raw && span.endCol === expectedEndCol,
+        );
+        if (!authenticated) {
+          parsed = { text: rest.trim(), bodyBeforeMarker: rest, marker: null, leadingSpaces: "", trailingSpaces: "", markerSuffix: "" };
+        }
+      }
+      if (!parsed.text || isPaMarkerComment(parsed.text)) {
+        subBullets.set(startLine, { status: "unsupported" });
+        continue;
+      }
+      subBullets.set(startLine, { status: "editable", item: { line: startLine, text: parsed.text, prefix, parsed } });
+      subItems.push({ line: startLine, text: parsed.text });
+    }
+  }
+  return { review, note, lines, subBullets, subItems };
+}
+
 const WAITING = /^waiting on (?:the user|you)\b/i;
 
 export function parseWishes(markdown: string): WishesModel {
@@ -278,26 +375,17 @@ export function parseWishes(markdown: string): WishesModel {
 
   const seenIds = new Set<string>();
 
-  function collectHtmlComments(nodes: Inline[], out: { line: number; endCol: number; value: string }[]): void {
-    for (const node of nodes) {
-      if (node.type === "html" && node.position?.start?.line !== undefined && node.position?.end?.column !== undefined) {
-        out.push({ line: node.position.start.line, endCol: node.position.end.column, value: node.value });
-      } else if ("children" in node) {
-        collectHtmlComments(node.children, out);
-      }
-    }
-  }
-
   function add(
     paragraph: Paragraph,
     detailMd: string | null,
     review: Review | null = null,
     note: string | null = null,
     details: Item["children"] = [],
+    subItems: WishSubItem[] = [],
   ): void {
     const position = paragraph.position;
     if (!position) return;
-    const htmlComments: { line: number; endCol: number; value: string }[] = [];
+    const htmlComments: HtmlCommentSpan[] = [];
     collectHtmlComments(paragraph.children, htmlComments);
     const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
     const slicedLines = rawSliced.split("\n");
@@ -352,6 +440,7 @@ export function parseWishes(markdown: string): WishesModel {
       waitingOnUser: waitingDepth > 0,
       textMd,
       detailMd,
+      subItems,
       note,
       review,
       source: primarySource,
@@ -386,7 +475,7 @@ export function parseWishes(markdown: string): WishesModel {
         if (first?.type !== "paragraph") continue;
         const start = details[0]?.position?.start;
         const end = details.at(-1)?.position?.end.line;
-        const { review, note, lines } = reviewAndNoteOf(details, rawLines);
+        const { review, note, lines, subItems } = inspectWishSubBullets(details, rawLines);
         const blank = (line: number) => /^\s*$/.test(rawLines[line - 1] ?? "x");
         // A removed run between two blank lines takes one of them along, so a loose list keeps single gaps.
         for (const runEnd of [...lines].filter((line) => !lines.has(line + 1))) {
@@ -395,7 +484,7 @@ export function parseWishes(markdown: string): WishesModel {
           if (blank(runStart - 1) && blank(runEnd + 1)) lines.add(runEnd + 1);
         }
         const detail = start && end !== undefined ? detailText(start.line, end, lines) : "";
-        add(first, detail || null, review, note, details);
+        add(first, detail || null, review, note, details, subItems);
       }
     }
   }

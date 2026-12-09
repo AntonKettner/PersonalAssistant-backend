@@ -1171,4 +1171,205 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
       env.db.close();
     }
   }, 15_000);
+
+  test("Wave 2B: HTTP sub-point editing (set_sub/delete_sub), subItems exposure, FIFO lock, and R2 Minor nullable todo.set status", async () => {
+    const env = makeFullApiEnv("pa-wave2b-subpoint-");
+    try {
+      const wishesFile = join(env.parentDir, ".chat-wishes/wishes.md");
+      const initialWishes = [
+        "# Chat wishes",
+        "",
+        "## Core",
+        "",
+        "- ⬜ Unified search <!-- pa id=w-search -->",
+        "  - Support fuzzy matching",
+        "  * Keep keyboard focus <!-- pa id=sub-focus -->",
+        "  - Note: Top priority",
+        "  - Change: both",
+        "  - Council: Opus / Sol r1 9/9",
+        "  - Multi-line detail",
+        "    continuation line",
+        "  - Parent detail",
+        "    - Nested child",
+        "- 🟡 Other wish",
+        "",
+      ].join("\n");
+      writeFileSync(wishesFile, initialWishes);
+
+      // 1. GET /api/chat-wishes exposes subItems with exact 1-based line & trimmed text, keeping detailMd intact.
+      const snap1 = (await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse;
+      const suite1 = snap1.projects.find((p) => p.projectId === "suite")!;
+      const search1 = suite1.list.sections[0]!.wishes.find((w) => w.id === "w-search")!;
+      expect(search1.subItems).toEqual([
+        { line: 6, text: "Support fuzzy matching" },
+        { line: 7, text: "Keep keyboard focus" },
+      ]);
+      expect(search1.detailMd).toContain("- Support fuzzy matching");
+      expect(search1.detailMd).toContain("Multi-line detail");
+
+      // 2. POST /api/chat-wishes/items set_sub preserves `* ` marker, PA comment, and every other line byte-identical.
+      const session = "wave2b-wish-session";
+      expect((await env.call("/api/chat-wishes/edit/begin", "POST", { root: env.parentDir, session })).status).toBe(200);
+      const setSubRes = await env.call("/api/chat-wishes/items", "POST", {
+        root: env.parentDir,
+        session,
+        revision: suite1.list.revision,
+        edit: {
+          type: "set_sub",
+          line: 5,
+          textMd: "Unified search",
+          subLine: 7,
+          current: "Keep keyboard focus",
+          text: "Keep keyboard focus after filter",
+        },
+      });
+      expect(setSubRes.status).toBe(200);
+      const afterSetSub = readFileSync(wishesFile, "utf8");
+      const beforeLines = initialWishes.split(/(?<=\n)/);
+      const afterLines = afterSetSub.split(/(?<=\n)/);
+      expect(afterLines).toHaveLength(beforeLines.length);
+      for (let i = 0; i < beforeLines.length; i++) {
+        if (i === 6) expect(afterLines[i]).toBe("  * Keep keyboard focus after filter <!-- pa id=sub-focus -->\n");
+        else expect(afterLines[i]).toBe(beforeLines[i]);
+      }
+
+      // 3. Stale revision, empty text (400), whitespace text (422), and unsupported targets (422) are rejected.
+      const staleRes = await env.call("/api/chat-wishes/items", "POST", {
+        root: env.parentDir,
+        session,
+        revision: suite1.list.revision,
+        edit: { type: "delete_sub", line: 5, textMd: "Unified search", subLine: 6, current: "Support fuzzy matching" },
+      });
+      expect(staleRes.status).toBe(409);
+      expect(await staleRes.json()).toEqual({ error: "stale" });
+
+      const snap2 = (await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse;
+      const rev2 = snap2.projects.find((p) => p.projectId === "suite")!.list.revision;
+
+      expect(
+        (
+          await env.call("/api/chat-wishes/items", "POST", {
+            root: env.parentDir,
+            session,
+            revision: rev2,
+            edit: { type: "set_sub", line: 5, textMd: "Unified search", subLine: 6, current: "Support fuzzy matching", text: "" },
+          })
+        ).status,
+      ).toBe(400);
+
+      for (const badEdit of [
+        { type: "set_sub", line: 5, textMd: "Unified search", subLine: 6, current: "Support fuzzy matching", text: "   " },
+        { type: "set_sub", line: 5, textMd: "Unified search", subLine: 8, current: "Note: Top priority", text: "Oops" },
+        { type: "delete_sub", line: 5, textMd: "Unified search", subLine: 9, current: "Change: both" },
+        { type: "delete_sub", line: 5, textMd: "Unified search", subLine: 10, current: "Council: Opus / Sol r1 9/9" },
+        { type: "delete_sub", line: 5, textMd: "Unified search", subLine: 11, current: "Multi-line detail" },
+        { type: "delete_sub", line: 5, textMd: "Unified search", subLine: 13, current: "Parent detail" },
+      ]) {
+        const res = await env.call("/api/chat-wishes/wishes", "POST", {
+          root: env.parentDir,
+          session,
+          revision: rev2,
+          edit: badEdit,
+        });
+        expect(res.status).toBe(422);
+        expect(await res.json()).toEqual({ error: "unsupported" });
+      }
+
+      // 4. FIFO project lock serializes POST /api/chat-wishes/wishes delete_sub behind an active project lock.
+      let releaseLock = () => {};
+      const lockHeld = new Promise<void>((resolve) => {
+        releaseLock = resolve;
+      });
+      let lockEntered = () => {};
+      const entered = new Promise<void>((resolve) => {
+        lockEntered = resolve;
+      });
+      const holder = env.watcher.locks.withProject("suite", async () => {
+        lockEntered();
+        await lockHeld;
+      });
+      await entered;
+
+      let deleteFinished = false;
+      const deleteReq = env
+        .call("/api/chat-wishes/wishes", "POST", {
+          root: env.parentDir,
+          session,
+          revision: rev2,
+          edit: { type: "delete_sub", line: 5, textMd: "Unified search", subLine: 6, current: "Support fuzzy matching" },
+        })
+        .then((res) => {
+          deleteFinished = true;
+          return res;
+        });
+      await Bun.sleep(20);
+      expect(deleteFinished).toBe(false);
+      releaseLock();
+      await holder;
+      const deleteRes = await deleteReq;
+      expect(deleteRes.status).toBe(200);
+      const afterDelete = readFileSync(wishesFile, "utf8");
+      expect(afterDelete).toBe([...afterLines.slice(0, 5), ...afterLines.slice(6)].join(""));
+
+      const snap3 = (await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse;
+      expect(snap3.projects.find((p) => p.projectId === "suite")!.list.sections[0]!.wishes.find((w) => w.id === "w-search")!.subItems).toEqual([
+        { line: 6, text: "Keep keyboard focus after filter" },
+      ]);
+
+      // 5. Wave 1C R2 Minor fix: unindexed todo.set without status stores status=null so a later transition to "open" advances last_status_ts.
+      indexLogEvents(env.db, "gamma", [
+        {
+          v: 1,
+          eventId: "r2-nonstatus-1",
+          type: "applied",
+          ts: "2026-12-02T10:00:00.000Z",
+          source: { kind: "app", session: "s-r2", occurredAt: "2026-12-02T10:00:00.000Z" },
+          itemId: "t-unindexed-r2",
+          kind: "todo.set",
+          file: ".todos/README.md",
+          text: "Renamed before indexing",
+        },
+      ]);
+      const indexed1 = getIndexedItem(env.db, "gamma", "t-unindexed-r2");
+      expect(indexed1?.status).toBeNull();
+      expect(indexed1?.lastStatusTs).toBeNull();
+
+      indexLogEvents(env.db, "gamma", [
+        {
+          v: 1,
+          eventId: "r2-to-open-2",
+          type: "applied",
+          ts: "2026-12-02T10:05:00.000Z",
+          source: { kind: "app", session: "s-r2", occurredAt: "2026-12-02T10:05:00.000Z" },
+          itemId: "t-unindexed-r2",
+          kind: "todo.set",
+          file: ".todos/README.md",
+          text: "Renamed before indexing",
+          status: "open",
+        },
+      ]);
+      const indexed2 = getIndexedItem(env.db, "gamma", "t-unindexed-r2");
+      expect(indexed2?.status).toBe("open");
+      expect(indexed2?.lastStatusTs).toBe("2026-12-02T10:05:00.000Z");
+
+      // Repeating status="open" without changing status must not advance lastStatusTs.
+      indexLogEvents(env.db, "gamma", [
+        {
+          v: 1,
+          eventId: "r2-same-open-3",
+          type: "applied",
+          ts: "2026-12-02T10:10:00.000Z",
+          source: { kind: "app", session: "s-r2", occurredAt: "2026-12-02T10:10:00.000Z" },
+          itemId: "t-unindexed-r2",
+          kind: "todo.set",
+          file: ".todos/README.md",
+          text: "Edited text only",
+          status: "open",
+        },
+      ]);
+      expect(getIndexedItem(env.db, "gamma", "t-unindexed-r2")?.lastStatusTs).toBe("2026-12-02T10:05:00.000Z");
+    } finally {
+      env.db.close();
+    }
+  }, 15_000);
 });
