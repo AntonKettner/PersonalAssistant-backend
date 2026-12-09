@@ -7,9 +7,10 @@ import {
   StoredEventSchema,
   type ActivityEvent,
   type LogFileCursor,
+  type SourceRef,
   type StoredEvent,
-  wishSourceLinkSuffix,
 } from "./activityLog";
+import { sanitizeWishIds } from "./markers";
 
 export const TIMELINE_CLEAR_SENTINEL = "__timeline_clear__";
 
@@ -407,12 +408,12 @@ export function getIndexedItem(db: Database, projectId: string, itemId: string):
 
 export type DerivedFrom = { kind: "meeting" | "thread"; title: string | null };
 type WrittenTodo = { kind: "todo"; text: string; wishIds: readonly string[]; coverage: string; from: DerivedFrom };
-type WrittenWish = { kind: "wish"; text: string; linkSuffix: string; from: DerivedFrom };
-export type DerivedItem = WrittenTodo | (WrittenWish & { details: readonly string[] });
+type WrittenWish = { kind: "wish"; text: string; source: SourceRef; from: DerivedFrom };
+// A wish carries its creating source and its meeting/thread detail lines in write order, so the writer can replay it.
+export type DerivedWish = WrittenWish & { details: readonly string[] };
+export type DerivedItem = WrittenTodo | DerivedWish;
 export type DerivedItems = ReadonlyMap<string, DerivedItem>;
-export type DerivedCheck =
-  | { kind: "todo"; text: string; note: string | null; wishIds: readonly string[]; coverage: string }
-  | { kind: "wish"; text: string; note: string | null; detailMd: string | null };
+export type DerivedTodoCheck = { text: string; note: string | null; wishIds: readonly string[]; coverage: string };
 
 // Stored events never change, so each one is parsed once per process.
 const writtenByEvent = new Map<string, ReadonlyMap<string, WrittenTodo | WrittenWish>>();
@@ -424,14 +425,14 @@ function writtenItems(eventKey: string, payloadJson: string): ReadonlyMap<string
   try {
     const parsed = StoredEventSchema.safeParse(JSON.parse(payloadJson));
     const source = parsed.success ? parsed.data.source : null;
-    const from: DerivedFrom | null =
-      source?.kind === "meeting" || source?.kind === "thread" ? { kind: source.kind, title: source.title ?? null } : null;
-    for (const item of from && parsed.success ? parsed.data.items : []) {
-      if (!from) break;
-      if (item.kind === "todo.add") {
-        items.set(item.id, { kind: "todo", text: item.text, wishIds: item.wishIds ?? [], coverage: item.wishCoverage ?? "full", from });
-      } else if (item.kind === "wish.add") {
-        items.set(item.id, { kind: "wish", text: item.text, linkSuffix: wishSourceLinkSuffix(source ?? undefined), from });
+    if (parsed.success && (source?.kind === "meeting" || source?.kind === "thread")) {
+      const from: DerivedFrom = { kind: source.kind, title: source.title ?? null };
+      for (const item of parsed.data.items) {
+        if (item.kind === "todo.add") {
+          items.set(item.id, { kind: "todo", text: item.text, wishIds: sanitizeWishIds(item.wishIds), coverage: item.wishCoverage ?? "full", from });
+        } else if (item.kind === "wish.add") {
+          items.set(item.id, { kind: "wish", text: item.text, source, from });
+        }
       }
     }
   } catch {
@@ -463,7 +464,8 @@ export function listDerivedItems(db: Database, projectId: string): DerivedItems 
            WHERE u.project_id = a.project_id AND u.type = 'undone' AND u.stored_event_id = a.stored_event_id
              AND u.item_id = a.item_id AND (u.item_kind IS NULL OR u.item_kind = 'wish.detail')
              AND (u.text IS NULL OR u.text = a.text)
-         )`,
+         )
+       ORDER BY a.ts ASC, a.rowid ASC`,
     )
     .all(projectId);
   for (const row of detailRows) details.set(row.item_id, [...(details.get(row.item_id) ?? []), row.text]);
@@ -477,26 +479,14 @@ export function listDerivedItems(db: Database, projectId: string): DerivedItems 
 }
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
-const textSet = (texts: readonly string[]) => [...new Set(texts.map(oneLine).filter(Boolean))].sort().join("\0");
-const sameTexts = (a: readonly string[], b: readonly string[]) => textSet(a) === textSet(b);
-// Review lines (`Change:` / `Council:`) are parsed out of `detailMd`, so they are left out of the comparison too.
-const REVIEW_LINE = /^(?:change|council)\s*:/i;
-const detailLines = (detailMd: string | null) => (detailMd ?? "").split(/\r?\n/).map((line) => line.replace(/^\s*[-*+]\s+/, ""));
+const sameIds = (a: readonly string[], b: readonly string[]) => [...new Set(a)].sort().join("\0") === [...new Set(b)].sort().join("\0");
 
-// PA's until the user rewords it or changes its note, wish links or detail lines; a status change alone keeps it PA's.
-export function derivedFromOf(items: DerivedItems, itemId: string, current: DerivedCheck): DerivedFrom | null {
+// A to-do is PA's until the user rewords it or changes its note or wish links; a status change alone keeps it PA's.
+export function derivedTodoFrom(items: DerivedItems, itemId: string, current: DerivedTodoCheck): DerivedFrom | null {
   const item = items.get(itemId);
-  if (!item || item.kind !== current.kind || current.note?.trim()) return null;
-  const reads = (expected: string) => oneLine(current.text) === oneLine(expected);
-  if (item.kind === "todo" && current.kind === "todo") {
-    const linksKept = sameTexts(item.wishIds, current.wishIds) && (item.wishIds.length === 0 || item.coverage === current.coverage);
-    return linksKept && reads(item.text) ? item.from : null;
-  }
-  if (item.kind === "wish" && current.kind === "wish") {
-    const detailsKept = sameTexts(item.details.filter((text) => !REVIEW_LINE.test(oneLine(text))), detailLines(current.detailMd));
-    return detailsKept && (reads(item.text) || reads(`${item.text}${item.linkSuffix}`)) ? item.from : null;
-  }
-  return null;
+  if (item?.kind !== "todo" || current.note?.trim()) return null;
+  const linksKept = sameIds(item.wishIds, current.wishIds) && (item.wishIds.length === 0 || item.coverage === current.coverage);
+  return linksKept && oneLine(current.text) === oneLine(item.text) ? item.from : null;
 }
 
 export function listOwnedItemsForSource(

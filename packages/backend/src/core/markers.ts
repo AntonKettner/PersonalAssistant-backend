@@ -33,7 +33,7 @@ const NOTE_VALUE = /^\d{1,16}$/;
 const WISH_ID_VALUE = /^[A-Za-z0-9_-]{1,32}$/;
 const EXTRA_TOKEN = /^[A-Za-z][A-Za-z0-9_-]*=[^\s<>]+$/;
 
-function sanitizeWishIds(ids: readonly string[] | undefined): string[] {
+export function sanitizeWishIds(ids: readonly string[] | undefined): string[] {
   if (!ids || ids.length === 0) return [];
   const out: string[] = [];
   const seen = new Set<string>();

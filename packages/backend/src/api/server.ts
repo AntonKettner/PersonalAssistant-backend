@@ -17,7 +17,7 @@ import {
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { derivedFromOf, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts } from "../core/activityIndex";
+import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityCursorError,
@@ -371,7 +371,7 @@ export function createApi(deps: ApiDeps) {
     return {
       ...project,
       items: project.items.map((item) => {
-        const from = derivedFromOf(derived, item.id, { kind: "todo", text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
+        const from = derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
         return from ? { ...item, derivedFrom: from } : item;
       }),
     };
