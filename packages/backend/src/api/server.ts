@@ -368,10 +368,13 @@ export function createApi(deps: ApiDeps) {
   function markDerivedTodos(project: TodosProject): TodosProject {
     const derived = listDerivedItems(db, project.projectId);
     if (derived.size === 0) return project;
+    // A to-do copied into a second row is the user's doing, so neither copy is marked.
+    const seen = new Map<string, number>();
+    for (const item of project.items) seen.set(item.id, (seen.get(item.id) ?? 0) + 1);
     return {
       ...project,
       items: project.items.map((item) => {
-        const from = derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
+        const from = seen.get(item.id) !== 1 ? null : derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
         return from ? { ...item, derivedFrom: from } : item;
       }),
     };

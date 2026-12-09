@@ -37,11 +37,17 @@ export const SourceRefSchema = z.discriminatedUnion("kind", [
 export type SourceRef = z.infer<typeof SourceRefSchema>;
 
 // The source link the writer appends to a wish it adds, so readers can tell PA's wording from the user's.
-export function wishSourceLinkSuffix(source: SourceRef | undefined): string {
+function wishSourceLinkSuffix(source: SourceRef | undefined): string {
   const label = (title: string | null | undefined, fallback: string) => (title ?? "").replace(/[\[\]\r\n]+/g, " ").trim() || fallback;
   if (source?.kind === "thread") return source.link && !/[\s<>]/.test(source.link) ? ` ([${label(source.title, "source")}](<${source.link}>))` : "";
   if (source?.kind === "meeting") return ` ([${label(source.title, "meeting")}](<pa-meeting://${source.noteId}>))`;
   return "";
+}
+
+// The headline body the writer adds for a new wish: its text plus the source link, unless the text already links a PA or T3 source.
+export function wishHeadlineWithSource(cleanText: string, source: SourceRef | undefined): string {
+  const hasSourceLink = /(?:pa-meeting:\/\/\d+|t3-thread:\/\/|app\.t3\.codes\/threads\/)/.test(cleanText);
+  return hasSourceLink ? cleanText : `${cleanText}${wishSourceLinkSuffix(source)}`;
 }
 
 export const ActiveWishStatusSchema = z.enum(["open", "partly", "done"]);

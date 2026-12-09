@@ -8,7 +8,8 @@ import {
   type ActivityEvent,
   type LogFileCursor,
   type StoredEvent,
-  wishSourceLinkSuffix,
+  type SourceRef,
+  wishHeadlineWithSource,
 } from "./activityLog";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTrailingMarker, sanitizeWishIds } from "./markers";
@@ -410,20 +411,18 @@ export function getIndexedItem(db: Database, projectId: string, itemId: string):
 export type DerivedFrom = { kind: "meeting" | "thread"; title: string | null };
 type Creator = DerivedFrom & { noteId: number | null };
 type WrittenTodo = { kind: "todo"; text: string; wishIds: readonly string[]; coverage: string; from: DerivedFrom };
-type WrittenWish = { kind: "wish"; headlines: readonly string[]; from: DerivedFrom };
+type WrittenWish = { kind: "wish"; headline: string | null; from: DerivedFrom };
 export type DerivedItem = WrittenTodo | WrittenWish;
 export type DerivedItems = ReadonlyMap<string, DerivedItem>;
 export type DerivedTodoCheck = { text: string; note: string | null; wishIds: readonly string[]; coverage: string };
 type WrittenRecord = Omit<WrittenTodo, "from"> | Omit<WrittenWish, "from">;
 type Written = { creator: Creator; items: ReadonlyMap<string, WrittenRecord> };
 
-// The headline the parser reads back from a line the writer adds, with and without its source link.
-function writtenHeadlines(text: string, linkSuffix: string): string[] {
-  const clean = text.replace(/\s+/g, " ").trim();
-  return [`${clean}${linkSuffix}`, clean].flatMap((body) => {
-    const [wish] = parseWishes(`- ⬜ ${body} <!-- pa id=headline -->\n`).sections.flatMap((section) => section.wishes);
-    return wish ? [parseTrailingMarker(wish.textMd).text] : [];
-  });
+// The headline the parser reads back from the line the writer adds.
+function writtenHeadline(text: string, source: SourceRef): string | null {
+  const body = wishHeadlineWithSource(text.replace(/\s+/g, " ").trim(), source);
+  const [wish] = parseWishes(`- ⬜ ${body} <!-- pa id=headline -->\n`).sections.flatMap((section) => section.wishes);
+  return wish ? parseTrailingMarker(wish.textMd).text : null;
 }
 
 // Stored events never change, so each one is parsed once per database.
@@ -444,7 +443,7 @@ function writtenItems(db: Database, eventKey: string, payloadJson: string): Writ
         if (item.kind === "todo.add") {
           items.set(item.id, { kind: "todo", text: item.text, wishIds: sanitizeWishIds(item.wishIds), coverage: item.wishCoverage ?? "full" });
         } else if (item.kind === "wish.add") {
-          items.set(item.id, { kind: "wish", headlines: writtenHeadlines(item.text, wishSourceLinkSuffix(source)) });
+          items.set(item.id, { kind: "wish", headline: writtenHeadline(item.text, source) });
         }
       }
       written = { creator: { kind: source.kind, title: source.title ?? null, noteId: source.kind === "meeting" ? source.noteId : null }, items };
@@ -502,7 +501,7 @@ export function derivedWishFrom(items: DerivedItems, itemId: string, current: { 
   const item = items.get(itemId);
   if (item?.kind !== "wish" || current.note?.trim()) return null;
   const headline = oneLine(parseTrailingMarker(current.textMd).text);
-  return item.headlines.some((written) => oneLine(written) === headline) ? item.from : null;
+  return item.headline !== null && oneLine(item.headline) === headline ? item.from : null;
 }
 
 export function listOwnedItemsForSource(

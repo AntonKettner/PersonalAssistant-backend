@@ -30,7 +30,7 @@ import {
   type LogItem,
   type SourceRef,
   type StoredEvent,
-  wishSourceLinkSuffix,
+  wishHeadlineWithSource,
 } from "./activityLog";
 import {
   backupToPaHistory,
@@ -549,7 +549,6 @@ export function applyItemsToWishFile(
     }
   }
 
-  const sourceLinkSuffix = wishSourceLinkSuffix(options?.source);
 
   for (const item of items) {
     if (options?.deferAll || options?.deferredItemIds?.has(item.id)) {
@@ -577,8 +576,7 @@ export function applyItemsToWishFile(
         continue;
       }
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : "⬜";
-      const hasSourceLink = /(?:pa-meeting:\/\/\d+|t3-thread:\/\/|app\.t3\.codes\/threads\/)/.test(cleanText);
-      const withSource = sourceLinkSuffix && !hasSourceLink ? `${cleanText}${sourceLinkSuffix}` : cleanText;
+      const withSource = wishHeadlineWithSource(cleanText, options?.source);
       const lineText = `- ${statusEmoji} ${withSource} ${formatPaMarker(item.id, noteId)}`;
       const lines = splitLinesPreservingEndings(content);
       const heading = item.heading ?? "New";
