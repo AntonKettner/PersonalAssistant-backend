@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
-import { type DerivedFrom, type DerivedWish, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
+import { derivedWishFrom, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
 import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
@@ -47,7 +47,7 @@ import { type ProviderRunner, ProviderError } from "../core/providers";
 import { type FileMapEntry, type ProjectRegistry, type RegistryEntry } from "../core/registry";
 import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, PathSafetyError, readText, resolveSafePath, WriteConflictError } from "../core/safety";
 import { getKv, setKv } from "../core/state";
-import { applyItemsToWishFile, createProjectWriter, type ProjectWriter } from "../core/writer";
+import { createProjectWriter, type ProjectWriter } from "../core/writer";
 import { parseTodoLines } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { applyWishEdit, type WishEdit, WishEditError } from "./wishesEdit";
@@ -58,7 +58,6 @@ import {
   parseWishes,
   type LinkedTodoSummary,
   type Source,
-  type Wish,
   type WishesModel,
 } from "./wishesMarkdown";
 
@@ -208,28 +207,6 @@ function nextFoldAt(status: Pick<StoredMerge, "lastAttemptAt" | "consecutiveFail
 const DEFAULT_DAILY_CAP = 200;
 const DAY_MS = 24 * 60 * 60_000;
 const LEGACY_BACKUP_NAME = /^wishes-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.md$/;
-
-const writtenWishes = new Map<string, Wish | null>();
-const wishReading = (wish: Pick<Wish, "textMd" | "detailMd" | "review" | "note">) =>
-  JSON.stringify([parseTrailingMarker(wish.textMd).text, wish.detailMd, wish.review, wish.note]);
-
-// Replays what extraction wrote through the real writer and parser, so the live wish is PA's only while it reads the same.
-export function derivedWishFrom(id: string, written: DerivedWish, current: Pick<Wish, "textMd" | "detailMd" | "review" | "note">): DerivedFrom | null {
-  const key = JSON.stringify([id, written.text, written.source, written.details]);
-  let expected = writtenWishes.get(key);
-  if (expected === undefined) {
-    const file = "wishes.md";
-    const items = [
-      { id, kind: "wish.add" as const, file, text: written.text },
-      ...written.details.map((text) => ({ id, kind: "wish.detail" as const, file, text })),
-    ];
-    const markdown = applyItemsToWishFile("", items, { source: written.source }).content;
-    expected = parseWishes(markdown).sections.flatMap((section) => section.wishes).find((wish) => wish.id === id) ?? null;
-    if (writtenWishes.size >= 2000) writtenWishes.clear();
-    writtenWishes.set(key, expected);
-  }
-  return expected && wishReading(expected) === wishReading(current) ? written.from : null;
-}
 
 export function createChatWishes(options: {
   db: Database;
@@ -870,8 +847,7 @@ export function createChatWishes(options: {
     const sections = list.sections.map((section) => ({
       ...section,
       wishes: section.wishes.map((wish) => {
-        const written = derived.get(wish.id);
-        const from = written?.kind === "wish" ? derivedWishFrom(wish.id, written, wish) : null;
+        const from = derivedWishFrom(derived, wish.id, wish);
         return from ? { ...wish, derivedFrom: from } : wish;
       }),
     }));

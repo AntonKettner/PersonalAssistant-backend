@@ -7,10 +7,10 @@ import {
   StoredEventSchema,
   type ActivityEvent,
   type LogFileCursor,
-  type SourceRef,
   type StoredEvent,
+  wishSourceLinkSuffix,
 } from "./activityLog";
-import { sanitizeWishIds } from "./markers";
+import { parseTrailingMarker, sanitizeWishIds } from "./markers";
 
 export const TIMELINE_CLEAR_SENTINEL = "__timeline_clear__";
 
@@ -408,10 +408,8 @@ export function getIndexedItem(db: Database, projectId: string, itemId: string):
 
 export type DerivedFrom = { kind: "meeting" | "thread"; title: string | null };
 type WrittenTodo = { kind: "todo"; text: string; wishIds: readonly string[]; coverage: string; from: DerivedFrom };
-type WrittenWish = { kind: "wish"; text: string; source: SourceRef; from: DerivedFrom };
-// A wish carries its creating source and its meeting/thread detail lines in write order, so the writer can replay it.
-export type DerivedWish = WrittenWish & { details: readonly string[] };
-export type DerivedItem = WrittenTodo | DerivedWish;
+type WrittenWish = { kind: "wish"; text: string; linkSuffix: string; from: DerivedFrom };
+export type DerivedItem = WrittenTodo | WrittenWish;
 export type DerivedItems = ReadonlyMap<string, DerivedItem>;
 export type DerivedTodoCheck = { text: string; note: string | null; wishIds: readonly string[]; coverage: string };
 
@@ -431,7 +429,7 @@ function writtenItems(eventKey: string, payloadJson: string): ReadonlyMap<string
         if (item.kind === "todo.add") {
           items.set(item.id, { kind: "todo", text: item.text, wishIds: sanitizeWishIds(item.wishIds), coverage: item.wishCoverage ?? "full", from });
         } else if (item.kind === "wish.add") {
-          items.set(item.id, { kind: "wish", text: item.text, source, from });
+          items.set(item.id, { kind: "wish", text: item.text, linkSuffix: wishSourceLinkSuffix(source), from });
         }
       }
     }
@@ -443,7 +441,7 @@ function writtenItems(eventKey: string, payloadJson: string): ReadonlyMap<string
   return items;
 }
 
-// Live to-dos and wishes a meeting or thread extraction created, with the wording, links and detail lines PA wrote.
+// Live to-dos and wishes a meeting or thread extraction created, with the wording and links PA wrote.
 export function listDerivedItems(db: Database, projectId: string): DerivedItems {
   const rows = db
     .query<{ item_id: string; event_id: string; payload_json: string }, [string]>(
@@ -453,27 +451,11 @@ export function listDerivedItems(db: Database, projectId: string): DerivedItems 
          AND e.type = 'stored' AND e.source_kind IN ('meeting', 'thread')`,
     )
     .all(projectId);
-  const details = new Map<string, string[]>();
-  const detailRows = db
-    .query<{ item_id: string; text: string }, [string]>(
-      `SELECT a.item_id, a.text FROM activity_events a
-       WHERE a.project_id = ? AND a.type = 'applied' AND a.item_kind = 'wish.detail'
-         AND a.source_kind IN ('meeting', 'thread') AND a.text IS NOT NULL
-         AND NOT EXISTS (
-           SELECT 1 FROM activity_events u
-           WHERE u.project_id = a.project_id AND u.type = 'undone' AND u.stored_event_id = a.stored_event_id
-             AND u.item_id = a.item_id AND (u.item_kind IS NULL OR u.item_kind = 'wish.detail')
-             AND (u.text IS NULL OR u.text = a.text)
-         )
-       ORDER BY a.ts ASC, a.rowid ASC`,
-    )
-    .all(projectId);
-  for (const row of detailRows) details.set(row.item_id, [...(details.get(row.item_id) ?? []), row.text]);
   const derived = new Map<string, DerivedItem>();
   for (const row of rows) {
     const written = writtenItems(`${projectId}\0${row.event_id}`, row.payload_json).get(row.item_id);
     if (!written) continue;
-    derived.set(row.item_id, written.kind === "wish" ? { ...written, details: details.get(row.item_id) ?? [] } : written);
+    derived.set(row.item_id, written);
   }
   return derived;
 }
@@ -487,6 +469,14 @@ export function derivedTodoFrom(items: DerivedItems, itemId: string, current: De
   if (item?.kind !== "todo" || current.note?.trim()) return null;
   const linksKept = sameIds(item.wishIds, current.wishIds) && (item.wishIds.length === 0 || item.coverage === current.coverage);
   return linksKept && oneLine(current.text) === oneLine(item.text) ? item.from : null;
+}
+
+// A wish row claims only its headline: PA's until the user rewords it or adds a note; detail lines are body text.
+export function derivedWishFrom(items: DerivedItems, itemId: string, current: { textMd: string; note: string | null }): DerivedFrom | null {
+  const item = items.get(itemId);
+  if (item?.kind !== "wish" || current.note?.trim()) return null;
+  const headline = oneLine(parseTrailingMarker(current.textMd).text);
+  return headline === oneLine(item.text) || headline === oneLine(`${item.text}${item.linkSuffix}`) ? item.from : null;
 }
 
 export function listOwnedItemsForSource(

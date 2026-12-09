@@ -2,9 +2,8 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { derivedWishFrom } from "../src/automations/chatWishes";
 import { parseWishes } from "../src/automations/wishesMarkdown";
-import { derivedTodoFrom, indexLogEvents, listDerivedItems, type DerivedTodoCheck } from "../src/core/activityIndex";
+import { derivedTodoFrom, derivedWishFrom, indexLogEvents, listDerivedItems, type DerivedTodoCheck } from "../src/core/activityIndex";
 import { type ActivityEvent, type LogItem } from "../src/core/activityLog";
 import { openState } from "../src/core/state";
 import { applyItemsToWishFile } from "../src/core/writer";
@@ -84,21 +83,14 @@ describe("derived items", () => {
     expect(derived.has("td1")).toBe(false);
   });
 
-  test("a wish reads as PA's through the real writer and parser, with repeated details and review lines", () => {
-    const written = listDerivedItems(setup(), "alpha").get(wishId);
-    if (written?.kind !== "wish") throw new Error("wish not derived");
+  test("a wish stays PA's while its headline and note read as the writer wrote them", () => {
+    const derived = listDerivedItems(setup(), "alpha");
     const file = writtenFile();
-    expect(derivedWishFrom(wishId, written, wishOf(file))).toEqual(fromThread);
-    const edits = [
-      file.replace("Dark mode toggle", "Dark theme toggle"),
-      file.replace("Follow the OS setting", "Follow the system setting"),
-      file.replace("  - Follow the OS setting\n", "  - Follow the OS setting\n  - Follow the OS setting\n"),
-      file.replace("  - Follow the OS setting\n", "  - Follow the OS setting\n  > my quote\n"),
-      file.replace("  - Follow the OS setting\n", "  - Follow the OS setting\n  - Note: mine\n"),
-    ];
-    for (const edited of edits) {
-      expect(edited).not.toBe(file);
-      expect(derivedWishFrom(wishId, written, wishOf(edited))).toBeNull();
-    }
+    expect(derivedWishFrom(derived, wishId, wishOf(file))).toEqual(fromThread);
+    expect(derivedWishFrom(derived, wishId, wishOf(file.replace("Dark mode toggle", "Dark  mode  toggle")))).toEqual(fromThread);
+    expect(derivedWishFrom(derived, wishId, wishOf(file.replace("Follow the OS setting", "Follow the system setting")))).toEqual(fromThread);
+    expect(derivedWishFrom(derived, wishId, wishOf(file.replace("Dark mode toggle", "Dark theme toggle")))).toBeNull();
+    expect(derivedWishFrom(derived, wishId, wishOf(file.replace("  - Follow the OS setting\n", "  - Follow the OS setting\n  - Note: mine\n")))).toBeNull();
+    expect(derivedWishFrom(derived, wishId, wishOf(file.replace("(<t3://thread/t-1>)", "(<https://example.com>)")))).toBeNull();
   });
 });
