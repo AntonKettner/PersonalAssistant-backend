@@ -395,8 +395,11 @@ describe("snooze keeps every byte but its token", () => {
   });
 });
 
-test("stamping a marker for a first snooze keeps the box and trailing whitespace", () => {
-  const line = "- [X] Plain \t\n";
-  const next = applyTodoEdit(line, { type: "set", line: 1, current: "Plain", snoozedUntil: "2026-12-10T09:00:00Z" });
-  expect(next).toMatch(/^- \[X\] Plain <!-- pa id=[0-9a-f]{8} snooze=2026-12-10T09:00:00Z --> \t\n$/);
+test("a first snooze stamps its marker exactly as adoption would, and refuses where adoption would", () => {
+  const next = applyTodoEdit("- [X] Plain \t\n", { type: "set", line: 1, current: "Plain", snoozedUntil: "2026-12-10T09:00:00Z" });
+  expect(next).toMatch(/^- \[X\] Plain <!-- pa id=[0-9a-f]{8} snooze=2026-12-10T09:00:00Z -->\n$/);
+  const referenceLink = "- [ ] Review [design\n  doc]\n\n[design doc]: https://example.com\n";
+  expect(code(() => applyTodoEdit(referenceLink, { type: "set", line: 1, current: "Review [design", snoozedUntil: "2026-12-10T09:00:00Z" }))).toBe("unsupported");
+  const openTag = "- [ ] Fix <span\n  class=\"x\">bug</span>\n";
+  expect(code(() => applyTodoEdit(openTag, { type: "set", line: 1, current: "Fix <span", snoozedUntil: "2026-12-10T09:00:00Z" }))).toBe("unsupported");
 });

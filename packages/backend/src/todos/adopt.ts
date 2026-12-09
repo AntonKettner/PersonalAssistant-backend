@@ -14,8 +14,38 @@ import {
   resolveSafePath,
   WriteConflictError,
 } from "../core/safety";
-import { isSafeMarkerStamp, parseTodoLines } from "./parser";
+import { isSafeMarkerStamp, parseTodoLines, type ParsedTask } from "./parser";
 import { editableText, MAX_BYTES, readTodos, TodosTooLargeError, type TodosFile } from "./todos";
+
+// The line an unmarked task becomes with `markerRaw` stamped on it, or null when the stamp would change how the item reads.
+export function stampedTaskLine(lines: readonly string[], task: ParsedTask, markerRaw: string): string | null {
+  if (task.unsafeMarkerEnd) return null;
+  const body = task.bodyBeforeMarker;
+  let hardBreak = "";
+  let baseBody = body.replace(/[ \t]+$/, "");
+  if (task.hasHardBreak) {
+    const spaceBreak = / {2,}$/.exec(body);
+    const backslashBreak = !spaceBreak && /([ \t]*\\)$/.exec(body);
+    if (spaceBreak) {
+      hardBreak = spaceBreak[0];
+      baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
+    } else if (backslashBreak) {
+      hardBreak = backslashBreak[1]!;
+      baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
+    }
+  }
+  const candidateLine = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${baseBody} ${markerRaw}${hardBreak}${task.ending}`;
+  if (task.endLine > task.line || /[`<[\]\\]/.test(body)) {
+    const indentCols = visualColumns(task.indent);
+    const stripBomAndDedent = (line: string, idx: number) =>
+      dedentColumns(idx === 0 && line.startsWith("\uFEFF") ? line.slice(1) : line, indentCols);
+    const itemLines = lines.slice(task.index, task.endLine);
+    const beforeItem = itemLines.map(stripBomAndDedent).join("");
+    const afterItem = [candidateLine, ...itemLines.slice(1)].map(stripBomAndDedent).join("");
+    if (!isSafeMarkerStamp(beforeItem, afterItem, markerRaw)) return null;
+  }
+  return candidateLine;
+}
 
 export type IndexedOwnerMatch = "owner" | "other_file" | "text_mismatch" | "unknown";
 
@@ -101,31 +131,8 @@ export function adoptTodosText(
     if (!task.marker) {
       if (task.unsafeMarkerEnd) continue;
       const id = alloc(allIds);
-      const markerRaw = formatPaMarker(id);
-      const body = task.bodyBeforeMarker;
-      let hardBreak = "";
-      let baseBody = body.replace(/[ \t]+$/, "");
-      if (task.hasHardBreak) {
-        const spaceBreak = / {2,}$/.exec(body);
-        const backslashBreak = !spaceBreak && /([ \t]*\\)$/.exec(body);
-        if (spaceBreak) {
-          hardBreak = spaceBreak[0];
-          baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
-        } else if (backslashBreak) {
-          hardBreak = backslashBreak[1]!;
-          baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
-        }
-      }
-      const candidateLine = `${task.bom}${task.indent}${task.bullet} [${task.box}] ${baseBody} ${markerRaw}${hardBreak}${task.ending}`;
-      if (task.endLine > task.line || /[`<[\]\\]/.test(body)) {
-        const indentCols = visualColumns(task.indent);
-        const stripBomAndDedent = (line: string, idx: number) =>
-          dedentColumns(idx === 0 && line.startsWith("\uFEFF") ? line.slice(1) : line, indentCols);
-        const itemLines = lines.slice(task.index, task.endLine);
-        const beforeItem = itemLines.map(stripBomAndDedent).join("");
-        const afterItem = [candidateLine, ...itemLines.slice(1)].map(stripBomAndDedent).join("");
-        if (!isSafeMarkerStamp(beforeItem, afterItem, markerRaw)) continue;
-      }
+      const candidateLine = stampedTaskLine(lines, task, formatPaMarker(id));
+      if (candidateLine === null) continue;
       allIds.add(id);
       seenIds.add(id);
       lines[task.index] = candidateLine;

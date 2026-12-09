@@ -3,7 +3,7 @@ import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { formatPaMarker, generateItemId, markerSnooze, withSnoozeToken } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
-import { adoptTodosText, rollbackPreAdoptionSnapshot, type IndexedOwnerMatch } from "./adopt";
+import { adoptTodosText, rollbackPreAdoptionSnapshot, stampedTaskLine, type IndexedOwnerMatch } from "./adopt";
 import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
 import { editableText, MAX_BYTES, readTodos, todoItemRevision, todosRevision, type TodosFile } from "./todos";
 
@@ -174,26 +174,9 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
       const swapped = `${original.slice(0, at)}${nextMarkerRaw}${original.slice(at + found.marker.raw.length)}`;
       lines[index] = nextStatus === found.status ? swapped : swapped.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX]\]/, `$1[${box}]`);
     } else {
-      const body = found.bodyBeforeMarker;
-      let hardBreak = "";
-      let baseBody = body.replace(/[ \t]+$/, "");
-      if (found.hasHardBreak) {
-        const spaceBreak = / {2,}$/.exec(body);
-        const backslashBreak = !spaceBreak && /([ \t]*\\)$/.exec(body);
-        if (spaceBreak) {
-          hardBreak = spaceBreak[0];
-          baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
-        } else if (backslashBreak) {
-          hardBreak = backslashBreak[1]!;
-          baseBody = body.slice(0, -hardBreak.length).replace(/[ \t]+$/, "");
-        }
-      }
-      // Stamping a marker keeps the line's own box, bullet and trailing whitespace; only the marker is new.
-      const trailing = hardBreak ? "" : (/[ \t]+$/.exec(body)?.[0] ?? "");
-      const tail = `${body}${found.ending}`;
-      const stamped = original.endsWith(tail)
-        ? `${original.slice(0, original.length - tail.length)}${baseBody} ${nextMarkerRaw}${hardBreak || trailing}${found.ending}`
-        : `${found.bom}${found.indent}${found.bullet} [${box}] ${baseBody} ${nextMarkerRaw}${hardBreak}${found.ending}`;
+      // A first marker goes on exactly as adoption would put it, and only where adoption would.
+      const stamped = stampedTaskLine(lines, found, nextMarkerRaw);
+      if (stamped === null) throw new TodoEditError("unsupported");
       lines[index] = nextStatus === found.status ? stamped : stamped.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX]\]/, `$1[${box}]`);
     }
   } else if (edit.text !== undefined) {
@@ -449,6 +432,8 @@ export type TodoEditAdoptOptions = {
   existingIds?: ReadonlySet<string>;
   otherFileIds?: ReadonlySet<string>;
   isIndexedOwner?: (id: string, text: string) => IndexedOwnerMatch;
+  /** False leaves the file's other unmarked tasks alone, for edits that are no user change to them (a snooze). */
+  adoptOthers?: boolean;
 };
 
 export type TodoEditAppliedInfo = {
@@ -560,8 +545,9 @@ export function writeTodoEdit(
     if (Buffer.byteLength(edited) > MAX_BYTES || !editableText(edited)) return "unsupported";
     if (!listsAsEdited(file.text, edited, effectiveEdit, addedId)) return "unsupported";
     let next = edited;
-    let needsSnapshot = false;
-    if (options?.adopt) {
+    // Stamping a file's first marker keeps a pre-adoption snapshot, whoever stamps it.
+    let needsSnapshot = Boolean(addedId && options?.adopt);
+    if (options?.adopt && options.adopt.adoptOthers !== false) {
       const adopted = adoptTodosText(edited, {
         existingIds: options.adopt.existingIds,
         otherFileIds: options.adopt.otherFileIds,

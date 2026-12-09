@@ -782,6 +782,7 @@ export function createApi(deps: ApiDeps) {
           homeDir,
           existingIds,
           isIndexedOwner: watcher.writer.ownerMatcherFor(project.projectId, resolved.relPath),
+          adoptOthers: !snoozeOnly,
         };
         let pendingStoredEventId: string | undefined;
         const ts = new Date().toISOString();

@@ -950,13 +950,13 @@ describe("C3: One writer, activity log, app edits through it", () => {
     }
   });
 
-  test("a snooze-only edit writes the marker but logs nothing, so undo and ownership stay as they were", async () => {
+  test("a snooze-only edit writes its marker but logs nothing and leaves other unmarked lines alone", async () => {
     const h = makeEnv("pa-snooze-log-");
     mkdirSync(join(h.alpha, ".todos"), { recursive: true });
     mkdirSync(join(h.alpha, PA_DIR), { recursive: true });
     const readmePath = join(h.alpha, ".todos", "README.md");
     writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: ".todos/README.md", todos: [".todos/README.md"] } }));
-    writeFileSync(readmePath, "- [ ] Send proposal <!-- pa id=abcd1234 n=42 -->\n");
+    writeFileSync(readmePath, "- [ ] Send proposal <!-- pa id=abcd1234 n=42 -->\n- [ ] Hand written\n");
     const list = (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
     const before = readProjectLog(h.alpha, h.allowedRoots(), h.root).length;
     const session = "snooze-session";
@@ -968,7 +968,9 @@ describe("C3: One writer, activity log, app edits through it", () => {
       edit: { type: "set", line: 1, current: "Send proposal", snoozedUntil: "2026-12-10T09:00:00Z" },
     });
     expect(snoozed.status).toBe(200);
-    expect(readFileSync(readmePath, "utf8")).toBe("- [ ] Send proposal <!-- pa id=abcd1234 n=42 snooze=2026-12-10T09:00:00Z -->\n");
+    expect(readFileSync(readmePath, "utf8")).toBe(
+      "- [ ] Send proposal <!-- pa id=abcd1234 n=42 snooze=2026-12-10T09:00:00Z -->\n- [ ] Hand written\n",
+    );
     expect(readProjectLog(h.alpha, h.allowedRoots(), h.root).length).toBe(before);
     expect((await h.send("POST", "/api/todos/edit/end", { session })).status).toBe(200);
   });
