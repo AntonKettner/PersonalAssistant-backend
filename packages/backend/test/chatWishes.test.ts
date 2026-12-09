@@ -1068,3 +1068,51 @@ test("the extraction prompt keeps the review sub-bullets the Wishes view reads",
     expect(prompt).toContain(format);
   }
 });
+
+describe("chat wishes whole-file write", () => {
+  const path = (root: string) => join(root, WISHES_DIR, WISHES_FILE);
+  const seed = (root: string, text: string) => {
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    writeFileSync(path(root), text);
+  };
+
+  test("needs a live lease and the listed revision, and keeps the file's CRLF and BOM", () => {
+    const t = setup();
+    const old = "﻿# Chat wishes\r\n\r\n## Meetings\r\n\r\n- ⬜ record meetings <!-- pa id=wish0001 -->\r\n- 🟡 name speakers <!-- pa id=wish0002 -->\r\n";
+    seed(t.root, old);
+    const revision = t.project()?.list.revision ?? null;
+    const text = "# Chat wishes\n\n## Meetings\n\n- ✅ record meetings <!-- pa id=wish0001 -->\n- ⬜ new wish\n";
+    expect(t.wishes.writeWishesFile(t.root, "session-1", revision, text)).toEqual({ ok: false, error: "not_editing" });
+    expect(t.wishes.writeWishesFile(join(t.root, "nope"), "session-1", revision, text)).toEqual({ ok: false, error: "unknown_root" });
+    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
+    expect(t.wishes.writeWishesFile(t.root, "session-1", "0".repeat(16), text)).toEqual({ ok: false, error: "stale" });
+    expect(t.wishes.writeWishesFile(t.root, "session-1", revision, `${text}- ⬜ x <!-- pa id=wish0002 --> <!-- pa id=wish0002 -->\n`))
+      .toEqual({ ok: false, error: "unsupported", reason: "duplicate_marker" });
+    expect(readFileSync(path(t.root), "utf8")).toBe(old);
+
+    const result = t.wishes.writeWishesFile(t.root, "session-1", revision, text);
+    expect(readFileSync(path(t.root), "utf8")).toBe("﻿# Chat wishes\r\n\r\n## Meetings\r\n\r\n- ✅ record meetings <!-- pa id=wish0001 -->\r\n- ⬜ new wish\r\n");
+    expect(result).toEqual({ ok: true, revision: t.project()?.list.revision ?? "" });
+    const events = t.db.query("SELECT type, item_id, reason, payload_json FROM activity_events ORDER BY ts, type").all() as {
+      type: string; item_id: string; reason: string | null; payload_json: string;
+    }[];
+    expect(events.map(({ type, item_id, reason }) => ({ type, item_id, reason }))).toEqual(expect.arrayContaining([
+      { type: "undone", item_id: "wish0002", reason: "deleted_by_user" },
+      { type: "applied", item_id: "wish0001", reason: null },
+    ]));
+    expect(JSON.parse(events.find((event) => event.type === "applied")!.payload_json)).toMatchObject({ kind: "wish.set", status: "done" });
+  });
+
+  test("a write holds merges back like item edits until the editor ends", async () => {
+    const t = setup({ reply: () => "# Chat wishes\n\n## Meetings\n\n- ⬜ from chat\n" });
+    seed(t.root, "# Chat wishes\n\n## Meetings\n\n- ⬜ record meetings\n");
+    await t.wishes.capture();
+    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
+    const revision = t.project()?.list.revision ?? null;
+    expect(t.wishes.writeWishesFile(t.root, "session-1", revision, "# Chat wishes\n\n## Meetings\n\n- ✅ record meetings\n")).toMatchObject({ ok: true });
+    expect(t.wishes.requestFold(t.root)).toBe("editing");
+    await t.wishes.fold();
+    expect(t.prompts.length).toBe(0);
+    expect(readFileSync(path(t.root), "utf8")).toBe("# Chat wishes\n\n## Meetings\n\n- ✅ record meetings\n");
+  });
+});

@@ -979,3 +979,49 @@ describe("pa-backend startup", () => {
     expect(await new Response(invalid.stderr).text()).toContain("config_invalid");
   }, 15000);
 });
+
+describe("whole-file sheet writes", () => {
+  test("todos file write is revision-guarded, keeps CRLF and logs item changes", async () => {
+    const h = harness();
+    mkdirSync(join(h.alpha, ".todos"));
+    const file = join(h.alpha, ".todos", "README.md");
+    writeFileSync(file, "- [ ] Ship it <!-- pa id=ship0001 -->\r\n- [ ] Old task\r\n");
+    const list = async () => (await (await h.call("/api/todos")).json()) as { projects: { root: string; revision: string }[] };
+    const { root, revision } = (await list()).projects[0]!;
+    const session = "sheet-session-1";
+    const text = "- [x] Ship it <!-- pa id=ship0001 -->\n- [ ] New task\n";
+    const send = (body: object) => h.send("POST", "/api/todos/file", { root, session, revision, text, ...body });
+    expect([(await send({})).status, readFileSync(file, "utf8")]).toEqual([409, "- [ ] Ship it <!-- pa id=ship0001 -->\r\n- [ ] Old task\r\n"]);
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    expect((await send({ root: "/elsewhere" })).status).toBe(404);
+    const unknown = await send({ file: ".todos/other.md" });
+    expect([unknown.status, await unknown.json()]).toEqual([404, { error: "unknown_file" }]);
+    const minted = await send({ text: `${text}- [ ] Sneaky <!-- pa id=abcd9999 -->\n` });
+    expect([minted.status, await minted.json()]).toEqual([422, { error: "unsupported", reason: "new_marker" }]);
+    const fence = await send({ text: `${text}\`\`\`\nopen fence\n` });
+    expect([fence.status, await fence.json()]).toEqual([422, { error: "unsupported", reason: "unparseable" }]);
+    const stale = await send({ revision: "0".repeat(16) });
+    expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
+    expect(readFileSync(file, "utf8")).toBe("- [ ] Ship it <!-- pa id=ship0001 -->\r\n- [ ] Old task\r\n");
+
+    const ok = await send({});
+    expect(ok.status).toBe(200);
+    const written = readFileSync(file, "utf8");
+    expect(written).toBe("- [x] Ship it <!-- pa id=ship0001 -->\r\n- [ ] New task\r\n");
+    const next = (await list()).projects[0]!.revision;
+    expect(await ok.json()).toEqual({ revision: next });
+    const again = await send({ revision: next });
+    expect([again.status, await again.json()]).toEqual([200, { revision: next }]);
+
+    const events = readProjectLog(h.alpha, [h.root]).map(({ event }) => event);
+    expect(events).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "stored", source: expect.objectContaining({ kind: "app", session }), items: [
+        { id: "ship0001", kind: "todo.set", file: ".todos/README.md", text: "Ship it", done: true, status: "done" },
+        { id: expect.any(String), kind: "todo.set", file: ".todos/README.md", text: "New task" },
+      ] }),
+      expect.objectContaining({ type: "applied", itemId: "ship0001", kind: "todo.set", status: "done" }),
+    ]));
+    expect(await (await h.send("POST", "/api/todos/edit/end", { session })).json()).toEqual({ ok: true });
+    expect((await send({ revision: next })).status).toBe(409);
+  });
+});

@@ -17,10 +17,11 @@
 - **Health, config & SSE:** `GET /api/health`, `GET /api/doctor`, `GET/PUT /api/config`, `GET/PUT /api/routes`, `GET /api/secrets/status`, `POST /api/onboarding/complete`, `GET /api/events` (SSE via `packages/backend/src/api/events.ts`).
 - **Meetings & triage:** `GET /api/inbox`, `GET /api/history`, `GET /api/meetings/projects`, `GET /api/meetings/:noteId`, `POST /api/meetings/sync`, `POST /api/meetings/dry-run`, `POST /api/meetings/:noteId/retry`, `POST /api/triage/:id/apply`.
 - **Wishes & project tree:**
-  - `GET /api/chat-wishes`, `POST /api/chat-wishes/fold`, `POST /api/chat-wishes/edit/(begin|touch|end)`, `POST /api/chat-wishes/wishes` (alias `POST /api/chat-wishes/items`), `POST /api/chat-wishes/projects`, `POST /api/chat-wishes/projects/remove`.
+  - `GET /api/chat-wishes`, `POST /api/chat-wishes/fold`, `POST /api/chat-wishes/edit/(begin|touch|end)`, `POST /api/chat-wishes/wishes` (alias `POST /api/chat-wishes/items`), `POST /api/chat-wishes/file`, `POST /api/chat-wishes/projects`, `POST /api/chat-wishes/projects/remove`.
   - `POST /api/projects/parent`, `GET/POST /api/projects/parent-suggestions`.
 - **To-Dos & Activity:**
-  - `GET /api/todos`, `POST /api/todos/edit/(begin|touch|end)`, `POST /api/todos/items`.
+  - `GET /api/todos`, `POST /api/todos/edit/(begin|touch|end)`, `POST /api/todos/items`, `POST /api/todos/file`.
+  - Sheet writes (`/api/todos/file`, `/api/chat-wishes/file`, `packages/backend/src/core/sheetFile.ts`): `{ root, session, revision, text, file? }` replaces the whole file under the edit lease and list revision; `200 { revision }`, `409 stale|not_editing`, `422 { error: "unsupported", reason }`, `404 unknown_root|unknown_file`.
   - `GET /api/activity`, `POST /api/activity/undo`.
 - **Threads & voice:**
   - `GET/POST /api/threads`, `GET /api/threads/:id`, `POST /api/threads/:id/messages`, `PUT /api/threads/:id/category`, `PUT /api/threads/voice-target`, `GET/POST/PATCH/DELETE /api/thread-categories`.

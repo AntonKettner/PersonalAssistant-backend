@@ -1,5 +1,6 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPaMarkerComment, parseTrailingMarker } from "../core/markers";
+import { diffSheetItems } from "../core/sheetFile";
 import {
   collectHtmlComments,
   inspectWishSubBullets,
@@ -526,3 +527,17 @@ function applyOne(markdown: string, edit: WishEdit): string {
 
 // An edit names its wish by line and current text; the caller also checks the file revision it was made against.
 export const applyWishEdit = applyOne;
+
+type WishRow = { id: string | null; text: string; status: WishStatus };
+
+// Wishes of a file as diff rows; only an id the line's own trailing marker carries counts as a PA id.
+function wishRows(markdown: string): WishRow[] {
+  const lines = markdown.split(/\r?\n/);
+  return parseWishes(markdown).sections.flatMap((section) => section.wishes).map((wish) => {
+    const markerId = parseTrailingMarker(lines[wish.line - 1] ?? "").marker?.id;
+    return { id: markerId && markerId === wish.id ? markerId : null, text: wish.textMd, status: wish.status };
+  });
+}
+
+// What a whole-file write did to each wish, for the activity log.
+export const wishFileChanges = (before: string, after: string) => diffSheetItems(wishRows(before), wishRows(after));
