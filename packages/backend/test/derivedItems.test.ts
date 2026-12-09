@@ -93,6 +93,7 @@ describe("derived items", () => {
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace("  - Follow the OS setting\n", "  - Follow the OS setting\n  - Note: mine\n")))).toBeNull();
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace("(<t3://thread/t-1>)", "(<https://example.com>)")))).toBeNull();
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace(" ([Chat](<t3://thread/t-1>))", "")))).toBeNull();
+    expect(derivedWishFrom(derived, wishId, wishOf(file.replace(" <!-- pa id=", " <!-- pa id=extra0001 --> <!-- pa id=")))).toBeNull();
   });
 
   test("a headline that starts with an emoji reads back as written, and a meeting's current title wins over the logged one", () => {

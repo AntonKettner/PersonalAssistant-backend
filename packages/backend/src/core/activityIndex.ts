@@ -500,7 +500,7 @@ export function derivedTodoFrom(items: DerivedItems, itemId: string, current: De
 export function derivedWishFrom(items: DerivedItems, itemId: string, current: { textMd: string; note: string | null }): DerivedFrom | null {
   const item = items.get(itemId);
   if (item?.kind !== "wish" || current.note?.trim()) return null;
-  const headline = oneLine(parseTrailingMarker(current.textMd).text);
+  const headline = oneLine(current.textMd);
   return item.headline !== null && oneLine(item.headline) === headline ? item.from : null;
 }
 

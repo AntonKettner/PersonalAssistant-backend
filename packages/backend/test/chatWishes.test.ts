@@ -742,6 +742,22 @@ describe("chat wishes editing", () => {
     expect(wish().derivedFrom).toBeUndefined();
   });
 
+  test("a wish line copied with its marker leaves neither copy marked", async () => {
+    const t = setup({ reply: (prompt) => [wishAddItem(prompt, "Show a checkmark in the export")] });
+    write(t.root, "# Chat wishes\n");
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "show a checkmark" }]);
+    await t.wishes.capture();
+    t.age(3 * 60_000);
+    await t.wishes.fold();
+    const wishes = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap((section) => section.wishes);
+    expect(wishes().map((wish) => wish.derivedFrom?.kind ?? null)).toEqual(["thread"]);
+    const file = read(t.root);
+    const line = file.split("\n").find((text) => text.includes("<!-- pa id="))!;
+    write(t.root, file.replace(line, `${line}\n${line}`));
+    expect(wishes().map((wish) => wish.derivedFrom ?? null)).toEqual([null, null]);
+  });
+
   test("an edit pauses merging until every editor is done, and incoming messages keep queueing", async () => {
     const t = setup({ reply: () => "# Chat wishes\n\n## Meetings\n\n- ⬜ record meetings\n- 🟡 name speakers\n- ⬜ new wish\n" });
     const edit = editor(t);

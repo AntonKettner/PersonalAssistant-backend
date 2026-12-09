@@ -845,12 +845,12 @@ export function createChatWishes(options: {
     const derived = listDerivedItems(db, projectId);
     if (derived.size === 0) return list;
     // A marker id pasted onto a second line is the user's copy, so neither line is marked.
-    const markerIds = list.sections.flatMap((section) => section.wishes.map((wish) => parseTrailingMarker(wish.textMd).marker?.id ?? wish.id));
+    const markerIds = list.sections.flatMap((section) => section.wishes.flatMap((wish) => (wish.markerId ? [wish.markerId] : [])));
     const copied = new Set(markerIds.filter((id, index) => markerIds.indexOf(id) !== index));
     const sections = list.sections.map((section) => ({
       ...section,
       wishes: section.wishes.map((wish) => {
-        const from = copied.has(wish.id) ? null : derivedWishFrom(derived, wish.id, wish);
+        const from = wish.markerId && copied.has(wish.markerId) ? null : derivedWishFrom(derived, wish.id, wish);
         return from ? { ...wish, derivedFrom: from } : wish;
       }),
     }));
