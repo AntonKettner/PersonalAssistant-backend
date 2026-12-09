@@ -982,4 +982,33 @@ describe("AI-derived marker on GET /api/todos", () => {
     await edit({ text: "Share the final slides" });
     expect((await derivedOf()).meet0001).toBeNull();
   });
+
+  test("a meeting to-do copied within or across to-do files leaves every copy unmarked", async () => {
+    const h = makeEnv("pa-derived-copy-");
+    mkdirSync(join(h.alpha, ".todos"), { recursive: true });
+    mkdirSync(join(h.alpha, PA_DIR), { recursive: true });
+    writeFileSync(join(h.alpha, PA_CONFIG_FILE), stringify({ id: "alpha", map: { todo_target: ".todos/README.md", todos: [".todos/README.md", ".todos/backlog.md"] } }));
+    writeFileSync(join(h.alpha, ".todos", "backlog.md"), "");
+    writeFileSync(join(h.alpha, ".todos", "README.md"), "- [ ] Typed by hand <!-- pa id=hand0001 -->\n");
+    await h.writer.storeAndApply({
+      projectId: "alpha",
+      source: { kind: "meeting", noteId: 3, title: "Planning", occurredAt: new Date().toISOString() },
+      adopt: true,
+      items: [{ id: "meet0001", kind: "todo.add", file: ".todos/README.md", text: "Share the slides" }],
+    });
+    type Listed = { projects: { items: { id: string; file?: string; derivedFrom?: { kind: string } }[] }[] };
+    const marks = async () =>
+      ((await (await h.call("/api/todos")).json()) as Listed).projects[0]!.items
+        .filter((item) => item.id === "meet0001")
+        .map((item) => [item.file ?? null, item.derivedFrom?.kind ?? null]);
+    expect(await marks()).toEqual([[".todos/README.md", "meeting"]]);
+    const line = readFileSync(join(h.alpha, ".todos", "README.md"), "utf8").split("\n").find((text) => text.includes("meet0001"))!;
+    writeFileSync(join(h.alpha, ".todos", "backlog.md"), `${line}\n`);
+    expect((await marks()).map(([, kind]) => kind)).toEqual([null, null]);
+    const readme = readFileSync(join(h.alpha, ".todos", "README.md"), "utf8");
+    writeFileSync(join(h.alpha, ".todos", "README.md"), `${readme}${line}\n`);
+    const copied = await marks();
+    expect(copied.length).toBe(1);
+    expect(copied.every(([, kind]) => kind === null)).toBe(true);
+  });
 });
