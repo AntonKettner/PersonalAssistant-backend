@@ -12,7 +12,7 @@ import {
   wishHeadlineWithSource,
 } from "./activityLog";
 import { parseWishes } from "../automations/wishesMarkdown";
-import { parseTrailingMarker, sanitizeWishIds } from "./markers";
+import { sanitizeWishIds } from "./markers";
 
 export const TIMELINE_CLEAR_SENTINEL = "__timeline_clear__";
 
@@ -418,11 +418,13 @@ export type DerivedTodoCheck = { text: string; note: string | null; wishIds: rea
 type WrittenRecord = Omit<WrittenTodo, "from"> | Omit<WrittenWish, "from">;
 type Written = { creator: Creator; items: ReadonlyMap<string, WrittenRecord> };
 
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+
 // The headline the parser reads back from the line the writer adds.
 function writtenHeadline(text: string, source: SourceRef): string | null {
-  const body = wishHeadlineWithSource(text.replace(/\s+/g, " ").trim(), source);
+  const body = wishHeadlineWithSource(oneLine(text), source);
   const [wish] = parseWishes(`- ⬜ ${body} <!-- pa id=headline -->\n`).sections.flatMap((section) => section.wishes);
-  return wish ? parseTrailingMarker(wish.textMd).text : null;
+  return wish ? wish.textMd : null;
 }
 
 // Stored events never change, so each one is parsed once per database.
@@ -485,7 +487,6 @@ export function listDerivedItems(db: Database, projectId: string): DerivedItems 
   return derived;
 }
 
-const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const sameIds = (a: readonly string[], b: readonly string[]) => [...new Set(a)].sort().join("\0") === [...new Set(b)].sort().join("\0");
 
 // A to-do is PA's until the user rewords it or changes its note or wish links; a status change alone keeps it PA's.

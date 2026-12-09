@@ -81,6 +81,10 @@ describe("derived items", () => {
     const derived = listDerivedItems(db, "alpha");
     expect(derivedTodoFrom(derived, "td2", todo("Book a room"))).toEqual(fromMeeting);
     expect(derived.has("td1")).toBe(false);
+    indexLogEvents(db, "alpha", [
+      { v: 1, eventId: "u1", type: "undone", ts: at, source: app, itemId: wishId, itemKind: "wish.add", file: wishesFile, reason: "undone_by_user" },
+    ]);
+    expect(listDerivedItems(db, "alpha").has(wishId)).toBe(false);
   });
 
   test("a wish stays PA's while its headline and note read as the writer wrote them", () => {

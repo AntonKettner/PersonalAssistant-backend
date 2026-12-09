@@ -752,6 +752,7 @@ describe("chat wishes editing", () => {
     await t.wishes.fold();
     const wishes = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap((section) => section.wishes);
     expect(wishes().map((wish) => wish.derivedFrom?.kind ?? null)).toEqual(["thread"]);
+    expect(wishes().some((wish) => "markerId" in wish)).toBe(false);
     const file = read(t.root);
     const line = file.split("\n").find((text) => text.includes("<!-- pa id="))!;
     write(t.root, file.replace(line, `${line}\n${line}`));

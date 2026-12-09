@@ -843,15 +843,15 @@ export function createChatWishes(options: {
 
   function markDerivedWishes(projectId: string, list: WishList): WishList {
     const derived = listDerivedItems(db, projectId);
-    if (derived.size === 0) return list;
     // A marker id pasted onto a second line is the user's copy, so neither line is marked.
     const markerIds = list.sections.flatMap((section) => section.wishes.flatMap((wish) => (wish.markerId ? [wish.markerId] : [])));
     const copied = new Set(markerIds.filter((id, index) => markerIds.indexOf(id) !== index));
     const sections = list.sections.map((section) => ({
       ...section,
       wishes: section.wishes.map((wish) => {
-        const from = wish.markerId && copied.has(wish.markerId) ? null : derivedWishFrom(derived, wish.id, wish);
-        return from ? { ...wish, derivedFrom: from } : wish;
+        const { markerId, ...rest } = wish;
+        const from = markerId && copied.has(markerId) ? null : derivedWishFrom(derived, wish.id, wish);
+        return from ? { ...rest, derivedFrom: from } : rest;
       }),
     }));
     return { ...list, sections };

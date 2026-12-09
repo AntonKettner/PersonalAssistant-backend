@@ -365,16 +365,25 @@ export function createApi(deps: ApiDeps) {
     const path = resolveSafePath(join(project.root, targetRel), project.root, roots, homeDir);
     return { path, redirected: path !== join(resolveSafePath(project.root, project.root, roots, homeDir), targetRel) };
   }
-  function markDerivedTodos(project: TodosProject): TodosProject {
+  // Counts each raw pa marker id per listed to-do file, before parsing makes copied ids unique.
+  function countRawMarkers(counts: Map<string, Map<string, number>>, listedPath: string, text: string): void {
+    const perFile = new Map<string, number>();
+    for (const { marker } of parseTodoLines(text, "Todos file").tasks) {
+      if (marker?.id) perFile.set(marker.id, (perFile.get(marker.id) ?? 0) + 1);
+    }
+    counts.set(listedPath, perFile);
+  }
+
+  function markDerivedTodos(project: TodosProject, rawMarkers: ReadonlyMap<string, ReadonlyMap<string, number>>): TodosProject {
     const derived = listDerivedItems(db, project.projectId);
     if (derived.size === 0) return project;
-    // A to-do copied into a second row is the user's doing, so neither copy is marked.
-    const seen = new Map<string, number>();
-    for (const item of project.items) seen.set(item.id, (seen.get(item.id) ?? 0) + 1);
+    // A marker copied onto a second row, in any of the project's files, is the user's doing, so no copy is marked.
+    const files = new Set([project.path, ...project.items.map((item) => (item.file ? join(project.root, item.file) : project.path))]);
+    const copies = (id: string) => [...files].reduce((sum, path) => sum + (rawMarkers.get(path)?.get(id) ?? 0), 0);
     return {
       ...project,
       items: project.items.map((item) => {
-        const from = seen.get(item.id) !== 1 ? null : derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
+        const from = copies(item.id) !== 1 ? null : derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
         return from ? { ...item, derivedFrom: from } : item;
       }),
     };
@@ -697,6 +706,7 @@ export function createApi(deps: ApiDeps) {
     }],
     ["GET", /^\/api\/todos$/, () => {
       const roots = allowedRoots();
+      const rawMarkers = new Map<string, Map<string, number>>();
       return json(TodosResponseSchema.parse({
         version: 1,
         observedAt: new Date().toISOString(),
@@ -707,9 +717,12 @@ export function createApi(deps: ApiDeps) {
             const row = meetingById.get(noteId);
             return row ? { title: row.title, createdAt: sqliteUtcToIso(row.note_created_at) } : null;
           },
-          onFileRead: (listedPath, revision, text) => revisionSnapshots.record(listedPath, revision, text),
+          onFileRead: (listedPath, revision, text) => {
+            revisionSnapshots.record(listedPath, revision, text);
+            countRawMarkers(rawMarkers, listedPath, text);
+          },
           onMultiFileRead: (primaryPath, primaryRev, secTexts) => revisionSnapshots.recordSecondaryTexts(primaryPath, primaryRev, secTexts),
-        }).map(markDerivedTodos),
+        }).map((project) => markDerivedTodos(project, rawMarkers)),
       }));
     }],
     ["POST", /^\/api\/todos\/edit\/(begin|touch|end)$/, async (request, [action = ""]) => {
