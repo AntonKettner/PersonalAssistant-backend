@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   type ApiError, ApiErrorSchema, DoctorResponseSchema, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
-  MeetingActionsResponseSchema, MeetingDetailResponseSchema, ProvidersResponseSchema, RoutesResponseSchema, type SseEvent, TodosResponseSchema,
+  MeetingActionsResponseSchema, MeetingDetailResponseSchema, ProvidersResponseSchema, RoutesResponseSchema, type SseEvent, TodosResponseSchema, type WorkChangeScope,
 } from "@pa/shared";
 import { stringify } from "yaml";
 import { createEventHub } from "../src/api/events";
@@ -58,7 +58,11 @@ function harness(wishes?: { complete: Complete; discoveryFails: () => boolean },
     seen.push(event);
     hub.notify(event);
   };
-  const events = { ...hub, notify };
+  const changed: WorkChangeScope[][] = [];
+  const events = { ...hub, notify, workChanged: (scopes: readonly WorkChangeScope[]) => {
+    changed.push([...scopes]);
+    hub.workChanged(scopes);
+  } };
   const settings = loadSettings({ configDir, stateDir, homeDir: root }, () => {}, notify);
   const db = openState(stateDir);
   const providers = createProviderRunner({ db, config: () => settings.get().config });
@@ -99,7 +103,7 @@ function harness(wishes?: { complete: Complete; discoveryFails: () => boolean },
   const call = (path: string, init: RequestInit = {}) => fetch(`http://localhost${path}`, { ...init, unix: socket });
   const send = (method: string, path: string, body: unknown, headers: Record<string, string> = {}) =>
     call(path, { method, body: JSON.stringify(body), headers: { "content-type": "application/json", ...headers } });
-  return { root, alpha, stateDir, configPath, routesPath, socket, db, settings, watcher, seen, scripts, logs, call, send, chatWishes };
+  return { root, alpha, stateDir, configPath, routesPath, socket, db, settings, watcher, seen, changed, scripts, logs, call, send, chatWishes };
 }
 
 async function expectError(response: Response, status: number, code: ApiError["error"]["code"]) {
@@ -1003,6 +1007,7 @@ describe("whole-file sheet writes", () => {
     const stale = await send({ revision: "0".repeat(16) });
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
     expect(readFileSync(file, "utf8")).toBe("- [ ] Ship it <!-- pa id=ship0001 -->\r\n- [ ] Old task\r\n");
+    expect(h.changed).toEqual([]);
 
     const ok = await send({});
     expect(ok.status).toBe(200);
@@ -1012,6 +1017,7 @@ describe("whole-file sheet writes", () => {
     expect(await ok.json()).toEqual({ revision: next });
     const again = await send({ revision: next });
     expect([again.status, await again.json()]).toEqual([200, { revision: next }]);
+    expect(h.changed).toEqual([["todos"]]);
 
     const events = readProjectLog(h.alpha, [h.root]).map(({ event }) => event);
     expect(events).toEqual(expect.arrayContaining([
@@ -1036,14 +1042,17 @@ describe("whole-file sheet writes", () => {
     expect((await h.send("POST", "/api/chat-wishes/edit/begin", { root, session })).status).toBe(200);
     const fence = await send({ text: `${text}\n\`\`\`\nopen\n` });
     expect([fence.status, await fence.json()]).toEqual([422, { error: "unsupported", reason: "unparseable" }]);
+    expect(h.changed).toEqual([]);
     const created = await send({});
     expect(created.status).toBe(200);
     const { revision } = (await created.json()) as { revision: string };
+    expect((await send({ revision })).status).toBe(200);
     expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).toBe(text);
     const listed = (await (await h.call("/api/chat-wishes")).json()) as { projects: { root: string; list: { revision: string } }[] };
     expect(listed.projects.find((project) => project.root === root)?.list.revision).toBe(revision);
     const stale = await send({ text: `${text}- ⬜ second\n` });
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
+    expect(h.changed).toEqual([["wishes", "todos"]]);
   });
 
   test("a todos sheet keeps one history copy per session for a .personal-assistant file", async () => {

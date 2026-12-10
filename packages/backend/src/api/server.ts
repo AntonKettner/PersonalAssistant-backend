@@ -969,7 +969,10 @@ export function createApi(deps: ApiDeps) {
           },
         );
       });
-      if (result.ok) return json({ revision: result.revision });
+      if (result.ok) {
+        if (result.revision !== revision) events.workChanged(["todos"]);
+        return json({ revision: result.revision });
+      }
       if (result.error === "unknown_file") return json({ error: "unknown_file" }, 404);
       return result.error === "unsupported" ? json({ error: "unsupported", reason: result.reason }, 422) : json({ error: result.error }, 409);
     }],
@@ -1010,7 +1013,10 @@ export function createApi(deps: ApiDeps) {
       const registryEntry = watcher.registry.list(true).find((entry) => sameRoot(entry.root, root));
       const lockKey = registryEntry ? registryEntry.id : `root:${root}`;
       const result = await watcher.locks.withProject(lockKey, () => automation.writeWishesFile(root, session, revision, text));
-      if (result.ok) return json({ revision: result.revision });
+      if (result.ok) {
+        if (result.revision !== revision) events.workChanged(["wishes", "todos"]);
+        return json({ revision: result.revision });
+      }
       if (result.error === "unsupported") return json({ error: "unsupported", reason: result.reason }, 422);
       return json({ error: result.error }, result.error === "unknown_root" ? 404 : 409);
     }],
