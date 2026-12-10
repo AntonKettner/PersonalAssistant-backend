@@ -125,7 +125,8 @@ type ChatWishesProject = WishesProject & {
   manual: boolean;
   editing: boolean;
   eligible: boolean;
-  list: WishList;
+  /** `path` is the absolute wishes file the list was read from, after any config.yaml override. */
+  list: WishList & { path: string | null };
   cache: { pending: number; oldestAt: string | null };
   merge: MergeStatus;
   health: "ok" | "merging" | "queued" | "problem";
@@ -1040,7 +1041,7 @@ export function createChatWishes(options: {
       const { lastFailure: _lastFailure, ...status } = stored;
       return {
         ...project, ...treeFields, manual: added, editing: editing(root), eligible: false,
-        list: { state: "unreadable", updatedAt: null, revision: null, ...emptyWishes() },
+        list: { state: "unreadable", updatedAt: null, revision: null, path: null, ...emptyWishes() },
         cache: { pending: 0, oldestAt: null }, merge: { ...status, running: folds.has(root), nextEligibleAt: null },
         health: "problem", healthReason: "unreadable",
       };
@@ -1083,7 +1084,7 @@ export function createChatWishes(options: {
     }
     const health = running ? "merging" : healthReason ? "problem" : eligible && pending.entries.length > 0 ? "queued" : "ok";
     return {
-      ...project, ...treeFields, manual: added, editing: editing(root), eligible, list,
+      ...project, ...treeFields, manual: added, editing: editing(root), eligible, list: { ...list, path: wishesAbs },
       cache: { pending: pending.entries.length, oldestAt },
       merge: { ...status, running, nextEligibleAt }, health, healthReason,
     };

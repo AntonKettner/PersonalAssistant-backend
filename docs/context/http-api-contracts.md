@@ -18,6 +18,7 @@
 - **Meetings & triage:** `GET /api/inbox`, `GET /api/history`, `GET /api/meetings/projects`, `GET /api/meetings/:noteId`, `POST /api/meetings/sync`, `POST /api/meetings/dry-run`, `POST /api/meetings/:noteId/retry`, `POST /api/triage/:id/apply`.
 - **Wishes & project tree:**
   - `GET /api/chat-wishes`, `POST /api/chat-wishes/fold`, `POST /api/chat-wishes/edit/(begin|touch|end)`, `POST /api/chat-wishes/wishes` (alias `POST /api/chat-wishes/items`), `POST /api/chat-wishes/file`, `POST /api/chat-wishes/projects`, `POST /api/chat-wishes/projects/remove`.
+  - `GET /api/chat-wishes` gives each project `list.path`: the absolute wishes file the list was read from (after a `.personal-assistant/config.yaml` `map.wishes` override), or `null` when it has none; the app's sheet opens that file first.
   - `POST /api/projects/parent`, `GET/POST /api/projects/parent-suggestions`.
 - **To-Dos & Activity:**
   - `GET /api/todos`, `POST /api/todos/edit/(begin|touch|end)`, `POST /api/todos/items`, `POST /api/todos/file`.

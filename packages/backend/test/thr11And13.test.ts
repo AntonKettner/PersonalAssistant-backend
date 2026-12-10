@@ -621,6 +621,24 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
     }
   }, 15_000);
 
+  test("GET /api/chat-wishes exposes each list's absolute wishes path, honouring a config.yaml override", async () => {
+    const env = makeFullApiEnv("pa-thr15-path-");
+    try {
+      mkdirSync(join(env.otherDir, ".personal-assistant"), { recursive: true });
+      mkdirSync(join(env.otherDir, "docs"), { recursive: true });
+      writeFileSync(join(env.otherDir, ".personal-assistant/config.yaml"), stringify({ map: { wishes: "docs/wishes.md" } }));
+      writeFileSync(join(env.otherDir, "docs/wishes.md"), "# Chat wishes\n\n## Core\n\n- ⬜ Custom wish <!-- pa id=w-custom -->\n");
+
+      const body = (await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse;
+      const listOf = (projectId: string) => body.projects.find((p) => p.projectId === projectId)!.list;
+      expect(listOf("suite").path).toBe(join(realpathSync(env.parentDir), ".chat-wishes/wishes.md"));
+      expect(listOf("gamma")).toMatchObject({ state: "ready", path: join(realpathSync(env.otherDir), "docs/wishes.md") });
+      expect(JSON.stringify(listOf("gamma").sections)).toContain("Custom wish");
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  });
+
   test("THR-13: cursor-based log sync skips unchanged files, paginates cleanly with default 30 limit, and filters multi-project + subprojects", async () => {
     const env = makeFullApiEnv("pa-thr13-act-");
     try {
