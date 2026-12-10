@@ -14,14 +14,36 @@ Source: user voice notes of 2026-11-28 after first look at the installed OpenWhi
 | MTG-5 | Meetings | [Rolling cache: record up to 2 h into the past (opt-in)](02-meetings/MTG-5-rolling-cache.md) | P1 |
 | MTG-6 | Meetings | [Short automatic meeting titles with an AI marker](02-meetings/MTG-6-auto-title.md) | P1 |
 | MTG-7 | Meetings | [Outlook attendees and automatic speaker names](02-meetings/MTG-7-attendees-speaker-names.md) | P1 |
+| MTG-8 | Meetings | [Meetings show where PA filed them](02-meetings/MTG-8-show-filed-location.md) | P1 |
+| MTG-9 | Meetings | [Detect WhatsApp calls and Google Meet in the browser](02-meetings/MTG-9-detect-whatsapp-and-web-meet.md) | P1 |
+| MTG-10 | Meetings | [Delete a meeting (trash next to Share + right-click)](02-meetings/MTG-10-delete-meeting.md) | P1 |
+| MTG-11 | Meetings | [Change a recorded meeting's filed directory/project + AI auto-chosen marker](02-meetings/MTG-11-change-filed-directory-and-ai-marker.md) | P1 |
+| MTG-12 | Meetings | [Simplify Meetings Inbox card UI (clear Keep action, less clutter, loading state)](02-meetings/MTG-12-simplify-meetings-inbox-ui.md) | P1 |
 | NAV-1 | Navigation | [Main tabs Meetings + Threads, everything else under Platform](03-navigation/NAV-1-navigation.md) | P0 |
 | THR-1 | Threads | [Voice commands attach to an existing or a new thread](04-threads/THR-1-voice-threads.md) | P1 |
 | THR-2 | Threads | [T3-style threads view with per-project categories](04-threads/THR-2-thread-categories.md) | P1 |
 | THR-3 | Threads | [Threads tab embeds T3 Code with a slim voice rail](04-threads/THR-3-embed-t3-code.md) | P1 |
+| THR-4 | Threads | [Chat wishes tab redesign (15 versions to choose from)](04-threads/THR-4-chat-wishes-redesign.md) | P2 |
+| THR-7 | Threads | [Project list: right-click menu instead of the "…" button](04-threads/THR-7-project-context-menu.md) | P1 |
+| THR-8 | Threads | [One project selection across Wishes and To-dos; no "All projects" row](04-threads/THR-8-shared-project-selection.md) | P1 |
+| THR-9 | Threads | [Wishes and To-dos share one toolbar: Threads/Meetings toggles, Checklist/Board](04-threads/THR-9-shared-list-toolbar.md) | P1 |
+| THR-10 | Threads | [Edit wishes and to-dos in place, looking the same while editing](04-threads/THR-10-inline-list-editing.md) | P0 |
+| THR-11 | Threads | [Three wish statuses with a note on what was done](04-threads/THR-11-wish-status-and-notes.md) | P1 |
+| THR-12 | Threads | [Sync paused as a pause icon on the edited row, then a short spinner](04-threads/THR-12-row-sync-indicator.md) | P2 |
+| THR-13 | Threads | [Activity loads slowly and uses its own flat project list](04-threads/THR-13-activity-speed-and-sidebar.md) | P1 |
+| THR-14 | Threads | [Keep tabs warm: instant switching between Threads, Wishes, To-dos, Activity](04-threads/THR-14-keep-tabs-warm.md) | P1 |
+| THR-15 | Threads | [Lists as one editable sheet with custom status markers (editor choice)](04-threads/THR-15-sheet-editor-and-status-markers.md) | P1 |
 | INS-1 | Insights | [Insights with STT, LLM and subscription telemetry](05-insights/INS-1-insights-telemetry.md) | P1 |
+| INS-2 | Insights | [Usage: remaining quota vs. elapsed window time (T3 Code style)](05-insights/INS-2-usage-pace-bars.md) | P1 |
 | LLM-1 | Language models | [Background LLM features on the installed Claude / Codex CLIs](08-language-models/LLM-1-subscription-providers.md) | P1 |
+| AST-4 | Assistant | [Voice input works with Soniox, closes on Option, one designed input box](09-assistant/AST-4-voice-input-provider-and-box.md) | P0 |
+| NAV-2 | Navigation | [App always starts on Home; title row reads Home](03-navigation/NAV-2-start-on-home.md) | P0 |
+| SET-1 | Settings | [Settings thoroughly searchable](10-settings/SET-1-settings-search.md) | P1 |
+| LLM-2 | Language models | [Provider runner can't find `claude` when started by the app](08-language-models/LLM-2-provider-cli-path.md) | P0 |
+| AST-5 | Assistant | [Home redesign (15 versions to choose from)](09-assistant/AST-5-home-redesign.md) | P1 |
 | BRD-1 | Branding/UI | [Rename to Personal Assistant + new logo](06-branding-ui/BRD-1-rename-logo.md) | P0 |
 | BRD-2 | Branding/UI | [Own look, accessible relevant tabs, better animations](06-branding-ui/BRD-2-look-animations.md) | P2 |
+| PRV-1 | Privacy | [Connected account emails blurred until clicked](11-privacy/PRV-1-blur-account-emails.md) | P1 |
 | REL-1 | Release | [Staging build with all issues verified](07-release/REL-1-staging.md) | P0 |
 
 ## Source and license rules for ports

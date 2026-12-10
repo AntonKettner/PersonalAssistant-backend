@@ -14,7 +14,7 @@ Main tabs: **Meetings** and **Threads**. Home, Insights, Chat, Upload, Dictionar
 - Keyboard-accessible navigation.
 
 ## Technical spec
-- `controlPanelNav.ts`: `ControlPanelView` gains `meetings`, `threads`; nav items get optional `children`; `ControlPanelSidebar.tsx` renders a collapsible **Platform** group (Home = dictation history, Insights, Chat, Upload, Dictionary, Integrations), expanded state in localStorage. Default view `meetings`.
+- `controlPanelNav.ts`: `ControlPanelView` gains `meetings`, `threads`; nav items get optional `children`; `ControlPanelSidebar.tsx` renders a collapsible **Platform** group (Home = dictation history, Insights, Chat, Upload, Dictionary, Integrations), expanded state in localStorage. Default view `meetings` (superseded by NAV-2: the app opens on Home, or the Start page chosen in Settings).
 - Top-bar title lookup (`ControlPanel.tsx` ~l.1304) flattens `children`; `personal-notes` remapped per MTG-1.
 - Hidden in this fork: Referral, WorkspaceSwitcher, leaderboard, plans/billing, workspace people/teamspaces, upgrade prompts (one flag, minimal hunks).
 - Keyboard: Cmd+1 Meetings, Cmd+2 Threads, Cmd+3 Platform; roving focus; visible focus rings.

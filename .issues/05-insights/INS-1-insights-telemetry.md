@@ -21,3 +21,6 @@ Insights is dull. Show much more telemetry, similar to T3 Code: speech usage by 
   - `GET /api/usage/history` ("Include Claude Code / Codex usage history", default off): incremental scan of session JSONL extracting only usage fields per record (content discarded immediately, never stored or logged), aggregated per day/provider/model, priced with the LiteLLM table (cached daily); only numeric aggregates persisted. Port of T3 Code's usage scan (MIT notice).
 - **InsightsView**: dictation stats kept; cards: subscription windows (bars + reset time), STT minutes by provider stacked realtime/async (day/week/month), app LLM tokens/cost by provider/model, agent usage history (when enabled). In-house SVG charts.
 - Tests: ledger writes from mocked sessions/LLM responses, window mappers, JSONL scanner on synthetic fixtures (asserts no content retained), toggles fail closed.
+
+## Change 2026-12-01
+Time range selector (Habermas Machine style, merged 53fd1ab6a): default is the **last 30 days**, not all time (user voice note). All time stays selectable.
