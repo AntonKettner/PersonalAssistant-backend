@@ -1,7 +1,7 @@
 ---
 id: THR-11
 title: Three wish statuses (to do, partly done, done) with a note on what was done
-status: draft
+status: in-progress (merged app e061e6c37, backend 08614270 + acbe64b3; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa + PersonalAssistant
 ---

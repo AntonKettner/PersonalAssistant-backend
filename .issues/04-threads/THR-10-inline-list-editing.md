@@ -1,7 +1,7 @@
 ---
 id: THR-10
 title: Edit wishes and to-dos in place — looks the same while editing
-status: draft
+status: in-progress (merged app e061e6c37; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P0
 repo: openwhispr-pa
 ---

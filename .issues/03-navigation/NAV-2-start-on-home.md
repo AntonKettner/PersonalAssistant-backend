@@ -1,7 +1,7 @@
 ---
 id: NAV-2
 title: App always starts on Home; nothing reads "Personal Assistant" where Home is meant
-status: in-progress (merged 32d05ffab, awaiting an installed build)
+status: in-progress (merged 32d05ffab; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P0
 repo: openwhispr-pa
 ---

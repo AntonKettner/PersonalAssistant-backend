@@ -1,7 +1,7 @@
 ---
 id: STT-4
 title: Dictation panel redesign (centered, top controls, 5-line scroll)
-status: in-progress (merged app 6d2c74168; awaiting an installed build)
+status: in-progress (merged app 6d2c74168; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P0
 repo: openwhispr-pa
 ---

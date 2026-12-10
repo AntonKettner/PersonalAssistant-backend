@@ -1,7 +1,7 @@
 ---
 id: PRV-1
 title: Connected account emails are blurred until clicked
-status: in-progress (merged 5234b2873, awaiting an installed build)
+status: in-progress (merged 5234b2873; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

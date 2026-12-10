@@ -1,7 +1,7 @@
 ---
 id: INS-2
 title: Claude / Codex / Gemini usage shows remaining quota against elapsed window time (T3 Code style)
-status: in-progress (merged 267b9ea22, awaiting an installed build)
+status: in-progress (merged 267b9ea22; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

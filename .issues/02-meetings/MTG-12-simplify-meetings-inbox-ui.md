@@ -1,7 +1,7 @@
 ---
 id: MTG-12
 title: Simplify Meetings Inbox card UI (clear Keep action, less clutter, loading state)
-status: draft
+status: in-progress (merged app 83679e56c; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

@@ -1,7 +1,7 @@
 ---
 id: THR-15
 title: Lists as one editable sheet with custom status list markers (editor choice)
-status: draft
+status: in-progress (first sheet slice merged app e061e6c37; CodeMirror sheet on branch full-t3/thr-15-codemirror, council/conservative merge in progress)
 priority: P1
 repo: openwhispr-pa + PersonalAssistant
 ---

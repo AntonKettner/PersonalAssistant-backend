@@ -1,7 +1,7 @@
 ---
 id: MTG-10
 title: Delete a meeting — trash button next to Share and right-click in the list, with confirmation
-status: in-progress (merged app 1ce31528d; awaiting an installed build)
+status: in-progress (merged app 1ce31528d; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

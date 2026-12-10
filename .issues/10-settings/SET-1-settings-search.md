@@ -1,7 +1,7 @@
 ---
 id: SET-1
 title: Settings are thoroughly searchable — every word on every settings page
-status: in-progress (merged 968995a8b, awaiting an installed build)
+status: in-progress (merged 968995a8b; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

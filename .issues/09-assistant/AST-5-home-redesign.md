@@ -1,7 +1,7 @@
 ---
 id: AST-5
 title: Home redesign — 15 versions that show what PA can do and what's going on
-status: in-progress
+status: in-progress (merged app 5ed0ea97b + home to-do actions c6a3d39a6; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

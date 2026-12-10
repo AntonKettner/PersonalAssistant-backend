@@ -1,7 +1,7 @@
 ---
 id: THR-9
 title: Wishes and To-dos share one toolbar — Threads/Meetings toggles, Checklist/Board
-status: draft
+status: in-progress (merged app 38548f0d6; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

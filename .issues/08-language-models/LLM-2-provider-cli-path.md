@@ -1,7 +1,7 @@
 ---
 id: LLM-2
 title: Provider runner can't find `claude` when the app starts pa-backend
-status: in-progress (merged b99910ca, awaiting an installed build)
+status: in-progress (merged b99910ca; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P0
 repo: PersonalAssistant
 ---

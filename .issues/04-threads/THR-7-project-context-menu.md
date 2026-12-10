@@ -1,7 +1,7 @@
 ---
 id: THR-7
 title: Project list — right-click menu instead of the "…" button
-status: draft
+status: in-progress (merged app 88f07ce1f; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

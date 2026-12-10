@@ -1,7 +1,7 @@
 ---
 id: THR-13
 title: Activity loads slowly and uses its own flat project list
-status: draft
+status: in-progress (merged app 38548f0d6, backend 08614270; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa + PersonalAssistant
 ---

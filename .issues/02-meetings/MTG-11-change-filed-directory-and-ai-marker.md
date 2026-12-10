@@ -1,7 +1,7 @@
 ---
 id: MTG-11
 title: Change a recorded meeting's filed directory/project + AI auto-chosen marker
-status: draft
+status: in-progress (merged app 83679e56c, backend 34f9d481; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: both (PersonalAssistant + openwhispr-pa)
 ---

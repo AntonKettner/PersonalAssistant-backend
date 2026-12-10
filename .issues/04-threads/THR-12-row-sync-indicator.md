@@ -1,7 +1,7 @@
 ---
 id: THR-12
 title: "Sync paused" becomes a pause icon on the edited row, then a short spinner
-status: draft
+status: in-progress (merged app 88f07ce1f; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P2
 repo: openwhispr-pa
 ---

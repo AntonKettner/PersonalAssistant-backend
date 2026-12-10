@@ -1,7 +1,7 @@
 ---
 id: MTG-8
 title: Meetings show where PA filed them (project, path, sync status)
-status: in-progress (merged app 9ca54b325, backend 4ff9b9ca; awaiting an installed build)
+status: in-progress (merged app 9ca54b325, backend 4ff9b9ca; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa (+ PersonalAssistant API if needed)
 ---

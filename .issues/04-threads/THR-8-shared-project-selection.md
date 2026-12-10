@@ -1,7 +1,7 @@
 ---
 id: THR-8
 title: One project selection across Wishes and To-dos; no "All projects" row
-status: draft
+status: in-progress (merged app 38548f0d6; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---

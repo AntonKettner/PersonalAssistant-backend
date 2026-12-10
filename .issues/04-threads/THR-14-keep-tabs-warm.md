@@ -1,7 +1,7 @@
 ---
 id: THR-14
 title: Keep tabs warm — instant switching between Threads, Wishes, To-dos, Activity
-status: draft
+status: in-progress (merged app 88f07ce1f; in the 2026-12-10 installed build, awaiting on-screen verification)
 priority: P1
 repo: openwhispr-pa
 ---
