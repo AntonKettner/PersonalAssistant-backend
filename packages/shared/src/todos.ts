@@ -28,6 +28,7 @@ export const TodoItemSchema = z.object({
   editable: z.boolean().optional(),
   itemRevision: z.string().optional(),
   fileRevision: z.string().optional(),
+  snoozedUntil: z.string().nullable().optional(),
 });
 
 export const TodosProjectSchema = z.object({

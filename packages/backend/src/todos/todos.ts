@@ -1,9 +1,13 @@
 import { join } from "node:path";
 import { type TodoItem, type TodosProject, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { readRegularFile } from "../core/safety";
+import { markerSnooze } from "../core/markers";
 import { parseTaskLine, parseTodoLines } from "./parser";
 
 export const MAX_BYTES = 1024 * 1024;
+
+// Ids of unmarked or duplicated tasks are `<line>:<text>`; marker ids never contain a colon.
+const isMarkerId = (id: string) => !id.includes(":");
 
 export class TodosTooLargeError extends Error {}
 
@@ -19,11 +23,13 @@ export const todoItemRevision = (
   note: string | null = null,
   linkedWishIds: readonly string[] = [],
   wishCoverage: WishCoverage = "full",
+  snoozedUntil: string | null = null,
 ) => {
   const status: TodoStatus = typeof statusOrDone === "boolean" ? (statusOrDone ? "done" : "open") : statusOrDone;
+  const snooze = snoozedUntil ? `\0${snoozedUntil}` : "";
   return Bun.CryptoHasher.hash(
     "sha256",
-    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}`,
+    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}${snooze}`,
     "hex",
   ).slice(0, 16);
 };
@@ -66,7 +72,9 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
     const id = markerId && markerCounts.get(markerId) === 1 ? markerId : `${task.line}:${task.text}`;
     const noteId = task.marker?.noteId ?? null;
     const found = noteId === null ? null : meeting(noteId);
+    const snoozedUntil = markerSnooze(task.marker);
     return {
+      ...(snoozedUntil ? { snoozedUntil } : {}),
       id,
       line: task.line,
       text: task.text,
@@ -166,7 +174,10 @@ export function listTodos<T extends Project>(projects: readonly T[], deps: {
             ...item,
             file: relPath,
             editable: fileEditable,
-            itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage),
+            // Only a marker id resolves a per-item revision; an unmarked row edits against its file revision.
+            ...(isMarkerId(item.id)
+              ? { itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage, item.snoozedUntil ?? null) }
+              : {}),
             fileRevision: fileRev,
           });
         }

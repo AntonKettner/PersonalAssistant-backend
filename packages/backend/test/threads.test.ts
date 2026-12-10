@@ -187,7 +187,7 @@ describe("project binding", () => {
   });
 });
 
-function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects?: boolean } = {}) {
+function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects?: boolean; onStarted?: () => void } = {}) {
   const root = temp();
   const privat = join(root, "privat");
   const alpha = join(privat, "alpha");
@@ -207,7 +207,7 @@ function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects
   cleanups.push(() => db.close());
   let cli = options.cli ?? true;
   const t3 = createT3Cli({ cli: () => cli ? fake.cli : null, env: () => buildChildEnv() });
-  const service = createThreadService({ db, settings: () => settings, t3, homeDir: root, available: () => cli });
+  const service = createThreadService({ db, settings: () => settings, t3, homeDir: root, available: () => cli, onStarted: options.onStarted });
   const events: SseEvent[] = [];
   const scripts: string[][] = [];
   const posts: string[] = [];
@@ -444,5 +444,22 @@ describe("t3 background slot", () => {
     await Promise.all([first, waiter]);
     await newcomer;
     expect(order).toEqual(["waiter", "newcomer"]);
+  });
+});
+
+describe("thread start notice", () => {
+  test("waits for an index read begun after the start, even when one was already running", async () => {
+    let announced!: () => void;
+    const done = new Promise<void>((resolve) => { announced = resolve; });
+    const h = dispatchHarness({ onStarted: () => announced() });
+    h.fake.reply({ list: { stdout: [row("t-plan", "p-alpha", "Release plan")], sleep: 150 } });
+    const running = h.service.refresh();
+    const started = await h.service.startThread(h.alpha, "build it");
+    expect(started).toMatchObject({ status: "queued", threadId: "t-new" });
+    await done;
+    await running;
+    const calls = h.fake.calls();
+    const start = calls.find((call) => call.args[1] === "start")!;
+    expect(calls.some((call) => call.args[1] === "list" && call.started >= start.ended)).toBe(true);
   });
 });

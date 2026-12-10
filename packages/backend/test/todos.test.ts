@@ -79,3 +79,31 @@ describe("todos", () => {
     expect(sqliteUtcToIso(null)).toBeNull();
   });
 });
+
+describe("per-item revisions", () => {
+  const files: Record<string, string> = {
+    "/r/m/todos.md": "- [ ] Primary\n",
+    "/r/m/more.md": "- [ ] Marked <!-- pa id=abcd1234 -->\n- [ ] Unmarked\n",
+  };
+  const list = (more: string) =>
+    listTodos([{ projectId: "m", name: "M", root: "/r/m", todosPath: "todos.md", todoFiles: ["more.md"] }], {
+      target: ({ root }, relPath) => ({ path: `${root}/${relPath ?? "todos.md"}`, redirected: false }),
+      read: (path) => ({ text: path.endsWith("more.md") ? more : files[path]!, editable: true }),
+      meeting: () => null,
+    })[0]!.items;
+
+  test("only a marker id gets one, so an unmarked row edits against its file revision", () => {
+    const items = list(files["/r/m/more.md"]!);
+    expect(items.map((item) => [item.text, Boolean(item.itemRevision), Boolean(item.fileRevision)])).toEqual([
+      ["Primary", false, true],
+      ["Marked", true, true],
+      ["Unmarked", false, true],
+    ]);
+  });
+
+  test("a snooze change moves the item revision", () => {
+    const before = list(files["/r/m/more.md"]!)[1]!.itemRevision;
+    const after = list("- [ ] Marked <!-- pa id=abcd1234 snooze=2026-12-10T09:00:00Z -->\n- [ ] Unmarked\n")[1]!.itemRevision;
+    expect(after).not.toBe(before);
+  });
+});

@@ -1107,9 +1107,11 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
       note: todoNoteText.optional(),
       linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
       wishCoverage: z.enum(["full", "partial"]).optional(),
+      snoozedUntil: z.iso.datetime().nullable().optional(),
     })
     .refine(
       (edit) =>
+        edit.snoozedUntil !== undefined ||
         edit.done !== undefined ||
         edit.status !== undefined ||
         edit.text !== undefined ||
@@ -1269,6 +1271,9 @@ export const DoctorResponseSchema = z.object({
 });
 export type DoctorResponse = z.infer<typeof DoctorResponseSchema>;
 
+export const WorkChangeScopeSchema = z.enum(["todos", "wishes", "activity", "threads"]);
+export type WorkChangeScope = z.infer<typeof WorkChangeScopeSchema>;
+
 export const SseEventSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("dictation.state"),
@@ -1305,6 +1310,10 @@ export const SseEventSchema = z.discriminatedUnion("type", [
   }),
   z.object({
     type: z.literal("config.updated"),
+  }),
+  z.object({
+    type: z.literal("work.changed"),
+    scopes: z.array(WorkChangeScopeSchema).min(1),
   }),
   z.object({
     type: z.literal("routes.updated"),

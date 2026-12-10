@@ -42,6 +42,8 @@ export function createThreadService(options: {
   homeDir?: string;
   available: () => boolean;
   projects?: () => readonly CatalogProject[];
+  /** Runs once the index a started thread lands in has been re-read, so listeners see it. */
+  onStarted?: () => void;
   now?: () => number;
   ttlMs?: number;
 }) {
@@ -321,14 +323,24 @@ export function createThreadService(options: {
     }
   }
 
+  // A read already under way may have passed the project before the start, so the notice waits for a read begun after it.
+  function announceStarted() {
+    const before = inflight;
+    const after = before ? before.catch(() => {}).then(() => refresh()) : refresh();
+    void after.catch(() => {}).finally(() => options.onStarted?.());
+  }
+
   async function startThread(root: string, text: string): Promise<ThreadSendResponse> {
     try {
       const projectId = await ensureBound(root);
       const ack = await t3.start(projectId, text);
-      void refresh();
+      announceStarted();
       return { status: "queued", threadId: ack.threadId, message: "Thread started" };
     } catch (error) {
-      if (error instanceof T3Error && error.submitted) return { status: "unknown", threadId: null, message: UNKNOWN_NOTICE };
+      if (error instanceof T3Error && error.submitted) {
+        announceStarted();
+        return { status: "unknown", threadId: null, message: UNKNOWN_NOTICE };
+      }
       throw t3Failure(error);
     }
   }

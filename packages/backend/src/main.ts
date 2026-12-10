@@ -4,6 +4,7 @@ import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
 import { expandHome, getConfiguredRoots, isPlainPath } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
+import { onLogAppended } from "./core/activityLog";
 import { createChatWishes, type ManualProjects, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "./automations/chatWishes";
 import { PA_DIR } from "./core/fileMap";
 import { createApi, serveApi, VERSION } from "./api/server";
@@ -116,6 +117,7 @@ async function main() {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let server: ReturnType<typeof serveApi> | undefined;
   const events = createEventHub();
+  onLogAppended(() => events.workChanged(["todos", "wishes", "activity"]));
   try {
     privateDir(dirs.stateDir);
     const lockPath = join(dirs.stateDir, "backend.lock");
@@ -150,7 +152,11 @@ async function main() {
       settings = loadSettings(dirs, () => {
         log("settings.invalid");
         events.notify({ type: "hud.alert", message: "Settings file is invalid; keeping the last valid settings", level: "warning" });
-      }, events.notify);
+      }, (event) => {
+        events.notify(event);
+        // Any route change (PUT /api/routes, triage or reassign creating a project) changes which projects list to-dos.
+        if (event.type === "routes.updated") events.workChanged(["todos", "wishes"]);
+      });
     } catch {
       log("config_invalid");
       process.exitCode = EXIT_CONFIG;
@@ -202,7 +208,10 @@ async function main() {
       baseDir: () => { const dir = threadsConfig()?.t3_base_dir; return dir ? expandHome(dir, dirs.homeDir) : undefined; },
       model: threadsConfig,
     });
-    const threads = createThreadService({ db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null, projects });
+    const threads = createThreadService({
+      db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null, projects,
+      onStarted: () => events.workChanged(["threads"]),
+    });
     threads.start(shutdown.signal);
     // Registry projects bound to a T3 project, named by their T3 title.
     const discoverChatWishes: WishesDiscovery = () => {
@@ -277,6 +286,7 @@ async function main() {
     await watcher.drain();
   } finally {
     clearTimeout(timer);
+    onLogAppended(null);
     events.close();
     if (server) {
       await server.stop(true);

@@ -768,6 +768,10 @@ export function createApi(deps: ApiDeps) {
       const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
+      // A snooze only hides the to-do for a while: it is no user edit, so it neither logs nor takes ownership.
+      const snoozeOnly = edit.type === "set" && edit.snoozedUntil !== undefined && edit.done === undefined
+        && edit.status === undefined && edit.text === undefined && edit.note === undefined
+        && edit.linkedWishIds === undefined && edit.wishCoverage === undefined;
       const result = await watcher.locks.withProject(project.projectId, () => {
         const checkWritable = () => {
           const target = todoWriteTarget(project, requestedFile);
@@ -799,7 +803,7 @@ export function createApi(deps: ApiDeps) {
         const existingIds = getProjectKnownIds(db, project.projectId);
         const mayStampNewId =
           (edit.type === "add" && (edit.noteId !== undefined || (edit.linkedWishIds?.length ?? 0) > 0)) ||
-          (edit.type === "set" && (edit.linkedWishIds?.length ?? 0) > 0);
+          (edit.type === "set" && ((edit.linkedWishIds?.length ?? 0) > 0 || Boolean(edit.snoozedUntil)));
         if (mayStampNewId) {
           const seen = new Set([resolved.path]);
           for (const sibling of [resolved.freshMap.todo_target, ...resolved.freshMap.todos]) {
@@ -822,6 +826,7 @@ export function createApi(deps: ApiDeps) {
           homeDir,
           existingIds,
           isIndexedOwner: watcher.writer.ownerMatcherFor(project.projectId, resolved.relPath),
+          adoptOthers: !snoozeOnly,
         };
         let pendingStoredEventId: string | undefined;
         const ts = new Date().toISOString();
@@ -850,6 +855,7 @@ export function createApi(deps: ApiDeps) {
             adopt: adoptOptions,
             snapshots: revisionSnapshots,
             beforeWriteLog: (info) => {
+              if (snoozeOnly) return;
               const storedEventId = crypto.randomUUID();
               const storedEvent: ActivityEvent = { v: 1, eventId: storedEventId, type: "stored", ts, source, items: [todoLogItem(info, resolved.relPath)] };
               appendLogEvents(project.root, project.projectId, resolved.roots, [storedEvent], homeDir);
@@ -857,6 +863,7 @@ export function createApi(deps: ApiDeps) {
               pendingStoredEventId = storedEventId;
             },
             onWriteAborted: (info) => {
+              if (snoozeOnly) return;
               if (!pendingStoredEventId) return;
               const skippedEvent: ActivityEvent = {
                 v: 1,
@@ -874,6 +881,7 @@ export function createApi(deps: ApiDeps) {
               indexLogEvents(db, project.projectId, [skippedEvent]);
             },
             onApplied: (info) => {
+              if (snoozeOnly) return;
               const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
               const appliedEvent: ActivityEvent = {
                 v: 1,
@@ -894,6 +902,7 @@ export function createApi(deps: ApiDeps) {
           },
         );
       });
+      if (result === "ok" && snoozeOnly) events.workChanged(["todos"]);
       if (result === "ok") return json({ ok: true });
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],
@@ -989,7 +998,10 @@ export function createApi(deps: ApiDeps) {
       const registryEntry = watcher.registry.list(true).find((entry) => sameRoot(entry.root, root));
       const lockKey = registryEntry ? registryEntry.id : `root:${root}`;
       const result = await watcher.locks.withProject(lockKey, () => automation.editWish(root, session, revision, edit));
-      if (result === "ok") return json({ ok: true });
+      if (result === "ok") {
+        events.workChanged(["wishes", "todos"]);
+        return json({ ok: true });
+      }
       return json({ error: result }, result === "unknown_root" ? 404 : result === "unsupported" ? 422 : 409);
     }],
     ["POST", /^\/api\/chat-wishes\/file$/, async (request) => {
@@ -1006,11 +1018,14 @@ export function createApi(deps: ApiDeps) {
       const automation = chatWishesDeps();
       const { name, root } = z.object({ name: z.string().max(80), root: z.string().min(1).max(4096) }).parse(await readJson(request));
       const result = automation.addProject(name, root);
+      if (result === "ok") events.workChanged(["todos", "wishes"]);
       return result === "ok" ? json({ ok: true }, 201) : json({ error: result }, result === "exists" ? 409 : 400);
     }],
     ["POST", /^\/api\/chat-wishes\/projects\/remove$/, async (request) => {
       const { root } = z.object({ root: z.string() }).parse(await readJson(request));
-      return chatWishesDeps().removeProject(root) ? json({ ok: true }) : json({ error: "unknown_root" }, 404);
+      if (!chatWishesDeps().removeProject(root)) return json({ error: "unknown_root" }, 404);
+      events.workChanged(["todos", "wishes"]);
+      return json({ ok: true });
     }],
     ["POST", /^\/api\/projects\/parent$/, async (request) => {
       const { projectId, parentId, reset } = ProjectParentRequestSchema.parse(await readJson(request));
@@ -1021,6 +1036,7 @@ export function createApi(deps: ApiDeps) {
       }
       const updated = watcher.registry.list(true).find((entry) => entry.id === projectId);
       deps.parentSuggestions?.reconcileManualParent(projectId, updated?.parent ?? null);
+      events.workChanged(["todos", "wishes"]);
       return json(ProjectParentResponseSchema.parse({
         ok: true,
         projectId,
@@ -1042,6 +1058,7 @@ export function createApi(deps: ApiDeps) {
         const status = result.code === "cycle" || result.code === "conflict" ? 409 : 404;
         return json({ error: result.code, reason: result.reason }, status);
       }
+      if (action === "accept") events.workChanged(["todos", "wishes"]);
       return json(ParentSuggestionActionResponseSchema.parse(result));
     }],
     ["GET", /^\/api\/activity$/, (request) => {
