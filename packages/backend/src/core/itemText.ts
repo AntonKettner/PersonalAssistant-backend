@@ -75,7 +75,8 @@ function withoutSourceSuffix(text: string, sources: readonly string[]): string {
 function withoutTrailSegments(text: string): string {
   // Links are masked so a URL's path never reads as trail and gets cut out of its own link.
   const links: string[] = [];
-  const masked = text.replace(MARKDOWN_LINK, (link) => `\u0000${links.push(link) - 1}\u0000`);
+  const mask = (link: string) => `\u0000${links.push(link) - 1}\u0000`;
+  const masked = text.replace(MARKDOWN_LINK, mask).replace(/https?:\/\/[^\s)]+/g, mask);
   const segments = masked.split(SEGMENT_SPLIT);
   const cut = segments.findIndex((segment, index) => index > 0 && itemTextIssues(segment).length > 0);
   let out = cut < 0 ? masked : segments.slice(0, cut).join(" — ");

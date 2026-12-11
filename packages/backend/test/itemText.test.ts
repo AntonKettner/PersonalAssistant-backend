@@ -119,4 +119,7 @@ describe("thread extraction post-check", () => {
     expect(rejected.map((item) => item.reason)).toEqual(["technical_detail"]);
     expect(batches[0]?.items.map((item) => ("text" in item ? item.text : null))).toEqual(["CSV export", "Installed Dec 8"]);
   });
+  test("a bare URL is never cut as trail", () => {
+    expect(cleanItemTitle("Read the guide — https://example.com/src/a.ts")).toBe("Read the guide — https://example.com/src/a.ts");
+  });
 });
