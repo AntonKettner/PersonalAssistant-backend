@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
-import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES, itemTextIssues, keptPhrases, MAX_SUB_POINTS } from "./itemText";
+import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES, itemTextIssues, keptPhrases, MAX_SUB_POINTS, saysPhrase } from "./itemText";
 import { parseTrailingMarker } from "./markers";
 import { type Complete } from "./providers";
 
@@ -20,7 +20,7 @@ const NOTE = /^Note:\s/i;
 const LEADING_STATUS = /^(?:\[[ /xX]\]\s*|[✅🟡⬜🔁]️?\s*|[-*+#>]\s+)+/u;
 const LEGEND = /✅[^\n]*🟡[^\n]*⬜/u;
 const PA_COMMENT = /<!--\s*pa\b[^>]*-->/gi;
-const FROM_LINE = /^From \[([^\]\n]+)\]\([^)\n]*\):?[ \t]*$/;
+const FROM_LINE = /^From \[([^\]\n]+)\]\(<?([^)>\n]*)>?\):?[ \t]*$/;
 const indentOf = (line: string) => /^\s*/.exec(line)?.[0].length ?? 0;
 const bare = (line: string) => line.replace(/\r?\n$/, "");
 
@@ -35,13 +35,13 @@ type Plan = {
   block: { from: number; to: number; childIndent: string; lines: { kind: "keep" | "sub"; raw: string; text: string }[] } | null;
 };
 
-// The `From [title](url)` group line each line sits under; a heading ends the group.
-function fromTitles(lines: readonly string[]): (string | null)[] {
-  let current: string | null = null;
+// The title and URL of the `From [title](url)` group line each line sits under; a heading ends the group.
+function fromSources(lines: readonly string[]): string[][] {
+  let current: string[] = [];
   return lines.map((line) => {
-    if (/^#{1,6}\s/.test(line)) current = null;
+    if (/^#{1,6}\s/.test(line)) current = [];
     const from = FROM_LINE.exec(bare(line));
-    if (from) current = from[1]!.trim();
+    if (from) current = [from[1]!.trim(), from[2]!.trim()];
     return current;
   });
 }
@@ -49,7 +49,7 @@ function fromTitles(lines: readonly string[]): (string | null)[] {
 // One single-line item headline per parser item, with its sub-bullet block when it holds only plain one-line bullets.
 function planItems(lines: readonly string[], itemLines: readonly number[], sourceTitles: ReadonlyMap<string, readonly string[]>): Plan[] {
   const plans: Plan[] = [];
-  const groups = fromTitles(lines);
+  const groups = fromSources(lines);
   for (const line of itemLines) {
     const raw = bare(lines[line - 1] ?? "");
     const head = HEAD.exec(raw);
@@ -87,29 +87,40 @@ function planItems(lines: readonly string[], itemLines: readonly number[], sourc
       if (plain) block = { from: line, to, childIndent, lines: entries };
     }
     const id = parsed.marker?.id;
-    const sources = [...(id ? sourceTitles.get(id) ?? [] : []), ...(groups[line - 1] ? [groups[line - 1]!] : [])];
+    const sources = [...(id ? sourceTitles.get(id) ?? [] : []), ...(groups[line - 1] ?? [])];
     plans.push({ key: String(line), sources, line, prefix, title, tail, ending, block });
   }
   return plans;
 }
 
-const cleanSubs = (subs: readonly string[]) => [...new Set(subs.flatMap((text) => {
-  const clean = cleanSubPoint(text.replace(LEADING_STATUS, ""));
+const cleanSubs = (subs: readonly string[], sources: readonly string[]) => [...new Set(subs.flatMap((text) => {
+  const clean = cleanSubPoint(text.replace(LEADING_STATUS, ""), sources);
   return clean && !clean.includes("<!--") ? [clean] : [];
 }))];
 
-// The model's rewrite when it passes the post-check and keeps every due phrase and link, otherwise the deterministic clean.
-function settle(plan: Plan, rewrite: TidyRewrite | undefined): TidyRewrite {
+// The first `room` sub-points, except that one carrying a due phrase or link is never cut.
+function capSubs(subs: readonly string[], room: number): string[] {
+  let spare = room - subs.filter((sub) => keptPhrases(sub).length > 0).length;
+  return subs.filter((sub) => keptPhrases(sub).length > 0 || spare-- > 0);
+}
+
+// The final item: the model's rewrite, else the deterministic clean, else null (left as is) when neither passes the post-check and keeps every due phrase and link.
+function settle(plan: Plan, rewrite: TidyRewrite | undefined, room: number): TidyRewrite | null {
   const originalSubs = plan.block?.lines.filter((l) => l.kind === "sub").map((l) => l.text) ?? [];
   const originalIssues = new Set(itemTextIssues(plan.title));
-  const fallback = { title: cleanItemTitle(plan.title, plan.sources) || plan.title, subPoints: cleanSubs(originalSubs) };
-  if (!rewrite) return fallback;
-  const title = cleanItemTitle(rewrite.title, plan.sources).replace(LEADING_STATUS, "").trim();
-  if (!title || title.includes("<!--") || !itemTextIssues(title).every((issue) => originalIssues.has(issue))) return fallback;
-  const proposed = { title, subPoints: cleanSubs(rewrite.subPoints) };
-  const said = [proposed.title, ...proposed.subPoints].join("\n").toLowerCase();
-  const dropped = [plan.title, ...originalSubs].flatMap(keptPhrases).some((phrase) => !said.includes(phrase.toLowerCase()));
-  return dropped ? fallback : proposed;
+  const required = [plan.title, ...originalSubs].flatMap((text) => keptPhrases(text, plan.sources));
+  const candidates = [
+    rewrite && { title: cleanItemTitle(rewrite.title, plan.sources).replace(LEADING_STATUS, "").trim(), subPoints: rewrite.subPoints },
+    { title: cleanItemTitle(plan.title, plan.sources) || plan.title, subPoints: originalSubs },
+  ];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const item = { title: candidate.title, subPoints: plan.block ? capSubs(cleanSubs(candidate.subPoints, plan.sources), room) : [] };
+    if (!item.title || item.title.includes("<!--") || !itemTextIssues(item.title).every((issue) => originalIssues.has(issue))) continue;
+    const said = [item.title, ...item.subPoints].join("\n");
+    if (required.every((phrase) => saysPhrase(said, phrase))) return item;
+  }
+  return null;
 }
 
 function itemLines(text: string, kind: TidyListKind): number[] {
@@ -142,13 +153,15 @@ export async function tidyListText(
   const rewrites = compress && asked.length > 0 ? await compress(asked) : new Map<string, TidyRewrite>();
   const replaced = new Map<number, string[]>();
   for (const plan of plans) {
-    const { title, subPoints } = settle(plan, rewrites.get(plan.key));
+    const kept = plan.block?.lines.filter((l) => l.kind === "keep") ?? [];
+    const room = Math.max(0, MAX_SUB_POINTS - kept.filter((l) => !NOTE.test(l.text)).length);
+    const settled = settle(plan, rewrites.get(plan.key), room);
+    if (!settled) continue;
+    const { title, subPoints } = settled;
     replaced.set(plan.line - 1, [`${plan.prefix}${title}${plan.tail}${plan.ending}`]);
     if (!plan.block) continue;
-    const kept = plan.block.lines.filter((l) => l.kind === "keep");
-    const room = Math.max(0, MAX_SUB_POINTS - kept.filter((l) => !NOTE.test(l.text)).length);
     const eol = plan.ending || "\n";
-    const fresh = subPoints.slice(0, room).map((sub) => `${plan.block!.childIndent}- ${sub}${eol}`);
+    const fresh = subPoints.map((sub) => `${plan.block!.childIndent}- ${sub}${eol}`);
     const firstSub = plan.block.lines.findIndex((l) => l.kind === "sub");
     const out = kept.map((l) => l.raw);
     out.splice(firstSub < 0 ? out.length : plan.block.lines.slice(0, firstSub).filter((l) => l.kind === "keep").length, 0, ...fresh);

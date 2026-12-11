@@ -105,6 +105,40 @@ describe("list cleanup", () => {
     expect(await tidyListText(todos, "todos", { compress })).toBe(todos);
   });
 
+  test("an angle-bracket link suffix stays unless it names the item's own source", async () => {
+    const wishes = [
+      "From [Docs chat](<https://app.t3.codes/threads/p/docs>):",
+      "",
+      "- ⬜ Read the guide ([guide](<https://example.com/g>)) <!-- pa id=aaaa1111 -->",
+      "- ⬜ Write the intro ([Docs chat](<https://app.t3.codes/threads/p/docs>)) <!-- pa id=bbbb2222 -->",
+      "- ⬜ Fix the link ([chat](<https://app.t3.codes/threads/p/docs>)) <!-- pa id=cccc3333 -->",
+      "",
+    ].join("\n");
+    expect(await tidyListText(wishes, "wishes")).toBe([
+      "From [Docs chat](<https://app.t3.codes/threads/p/docs>):",
+      "",
+      "- ⬜ Read the guide ([guide](<https://example.com/g>)) <!-- pa id=aaaa1111 -->",
+      "- ⬜ Write the intro <!-- pa id=bbbb2222 -->",
+      "- ⬜ Fix the link <!-- pa id=cccc3333 -->",
+      "",
+    ].join("\n"));
+  });
+
+  test("the detail cap never drops a detail with a due phrase or link", async () => {
+    const wish = "- ⬜ Launch <!-- pa id=aaaa1111 -->\n  - One\n  - Two\n  - Three\n  - Sign off by 2026-12-20 in [doc](<https://example.com/d>)\n";
+    expect(await tidyListText(wish, "wishes")).toBe("- ⬜ Launch <!-- pa id=aaaa1111 -->\n  - One\n  - Two\n  - Sign off by 2026-12-20 in [doc](<https://example.com/d>)\n");
+    const compress: TidyCompress = async (items) => new Map(items.map((item) => [item.key, { title: "Launch it", subPoints: item.subPoints }]));
+    expect(await tidyListText(wish, "wishes", { compress })).toBe("- ⬜ Launch it <!-- pa id=aaaa1111 -->\n  - One\n  - Two\n  - Sign off by 2026-12-20 in [doc](<https://example.com/d>)\n");
+  });
+
+  test("a rewrite that changes a link's case falls back; a clean that would lose a phrase leaves the item as is", async () => {
+    const todos = "- [ ] Read the [Spec](https://example.com/Spec) <!-- pa id=aaaa1111 -->\n";
+    const recase: TidyCompress = async (items) => new Map(items.map((item) => [item.key, { title: "Read the [spec](https://example.com/spec)", subPoints: [] }]));
+    expect(await tidyListText(todos, "todos", { compress: recase })).toBe(todos);
+    const wish = "- ⬜ Launch — 349/349 pass <!-- pa id=aaaa1111 -->\n  - Council: by 2026-12-20\n";
+    expect(await tidyListText(wish, "wishes")).toBe(wish);
+  });
+
   test("unified diff", () => {
     expect(unifiedDiff("a\nb\nc\n", "a\nB\nc\n", "f.md")).toBe("--- a/f.md\n+++ b/f.md\n@@ -1,4 +1,4 @@\n a\n-b\n+B\n c\n \n");
     expect(unifiedDiff("same\n", "same\n", "f.md")).toBe("");
