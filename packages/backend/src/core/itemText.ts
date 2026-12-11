@@ -2,7 +2,7 @@
 
 export const MAX_SUB_POINTS = 3;
 
-export type ItemTextIssue = "commit" | "branch" | "score" | "model" | "path" | "quota" | "test_count" | "bookkeeping" | "review_line";
+export type ItemTextIssue = "commit" | "branch" | "score" | "model" | "path" | "test_count" | "bookkeeping" | "review_line";
 
 const MODEL = String.raw`(?:Opus|Sol|Gemini|Fable|Codex|Sonnet|Haiku|GPT)`;
 const NUM = String.raw`\d+(?:\.\d+)?`;
@@ -10,10 +10,9 @@ const NUM = String.raw`\d+(?:\.\d+)?`;
 const PATTERNS: readonly (readonly [ItemTextIssue, RegExp])[] = [
   ["commit", /\bcommit\s+[0-9a-f]{6,40}\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/i],
   ["branch", /\b(?:full-t3|feat|fix|chore|codex|claude|t3code|refactor|docs|release|hotfix)\/[\w./-]+|\bbranch\s+`?[\w./-]+\/[\w./-]+/i],
-  ["score", new RegExp(String.raw`\b${NUM}\s*\/\s*${NUM}\s*\/\s*(?:${NUM}|[–—-])|\b\d\.\d\s*\/\s*\d|\bcouncil\b|\br\d+\s*[–—-]\s*r?\d+\b|\br[1-9]\b`, "i")],
-  ["model", new RegExp(String.raw`\b${MODEL}\b(?:\s*\/\s*\b${MODEL}\b)+|\b(?:Opus|Sonnet|Haiku|Fable)\s+\d(?:\.\d)?\b|\b(?:gpt|claude|gemini)-[\w.-]+`, "i")],
-  ["path", /(?:^|[\s(`'"])(?:~|\.{1,2})?\/?(?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|md|json|ya?ml|swift|py|sh|css|html|sql)\b|\b[a-z0-9_-]*[a-z0-9_]\.(?:tsx?|jsx?|mjs|swift|py)\b|(?:^|\s)~?\/(?:[\w.-]+\/){2,}/],
-  ["quota", /\bquota\b|\b\d+(?:\.\d+)?\s*%\s*(?:left|used|remaining)\b|\b\d+\s*pp\b/i],
+  ["score", new RegExp(String.raw`\b${NUM}\s*\/\s*${NUM}\s*\/\s*(?:${NUM}|[–—-])|\b\d\.\d\s*\/\s*\d|\br\d+\s*[–—-]\s*r?\d+\b|\br[1-9]\b`, "i")],
+  ["model", new RegExp(String.raw`\b${MODEL}\b(?:\s*\/\s*\b${MODEL}\b)+`, "i")],
+  ["path", /(?:^|[\s(`'"])(?:~|\.{1,2})?\/?(?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|md|json|ya?ml|swift|py|sh|css|html|sql)\b|\b[a-z0-9_-]*[a-z0-9_]\.(?:tsx?|jsx|mjs|swift|py)\b|(?:^|\s)~?\/(?:[\w.-]+\/){2,}/],
   ["test_count", /\b\d+\s*\/\s*\d+\s+(?:pass(?:ed|ing|es)?|tests?|checks?|green)\b|\b\d+\s+(?:tests?|checks?)\s+(?:pass(?:ed)?|green|fail(?:ed)?)\b|\b(?:typecheck|lint|tsc)\s+(?:clean|green|pass(?:es|ed)?)\b/i],
   ["bookkeeping", /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round)\s*-?\s*\d+[a-z]?\b|\b(?:slice|issue)\s+\d+[a-z]?\b|\b(?:THR|PA|ISSUE)-\d+\b|\bPR\s*#?\d+\b/i],
   ["review_line", /^(?:Change|Council|Review|Reviews|Commit|Commits|Branch|Checks?|Tests?|Merged as)\s*:/i],
@@ -84,7 +83,7 @@ export function cleanSubPoint(text: string): string | null {
 export const ITEM_TEXT_RULES = [
   "## How items read",
   "- Write each wish or to-do as one plain sentence about what the owner wants (or must do), in the owner's own terms.",
-  "- Never put engineering trail into item or detail text: no commit hashes, branch names, review or council scores, model names, file paths, quota numbers, test or check counts, or slice/issue bookkeeping.",
+  "- Never put engineering trail into item or detail text: no commit hashes, branch names, review or council scores, reviewer model lists, file paths, test or check counts, or slice/issue bookkeeping.",
   "- Never append the source thread or meeting name in parentheses; the app shows the source from the item's metadata.",
   `- An item has at most ${MAX_SUB_POINTS} sub-points (\`wish.detail\`). Each is a short owner-facing fact: what changed for the owner, what is still open, or what waits on the owner (e.g. \`Installed Dec 8\`, \`Waiting on you: pick a design\`). Skip details that are only engineering trail.`,
   "- Bad: `Slice 4: To-dos use the same left project list — app UI, Opus / Sol 9.5 / 9 (r3–r4), app 13f04deb4`. Good: `To-dos use the same left project list as wishes`.",
