@@ -336,10 +336,9 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     const wishesMd = readFileSync(map.wishes.absPath!, "utf8");
     expect(wishesMd).toContain("Export to CSV");
     expect(wishesMd).toContain("  - Include headers by default");
-    expect(wishesMd).toContain("https://app.t3.codes/threads/p1/t-new");
-    const parsed = parseWishes(wishesMd);
-    const csvWish = parsed.sections.flatMap((s) => s.wishes).find((w) => w.textMd.includes("Export to CSV"));
-    expect(csvWish?.source?.threadId).toBe("t-new");
+    expect(wishesMd).not.toContain("https://app.t3.codes/threads/p1/t-new");
+    const csvLine = wishesMd.split("\n").find((line) => line.includes("Export to CSV"));
+    expect(csvLine).toMatch(/^- ⬜ Export to CSV <!-- pa id=[0-9a-f]{8} -->$/);
   });
 
   test("new project uses .personal-assistant/inbox/ and .personal-assistant/wishes.md with backlog batching in source order", async () => {
@@ -614,7 +613,9 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     const afterLive = parseWishes(readFileSync(wishesPath, "utf8"));
     const pinned = afterLive.sections.find((s) => s.title === "Navigation & Layout")?.wishes.find((w) => w.textMd.includes("Pin favorite projects at the top"));
     expect(pinned).toBeDefined();
-    expect(pinned?.source?.threadId).toBe("t_live");
+    expect(pinned?.source).toBeNull();
+    const listed = chatWishes.snapshot().projects.flatMap((p) => p.list.sections.flatMap((s) => s.wishes)).find((w) => w.textMd.includes("Pin favorite projects at the top"));
+    expect(listed?.source?.threadId).toBe("t_live");
   }, 30_000);
 
   test("R1 regressions: crash recovery via inboxEntryId, cache preamble + byte-identical entries, adopted lastStatusTs, intra-batch chaining, title-only quote, HTML block guard, daily cap & meeting yield", async () => {

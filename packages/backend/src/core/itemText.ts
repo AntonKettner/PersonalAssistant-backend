@@ -1,0 +1,112 @@
+// Content rules for wish and to-do text: one plain owner-facing sentence, at most 3 short sub-points, no engineering trail.
+
+export const MAX_SUB_POINTS = 3;
+
+export type ItemTextIssue = "commit" | "branch" | "score" | "model" | "path" | "test_count" | "bookkeeping" | "review_line";
+
+const MODEL = String.raw`(?:Opus|Sol|Gemini|Fable|Codex|Sonnet|Haiku|GPT)`;
+const NUM = String.raw`\d+(?:\.\d+)?`;
+
+const PATTERNS: readonly (readonly [ItemTextIssue, RegExp])[] = [
+  ["commit", /\bcommit\s+[0-9a-f]{6,40}\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/i],
+  ["branch", /\b(?:full-t3|feat|fix|chore|codex|claude|t3code|refactor|docs|release|hotfix)\/[\w./-]+|\bbranch\s+`?[\w./-]+\/[\w./-]+/i],
+  ["score", new RegExp(String.raw`\b${NUM}\s*\/\s*${NUM}\s*\/\s*(?:${NUM}|[–—-])|\b\d\.\d\s*\/\s*\d|\br\d+\s*[–—-]\s*r?\d+\b|\br[1-9]\b`, "i")],
+  ["model", new RegExp(String.raw`\b${MODEL}\b(?:\s*\/\s*\b${MODEL}\b)+`, "i")],
+  ["path", /(?:^|[\s(`'"])(?:~|\.{1,2})?\/?(?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|md|json|ya?ml|swift|py|sh|css|html|sql)\b|\b[a-z0-9_-]*[a-z0-9_]\.(?:tsx?|jsx|mjs|swift|py)\b|(?:^|\s)~?\/(?:[\w.-]+\/){2,}/],
+  ["test_count", /\b\d+\s*\/\s*\d+\s+(?:pass(?:ed|ing|es)?|tests?|checks?|green)\b|\b\d+\s+(?:tests?|checks?)\s+(?:pass(?:ed)?|green|fail(?:ed)?)\b|\b(?:typecheck|lint|tsc)\s+(?:clean|green|pass(?:es|ed)?)\b/i],
+  ["bookkeeping", /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round)\s*-?\s*\d+[a-z]?\b|\b(?:slice|issue)\s+\d+[a-z]?\b|\b(?:THR|PA|ISSUE)-\d+\b|\bPR\s*#?\d+\b/i],
+  ["review_line", /^(?:Change|Council|Review|Reviews|Commit|Commits|Branch|Checks?|Tests?|Merged as)\s*:/i],
+];
+
+const BOOKKEEPING_PREFIX = /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round|THR|PA)\s*-?\s*\d+[a-z]?\s*[:.—–-]\s*/i;
+const SOURCE_LINK_SUFFIX = /\s*\(\[([^\]]*)\]\(<([^)>\s]*)>\)\)\s*$/;
+const MARKDOWN_LINK = /\[[^\]\n]*\]\(<[^>\n]*>\)|\[[^\]\n]*\]\([^)\s]*\)/g;
+const SEGMENT_SPLIT =/\s+[—–]\s+|\s+--\s+|;\s+/;
+const PAREN_GROUP = /\s*\(([^()]*)\)/g;
+const INLINE_TOKENS = [
+  /\s+(?:in|at|on|via|from|see|as|with|to)\s+(?:commit\s+)?(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi,
+  /\s*\bcommit\s+[0-9a-f]{6,40}\b/gi,
+  /\s+(?:in|at|on|via|from|see|to)\s+(?:branch\s+)?`?(?:full-t3|feat|fix|chore|codex|claude|t3code|refactor|docs|release|hotfix)\/[\w./-]+`?/gi,
+  /\s+(?:in|at|on|via|from|see|to)\s+`?(?:~|\.{1,2})?\/?(?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|md|json|ya?ml|swift|py|sh|css|html|sql)`?/gi,
+];
+
+// Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the extractors' `[due: …]` tag.
+const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
+
+// The due phrases and Markdown links in `text` (besides its own source suffix) that no clean or rewrite may drop.
+export function keptPhrases(text: string, sources: readonly string[] = []): string[] {
+  const own = withoutSourceSuffix(text, sources);
+  return [...own.matchAll(MARKDOWN_LINK), ...own.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
+}
+
+const LINK_ONLY = new RegExp(`^(?:${MARKDOWN_LINK.source})$`);
+
+// Whether `text` still says `phrase`: a link exactly as written, a due phrase in any case.
+export const saysPhrase = (text: string, phrase: string) =>
+  LINK_ONLY.test(phrase) ? text.includes(phrase) : text.toLowerCase().includes(phrase.toLowerCase());
+
+// `out` with every kept phrase of `original` it lost appended again, in their original order.
+const withKeptPhrases = (original: string, out: string, sources: readonly string[]) => {
+  if (!out) return out;
+  const lost = keptPhrases(original, sources).filter((phrase) => !saysPhrase(out, phrase));
+  return lost.length > 0 ? `${out} ${lost.join(" ")}` : out;
+};
+
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+const tidyEnds = (text: string) => text.replace(/^[\s,;:—–-]+/, "").replace(/[\s,;:—–(-]+$/, "").replace(/\s{2,}/g, " ").trim();
+
+// Every content rule `text` breaks, in rule order; an empty list means the text is fine.
+export function itemTextIssues(text: string): ItemTextIssue[] {
+  const line = oneLine(text);
+  return PATTERNS.filter(([, pattern]) => pattern.test(line)).map(([issue]) => issue);
+}
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Strips a trailing `(<source title>)` or legacy `([title](<url>))` naming the item's own source (`sources` holds its titles and URLs).
+function withoutSourceSuffix(text: string, sources: readonly string[]): string {
+  const own = new Set(sources.map((source) => oneLine(source).toLowerCase()).filter(Boolean));
+  let out = text.replace(SOURCE_LINK_SUFFIX, (suffix, title: string, url: string) => (own.has(oneLine(title).toLowerCase()) || own.has(url.toLowerCase()) ? "" : suffix));
+  for (const source of own) out = out.replace(new RegExp(String.raw`\s*\(\s*${escapeRegExp(source)}\s*\)\s*$`, "i"), "");
+  return out.trim();
+}
+
+// Drops trailing segments and parentheses that carry engineering trail; keeps the first segment.
+function withoutTrailSegments(text: string): string {
+  // Links are masked so a URL's path never reads as trail and gets cut out of its own link.
+  const links: string[] = [];
+  const mask = (link: string) => `\u0000${links.push(link) - 1}\u0000`;
+  const masked = text.replace(MARKDOWN_LINK, mask).replace(/https?:\/\/[^\s)]+/g, mask);
+  const segments = masked.split(SEGMENT_SPLIT);
+  const cut = segments.findIndex((segment, index) => index > 0 && itemTextIssues(segment).length > 0);
+  let out = cut < 0 ? masked : segments.slice(0, cut).join(" — ");
+  for (let pass = 0; pass < 3; pass++) out = out.replace(PAREN_GROUP, (group, inner: string) => (itemTextIssues(inner).length > 0 ? "" : group));
+  return tidyEnds(out.replace(/\u0000(\d+)\u0000/g, (_, index: string) => links[Number(index)]!));
+}
+
+// Best-effort deterministic clean of an item title; may return "" when nothing owner-facing is left.
+export function cleanItemTitle(text: string, sources: readonly string[] = []): string {
+  let out = withoutSourceSuffix(oneLine(text), sources).replace(BOOKKEEPING_PREFIX, "");
+  out = withoutTrailSegments(out);
+  for (const token of INLINE_TOKENS) out = out.replace(token, "");
+  return withKeptPhrases(oneLine(text), tidyEnds(out), sources);
+}
+
+// A sub-point keeps only a short owner-facing fact; one that is engineering trail at its core is dropped (null).
+export function cleanSubPoint(text: string, sources: readonly string[] = []): string | null {
+  const line = oneLine(text);
+  if (!line || PATTERNS.some(([issue, pattern]) => issue === "review_line" && pattern.test(line))) return null;
+  const unlinked = withoutSourceSuffix(line, sources);
+  const out = withKeptPhrases(unlinked, withoutTrailSegments(unlinked), sources);
+  return out.length >= 3 && itemTextIssues(out).length === 0 ? out : null;
+}
+
+// The prompt block every extractor and the list cleanup share, so the model and the post-check agree.
+export const ITEM_TEXT_RULES = [
+  "## How items read",
+  "- Write each wish or to-do as one plain sentence about what the owner wants (or must do), in the owner's own terms.",
+  "- Never put engineering trail into item or detail text: no commit hashes, branch names, review or council scores, reviewer model lists, file paths, test or check counts, or slice/issue bookkeeping.",
+  "- Never append the source thread or meeting name in parentheses; the app shows the source from the item's metadata.",
+  `- An item has at most ${MAX_SUB_POINTS} sub-points (\`wish.detail\`). Each is a short owner-facing fact: what changed for the owner, what is still open, or what waits on the owner (e.g. \`Installed Dec 8\`, \`Waiting on you: pick a design\`). Skip details that are only engineering trail.`,
+  "- Bad: `Slice 4: To-dos use the same left project list — app UI, Opus / Sol 9.5 / 9 (r3–r4), app 13f04deb4`. Good: `To-dos use the same left project list as wishes`.",
+].join("\n");

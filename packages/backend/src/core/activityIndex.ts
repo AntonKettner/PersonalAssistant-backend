@@ -411,7 +411,7 @@ export function getIndexedItem(db: Database, projectId: string, itemId: string):
 export type DerivedFrom = { kind: "meeting" | "thread"; title: string | null };
 type Creator = DerivedFrom & { noteId: number | null };
 type WrittenTodo = { kind: "todo"; text: string; wishIds: readonly string[]; coverage: string; from: DerivedFrom };
-type WrittenWish = { kind: "wish"; headline: string | null; from: DerivedFrom };
+type WrittenWish = { kind: "wish"; headlines: readonly string[]; from: DerivedFrom };
 export type DerivedItem = WrittenTodo | WrittenWish;
 export type DerivedItems = ReadonlyMap<string, DerivedItem>;
 export type DerivedTodoCheck = { text: string; note: string | null; wishIds: readonly string[]; coverage: string };
@@ -420,11 +420,10 @@ type Written = { creator: Creator; items: ReadonlyMap<string, WrittenRecord> };
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
-// The headline the parser reads back from the line the writer adds.
-function writtenHeadline(text: string, source: SourceRef): string | null {
-  const body = wishHeadlineWithSource(oneLine(text), source);
-  const [wish] = parseWishes(`- ⬜ ${body} <!-- pa id=headline -->\n`).sections.flatMap((section) => section.wishes);
-  return wish ? wish.textMd : null;
+// The headlines the parser reads back from the line the writer adds now, or added with a source link before.
+function writtenHeadlines(text: string, source: SourceRef): string[] {
+  const bodies = new Set([oneLine(text), wishHeadlineWithSource(oneLine(text), source)]);
+  return [...bodies].flatMap((body) => parseWishes(`- ⬜ ${body} <!-- pa id=headline -->\n`).sections.flatMap((section) => section.wishes).slice(0, 1).map((wish) => wish.textMd));
 }
 
 // Stored events never change, so each one is parsed once per database.
@@ -445,7 +444,7 @@ function writtenItems(db: Database, eventKey: string, payloadJson: string): Writ
         if (item.kind === "todo.add") {
           items.set(item.id, { kind: "todo", text: item.text, wishIds: sanitizeWishIds(item.wishIds), coverage: item.wishCoverage ?? "full" });
         } else if (item.kind === "wish.add") {
-          items.set(item.id, { kind: "wish", headline: writtenHeadline(item.text, source) });
+          items.set(item.id, { kind: "wish", headlines: writtenHeadlines(item.text, source) });
         }
       }
       written = { creator: { kind: source.kind, title: source.title ?? null, noteId: source.kind === "meeting" ? source.noteId : null }, items };
@@ -502,7 +501,7 @@ export function derivedWishFrom(items: DerivedItems, itemId: string, current: { 
   const item = items.get(itemId);
   if (item?.kind !== "wish" || current.note?.trim()) return null;
   const headline = oneLine(current.textMd);
-  return item.headline !== null && oneLine(item.headline) === headline ? item.from : null;
+  return item.headlines.some((written) => oneLine(written) === headline) ? item.from : null;
 }
 
 export function listOwnedItemsForSource(

@@ -10,6 +10,7 @@ import {
 } from "./activityLog";
 import { type DigestLookup } from "./digest";
 import { sortEntriesChronologically, type InboxEntry } from "./inbox";
+import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
 import { generateItemId } from "./markers";
 
 // Flat, nullable schema compatible with Anthropic, Codex, and Google structured-output JSON schemas.
@@ -86,14 +87,17 @@ export function buildThreadExtractionPrompt(digestText: string, entries: readonl
     "3. **Sensible placement**: for `wish.add` or `todo.add`, set `heading` to an existing heading from `<project_digest>` that matches the topic. If none fits, set `heading` to `null` (it will land under `## New`). Never invent new section names.",
     "4. **Local refs**: if you add a new wish and also want to attach a detail to it in the same batch, set `ref: \"n1\"` on `wish.add` and `id: \"n1\"` on `wish.detail`.",
     "5. **Verbatim quote**: every item MUST include `entryId` (from `### Entry <id>`) and `quote` — a short verbatim substring copied directly from that entry's text proving the update.",
-    "6. **Review info**: if a final answer reports a wish's change kind or council review rounds, emit `wish.detail` with `Change: app UI`, `Change: backend`, or `Change: both`, and `Council: <members> r1 a/b · r2 c/d` (or `Council: none`). Never invent scores.",
+    "6. **No engineering trail**: commits, branches, review or council rounds, check results and file names stay out of items and details; the source entry keeps them in the activity log.",
     "7. **Read-only items**: items marked `[readonly]` in `<project_digest>` have no writable ID; never emit `wish.status`, `wish.detail`, or `todo.done` for them.",
     "8. **Language**: match the existing list's language and concise style.",
+    "",
+    ITEM_TEXT_RULES,
     "",
     "## Examples",
     "- Entry says \"Can we add keyboard navigation to the sidebar?\" and digest has heading `Navigation` with no matching wish -> `wish.add` with `heading: \"Navigation\"`, `text: \"Add keyboard navigation to the sidebar\"`, `requester: \"user\"`, `status: \"open\"`, `quote: \"add keyboard navigation to the sidebar\"`.",
     "- Entry says \"I will look into the sidebar crash tomorrow\" and digest already has `[abc12345] (open) Fix sidebar crash` -> do NOT emit `wish.add` or `wish.status: done`.",
-    "- Entry says \"Merged the sidebar keyboard nav fix in commit deadbeef. Council: Opus / Sol r1 8/8 · r2 9.5/9.5\" and digest has `[abc12345] (open) Add keyboard navigation to the sidebar` -> emit `wish.status` (`id: \"abc12345\"`, `status: \"done\"`) and `wish.detail` (`id: \"abc12345\"`, `text: \"Council: Opus / Sol r1 8/8 · r2 9.5/9.5\"`).",
+    "- Entry says \"Merged the sidebar keyboard nav fix in commit deadbeef. Council: Opus / Sol r1 8/8 · r2 9.5/9.5\" and digest has `[abc12345] (open) Add keyboard navigation to the sidebar` -> emit only `wish.status` (`id: \"abc12345\"`, `status: \"done\"`); the commit and council scores are not a detail.",
+    "- Entry says \"Installed the build with the new sidebar on Dec 8; you still need to pick the icon set\" and digest has `[abc12345] (partly) Add keyboard navigation to the sidebar` -> emit `wish.detail` (`id: \"abc12345\"`, `text: \"Installed Dec 8\"`) and `wish.detail` (`id: \"abc12345\"`, `text: \"Waiting on you: pick the icon set\"`).",
     "",
     "<project_digest>",
     digestText,
@@ -182,7 +186,7 @@ export function validateAndConvertThreadExtraction(params: {
     const entryTs = Date.parse(entry.occurredAt);
 
     if (item.kind === "wish.add") {
-      const text = (item.text ?? "").replace(/\s+/g, " ").trim();
+      const text = cleanItemTitle(item.text ?? "", [entry.title, entry.link ?? ""]);
       if (!text || text.includes("<!--")) {
         reject(entry, item, "invalid_text", undefined, lookup.wishesRelPath);
         continue;
@@ -209,7 +213,7 @@ export function validateAndConvertThreadExtraction(params: {
     }
 
     if (item.kind === "todo.add") {
-      const text = (item.text ?? "").replace(/\s+/g, " ").trim();
+      const text = cleanItemTitle(item.text ?? "", [entry.title, entry.link ?? ""]);
       if (!text || text.includes("<!--")) {
         reject(entry, item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
@@ -297,9 +301,14 @@ export function validateAndConvertThreadExtraction(params: {
 
     if (item.kind === "wish.detail") {
       const rawId = item.id?.trim() ?? "";
-      const text = (item.text ?? "").replace(/\s+/g, " ").trim();
-      if (!rawId || !text || text.includes("<!--")) {
+      const raw = (item.text ?? "").replace(/\s+/g, " ").trim();
+      if (!rawId || !raw || raw.includes("<!--")) {
         reject(entry, item, "invalid_detail", rawId || undefined, lookup.wishesRelPath);
+        continue;
+      }
+      const text = cleanSubPoint(raw, [entry.title, entry.link ?? ""]);
+      if (!text) {
+        reject(entry, item, "technical_detail", rawId, lookup.wishesRelPath);
         continue;
       }
       const local = localRefMap.get(rawId);

@@ -24,6 +24,7 @@
   - `GET /api/todos`, `POST /api/todos/edit/(begin|touch|end)`, `POST /api/todos/items`, `POST /api/todos/file`.
   - Sheet writes (`/api/todos/file`, `/api/chat-wishes/file`, `packages/backend/src/core/sheetFile.ts`): `{ root, session, revision, text, file? }` replaces the whole file under the edit lease and list revision; `200 { revision }`, `409 stale|not_editing`, `422 { error: "unsupported", reason }`, `404 unknown_root|unknown_file`.
   - `GET /api/activity`, `POST /api/activity/undo`.
+  - `POST /api/lists/tidy` (`ListTidyRequestSchema` → `ListTidyResponseSchema`): read-only cleanup proposal for one wishes or to-do file; `404 NOT_FOUND` unknown root/file, `409 CONFLICT` not editable or unsafe rewrite, `503 UNAVAILABLE` provider. Saving goes through the sheet writes above (see `docs/context/wishes-todos-writer.md`).
 - **Threads & voice:**
   - `GET/POST /api/threads`, `GET /api/threads/:id`, `POST /api/threads/:id/messages`, `PUT /api/threads/:id/category`, `PUT /api/threads/voice-target`, `GET/POST/PATCH/DELETE /api/thread-categories`.
   - `POST /api/voice/dispatch`, `POST /api/voice/launch/:id/consume`.
@@ -34,7 +35,7 @@
 - **Limits & errors:** 1 MB body cap (`413 PAYLOAD_TOO_LARGE`); Zod failures return `400 VALIDATION_ERROR`; registry conflicts return `409 CONFLICT`.
 
 ## CLI & Cross-Repo Checklist
-- **CLI (`packages/cli/src/main.ts`, `packages/cli/src/client.ts`):** `pa health | voice dispatch | voice launch | meetings sync | triage apply` over `pa.sock`.
+- **CLI (`packages/cli/src/main.ts`, `packages/cli/src/client.ts`):** `pa health | voice dispatch | voice launch | meetings sync | triage apply | lists tidy` over `pa.sock`.
 - **When adding/changing an endpoint:**
   1. Update `packages/shared/src/schemas.ts`, `packages/backend/src/api/server.ts`, `packages/backend/test/api.test.ts`, and `packages/shared/test/contracts.test.ts`.
   2. Wire the app side in `app/src/helpers/paThreadsIpc.js` (or `app/src/helpers/paMeetingFiling.js`), `app/preload.js`, and `app/src/types/electron.ts`.

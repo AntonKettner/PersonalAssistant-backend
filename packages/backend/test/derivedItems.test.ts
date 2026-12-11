@@ -95,8 +95,10 @@ describe("derived items", () => {
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace("Follow the OS setting", "Follow the system setting")))).toEqual(fromThread);
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace("Dark mode toggle", "Dark theme toggle")))).toBeNull();
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace("  - Follow the OS setting\n", "  - Follow the OS setting\n  - Note: mine\n")))).toBeNull();
-    expect(derivedWishFrom(derived, wishId, wishOf(file.replace("(<t3://thread/t-1>)", "(<https://example.com>)")))).toBeNull();
-    expect(derivedWishFrom(derived, wishId, wishOf(file.replace(" ([Chat](<t3://thread/t-1>))", "")))).toBeNull();
+    expect(file).not.toContain("t3://thread/t-1");
+    const legacy = file.replace("Dark mode toggle", "Dark mode toggle ([Chat](<t3://thread/t-1>))");
+    expect(derivedWishFrom(derived, wishId, wishOf(legacy))).toEqual(fromThread);
+    expect(derivedWishFrom(derived, wishId, wishOf(legacy.replace("(<t3://thread/t-1>)", "(<https://example.com>)")))).toBeNull();
     expect(derivedWishFrom(derived, wishId, wishOf(file.replace(" <!-- pa id=", " <!-- pa id=extra0001 --> <!-- pa id=")))).toBeNull();
   });
 
