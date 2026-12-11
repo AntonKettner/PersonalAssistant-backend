@@ -31,6 +31,8 @@ const SUB_POINTS: [bad: string, good: string | null][] = [
   ["Installed Dec 8", "Installed Dec 8"],
   ["Waiting on you: pick a design", "Waiting on you: pick a design"],
   ["Still open: the export button", "Still open: the export button"],
+  ["Key rejected by the old version ([source](<https://app.t3.codes/threads/a/b>))", "Key rejected by the old version"],
+  ["See the [fix notes](<https://app.t3.codes/threads/a/b>) for details", "See the [fix notes](<https://app.t3.codes/threads/a/b>) for details"],
 ];
 
 describe("item text post-check", () => {

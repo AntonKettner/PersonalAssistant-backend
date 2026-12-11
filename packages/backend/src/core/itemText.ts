@@ -21,7 +21,8 @@ const PATTERNS: readonly (readonly [ItemTextIssue, RegExp])[] = [
 
 const BOOKKEEPING_PREFIX = /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round|THR|PA)\s*-?\s*\d+[a-z]?\s*[:.—–-]\s*/i;
 const SOURCE_LINK_SUFFIX = /\s*\(\[[^\]]*\]\(<?[^)>\s]*>?\)\)\s*$/;
-const SEGMENT_SPLIT = /\s+[—–]\s+|\s+--\s+|;\s+/;
+const MARKDOWN_LINK = /\[[^\]\n]*\]\(<[^>\n]*>\)|\[[^\]\n]*\]\([^)\s]*\)/g;
+const SEGMENT_SPLIT =/\s+[—–]\s+|\s+--\s+|;\s+/;
 const PAREN_GROUP = /\s*\(([^()]*)\)/g;
 const INLINE_TOKENS = [
   /\s+(?:in|at|on|via|from|see|as|with|to)\s+(?:commit\s+)?(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi,
@@ -53,12 +54,14 @@ function withoutSourceSuffix(text: string, sourceTitles: readonly string[]): str
 
 // Drops trailing segments and parentheses that carry engineering trail; keeps the first segment.
 function withoutTrailSegments(text: string): string {
-  const segments = text.split(SEGMENT_SPLIT);
+  // Links are masked so a URL's path never reads as trail and gets cut out of its own link.
+  const links: string[] = [];
+  const masked = text.replace(MARKDOWN_LINK, (link) => `\u0000${links.push(link) - 1}\u0000`);
+  const segments = masked.split(SEGMENT_SPLIT);
   const cut = segments.findIndex((segment, index) => index > 0 && itemTextIssues(segment).length > 0);
-  const kept = cut < 0 ? text : segments.slice(0, cut).join(" — ");
-  let out = kept;
+  let out = cut < 0 ? masked : segments.slice(0, cut).join(" — ");
   for (let pass = 0; pass < 3; pass++) out = out.replace(PAREN_GROUP, (group, inner: string) => (itemTextIssues(inner).length > 0 ? "" : group));
-  return tidyEnds(out);
+  return tidyEnds(out.replace(/\u0000(\d+)\u0000/g, (_, index: string) => links[Number(index)]!));
 }
 
 // Best-effort deterministic clean of an item title; may return "" when nothing owner-facing is left.
@@ -73,7 +76,7 @@ export function cleanItemTitle(text: string, sourceTitles: readonly string[] = [
 export function cleanSubPoint(text: string): string | null {
   const line = oneLine(text);
   if (!line || PATTERNS.some(([issue, pattern]) => issue === "review_line" && pattern.test(line))) return null;
-  const out = withoutTrailSegments(line);
+  const out = withoutTrailSegments(line.replace(SOURCE_LINK_SUFFIX, ""));
   return out.length >= 3 && itemTextIssues(out).length === 0 ? out : null;
 }
 
