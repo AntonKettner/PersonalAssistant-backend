@@ -1,0 +1,95 @@
+import { Database } from "bun:sqlite";
+import { describe, expect, test } from "bun:test";
+import { validateAndConvertThreadExtraction, type ExtractedThreadItem } from "../src/core/extractThreads";
+import { applyItemsToWishFile } from "../src/core/writer";
+import { cleanItemTitle, cleanSubPoint, itemTextIssues } from "../src/core/itemText";
+
+const TITLES: [bad: string, good: string, sourceTitles: string[]][] = [
+  [
+    "Slice 4: To-dos use the same left project list as wishes — app UI, Opus / Sol / Gemini 9.5 / 9 / – (r3–r4, Gemini quota), app 13f04deb4",
+    "To-dos use the same left project list as wishes",
+    [],
+  ],
+  ["Add keyboard navigation to the sidebar (Nav thread)", "Add keyboard navigation to the sidebar", ["Nav thread"]],
+  ["Add keyboard navigation ([Nav thread](<https://app.t3.codes/threads/p/t>))", "Add keyboard navigation", []],
+  ["Fix the sidebar crash in packages/app/src/Sidebar.tsx", "Fix the sidebar crash", []],
+  ["Meeting list loads faster (merged in 13f04deb4 on full-t3/fast-list)", "Meeting list loads faster", []],
+  ["Search finds archived notes; 349/349 pass", "Search finds archived notes", []],
+  ["Issue 12: Snooze a to-do until tomorrow", "Snooze a to-do until tomorrow", []],
+  ["Dark mode toggle in settings page", "Dark mode toggle in settings page", []],
+  ["Keep the window size (Chat about windows) between launches", "Keep the window size (Chat about windows) between launches", ["Chat about windows"]],
+];
+
+const SUB_POINTS: [bad: string, good: string | null][] = [
+  ["Council: Opus / Sol r1 8/8 · r2 9.5/9.5", null],
+  ["Change: app UI", null],
+  ["Merged in 13f04deb4 on full-t3/foo", null],
+  ["349/349 pass", null],
+  ["Gemini quota 12% left", null],
+  ["Opus / Sol / Gemini 9.5 / 9 / –", null],
+  ["Installed Dec 8 — commit 13f04deb4", "Installed Dec 8"],
+  ["Installed Dec 8", "Installed Dec 8"],
+  ["Waiting on you: pick a design", "Waiting on you: pick a design"],
+  ["Still open: the export button", "Still open: the export button"],
+];
+
+describe("item text post-check", () => {
+  test.each(TITLES)("title %p reads %p", (bad, good, sources) => {
+    expect(cleanItemTitle(bad, sources)).toBe(good);
+    expect(itemTextIssues(good)).toEqual([]);
+  });
+
+  test.each(SUB_POINTS)("sub-point %p becomes %p", (bad, good) => {
+    expect(cleanSubPoint(bad)).toBe(good);
+  });
+
+  test("names each broken rule", () => {
+    expect(itemTextIssues("Merged 13f04deb4 on full-t3/x, Opus / Sol 9.5/9, see src/a.ts, 12 tests pass, Slice 3")).toEqual(
+      ["commit", "branch", "score", "model", "path", "test_count", "bookkeeping"],
+    );
+  });
+});
+
+describe("writer sub-point cap", () => {
+  test("a wish takes at most 3 sub-points; notes do not count", () => {
+    const file = ".chat-wishes/wishes.md";
+    const source = "## Core\n\n- ⬜ Wish <!-- pa id=aaaa1111 -->\n  - One\n  - Note: mine\n  - Two\n  - Three\n";
+    const result = applyItemsToWishFile(source, [{ id: "aaaa1111", kind: "wish.detail", file, text: "Four" }]);
+    expect(result.changed).toBe(false);
+    expect(result.results[0]).toMatchObject({ status: "skipped", reason: "detail_limit" });
+    const room = applyItemsToWishFile("- ⬜ Wish <!-- pa id=aaaa1111 -->\n  - Note: mine\n", [{ id: "aaaa1111", kind: "wish.detail", file, text: "One" }]);
+    expect(room.content).toBe("- ⬜ Wish <!-- pa id=aaaa1111 -->\n  - Note: mine\n  - One\n");
+  });
+
+  test("a new wish gets no source link appended", () => {
+    const thread = { kind: "thread", threadId: "t-1", title: "Chat", link: "https://app.t3.codes/threads/p/t-1", occurredAt: "2026-01-01T00:00:00.000Z" } as const;
+    const result = applyItemsToWishFile("", [{ id: "bbbb2222", kind: "wish.add", file: ".chat-wishes/wishes.md", text: "Export to CSV" }], { source: thread });
+    expect(result.content).toBe("## New\n\n- ⬜ Export to CSV <!-- pa id=bbbb2222 -->\n");
+  });
+});
+
+describe("thread extraction post-check", () => {
+  test("cleans titles, drops trail-only details and keeps owner-facing ones", () => {
+    const text = "Done: CSV export shipped in 13f04deb4. Council: Opus / Sol r1 9/9. Installed Dec 8.";
+    const entry = { v: 1 as const, entryId: "e1", kind: "final" as const, threadId: "t1", title: "CSV thread", link: null, occurredAt: "2026-12-01T10:00:00.000Z", text };
+    const base: ExtractedThreadItem = {
+      kind: "wish.add", entryId: "e1", quote: "CSV export shipped", ref: null, id: null, file: null, heading: null, text: null,
+      status: null, requester: null, owner: null, due: null, wish_ids: null, coverage: null,
+    };
+    const lookup = {
+      wishesRelPath: ".chat-wishes/wishes.md", wishesWritable: true, todoTargetRelPath: ".todos/README.md", todoTargetWritable: true,
+      timelineRelPath: ".meetings/timeline.md", timelineWritable: true, writableTodoFiles: new Set<string>(),
+      wishStatusById: new Map(), todoDoneById: new Map(), fileById: new Map(),
+    };
+    const { batches, rejected } = validateAndConvertThreadExtraction({
+      db: new Database(":memory:"), projectId: "p", entries: [entry], lookup, knownIds: new Set(), nextId: () => "cccc3333",
+      extraction: { items: [
+        { ...base, ref: "n1", text: "Slice 2: CSV export — app 13f04deb4 (CSV thread)", status: "done" },
+        { ...base, kind: "wish.detail", id: "n1", text: "Council: Opus / Sol r1 9/9" },
+        { ...base, kind: "wish.detail", id: "n1", text: "Installed Dec 8" },
+      ] },
+    });
+    expect(rejected.map((item) => item.reason)).toEqual(["technical_detail"]);
+    expect(batches[0]?.items.map((item) => ("text" in item ? item.text : null))).toEqual(["CSV export", "Installed Dec 8"]);
+  });
+});

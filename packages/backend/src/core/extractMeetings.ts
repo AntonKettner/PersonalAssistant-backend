@@ -12,6 +12,7 @@ import {
   type LogItem,
 } from "./activityLog";
 import { type DigestLookup } from "./digest";
+import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
 import { generateItemId, parseTrailingMarker } from "./markers";
 import { type ProjectRegistry } from "./registry";
@@ -221,6 +222,8 @@ export function buildMeetingExtractionPrompt(params: {
     `7. **Progress date**: use YYYY-MM-DD (default ${meetingDate} when no other date is stated).`,
     "8. **Language**: match the existing list's language and concise style.",
     "",
+    ITEM_TEXT_RULES,
+    "",
     "## Examples",
     `- Transcript says "I finished migrating the billing table yesterday" and digest has \`[t1234567] (todos.md :: Backend) Migrate billing table\` -> emit \`todo.done\` (\`id: "t1234567"\`, \`quote: "finished migrating the billing table"\`). Do NOT also emit \`progress.add\`.`,
     `- Transcript says "The finance team will send the budget by Friday" -> emit \`todo.add\` (\`text: "Send the budget"\`, \`responsibility: "waiting_on"\`, \`owner: "finance team"\`, \`due: "Friday"\`, \`quote: "send the budget by Friday"\`).`,
@@ -321,7 +324,7 @@ export function validateAndConvertMeetingExtraction(params: {
     }
 
     if (item.kind === "todo.add") {
-      const cleanText = toSingleLine(item.text ?? "", 400);
+      const cleanText = cleanItemTitle(toSingleLine(item.text ?? "", 400));
       if (!cleanText || cleanText.includes("<!--")) {
         reject(item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
@@ -411,7 +414,7 @@ export function validateAndConvertMeetingExtraction(params: {
     }
 
     if (item.kind === "wish.add") {
-      const cleanText = toSingleLine(item.text ?? "", 400);
+      const cleanText = cleanItemTitle(toSingleLine(item.text ?? "", 400));
       if (!cleanText || cleanText.includes("<!--")) {
         reject(item, "invalid_text", undefined, lookup.wishesRelPath);
         continue;
@@ -476,9 +479,14 @@ export function validateAndConvertMeetingExtraction(params: {
 
     if (item.kind === "wish.detail") {
       const rawId = item.id?.trim() ?? "";
-      const cleanText = toSingleLine(item.text ?? "", 400);
-      if (!rawId || !cleanText || cleanText.includes("<!--")) {
+      const rawText = toSingleLine(item.text ?? "", 400);
+      if (!rawId || !rawText || rawText.includes("<!--")) {
         reject(item, "invalid_detail", rawId || undefined, lookup.wishesRelPath);
+        continue;
+      }
+      const cleanText = cleanSubPoint(rawText);
+      if (!cleanText) {
+        reject(item, "technical_detail", rawId, lookup.wishesRelPath);
         continue;
       }
       const local = localRefMap.get(rawId);

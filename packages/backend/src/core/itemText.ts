@@ -1,0 +1,88 @@
+// Content rules for wish and to-do text: one plain owner-facing sentence, at most 3 short sub-points, no engineering trail.
+
+export const MAX_SUB_POINTS = 3;
+
+export type ItemTextIssue = "commit" | "branch" | "score" | "model" | "path" | "quota" | "test_count" | "bookkeeping" | "review_line";
+
+const MODEL = String.raw`(?:Opus|Sol|Gemini|Fable|Codex|Sonnet|Haiku|GPT)`;
+const NUM = String.raw`\d+(?:\.\d+)?`;
+
+const PATTERNS: readonly (readonly [ItemTextIssue, RegExp])[] = [
+  ["commit", /\bcommit\s+[0-9a-f]{6,40}\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/i],
+  ["branch", /\b(?:full-t3|feat|fix|chore|codex|claude|t3code|refactor|docs|release|hotfix)\/[\w./-]+|\bbranch\s+`?[\w./-]+\/[\w./-]+/i],
+  ["score", new RegExp(String.raw`\b${NUM}\s*\/\s*${NUM}\s*\/\s*(?:${NUM}|[–—-])|\b\d\.\d\s*\/\s*\d|\bcouncil\b|\br\d+\s*[–—-]\s*r?\d+\b|\br[1-9]\b`, "i")],
+  ["model", new RegExp(String.raw`\b${MODEL}\b(?:\s*\/\s*\b${MODEL}\b)+|\b(?:Opus|Sonnet|Haiku|Fable)\s+\d(?:\.\d)?\b|\b(?:gpt|claude|gemini)-[\w.-]+`, "i")],
+  ["path", /(?:^|[\s(`'"])(?:~|\.{1,2})?\/?(?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|md|json|ya?ml|swift|py|sh|css|html|sql)\b|\b[a-z0-9_-]*[a-z0-9_]\.(?:tsx?|jsx?|mjs|swift|py)\b|(?:^|\s)~?\/(?:[\w.-]+\/){2,}/],
+  ["quota", /\bquota\b|\b\d+(?:\.\d+)?\s*%\s*(?:left|used|remaining)\b|\b\d+\s*pp\b/i],
+  ["test_count", /\b\d+\s*\/\s*\d+\s+(?:pass(?:ed|ing|es)?|tests?|checks?|green)\b|\b\d+\s+(?:tests?|checks?)\s+(?:pass(?:ed)?|green|fail(?:ed)?)\b|\b(?:typecheck|lint|tsc)\s+(?:clean|green|pass(?:es|ed)?)\b/i],
+  ["bookkeeping", /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round)\s*-?\s*\d+[a-z]?\b|\b(?:slice|issue)\s+\d+[a-z]?\b|\b(?:THR|PA|ISSUE)-\d+\b|\bPR\s*#?\d+\b/i],
+  ["review_line", /^(?:Change|Council|Review|Reviews|Commit|Commits|Branch|Checks?|Tests?|Merged as)\s*:/i],
+];
+
+const BOOKKEEPING_PREFIX = /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round|THR|PA)\s*-?\s*\d+[a-z]?\s*[:.—–-]\s*/i;
+const SOURCE_LINK_SUFFIX = /\s*\(\[[^\]]*\]\(<?[^)>\s]*>?\)\)\s*$/;
+const SEGMENT_SPLIT = /\s+[—–]\s+|\s+--\s+|;\s+/;
+const PAREN_GROUP = /\s*\(([^()]*)\)/g;
+const INLINE_TOKENS = [
+  /\s+(?:in|at|on|via|from|see|as|with|to)\s+(?:commit\s+)?(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi,
+  /\s*\bcommit\s+[0-9a-f]{6,40}\b/gi,
+  /\s+(?:in|at|on|via|from|see|to)\s+(?:branch\s+)?`?(?:full-t3|feat|fix|chore|codex|claude|t3code|refactor|docs|release|hotfix)\/[\w./-]+`?/gi,
+  /\s+(?:in|at|on|via|from|see|to)\s+`?(?:~|\.{1,2})?\/?(?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|md|json|ya?ml|swift|py|sh|css|html|sql)`?/gi,
+];
+
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+const tidyEnds = (text: string) => text.replace(/^[\s,;:—–-]+/, "").replace(/[\s,;:—–(-]+$/, "").replace(/\s{2,}/g, " ").trim();
+
+// Every content rule `text` breaks, in rule order; an empty list means the text is fine.
+export function itemTextIssues(text: string): ItemTextIssue[] {
+  const line = oneLine(text);
+  return PATTERNS.filter(([, pattern]) => pattern.test(line)).map(([issue]) => issue);
+}
+
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Strips a trailing `(<source title>)` or legacy `([title](<link>))` the app now shows as a chip instead.
+function withoutSourceSuffix(text: string, sourceTitles: readonly string[]): string {
+  let out = text.replace(SOURCE_LINK_SUFFIX, "");
+  for (const title of sourceTitles) {
+    const clean = oneLine(title);
+    if (clean) out = out.replace(new RegExp(String.raw`\s*\(\s*${escapeRegExp(clean)}\s*\)\s*$`, "i"), "");
+  }
+  return out.trim();
+}
+
+// Drops trailing segments and parentheses that carry engineering trail; keeps the first segment.
+function withoutTrailSegments(text: string): string {
+  const segments = text.split(SEGMENT_SPLIT);
+  const cut = segments.findIndex((segment, index) => index > 0 && itemTextIssues(segment).length > 0);
+  const kept = cut < 0 ? text : segments.slice(0, cut).join(" — ");
+  let out = kept;
+  for (let pass = 0; pass < 3; pass++) out = out.replace(PAREN_GROUP, (group, inner: string) => (itemTextIssues(inner).length > 0 ? "" : group));
+  return tidyEnds(out);
+}
+
+// Best-effort deterministic clean of an item title; may return "" when nothing owner-facing is left.
+export function cleanItemTitle(text: string, sourceTitles: readonly string[] = []): string {
+  let out = withoutSourceSuffix(oneLine(text), sourceTitles).replace(BOOKKEEPING_PREFIX, "");
+  out = withoutTrailSegments(out);
+  for (const token of INLINE_TOKENS) out = out.replace(token, "");
+  return tidyEnds(out);
+}
+
+// A sub-point keeps only a short owner-facing fact; one that is engineering trail at its core is dropped (null).
+export function cleanSubPoint(text: string): string | null {
+  const line = oneLine(text);
+  if (!line || PATTERNS.some(([issue, pattern]) => issue === "review_line" && pattern.test(line))) return null;
+  const out = withoutTrailSegments(line);
+  return out.length >= 3 && itemTextIssues(out).length === 0 ? out : null;
+}
+
+// The prompt block every extractor and the list cleanup share, so the model and the post-check agree.
+export const ITEM_TEXT_RULES = [
+  "## How items read",
+  "- Write each wish or to-do as one plain sentence about what the owner wants (or must do), in the owner's own terms.",
+  "- Never put engineering trail into item or detail text: no commit hashes, branch names, review or council scores, model names, file paths, quota numbers, test or check counts, or slice/issue bookkeeping.",
+  "- Never append the source thread or meeting name in parentheses; the app shows the source from the item's metadata.",
+  `- An item has at most ${MAX_SUB_POINTS} sub-points (\`wish.detail\`). Each is a short owner-facing fact: what changed for the owner, what is still open, or what waits on the owner (e.g. \`Installed Dec 8\`, \`Waiting on you: pick a design\`). Skip details that are only engineering trail.`,
+  "- Bad: `Slice 4: To-dos use the same left project list — app UI, Opus / Sol 9.5 / 9 (r3–r4), app 13f04deb4`. Good: `To-dos use the same left project list as wishes`.",
+].join("\n");

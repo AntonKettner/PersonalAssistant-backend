@@ -6,6 +6,7 @@ import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
 import { applyWishEdit, type WishEdit, WishEditError } from "../src/automations/wishesEdit";
 import { buildThreadExtractionPrompt, type ExtractedThreadItem } from "../src/core/extractThreads";
+import { ITEM_TEXT_RULES } from "../src/core/itemText";
 import { type Complete, ProviderError } from "../src/core/providers";
 import * as safety from "../src/core/safety";
 import { getKv, openState, setKv } from "../src/core/state";
@@ -937,7 +938,7 @@ describe("chat wishes editing", () => {
     const added = t.wishes.snapshot().projects.find((project) => project.root === extra);
     expect(added).toMatchObject({ name: "Extra one", manual: true, list: { state: "missing", revision: null } });
     expect(edit(extra, { type: "add", sectionLine: null, status: "open", text: "first" })).toBe("ok");
-    expect(read(extra)).toBe("# Chat wishes\n\nEvery wish from this project's chats, compressed. ✅ done · 🟡 partly · ⬜ open.\n\n## Wishes\n\n- ⬜ first\n");
+    expect(read(extra)).toBe("# Chat wishes\n\n## Wishes\n\n- ⬜ first\n");
     await t.wishes.capture();
     expect(existsSync(join(extra, WISHES_DIR, CACHE_FILE))).toBe(false);
     expect(t.wishes.removeProject(t.root)).toBe(false);
@@ -1096,11 +1097,11 @@ describe("chat wishes editing", () => {
   });
 });
 
-test("the extraction prompt keeps the review sub-bullets the Wishes view reads", () => {
+test("the extraction prompt asks for owner-facing items and keeps engineering trail out", () => {
   const prompt = buildThreadExtractionPrompt("", []);
-  for (const format of ["`Change: app UI`", "`Change: backend`", "`Change: both`", "`Council: none`"]) {
-    expect(prompt).toContain(format);
-  }
+  expect(prompt).toContain(ITEM_TEXT_RULES);
+  expect(prompt).not.toContain("`Change: app UI`");
+  expect(prompt).not.toContain("`Council: none`");
 });
 
 describe("chat wishes whole-file write", () => {

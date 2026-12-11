@@ -30,8 +30,8 @@ import {
   type LogItem,
   type SourceRef,
   type StoredEvent,
-  wishHeadlineWithSource,
 } from "./activityLog";
+import { MAX_SUB_POINTS } from "./itemText";
 import {
   backupToPaHistory,
   classifyListWrite,
@@ -576,8 +576,7 @@ export function applyItemsToWishFile(
         continue;
       }
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : "⬜";
-      const withSource = wishHeadlineWithSource(cleanText, options?.source);
-      const lineText = `- ${statusEmoji} ${withSource} ${formatPaMarker(item.id, noteId)}`;
+      const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, noteId)}`;
       const lines = splitLinesPreservingEndings(content);
       const heading = item.heading ?? "New";
       let insertAt = findHeadingInsertIndex(lines, heading);
@@ -670,7 +669,9 @@ export function applyItemsToWishFile(
       const lines = splitLinesPreservingEndings(content);
       const startIdx = matches[0]!.line - 1;
       let endIdx = startIdx + 1;
+      let subPoints = 0;
       while (endIdx < lines.length && /^(?:[ \t]{2,}|\t)/.test(lines[endIdx] ?? "")) {
+        if (/^[ \t]+[-*+][ \t]+(?!Note:)/i.test(lines[endIdx] ?? "")) subPoints++;
         if ((lines[endIdx] ?? "").replace(/\r?\n$/, "") === detailLine) {
           results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: item.text });
           endIdx = -1;
@@ -679,6 +680,10 @@ export function applyItemsToWishFile(
         endIdx++;
       }
       if (endIdx < 0) continue;
+      if (subPoints >= MAX_SUB_POINTS) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "detail_limit" });
+        continue;
+      }
       if (endIdx > 0 && !lineEnding(lines[endIdx - 1] ?? "")) lines[endIdx - 1] = `${lines[endIdx - 1]}${newline}`;
       lines.splice(endIdx, 0, `${detailLine}${newline}`);
       content = lines.join("");

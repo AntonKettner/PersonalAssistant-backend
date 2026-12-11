@@ -308,8 +308,9 @@ describe("C5: Meetings through the new extraction (meeting wishes)", () => {
     expect(parsedWishes1.sections[0]?.wishes).toHaveLength(1);
     const wish1 = parsedWishes1.sections[0]!.wishes[0]!;
     expect(wish1.status).toBe("open");
-    expect(wish1.source?.threadId).toBe("meeting:1");
-    expect(wish1.source?.link).toBe("pa-meeting://1");
+    expect(wish1.source).toBeNull();
+    expect(wishesAfter1).not.toContain("pa-meeting://1");
+    expect(wishesAfter1).toMatch(new RegExp(`<!-- pa id=${wish1.id} n=1 -->`));
     const wishId = wish1.id;
 
     const note1 = readFileSync(join(h.alphaRoot, ".meetings", "openwhispr-1.md"), "utf8");
@@ -392,7 +393,8 @@ describe("C5: Meetings through the new extraction (meeting wishes)", () => {
     expect(updatedWish1?.status).toBe("done");
     expect(updatedWish1?.detailMd).toContain("Verified on macOS");
     const csvWish = allWishes2.find((w) => w.textMd.includes("CSV export"));
-    expect(csvWish?.source?.link).toBe("pa-meeting://2");
+    expect(csvWish?.source).toBeNull();
+    expect(wishesAfter2).toMatch(new RegExp(`CSV export[^\n]*<!-- pa id=${csvWish?.id} n=2 -->`));
     expect(csvWish?.detailMd).toContain("Include UTF-8 BOM for Excel users");
   }, 15_000);
 
@@ -776,12 +778,12 @@ process.stdout.write(JSON.stringify({ structured_output: { model } }));
     const wishesPath = join(h.alphaRoot, ".chat-wishes", "wishes.md");
     const timelinePath = join(h.alphaRoot, ".meetings", "timeline.md");
 
-    // Verify placement rules: null-heading todo landed under ## New; wish with ordinary link still got pa-meeting://1 link.
+    // Verify placement rules: null-heading todo landed under ## New; the wish keeps its own link and gets no source link.
     const todos1 = readFileSync(todosPath, "utf8");
     expect(todos1).toContain("## New");
     expect(todos1).toContain("Follow up on launch");
     const wishes1 = readFileSync(wishesPath, "utf8");
-    expect(wishes1).toContain("pa-meeting://1");
+    expect(wishes1).not.toContain("pa-meeting://1");
     expect(wishes1).toContain("https://example.com");
 
     // Add a user detail sub-bullet to Meeting 1's wish, and manually edit Meeting 1's timeline block.

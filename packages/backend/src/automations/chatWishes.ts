@@ -87,10 +87,7 @@ const seenKey = (threadId: string) => `automations.chat_wishes.thread.${threadId
 const foldKey = (root: string) => `automations.chat_wishes.fold.${root}`;
 const mergeKey = (root: string) => `automations.chat_wishes.merge.${root}`;
 
-const TEMPLATE = `# Chat wishes
-
-Every wish from this project's chats, compressed. ✅ done · 🟡 partly · ⬜ open.
-`;
+const TEMPLATE = "# Chat wishes\n";
 
 const SeenSchema = z.object({ updatedAt: z.string(), hashes: z.array(z.string()), final: z.string().nullable() });
 type Seen = z.infer<typeof SeenSchema>;
