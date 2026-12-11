@@ -969,6 +969,24 @@ export const MeetingsDryRunResponseSchema = z.object({
 });
 export type MeetingsDryRunResponse = z.infer<typeof MeetingsDryRunResponseSchema>;
 
+export const ListTidyRequestSchema = z.object({
+  root: z.string().min(1),
+  list: z.enum(["wishes", "todos"]),
+  file: z.string().min(1).optional(),
+}).strict();
+export type ListTidyRequest = z.infer<typeof ListTidyRequestSchema>;
+
+// A proposed rewrite of one list file into the content rules; nothing is written until the caller saves `text` at `revision`.
+export const ListTidyResponseSchema = z.object({
+  path: z.string(),
+  file: z.string(),
+  revision: z.string(),
+  changed: z.boolean(),
+  text: z.string(),
+  diff: z.string(),
+});
+export type ListTidyResponse = z.infer<typeof ListTidyResponseSchema>;
+
 export const TriageKindSchema = z.enum(["choose_project", "review_new_project"]);
 export type TriageKind = z.infer<typeof TriageKindSchema>;
 

@@ -4,7 +4,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  type ApiError, ApiErrorSchema, DoctorResponseSchema, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema,
+  type ApiError, ApiErrorSchema, DoctorResponseSchema, HealthResponseSchema, HistoryResponseSchema, InboxResponseSchema, ListTidyResponseSchema,
   MeetingActionsResponseSchema, MeetingDetailResponseSchema, ProvidersResponseSchema, RoutesResponseSchema, type SseEvent, TodosResponseSchema, type WorkChangeScope,
 } from "@pa/shared";
 import { stringify } from "yaml";
@@ -1053,6 +1053,51 @@ describe("whole-file sheet writes", () => {
     const stale = await send({ text: `${text}- ⬜ second\n` });
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
     expect(h.changed).toEqual([["wishes", "todos"]]);
+  });
+
+  test("list tidy is a dry run: it proposes a diff, writes nothing, and the proposal saves through the guarded sheet write", async () => {
+    const tidyComplete: Complete = async (_task, prompt, schema) => {
+      const items = JSON.parse(/<list_items>\n(.*)\n<\/list_items>/s.exec(prompt)![1]!) as { key: string; title: string; subPoints: string[] }[];
+      const rewritten = items.map((item) => ({ ...item, title: item.title.replace("Review the budget draft", "Review the budget") }));
+      return { data: schema.parse({ items: rewritten }), providerId: "anthropic", model: "m" };
+    };
+    const h = harness({ complete: tidyComplete, discoveryFails: () => false }, tidyComplete);
+    const root = realpathSync(h.alpha);
+    mkdirSync(join(h.alpha, ".todos"));
+    const todosFile = join(h.alpha, ".todos", "README.md");
+    const todos = readFileSync(join(import.meta.dir, "fixtures", "tidy", "todos.md"), "utf8");
+    writeFileSync(todosFile, todos);
+    mkdirSync(join(h.alpha, WISHES_DIR));
+    const wishesFile = join(h.alpha, WISHES_DIR, WISHES_FILE);
+    const wishes = readFileSync(join(import.meta.dir, "fixtures", "tidy", "wishes.md"), "utf8");
+    writeFileSync(wishesFile, wishes);
+    const stamps = () => [lstatSync(todosFile).mtimeMs, lstatSync(wishesFile).mtimeMs];
+    const before = stamps();
+
+    const todoProposal = ListTidyResponseSchema.parse(await (await h.send("POST", "/api/lists/tidy", { root, list: "todos" })).json());
+    const wishProposal = ListTidyResponseSchema.parse(await (await h.send("POST", "/api/lists/tidy", { root, list: "wishes" })).json());
+    expect([readFileSync(todosFile, "utf8"), readFileSync(wishesFile, "utf8"), stamps()]).toEqual([todos, wishes, before]);
+    expect(h.changed).toEqual([]);
+    expect(todoProposal).toMatchObject({ file: ".todos/README.md", changed: true });
+    expect(todoProposal.diff).toContain("+- [/] Review the budget <!-- pa id=ffff6666 -->");
+    expect(todoProposal.diff).toContain("-- [ ] Issue 7: Migrate the billing table");
+    expect(wishProposal).toMatchObject({ file: `${WISHES_DIR}/${WISHES_FILE}`, changed: true });
+    expect(wishProposal.diff).toContain("-Every wish from this project's chats, compressed.");
+    const listed = (await (await h.call("/api/chat-wishes")).json()) as { projects: { root: string; list: { revision: string } }[] };
+    expect(listed.projects.find((project) => project.root === root)?.list.revision).toBe(wishProposal.revision);
+
+    const session = "tidy-session-1";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    const saved = await h.send("POST", "/api/todos/file", { root, session, revision: todoProposal.revision, text: todoProposal.text });
+    expect(saved.status).toBe(200);
+    expect(readFileSync(todosFile, "utf8")).toBe(todoProposal.text);
+    const stale = await h.send("POST", "/api/todos/file", { root, session, revision: todoProposal.revision, text: todos });
+    expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
+    const again = ListTidyResponseSchema.parse(await (await h.send("POST", "/api/lists/tidy", { root, list: "todos" })).json());
+    expect(again).toMatchObject({ changed: false, diff: "" });
+
+    await expectError(await h.send("POST", "/api/lists/tidy", { root: join(h.root, "nowhere"), list: "todos" }), 404, "NOT_FOUND");
+    await expectError(await h.send("POST", "/api/lists/tidy", { root, list: "todos", file: ".todos/other.md" }), 404, "NOT_FOUND");
   });
 
   test("a todos sheet keeps one history copy per session for a .personal-assistant file", async () => {

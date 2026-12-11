@@ -10,6 +10,7 @@ import {
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
   AutomationSettingsPatchSchema, AutomationSettingsSchema, UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
+import { ListTidyRequestSchema, type ListTidyResponse } from "@pa/shared";
 import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
   ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
@@ -27,7 +28,7 @@ import {
   createActivityApi,
 } from "../core/activityApi";
 import { parseTodoLines } from "../todos/parser";
-import { listTodos, readTodos, sqliteUtcToIso } from "../todos/todos";
+import { listTodos, readTodos, sqliteUtcToIso, todosRevision } from "../todos/todos";
 import { createRevisionSnapshots, createTodoSessions, type TodoEditAppliedInfo, writeTodoEdit } from "../todos/todosEdit";
 import { writeTodosFile } from "../todos/todosFile";
 import { projectSummaries, sameRoot } from "../core/catalog";
@@ -35,6 +36,7 @@ import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type 
 import { createMeetingActionsAnalyzer, resolveMeetingNotePath } from "../core/meetingActions";
 import { type ParentSuggestionsService } from "../core/parentSuggestions";
 import { ProviderError } from "../core/providers";
+import { tidyCompressor, TidyListError, tidyListText, unifiedDiff } from "../core/tidyList";
 import { RegistryConflictError } from "../core/registry";
 import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
 import { type SecretsStore } from "../core/secrets";
@@ -975,6 +977,38 @@ export function createApi(deps: ApiDeps) {
       }
       if (result.error === "unknown_file") return json({ error: "unknown_file" }, 404);
       return result.error === "unsupported" ? json({ error: "unsupported", reason: result.reason }, 422) : json({ error: result.error }, 409);
+    }],
+    ["POST", /^\/api\/lists\/tidy$/, async (request) => {
+      const { root, list, file: requestedFile } = ListTidyRequestSchema.parse(await readJson(request));
+      let source: { projectId: string; path: string; relPath: string; revision: string; text: string };
+      if (list === "wishes") {
+        const found = chatWishesDeps().wishesFileForTidy(root);
+        if (found === "unknown_root") throw new HttpError(404, "NOT_FOUND", "Unknown project root");
+        if (typeof found === "string") throw new HttpError(409, "CONFLICT", `Wishes file is ${found.replace("_", " ")}`);
+        source = found;
+      } else {
+        const project = todoProjects(true).find((item) => item.root === root);
+        if (!project) throw new HttpError(404, "NOT_FOUND", "Unknown project root");
+        const resolved = todoWriteTarget(project, requestedFile);
+        if (resolved === "unknown_file") throw new HttpError(404, "NOT_FOUND", "Unknown to-do file");
+        if (!resolved) throw new HttpError(409, "CONFLICT", "To-do file is not editable");
+        const read = readTodos(resolved.path);
+        if (!read?.editable) throw new HttpError(409, "CONFLICT", "To-do file is missing or not editable");
+        source = { projectId: project.projectId, path: resolved.path, relPath: resolved.relPath, revision: todosRevision(resolved.listed, read.text), text: read.text };
+      }
+      const sourceTitles = [...listDerivedItems(db, source.projectId).values()].flatMap((item) => (item.from.title ? [item.from.title] : []));
+      let text: string;
+      try {
+        text = await tidyListText(source.text, list, { compress: tidyCompressor(watcher.complete, list), sourceTitles });
+      } catch (error) {
+        if (error instanceof ProviderError) throw new HttpError(503, "UNAVAILABLE", "List cleanup is unavailable");
+        if (error instanceof TidyListError) throw new HttpError(409, "CONFLICT", error.message);
+        throw error;
+      }
+      const body: ListTidyResponse = {
+        path: source.path, file: source.relPath, revision: source.revision, changed: text !== source.text, text, diff: unifiedDiff(source.text, text, source.relPath),
+      };
+      return json(body);
     }],
     ["GET", /^\/api\/chat-wishes$/, () => {
       return json(chatWishesDeps().snapshot());

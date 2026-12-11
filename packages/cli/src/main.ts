@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { parseArgs } from "node:util";
 import {
-  HealthResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
+  HealthResponseSchema, ListTidyResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
   VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema,
 } from "@pa/shared";
 import { z } from "zod";
@@ -14,7 +14,8 @@ const USAGE = `Usage:
   pa voice launch [--socket <path>] <uuid>
   pa meetings sync [--note-id <id>] [--force]
   pa meetings dry-run [--limit N]
-  pa triage apply <id> (--attach <project> | --new <name> [--parent privat|projects] [--git-init] | --dismiss)`;
+  pa triage apply <id> (--attach <project> | --new <name> [--parent privat|projects] [--git-init] | --dismiss)
+  pa lists tidy --root <project root> [--todos [--file <relative path>]] [--apply]`;
 
 class UsageError extends Error {}
 
@@ -57,6 +58,34 @@ function triageRequest(args: string[]): { id: string; body: TriageApplyRequest }
   return { id, body: { action: "dismiss" } };
 }
 
+// Prints the proposed cleanup diff; with --apply, saves it under an edit lease at the revision the proposal was read from.
+async function tidyList(args: string[]): Promise<number> {
+  const { values } = parseArgs({ args, options: { root: { type: "string" }, todos: { type: "boolean" }, file: { type: "string" }, apply: { type: "boolean" } } });
+  if (!values.root?.startsWith("/")) throw new UsageError("--root must be an absolute path");
+  if (values.file !== undefined && !values.todos) throw new UsageError("--file needs --todos");
+  const list = values.todos ? "todos" : "wishes";
+  const body = { root: values.root, list, ...(values.file === undefined ? {} : { file: values.file }) };
+  const proposal = await request(ListTidyResponseSchema, "POST", "/api/lists/tidy", body);
+  process.stdout.write(proposal.changed ? proposal.diff : `${proposal.file}: already tidy\n`);
+  if (!proposal.changed) return 0;
+  if (!values.apply) {
+    process.stdout.write("Dry run: nothing written. Re-run with --apply to save.\n");
+    return 0;
+  }
+  const session = crypto.randomUUID();
+  const base = list === "todos" ? "/api/todos" : "/api/chat-wishes";
+  const ok = z.looseObject({});
+  await request(ok, "POST", `${base}/edit/begin`, { root: values.root, session });
+  try {
+    const save = { root: values.root, session, revision: proposal.revision, text: proposal.text, ...(values.file === undefined ? {} : { file: values.file }) };
+    await request(z.object({ revision: z.string() }), "POST", `${base}/file`, save);
+  } finally {
+    await request(ok, "POST", `${base}/edit/end`, { root: values.root, session }).catch(() => {});
+  }
+  process.stdout.write(`Saved ${proposal.file}.\n`);
+  return 0;
+}
+
 export async function run(argv: string[]): Promise<number> {
   const [group, command, ...rest] = argv;
   if (argv.length === 1 && (group === "--help" || group === "-h" || group === "help")) {
@@ -96,6 +125,7 @@ export async function run(argv: string[]): Promise<number> {
     for (const row of rows) process.stdout.write(`${row.map((cell, i) => cell.padEnd(widths[i] ?? 0)).join("  ").trimEnd()}\n`);
     return 0;
   }
+  if (group === "lists" && command === "tidy") return tidyList(rest);
   if (group === "triage" && command === "apply") {
     const { id, body } = triageRequest(rest);
     print(await request(z.looseObject({ status: z.string().optional() }), "POST", `/api/triage/${encodeURIComponent(id)}/apply`, body));

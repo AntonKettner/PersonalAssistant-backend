@@ -18,6 +18,7 @@ import {
   getUntrustedProviders,
   HealthResponseSchema,
   HistoryResponseSchema,
+  ListTidyRequestSchema,
   InboxResponseSchema,
   meetingClassificationSchema,
   MeetingDetailResponseSchema,
@@ -58,6 +59,12 @@ import {
 const repoRoot = resolve(import.meta.dir, "../../..");
 
 describe("packages/shared contracts", () => {
+  test("list tidy requests name one list and reject unknown fields", () => {
+    expect(ListTidyRequestSchema.parse({ root: "/p", list: "todos", file: ".todos/a.md" })).toEqual({ root: "/p", list: "todos", file: ".todos/a.md" });
+    expect(ListTidyRequestSchema.safeParse({ root: "/p", list: "notes" }).success).toBe(false);
+    expect(ListTidyRequestSchema.safeParse({ root: "/p", list: "wishes", apply: true }).success).toBe(false);
+  });
+
   test("bare { version: 1 } config boots cleanly with complete defaults", () => {
     const cfg = ConfigSchema.parse({ version: 1 });
     expect(cfg.app.open_at_login).toBe(true);

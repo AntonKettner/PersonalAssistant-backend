@@ -100,6 +100,14 @@ test("pa meetings dry-run prints only the result table and validates --limit", a
   expect((await pa(["meetings", "dry-run", "--limit", "-1"])).code).toBe(2);
 });
 
+test("pa lists tidy validates its flags and reports an unknown project root", async () => {
+  expect((await pa(["lists", "tidy", "--root", "relative"])).code).toBe(2);
+  expect((await pa(["lists", "tidy", "--root", "/abs", "--file", ".todos/x.md"])).code).toBe(2);
+  const unknown = await pa(["lists", "tidy", "--root", join(root, "nowhere"), "--todos"]);
+  expect(unknown.code).toBe(1);
+  expect(unknown.stderr).toContain("Unknown project root");
+});
+
 test("pa --help prints usage and exits 0 without a backend", async () => {
   const help = await pa(["--help"], { PA_STATE_DIR: join(root, "nowhere") });
   expect(help.code).toBe(0);

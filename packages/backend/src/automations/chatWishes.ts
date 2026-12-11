@@ -1414,6 +1414,23 @@ export function createChatWishes(options: {
     }
   }
 
+  // The writable wishes file of a known project as a list cleanup reads it, with the revision a later whole-file write must match.
+  function wishesFileForTidy(root: string):
+    | { projectId: string; path: string; relPath: string; revision: string; text: string }
+    | "unknown_root" | "not_editable" | "missing" | "unreadable" {
+    if (!known(root)) return "unknown_root";
+    const target = wishesTarget(root);
+    if (!target) return "not_editable";
+    try {
+      const file = readTodos(ownFile(target.path));
+      if (!file) return "missing";
+      if (!file.editable) return "not_editable";
+      return { projectId: target.ctx.projectId, path: target.path, relPath: target.relPath, revision: hash(file.text), text: file.text };
+    } catch {
+      return "unreadable";
+    }
+  }
+
   function addProject(name: string, rawRoot: string): "ok" | "invalid_root" | "exists" {
     if (!isAbsolute(rawRoot)) return "invalid_root";
     const root = canonical(normalize(rawRoot));
@@ -1441,6 +1458,7 @@ export function createChatWishes(options: {
     endEdit,
     editWish,
     writeWishesFile,
+    wishesFileForTidy,
     addProject,
     removeProject,
     isEditing: editing,
