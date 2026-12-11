@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -106,6 +107,24 @@ test("pa lists tidy validates its flags and reports an unknown project root", as
   const unknown = await pa(["lists", "tidy", "--root", join(root, "nowhere"), "--todos"]);
   expect(unknown.code).toBe(1);
   expect(unknown.stderr).toContain("Unknown project root");
+});
+
+test("pa lists tidy --apply saves only a stored dry-run proposal", async () => {
+  const project = join(root, "tidy-project");
+  const missing = await pa(["lists", "tidy", "--root", project, "--apply"]);
+  expect(missing.code).toBe(1);
+  expect(missing.stderr).toContain("run the dry run first");
+  const failed = await pa(["lists", "tidy", "--root", project]);
+  expect(failed.code).toBe(1);
+  expect((await pa(["lists", "tidy", "--root", project, "--apply"])).stderr).toContain("run the dry run first");
+  const key = createHash("sha256").update(JSON.stringify([project, "wishes", null])).digest("hex").slice(0, 32);
+  const stored = join(root, "state", "list-tidy", `${key}.json`);
+  mkdirSync(join(root, "state", "list-tidy"), { recursive: true });
+  writeFileSync(stored, JSON.stringify({ root: project, file: ".chat-wishes/wishes.md", revision: "r1", text: "# Chat wishes\n" }));
+  const applied = await pa(["lists", "tidy", "--root", project, "--apply"]);
+  expect(applied.code).toBe(1);
+  expect(applied.stderr).not.toContain("run the dry run first");
+  expect(existsSync(stored)).toBe(true);
 });
 
 test("pa --help prints usage and exits 0 without a backend", async () => {

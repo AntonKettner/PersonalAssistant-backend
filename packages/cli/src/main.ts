@@ -1,9 +1,13 @@
 #!/usr/bin/env bun
+import { createHash } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
   HealthResponseSchema, ListTidyResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
   VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema,
 } from "@pa/shared";
+import { resolveRuntimeDirs } from "@pa/shared/paths";
 import { z } from "zod";
 import { CliError, request } from "./client";
 
@@ -15,7 +19,8 @@ const USAGE = `Usage:
   pa meetings sync [--note-id <id>] [--force]
   pa meetings dry-run [--limit N]
   pa triage apply <id> (--attach <project> | --new <name> [--parent privat|projects] [--git-init] | --dismiss)
-  pa lists tidy --root <project root> [--todos [--file <relative path>]] [--apply]`;
+  pa lists tidy --root <project root> [--todos [--file <relative path>]] [--apply]
+    (the dry run stores its proposal; --apply saves exactly that proposal, or refuses if there is none or the file changed)`;
 
 class UsageError extends Error {}
 
@@ -58,20 +63,44 @@ function triageRequest(args: string[]): { id: string; body: TriageApplyRequest }
   return { id, body: { action: "dismiss" } };
 }
 
-// Prints the proposed cleanup diff; with --apply, saves it under an edit lease at the revision the proposal was read from.
+const StoredProposalSchema = z.object({ root: z.string(), file: z.string(), revision: z.string(), text: z.string() });
+
+// Where the dry run keeps its proposal for one root, list and file, so --apply saves exactly what was reviewed.
+function proposalPath(root: string, list: string, file: string | undefined): string {
+  const key = createHash("sha256").update(JSON.stringify([root, list, file ?? null])).digest("hex").slice(0, 32);
+  return join(resolveRuntimeDirs().stateDir, "list-tidy", `${key}.json`);
+}
+
+function readProposal(path: string): z.infer<typeof StoredProposalSchema> | null {
+  try {
+    return StoredProposalSchema.parse(JSON.parse(readFileSync(path, "utf8")));
+  } catch {
+    return null;
+  }
+}
+
+// The dry run prints the cleanup diff and stores the proposal; --apply saves that stored proposal under an edit lease at its revision.
 async function tidyList(args: string[]): Promise<number> {
   const { values } = parseArgs({ args, options: { root: { type: "string" }, todos: { type: "boolean" }, file: { type: "string" }, apply: { type: "boolean" } } });
   if (!values.root?.startsWith("/")) throw new UsageError("--root must be an absolute path");
   if (values.file !== undefined && !values.todos) throw new UsageError("--file needs --todos");
   const list = values.todos ? "todos" : "wishes";
-  const body = { root: values.root, list, ...(values.file === undefined ? {} : { file: values.file }) };
-  const proposal = await request(ListTidyResponseSchema, "POST", "/api/lists/tidy", body);
-  process.stdout.write(proposal.changed ? proposal.diff : `${proposal.file}: already tidy\n`);
-  if (!proposal.changed) return 0;
+  const stored = proposalPath(values.root, list, values.file);
   if (!values.apply) {
-    process.stdout.write("Dry run: nothing written. Re-run with --apply to save.\n");
+    rmSync(stored, { force: true });
+    const body = { root: values.root, list, ...(values.file === undefined ? {} : { file: values.file }) };
+    const proposal = await request(ListTidyResponseSchema, "POST", "/api/lists/tidy", body);
+    if (!proposal.changed) {
+      process.stdout.write(`${proposal.file}: already tidy\n`);
+      return 0;
+    }
+    mkdirSync(join(stored, ".."), { recursive: true, mode: 0o700 });
+    writeFileSync(stored, JSON.stringify({ root: values.root, file: proposal.file, revision: proposal.revision, text: proposal.text }), { mode: 0o600 });
+    process.stdout.write(`${proposal.diff}Dry run: nothing written. Re-run with --apply to save this proposal.\n`);
     return 0;
   }
+  const proposal = readProposal(stored);
+  if (!proposal) throw new CliError("No reviewed proposal for this list; run the dry run first");
   const session = crypto.randomUUID();
   const base = list === "todos" ? "/api/todos" : "/api/chat-wishes";
   const ok = z.looseObject({});
@@ -82,6 +111,7 @@ async function tidyList(args: string[]): Promise<number> {
   } finally {
     await request(ok, "POST", `${base}/edit/end`, { root: values.root, session }).catch(() => {});
   }
+  rmSync(stored, { force: true });
   process.stdout.write(`Saved ${proposal.file}.\n`);
   return 0;
 }
