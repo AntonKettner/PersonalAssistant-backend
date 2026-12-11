@@ -186,7 +186,7 @@ export function validateAndConvertThreadExtraction(params: {
     const entryTs = Date.parse(entry.occurredAt);
 
     if (item.kind === "wish.add") {
-      const text = cleanItemTitle(item.text ?? "", [entry.title]);
+      const text = cleanItemTitle(item.text ?? "", [entry.title, entry.link ?? ""]);
       if (!text || text.includes("<!--")) {
         reject(entry, item, "invalid_text", undefined, lookup.wishesRelPath);
         continue;
@@ -213,7 +213,7 @@ export function validateAndConvertThreadExtraction(params: {
     }
 
     if (item.kind === "todo.add") {
-      const text = cleanItemTitle(item.text ?? "", [entry.title]);
+      const text = cleanItemTitle(item.text ?? "", [entry.title, entry.link ?? ""]);
       if (!text || text.includes("<!--")) {
         reject(entry, item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
@@ -306,7 +306,7 @@ export function validateAndConvertThreadExtraction(params: {
         reject(entry, item, "invalid_detail", rawId || undefined, lookup.wishesRelPath);
         continue;
       }
-      const text = cleanSubPoint(raw);
+      const text = cleanSubPoint(raw, [entry.title, entry.link ?? ""]);
       if (!text) {
         reject(entry, item, "technical_detail", rawId, lookup.wishesRelPath);
         continue;

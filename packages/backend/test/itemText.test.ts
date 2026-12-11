@@ -11,7 +11,9 @@ const TITLES: [bad: string, good: string, sourceTitles: string[]][] = [
     [],
   ],
   ["Add keyboard navigation to the sidebar (Nav thread)", "Add keyboard navigation to the sidebar", ["Nav thread"]],
-  ["Add keyboard navigation ([Nav thread](<https://app.t3.codes/threads/p/t>))", "Add keyboard navigation", []],
+  ["Add keyboard navigation ([Nav thread](<https://app.t3.codes/threads/p/t>))", "Add keyboard navigation", ["Nav thread"]],
+  ["Add keyboard navigation ([chat](<https://app.t3.codes/threads/p/t>))", "Add keyboard navigation", ["https://app.t3.codes/threads/p/t"]],
+  ["Read the guide ([guide](<https://example.com/g>))", "Read the guide ([guide](<https://example.com/g>))", ["Nav thread"]],
   ["Fix the sidebar crash in packages/app/src/Sidebar.tsx", "Fix the sidebar crash", []],
   ["Meeting list loads faster (merged in 13f04deb4 on full-t3/fast-list)", "Meeting list loads faster", []],
   ["Search finds archived notes; 349/349 pass", "Search finds archived notes", []],
@@ -61,7 +63,11 @@ describe("item text post-check", () => {
   });
 
   test.each(SUB_POINTS)("sub-point %p becomes %p", (bad, good) => {
-    expect(cleanSubPoint(bad)).toBe(good);
+    expect(cleanSubPoint(bad, ["https://app.t3.codes/threads/a/b"])).toBe(good);
+  });
+
+  test("a legacy link suffix that is not the item's own source stays", () => {
+    expect(cleanSubPoint("Key rejected by the old version ([source](<https://app.t3.codes/threads/a/b>))")).toBe("Key rejected by the old version ([source](<https://app.t3.codes/threads/a/b>))");
   });
 
   test("names each broken rule", () => {

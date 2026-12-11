@@ -19,7 +19,7 @@ const PATTERNS: readonly (readonly [ItemTextIssue, RegExp])[] = [
 ];
 
 const BOOKKEEPING_PREFIX = /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round|THR|PA)\s*-?\s*\d+[a-z]?\s*[:.—–-]\s*/i;
-const SOURCE_LINK_SUFFIX = /\s*\(\[[^\]]*\]\(<[^)>\s]*>\)\)\s*$/;
+const SOURCE_LINK_SUFFIX = /\s*\(\[([^\]]*)\]\(<([^)>\s]*)>\)\)\s*$/;
 const MARKDOWN_LINK = /\[[^\]\n]*\]\(<[^>\n]*>\)|\[[^\]\n]*\]\([^)\s]*\)/g;
 const SEGMENT_SPLIT =/\s+[—–]\s+|\s+--\s+|;\s+/;
 const PAREN_GROUP = /\s*\(([^()]*)\)/g;
@@ -33,16 +33,22 @@ const INLINE_TOKENS = [
 // Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the extractors' `[due: …]` tag.
 const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
 
-// The due phrases and Markdown links in `text` (besides a legacy source link suffix) that no clean or rewrite may drop.
-export function keptPhrases(text: string): string[] {
-  const own = text.replace(SOURCE_LINK_SUFFIX, "");
+// The due phrases and Markdown links in `text` (besides its own source suffix) that no clean or rewrite may drop.
+export function keptPhrases(text: string, sources: readonly string[] = []): string[] {
+  const own = withoutSourceSuffix(text, sources);
   return [...own.matchAll(MARKDOWN_LINK), ...own.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
 }
 
+const LINK_ONLY = new RegExp(`^(?:${MARKDOWN_LINK.source})$`);
+
+// Whether `text` still says `phrase`: a link exactly as written, a due phrase in any case.
+export const saysPhrase = (text: string, phrase: string) =>
+  LINK_ONLY.test(phrase) ? text.includes(phrase) : text.toLowerCase().includes(phrase.toLowerCase());
+
 // `out` with every kept phrase of `original` it lost appended again, in their original order.
-const withKeptPhrases = (original: string, out: string) => {
+const withKeptPhrases = (original: string, out: string, sources: readonly string[]) => {
   if (!out) return out;
-  const lost = keptPhrases(original).filter((phrase) => !out.toLowerCase().includes(phrase.toLowerCase()));
+  const lost = keptPhrases(original, sources).filter((phrase) => !saysPhrase(out, phrase));
   return lost.length > 0 ? `${out} ${lost.join(" ")}` : out;
 };
 
@@ -57,13 +63,11 @@ export function itemTextIssues(text: string): ItemTextIssue[] {
 
 const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
-// Strips a trailing `(<source title>)` or legacy `([title](<link>))` the app now shows as a chip instead.
-function withoutSourceSuffix(text: string, sourceTitles: readonly string[]): string {
-  let out = text.replace(SOURCE_LINK_SUFFIX, "");
-  for (const title of sourceTitles) {
-    const clean = oneLine(title);
-    if (clean) out = out.replace(new RegExp(String.raw`\s*\(\s*${escapeRegExp(clean)}\s*\)\s*$`, "i"), "");
-  }
+// Strips a trailing `(<source title>)` or legacy `([title](<url>))` naming the item's own source (`sources` holds its titles and URLs).
+function withoutSourceSuffix(text: string, sources: readonly string[]): string {
+  const own = new Set(sources.map((source) => oneLine(source).toLowerCase()).filter(Boolean));
+  let out = text.replace(SOURCE_LINK_SUFFIX, (suffix, title: string, url: string) => (own.has(oneLine(title).toLowerCase()) || own.has(url.toLowerCase()) ? "" : suffix));
+  for (const source of own) out = out.replace(new RegExp(String.raw`\s*\(\s*${escapeRegExp(source)}\s*\)\s*$`, "i"), "");
   return out.trim();
 }
 
@@ -80,19 +84,19 @@ function withoutTrailSegments(text: string): string {
 }
 
 // Best-effort deterministic clean of an item title; may return "" when nothing owner-facing is left.
-export function cleanItemTitle(text: string, sourceTitles: readonly string[] = []): string {
-  let out = withoutSourceSuffix(oneLine(text), sourceTitles).replace(BOOKKEEPING_PREFIX, "");
+export function cleanItemTitle(text: string, sources: readonly string[] = []): string {
+  let out = withoutSourceSuffix(oneLine(text), sources).replace(BOOKKEEPING_PREFIX, "");
   out = withoutTrailSegments(out);
   for (const token of INLINE_TOKENS) out = out.replace(token, "");
-  return withKeptPhrases(withoutSourceSuffix(oneLine(text), sourceTitles), tidyEnds(out));
+  return withKeptPhrases(oneLine(text), tidyEnds(out), sources);
 }
 
 // A sub-point keeps only a short owner-facing fact; one that is engineering trail at its core is dropped (null).
-export function cleanSubPoint(text: string): string | null {
+export function cleanSubPoint(text: string, sources: readonly string[] = []): string | null {
   const line = oneLine(text);
   if (!line || PATTERNS.some(([issue, pattern]) => issue === "review_line" && pattern.test(line))) return null;
-  const unlinked = line.replace(SOURCE_LINK_SUFFIX, "");
-  const out = withKeptPhrases(unlinked, withoutTrailSegments(unlinked));
+  const unlinked = withoutSourceSuffix(line, sources);
+  const out = withKeptPhrases(unlinked, withoutTrailSegments(unlinked), sources);
   return out.length >= 3 && itemTextIssues(out).length === 0 ? out : null;
 }
 
