@@ -108,7 +108,8 @@ function capSubs(subs: readonly string[], room: number): string[] {
 function settle(plan: Plan, rewrite: TidyRewrite | undefined, room: number): TidyRewrite | null {
   const originalSubs = plan.block?.lines.filter((l) => l.kind === "sub").map((l) => l.text) ?? [];
   const originalIssues = new Set(itemTextIssues(plan.title));
-  const required = [plan.title, ...originalSubs].flatMap((text) => keptPhrases(text, plan.sources));
+  const titleKept = keptPhrases(plan.title, plan.sources);
+  const required = originalSubs.flatMap((text) => keptPhrases(text, plan.sources));
   const candidates = [
     rewrite && { title: cleanItemTitle(rewrite.title, plan.sources).replace(LEADING_STATUS, "").trim(), subPoints: rewrite.subPoints },
     { title: cleanItemTitle(plan.title, plan.sources) || plan.title, subPoints: originalSubs },
@@ -118,7 +119,8 @@ function settle(plan: Plan, rewrite: TidyRewrite | undefined, room: number): Tid
     const item = { title: candidate.title, subPoints: plan.block ? capSubs(cleanSubs(candidate.subPoints, plan.sources), room) : [] };
     if (!item.title || item.title.includes("<!--") || !itemTextIssues(item.title).every((issue) => originalIssues.has(issue))) continue;
     const said = [item.title, ...item.subPoints].join("\n");
-    if (required.every((phrase) => saysPhrase(said, phrase))) return item;
+    // A title's due phrase stays in the title: the app reads deadlines from it alone.
+    if (titleKept.every((phrase) => saysPhrase(item.title, phrase)) && required.every((phrase) => saysPhrase(said, phrase))) return item;
   }
   return null;
 }

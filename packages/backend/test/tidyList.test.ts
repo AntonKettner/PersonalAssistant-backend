@@ -139,6 +139,12 @@ describe("list cleanup", () => {
     expect(await tidyListText(wish, "wishes")).toBe(wish);
   });
 
+  test("a title's due phrase stays in the title, where the app reads deadlines", async () => {
+    const wish = "- ⬜ Send the form by 2026-12-18 <!-- pa id=aaaa1111 -->\n  - Ask Max first\n";
+    const move: TidyCompress = async (items) => new Map(items.map((item) => [item.key, { title: "Send the form", subPoints: ["Due by 2026-12-18", ...item.subPoints] }]));
+    expect(await tidyListText(wish, "wishes", { compress: move })).toBe(wish);
+  });
+
   test("unified diff", () => {
     expect(unifiedDiff("a\nb\nc\n", "a\nB\nc\n", "f.md")).toBe("--- a/f.md\n+++ b/f.md\n@@ -1,4 +1,4 @@\n a\n-b\n+B\n c\n \n");
     expect(unifiedDiff("same\n", "same\n", "f.md")).toBe("");
