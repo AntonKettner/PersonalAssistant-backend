@@ -19,7 +19,7 @@ const PATTERNS: readonly (readonly [ItemTextIssue, RegExp])[] = [
 ];
 
 const BOOKKEEPING_PREFIX = /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round|THR|PA)\s*-?\s*\d+[a-z]?\s*[:.—–-]\s*/i;
-const SOURCE_LINK_SUFFIX = /\s*\(\[[^\]]*\]\(<?[^)>\s]*>?\)\)\s*$/;
+const SOURCE_LINK_SUFFIX = /\s*\(\[[^\]]*\]\(<[^)>\s]*>\)\)\s*$/;
 const MARKDOWN_LINK = /\[[^\]\n]*\]\(<[^>\n]*>\)|\[[^\]\n]*\]\([^)\s]*\)/g;
 const SEGMENT_SPLIT =/\s+[—–]\s+|\s+--\s+|;\s+/;
 const PAREN_GROUP = /\s*\(([^()]*)\)/g;
@@ -29,6 +29,22 @@ const INLINE_TOKENS = [
   /\s+(?:in|at|on|via|from|see|to)\s+(?:branch\s+)?`?(?:full-t3|feat|fix|chore|codex|claude|t3code|refactor|docs|release|hotfix)\/[\w./-]+`?/gi,
   /\s+(?:in|at|on|via|from|see|to)\s+`?(?:~|\.{1,2})?\/?(?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|md|json|ya?ml|swift|py|sh|css|html|sql)`?/gi,
 ];
+
+// Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the extractors' `[due: …]` tag.
+const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
+
+// The due phrases and Markdown links in `text` (besides a legacy source link suffix) that no clean or rewrite may drop.
+export function keptPhrases(text: string): string[] {
+  const own = text.replace(SOURCE_LINK_SUFFIX, "");
+  return [...own.matchAll(MARKDOWN_LINK), ...own.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
+}
+
+// `out` with every kept phrase of `original` it lost appended again, in their original order.
+const withKeptPhrases = (original: string, out: string) => {
+  if (!out) return out;
+  const lost = keptPhrases(original).filter((phrase) => !out.toLowerCase().includes(phrase.toLowerCase()));
+  return lost.length > 0 ? `${out} ${lost.join(" ")}` : out;
+};
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 const tidyEnds = (text: string) => text.replace(/^[\s,;:—–-]+/, "").replace(/[\s,;:—–(-]+$/, "").replace(/\s{2,}/g, " ").trim();
@@ -68,14 +84,15 @@ export function cleanItemTitle(text: string, sourceTitles: readonly string[] = [
   let out = withoutSourceSuffix(oneLine(text), sourceTitles).replace(BOOKKEEPING_PREFIX, "");
   out = withoutTrailSegments(out);
   for (const token of INLINE_TOKENS) out = out.replace(token, "");
-  return tidyEnds(out);
+  return withKeptPhrases(withoutSourceSuffix(oneLine(text), sourceTitles), tidyEnds(out));
 }
 
 // A sub-point keeps only a short owner-facing fact; one that is engineering trail at its core is dropped (null).
 export function cleanSubPoint(text: string): string | null {
   const line = oneLine(text);
   if (!line || PATTERNS.some(([issue, pattern]) => issue === "review_line" && pattern.test(line))) return null;
-  const out = withoutTrailSegments(line.replace(SOURCE_LINK_SUFFIX, ""));
+  const unlinked = line.replace(SOURCE_LINK_SUFFIX, "");
+  const out = withKeptPhrases(unlinked, withoutTrailSegments(unlinked));
   return out.length >= 3 && itemTextIssues(out).length === 0 ? out : null;
 }
 

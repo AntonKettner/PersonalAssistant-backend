@@ -13,7 +13,7 @@ const markers = (text: string) => [...text.matchAll(/<!--\s*pa\b[^>]*-->/g)].map
 describe("list cleanup", () => {
   test("wishes: compresses titles and sub-points, keeps markers, statuses, sections, order and From lines, drops the legend", async () => {
     const before = fixture("wishes.md");
-    const after = await tidyListText(before, "wishes", { sourceTitles: ["Export chat"] });
+    const after = await tidyListText(before, "wishes", { sourceTitles: new Map([["dddd4444", ["Export chat"]]]) });
     expect(wishShape(after)).toEqual(wishShape(before));
     expect(markers(after)).toEqual(markers(before));
     expect(after).toBe([
@@ -44,7 +44,7 @@ describe("list cleanup", () => {
 
   test("todos: keeps owner and due tags, notes, nested tasks and note ids", async () => {
     const before = fixture("todos.md");
-    const after = await tidyListText(before, "todos", { sourceTitles: ["Invoice thread"] });
+    const after = await tidyListText(before, "todos", { sourceTitles: new Map([["abcd7777", ["Invoice thread"]], ["eeee5555", ["Other chat"]]]) });
     expect(todoShape(after)).toEqual(todoShape(before));
     expect(markers(after)).toEqual(markers(before));
     expect(after).toContain("- [ ] Migrate the billing table (Bob) [due: Friday] <!-- pa id=eeee5555 n=3 -->\n  - Note: ask Bob about the old rows\n");
@@ -80,6 +80,29 @@ describe("list cleanup", () => {
     expect(await tidyListText(todos, "todos", { compress })).toBe(
       "- [ ] Done already <!-- pa id=aaaa1111 -->\n- [ ] Big heading <!-- pa id=bbbb2222 -->\n- [/] Finished <!-- pa id=cccc3333 -->\n",
     );
+  });
+
+  test("a (title) suffix goes only when it is the item's own source; due phrases and links survive", async () => {
+    const todos = [
+      "- [ ] Call the bank (Budget chat) <!-- pa id=aaaa1111 -->",
+      "- [ ] Book the venue (Budget chat) <!-- pa id=bbbb2222 -->",
+      "- [ ] Ship export by 2026-12-20 — 349/349 pass <!-- pa id=cccc3333 -->",
+      "- [ ] Read the [spec](https://example.com/spec) — see src/spec.ts <!-- pa id=dddd4444 -->",
+      "",
+    ].join("\n");
+    expect(await tidyListText(todos, "todos", { sourceTitles: new Map([["aaaa1111", ["Budget chat"]]]) })).toBe([
+      "- [ ] Call the bank <!-- pa id=aaaa1111 -->",
+      "- [ ] Book the venue (Budget chat) <!-- pa id=bbbb2222 -->",
+      "- [ ] Ship export by 2026-12-20 <!-- pa id=cccc3333 -->",
+      "- [ ] Read the [spec](https://example.com/spec) <!-- pa id=dddd4444 -->",
+      "",
+    ].join("\n"));
+  });
+
+  test("a model rewrite that drops a due phrase or link falls back to the deterministic clean", async () => {
+    const compress: TidyCompress = async (items) => new Map(items.map((item) => [item.key, { title: item.title.startsWith("Pay") ? "Pay rent" : "Read the spec", subPoints: [] }]));
+    const todos = "- [ ] Pay rent tomorrow <!-- pa id=aaaa1111 -->\n- [ ] Read the [spec](https://example.com/spec) <!-- pa id=bbbb2222 -->\n";
+    expect(await tidyListText(todos, "todos", { compress })).toBe(todos);
   });
 
   test("unified diff", () => {

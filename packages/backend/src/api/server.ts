@@ -996,7 +996,7 @@ export function createApi(deps: ApiDeps) {
         if (!read?.editable) throw new HttpError(409, "CONFLICT", "To-do file is missing or not editable");
         source = { projectId: project.projectId, path: resolved.path, relPath: resolved.relPath, revision: todosRevision(resolved.listed, read.text), text: read.text };
       }
-      const sourceTitles = [...listDerivedItems(db, source.projectId).values()].flatMap((item) => (item.from.title ? [item.from.title] : []));
+      const sourceTitles = new Map([...listDerivedItems(db, source.projectId)].flatMap(([id, item]) => (item.from.title ? [[id, [item.from.title]] as const] : [])));
       let text: string;
       try {
         text = await tidyListText(source.text, list, { compress: tidyCompressor(watcher.complete, list), sourceTitles });
