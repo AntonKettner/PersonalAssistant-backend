@@ -18,9 +18,11 @@ const KEPT = [
   "by 2026-12-20", "until 2027-01-05", "tomorrow", "next week", "[due: Friday]",
   "[guide](https://example.com/g)", "[Spec](<https://example.com/src/spec.ts>)", "[notes](https://example.com/n/a.md)",
 ];
-const URLS = ["https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md"];
+const URLS = ["https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md", "https://en.wikipedia.org/wiki/Mercury_(planet)"];
 const keptPhrase = pick(KEPT);
 const bareUrl = pick(URLS);
+// Whether `text` says `phrase` as a whole token, so a longer URL never stands in for the original.
+const saysWhole = (text: string, phrase: string) => new RegExp(`(?:^|\\s)${phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|\\s|[;,.:!?](?:\\s|$))`).test(text) || (!phrase.startsWith("http") && text.includes(phrase));
 // The generated phrases a title holds, found without the production helpers.
 const generatedPhrases = (title: string) => [...KEPT, ...URLS].filter((phrase) => title.includes(phrase));
 
@@ -51,6 +53,15 @@ describe("item text post-check", () => {
     fc.assert(fc.property(owned, joiner, trail, (text, join, tail) => expect(cleanItemTitle(`${text}${join}${tail}`)).toBe(text)), {
       examples: [["Call the bank; reply to Anna", " — ", "12 tests pass"], ["Show the bars – keep size", " — ", "12 tests pass"]],
     });
+  });
+
+  test("a URL that is part of the trail goes with it", () => {
+    const trailUrl = pick(["https://github.com/o/r/commit/abc1234def", "https://github.com/o/r/pull/12", "https://ci.example.com/runs/7"]);
+    fc.assert(fc.property(owned, joiner, trailUrl, (text, join, url) => {
+      const clean = cleanItemTitle(`${text}${join}merged in ${url}, 12 tests pass`);
+      expect(clean).toBe(text);
+      expect(clean).not.toContain(url);
+    }));
   });
 
   test("trail segments are removed and every due phrase, link and bare URL survives", () => {
@@ -114,7 +125,7 @@ function expectTidied(before: string, after: string) {
   expect(structure(after)).toEqual(structure(before));
   const now = new Map(titles(after));
   for (const [itemId, title] of titles(before)) {
-    for (const phrase of generatedPhrases(title)) expect(now.get(itemId)).toContain(phrase);
+    for (const phrase of generatedPhrases(title)) expect(saysWhole(now.get(itemId)!, phrase)).toBe(true);
   }
 }
 
@@ -129,10 +140,13 @@ describe("list cleanup", () => {
   });
 
   test.each(kinds)("%s: whatever the model returns, a title keeps its due phrases and links and no item status changes", async (kind) => {
-    const rewrite = fc.record({ title: fc.oneof(owned, withTrail, pick(["✅ Done", "# Heading", "[x] Finished", "Send it <!-- pa id=ffff0000 -->"])), subPoints: fc.array(subPoint, { maxLength: 5 }) });
+    const rewrite = fc.record({ title: fc.oneof(owned, withTrail, pick(["✅ Done", "# Heading", "[x] Finished", "Send it <!-- pa id=ffff0000 -->", ...URLS.map((url) => `Show ${url}-archive`)])), subPoints: fc.array(subPoint, { maxLength: 5 }) });
     await fc.assert(fc.asyncProperty(listFile(kind), fc.array(rewrite, { minLength: 1, maxLength: 4 }), async (text, rewrites) => {
       const compress: TidyCompress = async (items) => new Map(items.map((item, index) => [item.key, rewrites[index % rewrites.length]!]));
       expectTidied(text, await tidyListText(text, kind, { compress }));
-    }), { numRuns: 60 });
+    }), { numRuns: 60, examples: [[
+      `- ${kind === "wishes" ? "⬜" : "[ ]"} Show https://example.com/src/a.ts — 12 tests pass <!-- pa id=aaaa1111 -->\n`,
+      [{ title: "Show https://example.com/src/a.ts-archive", subPoints: [] }],
+    ]] });
   });
 });

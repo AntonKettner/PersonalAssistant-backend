@@ -33,21 +33,24 @@ const INLINE_TOKENS = [
 // Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the extractors' `[due: …]` tag.
 const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
 
-// A URL written outside Markdown link syntax, without trailing punctuation.
-const BARE_URL = /https?:\/\/[^\s)]*[^\s).,;:!?]/g;
+// A URL written outside Markdown link syntax: balanced parentheses stay in it, trailing punctuation does not.
+const BARE_URL = /https?:\/\/(?:[^\s()]|\([^\s()]*\))*(?:[^\s().,;:!?]|\([^\s()]*\))/g;
 
-// The due phrases, Markdown links and bare URLs in `text` (besides its own source suffix) that no clean or rewrite may drop.
+// The due phrases and Markdown links in `text` (besides its own source suffix) that no clean or rewrite may drop.
 export function keptPhrases(text: string, sources: readonly string[] = []): string[] {
   const own = withoutSourceSuffix(text, sources);
-  const linkless = own.replace(MARKDOWN_LINK, (link) => " ".repeat(link.length));
-  return [...own.matchAll(MARKDOWN_LINK), ...linkless.matchAll(BARE_URL), ...own.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
+  return [...own.matchAll(MARKDOWN_LINK), ...own.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
 }
 
-const LINK_ONLY = new RegExp(`^(?:${MARKDOWN_LINK.source}|https?:\\/\\/\\S+)$`);
+// The URLs in `text` outside Markdown links; a rewrite keeps those the deterministic clean keeps, so trail URLs may go.
+export const bareUrls = (text: string): string[] => [...text.replace(MARKDOWN_LINK, " ").matchAll(BARE_URL)].map((m) => m[0]);
 
-// Whether `text` still says `phrase`: a link or URL exactly as written, a due phrase in any case.
+const LINK_ONLY = new RegExp(`^(?:${MARKDOWN_LINK.source})$`);
+
+// Whether `text` still says `phrase`: a link as written, a URL as a whole token, a due phrase in any case.
 export const saysPhrase = (text: string, phrase: string) =>
-  LINK_ONLY.test(phrase) ? text.includes(phrase) : text.toLowerCase().includes(phrase.toLowerCase());
+  /^https?:\/\//.test(phrase) ? [...text.matchAll(BARE_URL)].some((m) => m[0] === phrase)
+  : LINK_ONLY.test(phrase) ? text.includes(phrase) : text.toLowerCase().includes(phrase.toLowerCase());
 
 // `out` with every kept phrase of `original` it lost appended again, in their original order.
 const withKeptPhrases = (original: string, out: string, sources: readonly string[]) => {

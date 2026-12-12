@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
-import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES, itemTextIssues, keptPhrases, MAX_SUB_POINTS, saysPhrase } from "./itemText";
+import { bareUrls, cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES, itemTextIssues, keptPhrases, MAX_SUB_POINTS, saysPhrase } from "./itemText";
 import { parseTrailingMarker } from "./markers";
 import { type Complete } from "./providers";
 
@@ -108,11 +108,12 @@ function capSubs(subs: readonly string[], room: number): string[] {
 function settle(plan: Plan, rewrite: TidyRewrite | undefined, room: number): TidyRewrite | null {
   const originalSubs = plan.block?.lines.filter((l) => l.kind === "sub").map((l) => l.text) ?? [];
   const originalIssues = new Set(itemTextIssues(plan.title));
-  const titleKept = keptPhrases(plan.title, plan.sources);
-  const required = originalSubs.flatMap((text) => keptPhrases(text, plan.sources));
+  const fallbackTitle = cleanItemTitle(plan.title, plan.sources) || plan.title;
+  const titleKept = [...keptPhrases(plan.title, plan.sources), ...bareUrls(fallbackTitle)];
+  const required = originalSubs.flatMap((text) => [...keptPhrases(text, plan.sources), ...bareUrls(cleanSubPoint(text, plan.sources) ?? "")]);
   const candidates = [
     rewrite && { title: cleanItemTitle(rewrite.title, plan.sources).replace(LEADING_STATUS, "").trim(), subPoints: rewrite.subPoints },
-    { title: cleanItemTitle(plan.title, plan.sources) || plan.title, subPoints: originalSubs },
+    { title: fallbackTitle, subPoints: originalSubs },
   ];
   for (const candidate of candidates) {
     if (!candidate) continue;
