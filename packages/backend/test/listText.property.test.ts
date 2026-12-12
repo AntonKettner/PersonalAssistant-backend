@@ -14,11 +14,15 @@ const ownerSentence = fc.array(pick([
 ]), { minLength: 1, maxLength: 6 }).map((words) => words.join(" "));
 
 // Due phrases and Markdown links that no clean may drop (fb39eaff), plus bare URLs whose paths must never read as trail (350e534e).
-const keptPhrase = pick([
+const KEPT = [
   "by 2026-12-20", "until 2027-01-05", "tomorrow", "next week", "[due: Friday]",
   "[guide](https://example.com/g)", "[Spec](<https://example.com/src/spec.ts>)", "[notes](https://example.com/n/a.md)",
-]);
-const bareUrl = pick(["https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md"]);
+];
+const URLS = ["https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md"];
+const keptPhrase = pick(KEPT);
+const bareUrl = pick(URLS);
+// The generated phrases a title holds, found without the production helpers.
+const generatedPhrases = (title: string) => [...KEPT, ...URLS].filter((phrase) => title.includes(phrase));
 
 // Engineering trail the post-check must remove.
 const hex = fc.tuple(fc.integer({ min: 0, max: 9 }), fc.constantFrom("a", "b", "c", "d", "e", "f"), fc.stringMatching(/^[0-9a-f]{5,10}$/))
@@ -43,13 +47,19 @@ describe("item text post-check", () => {
     }));
   });
 
+  test("a trail segment after owner text is cut and the owner text stays exactly as written", () => {
+    fc.assert(fc.property(owned, joiner, trail, (text, join, tail) => expect(cleanItemTitle(`${text}${join}${tail}`)).toBe(text)), {
+      examples: [["Call the bank; reply to Anna", " — ", "12 tests pass"], ["Show the bars – keep size", " — ", "12 tests pass"]],
+    });
+  });
+
   test("trail segments are removed and every due phrase, link and bare URL survives", () => {
     fc.assert(fc.property(withTrail, (text) => {
       const clean = cleanItemTitle(text);
       expect(issues(clean)).toEqual([]);
       for (const phrase of keptPhrases(text)) expect(saysPhrase(clean, phrase)).toBe(true);
       for (const url of text.match(/https?:\/\/[^\s)>;]+/g) ?? []) expect(clean).toContain(url);
-    }), { examples: [["Read the notes — 12 tests pass ([notes](https://example.com/n))"], ["Read the guide — https://example.com/src/a.ts"], ["Show https://example.com/src/a.ts; 12 tests pass"]] });
+    }), { examples: [["Read the notes — 12 tests pass ([notes](https://example.com/n))"], ["Read the guide — https://example.com/src/a.ts"], ["Show https://example.com/src/a.ts; 12 tests pass"], ["Use https://example.com/a; — keep it for later — 12 tests pass"]] });
   });
 
   test("cleaning is idempotent", () => {
@@ -95,16 +105,25 @@ const listFile = (kind: "wishes" | "todos") => fc.tuple(fc.array(fc.oneof(
   { weight: 1, arbitrary: pick([["", "## Section", ""], ["", "Plain paragraph.", ""]]) },
 ), { minLength: 1, maxLength: 8 }), fc.boolean()).map(([blocks, crlf]) => `${blocks.flat().join(crlf ? "\r\n" : "\n")}\n`);
 const titles = (text: string) => [...text.matchAll(/^- (?:⬜|🟡|✅|\[[ x/]\]) (.*?) <!-- pa id=(\w+) -->/gmu)].map((m) => [m[2]!, m[1]!] as const);
+const structure = (text: string) => text.split(/\r?\n/).flatMap((line) => {
+  const row = /^- (⬜|🟡|✅|\[[ x/]\]) .*<!-- pa id=(\w+) -->$/u.exec(line);
+  return row ? [`${row[1]} ${row[2]}`] : /^[-\s]/.test(line) ? [] : [line];
+});
+// Every item, status, heading and paragraph in order, and each item's title still says every phrase it had.
+function expectTidied(before: string, after: string) {
+  expect(structure(after)).toEqual(structure(before));
+  const now = new Map(titles(after));
+  for (const [itemId, title] of titles(before)) {
+    for (const phrase of generatedPhrases(title)) expect(now.get(itemId)).toContain(phrase);
+  }
+}
 
 describe("list cleanup", () => {
   const kinds = ["wishes", "todos"] as const;
   test.each(kinds)("%s: tidy keeps ids, statuses and headings, every title's kept phrases, and is idempotent", async (kind) => {
     await fc.assert(fc.asyncProperty(listFile(kind), async (text) => {
       const after = await tidyListText(text, kind);
-      const before = new Map(titles(text));
-      for (const [itemId, title] of titles(after)) {
-        for (const phrase of keptPhrases(before.get(itemId)!)) expect(saysPhrase(title, phrase)).toBe(true);
-      }
+      expectTidied(text, after);
       expect(await tidyListText(after, kind)).toBe(after);
     }), { numRuns: 60 });
   });
@@ -113,13 +132,7 @@ describe("list cleanup", () => {
     const rewrite = fc.record({ title: fc.oneof(owned, withTrail, pick(["✅ Done", "# Heading", "[x] Finished", "Send it <!-- pa id=ffff0000 -->"])), subPoints: fc.array(subPoint, { maxLength: 5 }) });
     await fc.assert(fc.asyncProperty(listFile(kind), fc.array(rewrite, { minLength: 1, maxLength: 4 }), async (text, rewrites) => {
       const compress: TidyCompress = async (items) => new Map(items.map((item, index) => [item.key, rewrites[index % rewrites.length]!]));
-      const after = await tidyListText(text, kind, { compress });
-      const before = new Map(titles(text));
-      const statuses = (t: string) => [...t.matchAll(/^- (⬜|🟡|✅|\[[ x/]\])/gmu)].map((m) => m[1]);
-      expect(statuses(after)).toEqual(statuses(text));
-      for (const [itemId, title] of titles(after)) {
-        for (const phrase of keptPhrases(before.get(itemId)!)) expect(saysPhrase(title, phrase)).toBe(true);
-      }
+      expectTidied(text, await tidyListText(text, kind, { compress }));
     }), { numRuns: 60 });
   });
 });

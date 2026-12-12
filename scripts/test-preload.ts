@@ -13,7 +13,7 @@ function realGit(): string | null {
   }
 }
 
-const gitPath = realGit();
+const gitPath = Bun.which("git") === "/usr/bin/git" ? realGit() : null;
 if (gitPath) {
   const bin = join(tmpdir(), `pa-test-bin-${userInfo().uid}-${Bun.hash(gitPath).toString(16)}`);
   mkdirSync(bin, { recursive: true });

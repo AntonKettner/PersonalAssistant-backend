@@ -103,6 +103,10 @@ describe("silent adoption", () => {
         if (t.marker?.id && after.tasks.find((a) => a.index === t.index)?.marker?.id === t.marker.id) expect(after.lines[t.index]).toBe(t.raw);
       }
 
+      const changedLines = after.lines.filter((line, index) => line !== beforeLines[index]).length;
+      expect(adopted.stamped + adopted.upgraded + adopted.deduplicated).toBe(changedLines);
+      expect(adopted.changed).toBe(changedLines > 0);
+
       const again = adoptTodosText(adopted.content);
       expect(again.changed).toBe(false);
       expect(again.content).toBe(adopted.content);

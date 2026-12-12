@@ -504,7 +504,8 @@ describe("usage API toggles", () => {
       }
       const seen: Array<[number, number]> = [];
       let query = `limit=${limit}`;
-      for (;;) {
+      for (let pages = 0; ; pages++) {
+        expect(pages).toBeLessThanOrEqual(Math.ceil(ages.length / limit));
         const page = await (await h.call("GET", `/api/usage/activity?${query}`)).json();
         seen.push(...page.runs.map((run: { occurredAt: number; id: number }) => [run.occurredAt, run.id] as [number, number]));
         if (!page.nextBefore) break;

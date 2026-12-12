@@ -706,7 +706,7 @@ describe("OpenWhispr", () => {
     expect(existsSync(join(h.root, "planning", ".personal-assistant", "meetings", "openwhispr-3.md"))).toBe(true);
     const inbox = await api(new Request("http://localhost/api/inbox"), server);
     expect(InboxResponseSchema.parse(await inbox.json()).triage.map(({ noteId }) => noteId).sort()).toEqual([1, 2, 3]);
-  }, 8000);
+  });
 
   test("dismissing a review keeps the filed meeting and its route", async () => {
     const h = harness();
@@ -1052,7 +1052,7 @@ test("provider_runs records every attempt with tokens, failures and timeouts but
   const columns = h.db.query<{ name: string }, []>("PRAGMA table_info(provider_runs)").all().map((column) => column.name);
   expect(columns).toEqual(["id", "occurred_at", "task", "provider", "model", "duration_ms", "input_tokens", "output_tokens", "status", "error_kind", "feature", "cache_read_tokens", "cache_write_tokens"]);
   expect(JSON.stringify(h.db.query("SELECT * FROM provider_runs").all())).not.toContain("SECRET");
-}, 8000);
+});
 
 test.skipIf(process.platform !== "darwin")("headless entry locks state, seeds the fixture, and releases the lock on SIGTERM", async () => {
   const h = harness();
@@ -1077,7 +1077,7 @@ test.skipIf(process.platform !== "darwin")("headless entry locks state, seeds th
     if (child.exitCode === null) child.kill("SIGKILL");
     await child.exited;
   }
-}, 8000);
+});
 
 describe("Slice 1 review regressions", () => {
   test("fenced Markdown examples are never edited", () => {

@@ -21,7 +21,7 @@ const PATTERNS: readonly (readonly [ItemTextIssue, RegExp])[] = [
 const BOOKKEEPING_PREFIX = /^(?:Slice|Issue|Phase|Step|Milestone|Ticket|Round|THR|PA)\s*-?\s*\d+[a-z]?\s*[:.—–-]\s*/i;
 const SOURCE_LINK_SUFFIX = /\s*\(\[([^\]]*)\]\(<([^)>\s]*)>\)\)\s*$/;
 const MARKDOWN_LINK = /\[[^\]\n]*\]\(<[^>\n]*>\)|\[[^\]\n]*\]\([^)\s]*\)/g;
-const SEGMENT_SPLIT =/\s+[—–]\s+|\s+--\s+|;\s+/;
+const SEGMENT_SPLIT = /(\s+[—–]\s+|\s+--\s+|;\s+)/;
 const PAREN_GROUP = /\s*\(([^()]*)\)/g;
 const INLINE_TOKENS = [
   /\s+(?:in|at|on|via|from|see|as|with|to)\s+(?:commit\s+)?(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b/gi,
@@ -33,15 +33,19 @@ const INLINE_TOKENS = [
 // Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the extractors' `[due: …]` tag.
 const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
 
-// The due phrases and Markdown links in `text` (besides its own source suffix) that no clean or rewrite may drop.
+// A URL written outside Markdown link syntax, without trailing punctuation.
+const BARE_URL = /https?:\/\/[^\s)]*[^\s).,;:!?]/g;
+
+// The due phrases, Markdown links and bare URLs in `text` (besides its own source suffix) that no clean or rewrite may drop.
 export function keptPhrases(text: string, sources: readonly string[] = []): string[] {
   const own = withoutSourceSuffix(text, sources);
-  return [...own.matchAll(MARKDOWN_LINK), ...own.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
+  const linkless = own.replace(MARKDOWN_LINK, (link) => " ".repeat(link.length));
+  return [...own.matchAll(MARKDOWN_LINK), ...linkless.matchAll(BARE_URL), ...own.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
 }
 
-const LINK_ONLY = new RegExp(`^(?:${MARKDOWN_LINK.source})$`);
+const LINK_ONLY = new RegExp(`^(?:${MARKDOWN_LINK.source}|https?:\\/\\/\\S+)$`);
 
-// Whether `text` still says `phrase`: a link exactly as written, a due phrase in any case.
+// Whether `text` still says `phrase`: a link or URL exactly as written, a due phrase in any case.
 export const saysPhrase = (text: string, phrase: string) =>
   LINK_ONLY.test(phrase) ? text.includes(phrase) : text.toLowerCase().includes(phrase.toLowerCase());
 
@@ -76,10 +80,11 @@ function withoutTrailSegments(text: string): string {
   // Links are masked so a URL's path never reads as trail and gets cut out of its own link.
   const links: string[] = [];
   const mask = (link: string) => `\u0000${links.push(link) - 1}\u0000`;
-  const masked = text.replace(MARKDOWN_LINK, mask).replace(/https?:\/\/[^\s)]*[^\s).,;:!?]/g, mask);
-  const segments = masked.split(SEGMENT_SPLIT);
-  const cut = segments.findIndex((segment, index) => index > 0 && itemTextIssues(segment).length > 0);
-  let out = cut < 0 ? masked : segments.slice(0, cut).join(" — ");
+  const masked = text.replace(MARKDOWN_LINK, mask).replace(BARE_URL, mask);
+  // Odd entries are the separators, so the kept text reads exactly as written up to the trail.
+  const parts = masked.split(SEGMENT_SPLIT);
+  const cut = parts.findIndex((part, index) => index > 0 && index % 2 === 0 && itemTextIssues(part).length > 0);
+  let out = cut < 0 ? masked : parts.slice(0, cut - 1).join("");
   for (let pass = 0; pass < 3; pass++) out = out.replace(PAREN_GROUP, (group, inner: string) => (itemTextIssues(inner).length > 0 ? "" : group));
   return tidyEnds(out.replace(/\u0000(\d+)\u0000/g, (_, index: string) => links[Number(index)]!));
 }
