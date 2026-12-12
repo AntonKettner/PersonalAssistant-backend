@@ -13,7 +13,7 @@ import { createProviderRunner } from "../src/core/providers";
 import { createProjectRegistry } from "../src/core/registry";
 import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings, resolveRuntimeDirs } from "../src/core/settings";
-import { openState } from "../src/core/state";
+import { openState, setKv } from "../src/core/state";
 import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
 import { defaultStateDb, readT3Projects } from "../src/threads/binding";
@@ -43,6 +43,8 @@ function copyState(): { dir: string; configDir: string } {
 function build(stateDir: string, configDir: string) {
   const dirs = { ...resolveRuntimeDirs(), stateDir, configDir, socketPath: join(stateDir, "pa.sock") };
   const db = openState(stateDir);
+  // The watcher would otherwise run the one-way ownership migration, which writes into project folders.
+  setKv(db, "ownership_migrated_v1", "1");
   const settings = loadSettings(dirs);
   const baseEnv = buildChildEnv(process.env);
   const signal = new AbortController().signal;
@@ -98,7 +100,12 @@ async function serve(socketPath: string) {
   const { dir, configDir } = copyState();
   const api = build(dir, configDir);
   rmSync(socketPath, { force: true });
-  Bun.serve({ unix: socketPath, fetch: (request, server) => api(request, server as never) });
+  const readOnly = (request: Request) =>
+    request.method === "GET" && /^\/api\/(chat-wishes|todos|activity)$/.test(new URL(request.url).pathname);
+  Bun.serve({
+    unix: socketPath,
+    fetch: (request, server) => (readOnly(request) ? api(request, server as never) : new Response("Not served", { status: 404 })),
+  });
   console.log(JSON.stringify({ socket: socketPath }));
   const stop = () => { rmSync(dir, { recursive: true, force: true }); rmSync(socketPath, { force: true }); process.exit(0); };
   process.on("SIGINT", stop);

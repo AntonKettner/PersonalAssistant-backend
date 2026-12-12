@@ -180,7 +180,7 @@ const statStamp = (path: string) => {
 
 // A plain .git directory, or a worktree's "gitdir:" file, names the repo without asking git.
 function repoFromMarker(root: string, marker: string, stat: fs.Stats): Repo | null {
-  if (stat.isDirectory()) return { root, index: join(marker, "index") };
+  if (stat.isDirectory()) return fs.existsSync(join(marker, "HEAD")) ? { root, index: join(marker, "index") } : null;
   if (!stat.isFile()) return null;
   const gitDir = /^gitdir: (.+)$/m.exec(fs.readFileSync(marker, "utf8"))?.[1]?.trim();
   return gitDir ? { root, index: join(resolve(root, gitDir), "index") } : null;
@@ -226,7 +226,8 @@ export function isGitTracked(path: string): boolean {
   if (repo.tracked.files.has(rel)) return true;
   const dirPrefix = `${rel}/`;
   for (const file of repo.tracked.files) if (file.startsWith(dirPrefix)) return true;
-  return false;
+  // Git lists names in its own Unicode form, so a non-ASCII miss asks git itself.
+  return /[^\x00-\x7f]/.test(rel) && runGitSync(isTracked(repo.root, rel));
 }
 
 function* assertUntracked(gitRoot: string, relPath: string, label: string): GitSteps<void> {
