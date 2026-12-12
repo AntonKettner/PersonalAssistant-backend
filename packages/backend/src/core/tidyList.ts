@@ -13,11 +13,11 @@ export type TidyCompress = (items: readonly TidyItem[]) => Promise<ReadonlyMap<s
 export class TidyListError extends Error {}
 
 const BOM = "﻿";
-const HEAD = /^(\s*[-*+] (?:\[[ /xX]\] |[✅🟡⬜🔁]️? ?)?)(.*)$/u;
+const HEAD = /^(\s*[-*+] (?:\[[ /xX-]\] |[✅🟡⬜⏸🔁]️? ?)?)(.*)$/u;
 const SUB = /^(\s*)[-*+]\s+(.*)$/;
-const NESTED_ITEM = /^(?:\[[ /xX]\]\s|[✅🟡⬜🔁])/u;
+const NESTED_ITEM = /^(?:\[[ /xX-]\]\s|[✅🟡⬜⏸🔁])/u;
 const NOTE = /^Note:\s/i;
-const LEADING_STATUS = /^(?:\[[ /xX]\]\s*|[✅🟡⬜🔁]️?\s*|[-*+#>]\s+)+/u;
+const LEADING_STATUS = /^(?:\[[ /xX-]\]\s*|[✅🟡⬜⏸🔁]️?\s*|[-*+#>]\s+)+/u;
 const LEGEND = /✅[^\n]*🟡[^\n]*⬜/u;
 const PA_COMMENT = /<!--\s*pa\b[^>]*-->/gi;
 const FROM_LINE = /^From \[([^\]\n]+)\]\(<?([^)>\n]*)>?\):?[ \t]*$/;
@@ -57,7 +57,7 @@ function planItems(lines: readonly string[], itemLines: readonly number[], sourc
     const [, prefix = "", body = ""] = head;
     const parsed = parseTrailingMarker(body);
     const title = parsed.marker ? parsed.bodyBeforeMarker.trim() : body.trim();
-    if (!title || title.includes("<!--") || /^[*_]{1,2}[✅🟡⬜🔁]/u.test(title)) continue;
+    if (!title || title.includes("<!--") || /^[*_]{1,2}[✅🟡⬜⏸🔁]/u.test(title)) continue;
     const tail = parsed.marker ? parsed.markerSuffix : "";
     const ending = (lines[line - 1] ?? "").slice(raw.length);
     const headIndent = indentOf(raw);

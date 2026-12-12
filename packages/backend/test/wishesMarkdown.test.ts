@@ -19,7 +19,7 @@ test("legacy wishes keep their text and only leading markers set a status", asyn
 
 test("the normalized format preserves wish counts and keeps detail bullets out of the wish list", async () => {
   const parsed = parseWishes(await load("normalized"));
-  expect(parsed.counts).toEqual({ open: 3, partly: 2, done: 2, none: 0 });
+  expect(parsed.counts).toEqual({ open: 3, partly: 2, done: 2, parked: 0, none: 0 });
   expect(parsed.sections[0]?.wishes).toMatchObject([
     { status: "open", textMd: "A completed change had a regression.", detailMd: "- Fixed in `123abcd`.\n- Check the second path.\n- Keep the existing shortcut." },
   ]);

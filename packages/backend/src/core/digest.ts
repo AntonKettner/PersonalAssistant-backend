@@ -17,7 +17,7 @@ export type DigestLookup = {
   timelineRelPath: string;
   timelineWritable: boolean;
   writableTodoFiles: Set<string>;
-  wishStatusById: Map<string, Exclude<WishStatus, "none">>;
+  wishStatusById: Map<string, Exclude<WishStatus, "none" | "parked">>;
   todoDoneById: Map<string, boolean>;
   fileById: Map<string, string>;
 };
@@ -129,6 +129,8 @@ export function buildProjectDigest(params: {
   const doneWishes: DigestWishEntry[] = [];
   const openTodos: DigestTodoEntry[] = [];
   const doneTodos: DigestTodoEntry[] = [];
+  // Items the user parked: shown so nothing re-adds them, but without an id, so nothing can target or link them.
+  const parkedItems: string[] = [];
 
   if (wishesDecision.readable && wishesDecision.absPath) {
     const md = readText(wishesDecision.absPath) ?? "";
@@ -146,6 +148,10 @@ export function buildProjectDigest(params: {
         const trailing = parseTrailingMarker(rawLine);
         const hasRealMarkerId = Boolean(trailing.marker?.id && wish.id === trailing.marker.id);
         if (hasRealMarkerId && reextractSource?.uneditedItemIds.has(wish.id)) continue;
+        if (wish.status === "parked") {
+          parkedItems.push(`wish | ${wish.textMd.replace(/\s+/g, " ").trim()}`);
+          continue;
+        }
         // Items of read-only files or status-less wishes appear without an ID so they are not re-added or targeted.
         const id = wishesDecision.writable && hasRealMarkerId && wish.status !== "none" ? wish.id : null;
         if (id && wish.status !== "none") {
@@ -194,6 +200,10 @@ export function buildProjectDigest(params: {
       for (const task of parsed.tasks) {
         const markerId = task.marker?.id ?? null;
         if (markerId && reextractSource?.uneditedItemIds.has(markerId)) continue;
+        if (task.status === "parked") {
+          parkedItems.push(`todo | ${task.text}`);
+          continue;
+        }
         const id = decision.writable && markerId ? markerId : null;
         if (id) {
           lookup.todoDoneById.set(id, task.done);
@@ -276,6 +286,11 @@ export function buildProjectDigest(params: {
         out.push(`- [${idPart}] (${loc})${editedTag} ${t.text}`);
       }
     }
+
+    out.push("");
+    out.push("## Parked items (set aside by the user; never act on them)");
+    if (parkedItems.length === 0) out.push("(none)");
+    else for (const line of parkedItems) out.push(`- ${line}`);
 
     // Done items: one line each (`id | kind | status | title`), dropped oldest-first when over budget.
     const allDone = [

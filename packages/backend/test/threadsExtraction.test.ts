@@ -252,6 +252,29 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     expect(roDigest.lookup.wishStatusById.size).toBe(0);
   });
 
+  test("digest lists parked items without ids, so extraction can neither target nor link them", () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "parked-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    writeFileSync(
+      join(root, WISHES_DIR, WISHES_FILE),
+      ["# Chat wishes", "", "## Core", "- ⏸️ Set aside wish <!-- pa id=park0001 -->", "- ⬜ Live wish <!-- pa id=live0001 -->", ""].join("\n"),
+    );
+    expect(ws.registry.addToWishes("Parked", root)).toBe("ok");
+    const entry = ws.registry.list().find((e) => e.root === root)!;
+    const digest = buildProjectDigest({
+      projectId: entry.id,
+      projectName: "Parked",
+      effectiveMap: ws.registry.effectiveMap(entry.id, true)!,
+      registry: ws.registry,
+    });
+    expect(digest.text).toContain("## Parked items");
+    expect(digest.text).toContain("- wish | Set aside wish");
+    expect(digest.text).not.toContain("park0001");
+    expect([...digest.lookup.wishStatusById.keys()]).toEqual(["live0001"]);
+  });
+
   test("quote check, ordering check, local refs, and from-status conflict guard work end-to-end", async () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "checks-proj");

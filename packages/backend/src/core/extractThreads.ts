@@ -90,6 +90,7 @@ export function buildThreadExtractionPrompt(digestText: string, entries: readonl
     "6. **No engineering trail**: commits, branches, review or council rounds, check results and file names stay out of items and details; the source entry keeps them in the activity log.",
     "7. **Read-only items**: items marked `[readonly]` in `<project_digest>` have no writable ID; never emit `wish.status`, `wish.detail`, or `todo.done` for them.",
     "8. **Language**: match the existing list's language and concise style.",
+    "9. **Parked items**: items under `## Parked items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
     "",
     ITEM_TEXT_RULES,
     "",

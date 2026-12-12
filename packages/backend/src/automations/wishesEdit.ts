@@ -27,10 +27,10 @@ export class WishEditError extends Error {
 }
 
 const normalizeEditStatus = (status: InputEditStatus): EditStatus => (status === "reopened" ? "open" : status);
-const MARKERS: Record<EditStatus, string> = { open: "⬜", partly: "🟡", done: "✅" };
-const GFM_MARKERS: Record<EditStatus, string> = { open: "[ ]", partly: "[/]", done: "[x]" };
+const MARKERS: Record<EditStatus, string> = { open: "⬜", partly: "🟡", done: "✅", parked: "⏸️" };
+const GFM_MARKERS: Record<EditStatus, string> = { open: "[ ]", partly: "[/]", done: "[x]", parked: "[-]" };
 // Only plain one-line bullets are edited; anything fancier is left to the file itself.
-const BULLET = /^(\s*[-*+] )(?:(\[[ /xX]\]) |[✅🟡⬜🔁]\uFE0F? ?)?(.*)$/u;
+const BULLET = /^(\s*[-*+] )(?:(\[[ /xX-]\]) |[✅🟡⬜⏸🔁]\uFE0F? ?)?(.*)$/u;
 const NOTE_SUB_BULLET = /^([ \t]+[-*+])[ \t]+Note:[ \t]+(.+)$/i;
 // Matches the exact legacy reopened-wish grammar on flattened statusText so edits strip stale `🔁` marks cleanly.
 const REOPENED_TAIL = /(\s+)(🔁\uFE0F?)$/u;
@@ -452,7 +452,7 @@ function applyOne(markdown: string, edit: WishEdit): string {
   let nextLineBody = rawLineBody;
 
   if (headlineChanged) {
-    if (/^(\*{1,2}|_{1,2})[✅🟡⬜🔁]/u.test(rest)) throw new WishEditError("unsupported");
+    if (/^(\*{1,2}|_{1,2})[✅🟡⬜⏸🔁]/u.test(rest)) throw new WishEditError("unsupported");
     let parsed = parseTrailingMarker(rest);
     // Authenticate any trailing marker against the CommonMark HTML AST span so code-span text is never touched.
     if (parsed.marker) {

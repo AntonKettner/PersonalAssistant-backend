@@ -15,8 +15,8 @@ export class TodoEditError extends Error {
   }
 }
 
-const statusToBox = (status: TodoStatus): " " | "/" | "x" =>
-  status === "done" ? "x" : status === "partly" ? "/" : " ";
+const statusToBox = (status: TodoStatus): " " | "/" | "x" | "-" =>
+  status === "done" ? "x" : status === "partly" ? "/" : status === "parked" ? "-" : " ";
 
 const dedupeIds = (ids: readonly string[] | undefined): string[] => {
   if (!ids || ids.length === 0) return [];
@@ -166,18 +166,18 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   const hasBreakContext = Boolean(found.hasHardBreak || found.hasContinuationLine);
   if (edit.text === undefined && !markerChanged) {
     if (nextStatus !== found.status) {
-      lines[index] = original.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX]\]/, `$1[${box}]`);
+      lines[index] = original.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX-]\]/, `$1[${box}]`);
     }
   } else if (edit.text === undefined && markerChanged && nextMarkerRaw) {
     if (found.marker) {
       const at = original.lastIndexOf(found.marker.raw);
       const swapped = `${original.slice(0, at)}${nextMarkerRaw}${original.slice(at + found.marker.raw.length)}`;
-      lines[index] = nextStatus === found.status ? swapped : swapped.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX]\]/, `$1[${box}]`);
+      lines[index] = nextStatus === found.status ? swapped : swapped.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX-]\]/, `$1[${box}]`);
     } else {
       // A first marker goes on exactly as adoption would put it, and only where adoption would.
       const stamped = stampedTaskLine(lines, found, nextMarkerRaw);
       if (stamped === null) throw new TodoEditError("unsupported");
-      lines[index] = nextStatus === found.status ? stamped : stamped.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX]\]/, `$1[${box}]`);
+      lines[index] = nextStatus === found.status ? stamped : stamped.replace(/^(\uFEFF?[ \t]*[-*+] )\[[ /xX-]\]/, `$1[${box}]`);
     }
   } else if (edit.text !== undefined) {
     const nextText = oneLine(edit.text);

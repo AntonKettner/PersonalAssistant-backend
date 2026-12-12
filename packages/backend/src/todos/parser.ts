@@ -3,7 +3,7 @@ import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPaMarkerComment, parseTrailingMarker, type PaMarker } from "../core/markers";
 import { PathSafetyError } from "../core/safety";
 
-const TASK_LINE = /^([ \t]*)([-*+]) \[([ /xX])\] ([^\r\n]+)$/;
+const TASK_LINE = /^([ \t]*)([-*+]) \[([ /xX-])\] ([^\r\n]+)$/;
 const NOTE_LINE = /^([ \t]*)([-*+])[ \t]+Note:[ \t]+([^\r\n]+)$/i;
 
 export type ParsedTask = {
@@ -15,7 +15,7 @@ export type ParsedTask = {
   bom: string;
   indent: string;
   bullet: "-" | "*" | "+";
-  box: " " | "/" | "x" | "X";
+  box: " " | "/" | "x" | "X" | "-";
   status: TodoStatus;
   done: boolean;
   text: string;
@@ -303,8 +303,8 @@ export function parseTaskLine(rawLine: string, index = 0, meta?: ListItemMeta): 
   if (!match) return null;
   const indent = match[1] ?? "";
   const bullet = (match[2] ?? "-") as "-" | "*" | "+";
-  const box = (match[3] ?? " ") as " " | "/" | "x" | "X";
-  const status: TodoStatus = box === "x" || box === "X" ? "done" : box === "/" ? "partly" : "open";
+  const box = (match[3] ?? " ") as " " | "/" | "x" | "X" | "-";
+  const status: TodoStatus = box === "x" || box === "X" ? "done" : box === "/" ? "partly" : box === "-" ? "parked" : "open";
   const rest = match[4] ?? "";
   let parsed = parseTrailingMarker(rest);
   // Require the trailing marker's exact 1-based column span to match a genuine CommonMark HTML AST node.

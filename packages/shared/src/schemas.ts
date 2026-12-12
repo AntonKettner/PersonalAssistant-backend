@@ -658,8 +658,8 @@ export function toSingleLine(text: string, max = 300): string {
     prev = clean;
     clean = clean
       .replace(/^#+\s*/, "")
-      .replace(/^[-*+]\s+(?:\[[ /xX]\]\s*)?/, "")
-      .replace(/^\[[ /xX]\]\s*/, "")
+      .replace(/^[-*+]\s+(?:\[[ /xX-]\]\s*)?/, "")
+      .replace(/^\[[ /xX-]\]\s*/, "")
       .trim();
   }
   return clean.slice(0, max).trim();
@@ -1120,7 +1120,7 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
       line: z.int().positive(),
       current: z.string().min(1),
       done: z.boolean().optional(),
-      status: z.enum(["open", "partly", "done"]).optional(),
+      status: z.enum(["open", "partly", "done", "parked"]).optional(),
       text: todoEditText.optional(),
       note: todoNoteText.optional(),
       linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
@@ -1141,7 +1141,7 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("add"),
     text: todoEditText,
-    status: z.enum(["open", "partly", "done"]).optional(),
+    status: z.enum(["open", "partly", "done", "parked"]).optional(),
     note: todoNoteText.optional(),
     noteId: z.int().positive().optional(),
     linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
@@ -1151,8 +1151,8 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
 export type TodoEdit = z.infer<typeof TodoEditSchema>;
 
 const wishEditStatusSchema = z
-  .enum(["open", "partly", "done", "reopened"])
-  .transform((value): "open" | "partly" | "done" => (value === "reopened" ? "open" : value));
+  .enum(["open", "partly", "done", "parked", "reopened"])
+  .transform((value): "open" | "partly" | "done" | "parked" => (value === "reopened" ? "open" : value));
 const wishEditText = z.string().min(1).max(2000);
 const wishEditNote = z.string().max(2000).nullable();
 

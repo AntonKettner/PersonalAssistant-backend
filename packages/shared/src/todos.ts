@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const TodoStatusSchema = z.enum(["open", "partly", "done"]);
+export const TodoStatusSchema = z.enum(["open", "partly", "done", "parked"]);
 export type TodoStatus = z.infer<typeof TodoStatusSchema>;
 
 export const WishCoverageSchema = z.enum(["full", "partial"]);
