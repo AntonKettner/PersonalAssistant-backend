@@ -88,11 +88,9 @@ async function time(api: ReturnType<typeof createApi>, path: string): Promise<nu
   return performance.now() - start;
 }
 
-async function child(stateDir: string, configDir: string) {
-  const api = build(stateDir, configDir);
-  const out: Record<string, number> = {};
-  for (const path of PATHS) out[path] = await time(api, path);
-  process.stdout.write(JSON.stringify(out));
+// One endpoint per fresh process and state copy, so no earlier read warms or advances what this one measures.
+async function child(stateDir: string, configDir: string, path: string) {
+  process.stdout.write(JSON.stringify(await time(build(stateDir, configDir), path)));
 }
 
 // Serves the read-only API on a socket for the app harness; no background loops run, so nothing writes to projects.
@@ -114,7 +112,7 @@ async function serve(socketPath: string) {
 }
 
 async function main() {
-  if (process.argv.includes("--child")) return child(process.argv[3]!, process.argv[4]!);
+  if (process.argv.includes("--child")) return child(process.argv[3]!, process.argv[4]!, process.argv[5]!);
   const serveAt = process.argv.indexOf("--serve");
   if (serveAt >= 0) return serve(process.argv[serveAt + 1]!);
   const runs = arg("--runs", 20);
@@ -123,9 +121,15 @@ async function main() {
   try {
     const cold: Record<string, number[]> = Object.fromEntries(PATHS.map((p) => [p, []]));
     for (let i = 0; i < colds; i++) {
-      const proc = Bun.spawnSync([process.execPath, import.meta.path, "--child", dir, configDir], { stderr: "inherit" });
-      const sample = JSON.parse(proc.stdout.toString()) as Record<string, number>;
-      for (const path of PATHS) cold[path]!.push(sample[path]!);
+      for (const path of PATHS) {
+        const copy = copyState();
+        try {
+          const proc = Bun.spawnSync([process.execPath, import.meta.path, "--child", copy.dir, copy.configDir, path], { stderr: "inherit" });
+          cold[path]!.push(JSON.parse(proc.stdout.toString()) as number);
+        } finally {
+          rmSync(copy.dir, { recursive: true, force: true });
+        }
+      }
     }
     const api = build(dir, configDir);
     const warm: Record<string, number[]> = Object.fromEntries(PATHS.map((p) => [p, []]));
