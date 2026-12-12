@@ -130,11 +130,12 @@ export function buildProjectDigest(params: {
   if (wishesDecision.readable && wishesDecision.absPath) {
     const md = readText(wishesDecision.absPath) ?? "";
     const rawLines = splitLinesPreservingEndings(md);
+    const headings = digestHeadings(rawLines);
     fileHeadings.push({
       file: effectiveMap.wishes.path,
       kind: "wishes",
       writable: wishesDecision.writable,
-      headings: titled(digestHeadings(rawLines)),
+      headings: titled(headings),
     });
     const model = parseWishes(md);
     for (const section of model.sections) {
@@ -152,7 +153,7 @@ export function buildProjectDigest(params: {
         const entry: DigestWishEntry = {
           id,
           status: wish.status,
-          sectionTitle: section.title,
+          sectionTitle: headingForLine(headings, wish.line) ?? section.title,
           title: wish.textMd.replace(/\s+/g, " ").trim(),
           detail: wish.detailMd,
           editedSurvivor: Boolean(hasRealMarkerId && reextractSource?.editedSurvivorIds.has(wish.id)),

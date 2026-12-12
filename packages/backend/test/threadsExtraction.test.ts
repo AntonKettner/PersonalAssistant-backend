@@ -35,7 +35,7 @@ import { type Complete } from "../src/core/providers";
 import { createProjectRegistry } from "../src/core/registry";
 import { loadSettings } from "../src/core/settings";
 import { openState } from "../src/core/state";
-import { createProjectWriter } from "../src/core/writer";
+import { applyItemsToWishFile, createProjectWriter } from "../src/core/writer";
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -250,6 +250,15 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     expect(roDigest.text).toContain("[readonly]");
     expect(roDigest.text).not.toContain("open0001");
     expect(roDigest.lookup.wishStatusById.size).toBe(0);
+
+    // A formatted heading is labeled as written, so a wish requested under that label joins it.
+    writeFileSync(wishesPath, "## **Release planning**\n\n- ⬜ Plan it <!-- pa id=plan0001 -->\n");
+    const formatted = buildProjectDigest({ projectId: entry.id, projectName: "Budget", effectiveMap: map, registry: ws.registry });
+    expect(formatted.text).toContain("[**Release planning**] Plan it");
+    const added = applyItemsToWishFile(readFileSync(wishesPath, "utf8"), [
+      { id: "plan0002", kind: "wish.add", file: map.wishes.path, heading: "**Release planning**", text: "Ship it" },
+    ]);
+    expect(added.content.match(/^## /gm)?.length).toBe(1);
   });
 
   test("quote check, ordering check, local refs, and from-status conflict guard work end-to-end", async () => {
