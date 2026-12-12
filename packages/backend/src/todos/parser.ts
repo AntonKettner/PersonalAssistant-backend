@@ -62,13 +62,42 @@ type ListItemMeta = {
 
 const MULTILINE_UNSAFE_INLINE = new Set(["inlineCode", "html", "link", "image", "linkReference", "imageReference"]);
 
-// Single CommonMark AST pass: finds fenced code lines, rejects unclosed fences, and collects list-item metadata.
-function inspectMarkdown(source: string, name: string): {
+type MarkdownFacts = {
   fenced: Set<number>;
   codeBlockSignatures: string[];
   headingSignatures: string[];
   listItems: Map<number, ListItemMeta>;
-} {
+};
+
+// Bounded by total text size, so old revisions of large files can't pile up in a long-running backend.
+const INSPECTED_MAX_CHARS = 16_000_000;
+let inspectedChars = 0;
+const inspected = new Map<string, MarkdownFacts>();
+
+// The AST pass is the costly part of every read, so its facts are kept per text and handed out as copies.
+function inspectMarkdown(source: string, name: string): MarkdownFacts {
+  let facts = inspected.get(source);
+  if (!facts) {
+    facts = inspectMarkdownNow(source, name);
+    if (source.length > INSPECTED_MAX_CHARS / 4) return facts;
+    for (const oldest of inspected.keys()) {
+      if (inspectedChars + source.length <= INSPECTED_MAX_CHARS) break;
+      inspected.delete(oldest);
+      inspectedChars -= oldest.length;
+    }
+    inspected.set(source, facts);
+    inspectedChars += source.length;
+  }
+  return {
+    fenced: new Set(facts.fenced),
+    codeBlockSignatures: [...facts.codeBlockSignatures],
+    headingSignatures: [...facts.headingSignatures],
+    listItems: facts.listItems,
+  };
+}
+
+// Single CommonMark AST pass: finds fenced code lines, rejects unclosed fences, and collects list-item metadata.
+function inspectMarkdownNow(source: string, name: string): MarkdownFacts {
   const normalized = source.startsWith("\uFEFF") ? source.slice(1) : source;
   const rawLines = normalized.split(/\r?\n/);
   const tree = fromMarkdown(normalized) as unknown as MdNode;
