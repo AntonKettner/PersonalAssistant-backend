@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { dlopen, FFIType } from "bun:ffi";
 import { assertConfinedPath } from "@pa/shared/paths";
@@ -178,7 +178,22 @@ const statStamp = (path: string) => {
   return stat ? `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : "none";
 };
 
-// Worktree root and index file of `dir`'s repo, asked of git once per nearest .git marker until that marker changes.
+// A plain .git directory, or a worktree's "gitdir:" file, names the repo without asking git.
+function repoFromMarker(root: string, marker: string, stat: fs.Stats): Repo | null {
+  if (stat.isDirectory()) return { root, index: join(marker, "index") };
+  if (!stat.isFile()) return null;
+  const gitDir = /^gitdir: (.+)$/m.exec(fs.readFileSync(marker, "utf8"))?.[1]?.trim();
+  return gitDir ? { root, index: join(resolve(root, gitDir), "index") } : null;
+}
+
+function repoFromGit(dir: string): Repo {
+  const result = git(dir, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
+  const [root, gitDir] = result.stdout.toString().split(/\r?\n/);
+  if (result.exitCode !== 0 || !root || !gitDir) throw new PathSafetyError("Cannot identify Git worktree");
+  return { root, index: join(gitDir, "index") };
+}
+
+// Worktree root and index file of `dir`'s repo, found once per nearest .git marker until that marker changes.
 function repoOf(dir: string): Repo | null {
   let existingDir = dir;
   while (!fs.existsSync(existingDir)) existingDir = dirname(existingDir);
@@ -189,10 +204,7 @@ function repoOf(dir: string): Repo | null {
       const stamp = `${stat.ino}:${stat.mtimeMs}`;
       const cached = repoCache.get(marker);
       if (cached?.stamp === stamp) return cached.repo;
-      const result = git(cursor, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
-      const [root, gitDir] = result.stdout.toString().split(/\r?\n/);
-      if (result.exitCode !== 0 || !root || !gitDir) throw new PathSafetyError("Cannot identify Git worktree");
-      const repo: Repo = { root, index: join(gitDir, "index") };
+      const repo = repoFromMarker(cursor, marker, stat) ?? repoFromGit(cursor);
       repoCache.set(marker, { stamp, repo });
       return repo;
     }
