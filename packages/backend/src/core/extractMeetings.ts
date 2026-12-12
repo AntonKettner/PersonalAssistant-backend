@@ -15,7 +15,7 @@ import { type DigestLookup } from "./digest";
 import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
 import { generateItemId, markerSnooze, parseTrailingMarker } from "./markers";
-import { isUserMarked, titleKey } from "./setAside";
+import { isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { untrustedBlock } from "./router";
 import { readText } from "./safety";
@@ -93,6 +93,7 @@ export function classifyMeetingOwnedItems(params: {
       const file = readTodos(decision.absPath);
       if (!file) continue;
       const parsed = parseTodoLines(file.text, "Todos file");
+      const aside = setAsideTodoLines(parsed.tasks);
       const idCounts = new Map<string, number>();
       for (const task of parsed.tasks) {
         if (task.marker?.id) idCounts.set(task.marker.id, (idCounts.get(task.marker.id) ?? 0) + 1);
@@ -120,6 +121,7 @@ export function classifyMeetingOwnedItems(params: {
           indexed.fileRel === entry.path &&
           uniqueInFile &&
           !hasChildLines &&
+          !aside.has(task.line) &&
           !isUserMarked({ status: task.status, snoozedUntil: markerSnooze(task.marker) }) &&
           task.text === indexed.text &&
           (indexed.status === null || task.status === indexed.status);
@@ -334,7 +336,18 @@ export function validateAndConvertMeetingExtraction(params: {
         reject(item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
-      if (lookup.setAsideTitles.has(titleKey(cleanText))) {
+      const owner = item.owner ? toSingleLine(item.owner, 80) : "";
+      const due = item.due ? toSingleLine(item.due, 80) : "";
+      const timing = toSingleLine((item.timing ?? "").replaceAll("<!--", " ").replaceAll("[", "(").replaceAll("]", ")"), 120);
+      const ownerMissing = owner !== "" && !includesPhrase(cleanText, owner);
+      const appendWaitingTag = item.responsibility === "waiting_on" && !includesPhrase(cleanText, "waiting on");
+      const parts: string[] = [];
+      if (appendWaitingTag) parts.push(ownerMissing ? `[waiting on ${owner}]` : "[waiting on]");
+      parts.push(cleanText);
+      if (!appendWaitingTag && ownerMissing) parts.push(`(${owner})`);
+      if (due && !includesPhrase(parts.join(" "), due)) parts.push(`[due: ${due}]`);
+      if (timing && !includesPhrase(parts.join(" "), timing)) parts.push(`[when: ${timing}]`);
+      if (lookup.setAsideTitles.has(titleKey(cleanText)) || lookup.setAsideTitles.has(titleKey(parts.join(" ")))) {
         reject(item, "set_aside", undefined, lookup.todoTargetRelPath);
         continue;
       }
@@ -347,17 +360,6 @@ export function validateAndConvertMeetingExtraction(params: {
       if (item.ref && LOCAL_REF.test(item.ref)) {
         localRefMap.set(item.ref, { id, kind: "todo", file: targetFile });
       }
-      const owner = item.owner ? toSingleLine(item.owner, 80) : "";
-      const due = item.due ? toSingleLine(item.due, 80) : "";
-      const timing = toSingleLine((item.timing ?? "").replaceAll("<!--", " ").replaceAll("[", "(").replaceAll("]", ")"), 120);
-      const ownerMissing = owner !== "" && !includesPhrase(cleanText, owner);
-      const appendWaitingTag = item.responsibility === "waiting_on" && !includesPhrase(cleanText, "waiting on");
-      const parts: string[] = [];
-      if (appendWaitingTag) parts.push(ownerMissing ? `[waiting on ${owner}]` : "[waiting on]");
-      parts.push(cleanText);
-      if (!appendWaitingTag && ownerMissing) parts.push(`(${owner})`);
-      if (due && !includesPhrase(parts.join(" "), due)) parts.push(`[due: ${due}]`);
-      if (timing && !includesPhrase(parts.join(" "), timing)) parts.push(`[when: ${timing}]`);
       const linkedWishIds: string[] = [];
       const seenWishIds = new Set<string>();
       for (const rawWishId of item.wish_ids ?? []) {

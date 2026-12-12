@@ -8,5 +8,18 @@ export const isSetAside = (item: { status: string; snoozedUntil?: string | null 
 export const isUserMarked = (item: { status: string; snoozedUntil?: string | null }): boolean =>
   item.status === "parked" || Boolean(item.snoozedUntil);
 
+// Lines of the to-dos set aside: parked ones and every task nested under them.
+export const setAsideTodoLines = (tasks: readonly { line: number; endLine: number; status: string }[]): Set<number> => {
+  const lines = new Set<number>();
+  let parkedThrough = 0;
+  for (const task of tasks) {
+    if (task.line > parkedThrough && task.status !== "parked") continue;
+    lines.add(task.line);
+    if (task.status === "parked") parkedThrough = Math.max(parkedThrough, task.endLine);
+  }
+  return lines;
+};
+
 // The key a new item's title is matched against set-aside titles with, so extraction can't re-add one word for word.
-export const titleKey = (text: string): string => text.replace(/\s+/g, " ").trim().toLowerCase();
+const SOURCE_LINK = /\s*\(\[[^\]]*\]\(<(?:pa-meeting:\/\/\d+|https?:\/\/[^>]+|t3-thread:\/\/[^>]+)>\)\)\s*$/;
+export const titleKey = (text: string): string => text.replace(SOURCE_LINK, "").replace(/\s+/g, " ").trim().toLowerCase();

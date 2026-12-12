@@ -42,7 +42,7 @@ import {
   type OwnedBackup,
 } from "./fileMap";
 import { formatPaMarker, markerSnooze, parseTrailingMarker } from "./markers";
-import { isSetAside } from "./setAside";
+import { isSetAside, isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { createProjectLocks, type ProjectLocks } from "./projectLock";
 import { type ProjectRegistry } from "./registry";
 import {
@@ -281,6 +281,7 @@ export function applyItemsToTodoFile(
   // First process any requested removals (only removing lines whose marker ID, text, and checkbox status match logged values).
   if (options?.removeIds && options.removeIds.length > 0) {
     const parsed = parseTodoLines(content, "Todos file");
+    const removeAside = setAsideTodoLines(parsed.tasks);
     const lines = [...parsed.lines];
     const removeIndexes: number[] = [];
     const indexToRemId = new Map<number, string>();
@@ -291,6 +292,7 @@ export function applyItemsToTodoFile(
       const only = idMatches.length === 1 ? idMatches[0] : undefined;
       if (
         only &&
+        !removeAside.has(only.line) &&
         only.text === rem.expectedText &&
         (rem.expectedStatus === undefined || rem.expectedStatus === null || only.status === rem.expectedStatus)
       ) {
@@ -335,6 +337,12 @@ export function applyItemsToTodoFile(
       const cleanText = item.text.replace(/\s+/g, " ").trim();
       if (!cleanText || cleanText.includes("<!--")) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "invalid_text" });
+        continue;
+      }
+      const current = parseTodoLines(content, "Todos file");
+      const asideLines = setAsideTodoLines(current.tasks);
+      if (current.tasks.some((task) => asideLines.has(task.line) && titleKey(task.text) === titleKey(cleanText))) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "set_aside" });
         continue;
       }
       const addStatus = item.status ?? "open";
@@ -383,7 +391,7 @@ export function applyItemsToTodoFile(
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.text, itemStatus: "done" });
         continue;
       }
-      if (isSetAside({ status: target.status })) {
+      if (setAsideTodoLines(parsed.tasks).has(target.line)) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "set_aside" });
         continue;
       }
@@ -534,8 +542,8 @@ export function applyItemsToWishFile(
         continue;
       }
       const target = matches[0]!;
-      // Never delete a wish that carries detail sub-bullets or a note (protects user/thread details and notes from deletion).
-      if ((target.detailMd && target.detailMd.trim().length > 0) || target.note) {
+      // Never delete a wish that carries detail sub-bullets, a note, or the user's park or snooze.
+      if ((target.detailMd && target.detailMd.trim().length > 0) || target.note || isUserMarked(target)) {
         skippedRemoveIds.push(rem.itemId);
         continue;
       }
@@ -578,6 +586,14 @@ export function applyItemsToWishFile(
       const cleanText = item.text.replace(/\s+/g, " ").trim();
       if (!cleanText || cleanText.includes("<!--")) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "invalid_text" });
+        continue;
+      }
+      if (
+        parseWishes(content).sections.some((section) =>
+          section.wishes.some((wish) => isSetAside(wish) && titleKey(wish.textMd) === titleKey(cleanText)),
+        )
+      ) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "set_aside" });
         continue;
       }
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : status === "parked" ? "⏸️" : "⬜";

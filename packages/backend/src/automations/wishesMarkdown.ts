@@ -37,6 +37,8 @@ export type Wish = {
   subItems?: WishSubItem[];
   // The authenticated pa marker id on the line, before duplicate ids are made unique.
   markerId?: string;
+  // Whether that marker ends the headline line, the only place a snooze edit can rewrite.
+  markerOnHeadline?: boolean;
   // The snooze time in that marker, while the wish is set aside until then.
   snoozedUntil?: string;
   // Set on the list DTO when the wish's own marker is unique, so a snooze can be stored.
@@ -399,6 +401,7 @@ export function parseWishes(markdown: string): WishesModel {
     const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
     const slicedLines = rawSliced.split("\n");
     let markerId: string | null = null;
+    let markerOnHeadline = false;
     let snoozedUntil: string | null = null;
     const stripped = slicedLines.map((lineText, idx) => {
       const parsed = parseTrailingMarker(lineText);
@@ -413,6 +416,7 @@ export function parseWishes(markdown: string): WishesModel {
       if (!matched) return lineText;
       if (parsed.marker.id && markerId === null) {
         markerId = parsed.marker.id;
+        markerOnHeadline = idx === 0;
         snoozedUntil = markerSnooze(parsed.marker);
       }
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
@@ -454,7 +458,7 @@ export function parseWishes(markdown: string): WishesModel {
       textMd,
       detailMd,
       subItems,
-      ...(markerId ? { markerId } : {}),
+      ...(markerId ? { markerId, markerOnHeadline } : {}),
       ...(snoozedUntil ? { snoozedUntil } : {}),
       note,
       review,

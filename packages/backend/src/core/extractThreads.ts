@@ -224,7 +224,14 @@ export function validateAndConvertThreadExtraction(params: {
         reject(entry, item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
-      if (lookup.setAsideTitles.has(titleKey(text))) {
+      const parts = [text];
+      if (item.owner?.trim() && !text.toLowerCase().includes(item.owner.trim().toLowerCase())) {
+        parts.push(`(${item.owner.trim()})`);
+      }
+      if (item.due?.trim() && !text.includes(item.due.trim())) {
+        parts.push(`[due: ${item.due.trim()}]`);
+      }
+      if (lookup.setAsideTitles.has(titleKey(text)) || lookup.setAsideTitles.has(titleKey(parts.join(" ")))) {
         reject(entry, item, "set_aside", undefined, lookup.todoTargetRelPath);
         continue;
       }
@@ -237,13 +244,6 @@ export function validateAndConvertThreadExtraction(params: {
       if (Number.isFinite(entryTs)) effectiveLastStatusTs.set(id, entryTs);
       if (item.ref && LOCAL_REF.test(item.ref)) {
         localRefMap.set(item.ref, { id, kind: "todo", file: targetFile });
-      }
-      const parts = [text];
-      if (item.owner?.trim() && !text.toLowerCase().includes(item.owner.trim().toLowerCase())) {
-        parts.push(`(${item.owner.trim()})`);
-      }
-      if (item.due?.trim() && !text.includes(item.due.trim())) {
-        parts.push(`[due: ${item.due.trim()}]`);
       }
       const linkedWishIds: string[] = [];
       const seenWishIds = new Set<string>();

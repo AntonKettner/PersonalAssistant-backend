@@ -91,3 +91,20 @@ test("a snooze never rewrites marker-like text outside the headline's own marker
   const wish = parseWishes(md).sections[0]?.wishes[0];
   expect(() => applyWishEdit(md, { type: "set", line: 1, textMd: wish!.textMd, snoozedUntil: "2026-12-20T09:00:00Z" })).toThrow();
 });
+
+test("write time keeps parked subtrees, snoozed wishes and set-aside titles safe from queued work", () => {
+  const file = ".todos/todos.md";
+  const todos = "- [-] Plan launch (Alex) <!-- pa id=todo0001 -->\n  - [ ] Book venue <!-- pa id=todo0002 -->\n";
+  const done = applyItemsToTodoFile(todos, [{ id: "todo0002", kind: "todo.done", file, from: false }]);
+  expect(done.results[0]).toMatchObject({ status: "skipped", reason: "set_aside" });
+  const removed = applyItemsToTodoFile(todos, [], { removeIds: [{ itemId: "todo0002", expectedText: "Book venue" }] });
+  expect(removed.skippedRemoveIds).toEqual(["todo0002"]);
+  const added = applyItemsToTodoFile(todos, [{ id: "todo0003", kind: "todo.add", file, text: "Plan  launch (Alex)" }]);
+  expect(added.results[0]).toMatchObject({ status: "skipped", reason: "set_aside" });
+  const later = new Date(Date.now() + 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const wishes = `## New\n\n- ⬜ Dark mode <!-- pa id=wish0001 snooze=${later} -->\n`;
+  const wishFile = ".chat-wishes/wishes.md";
+  expect(applyItemsToWishFile(wishes, [], { removeIds: [{ itemId: "wish0001", expectedText: "Dark mode" }] }).skippedRemoveIds).toEqual(["wish0001"]);
+  const wishAdd = applyItemsToWishFile(wishes, [{ id: "wish0002", kind: "wish.add", file: wishFile, text: "dark mode ([thread](<t3-thread://abc>))" }]);
+  expect(wishAdd.results[0]).toMatchObject({ status: "skipped", reason: "set_aside" });
+});

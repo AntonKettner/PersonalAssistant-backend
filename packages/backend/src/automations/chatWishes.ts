@@ -848,10 +848,10 @@ export function createChatWishes(options: {
     const sections = list.sections.map((section) => ({
       ...section,
       wishes: section.wishes.map((wish) => {
-        const { markerId, ...rest } = wish;
+        const { markerId, markerOnHeadline, ...rest } = wish;
         const from = markerId && copied.has(markerId) ? null : derivedWishFrom(derived, wish.id, wish);
         // Only a wish whose own marker names it alone can carry a snooze.
-        const own = markerId && !copied.has(markerId) ? { snoozable: true } : {};
+        const own = markerId && markerOnHeadline && !copied.has(markerId) ? { snoozable: true } : {};
         return from ? { ...rest, ...own, derivedFrom: from } : { ...rest, ...own };
       }),
     }));

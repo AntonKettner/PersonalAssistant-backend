@@ -3,7 +3,7 @@ import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
 import { parseTrailingMarker } from "./markers";
-import { isSetAside, titleKey } from "./setAside";
+import { isSetAside, setAsideTodoLines, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { readText } from "./safety";
 
@@ -208,13 +208,11 @@ export function buildProjectDigest(params: {
       });
       if (!md) continue;
       const parsed = parseTodoLines(md, "Todos file");
-      // A parked to-do sets its nested tasks aside with it.
-      let parkedThrough = 0;
+      const aside = setAsideTodoLines(parsed.tasks);
       for (const task of parsed.tasks) {
         const markerId = task.marker?.id ?? null;
         if (markerId && reextractSource?.uneditedItemIds.has(markerId)) continue;
-        if (task.line <= parkedThrough || isSetAside({ status: task.status })) {
-          if (task.status === "parked") parkedThrough = Math.max(parkedThrough, task.endLine);
+        if (aside.has(task.line)) {
           setAside("todo", task.text);
           continue;
         }

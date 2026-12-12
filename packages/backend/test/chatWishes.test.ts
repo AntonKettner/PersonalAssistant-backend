@@ -749,6 +749,9 @@ describe("chat wishes editing", () => {
     write(t.root, "# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 -->\n- ⬜ name speakers");
     const wishes = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap((section) => section.wishes);
     expect(wishes().map((wish) => wish.snoozable ?? false)).toEqual([true, false]);
+    write(t.root, "# Chat wishes\n\n- ⬜ record meetings\n  on two lines <!-- pa id=wish0001 -->\n");
+    expect(wishes()[0]!.snoozable).toBeUndefined();
+    write(t.root, "# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 -->\n- ⬜ name speakers");
     expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, snoozedUntil: "2026-12-20T09:00:00Z" })).toBe("ok");
     expect(read(t.root)).toBe("# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 snooze=2026-12-20T09:00:00Z -->\n- ⬜ name speakers");
     expect(wishes()[0]!.snoozedUntil).toBe("2026-12-20T09:00:00Z");
