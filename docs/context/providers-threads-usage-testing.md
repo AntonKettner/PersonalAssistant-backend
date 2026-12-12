@@ -25,10 +25,13 @@
 - Compiled standalone binaries (`bun run build:bins`) write to `dist/bin/pa-backend` and `dist/bin/pa` (never commit `dist/`).
 
 ## Testing & Runtime Traps (Empirical Friction Fixes)
-- **Always set `TMPDIR=/tmp` for tests:** Run `TMPDIR=/tmp bun test` (not bare `bun test`). macOS default `/var/folders/...` temp paths exceed the 104-byte Unix domain socket (`pa.sock`) limit and can hit sandbox write restrictions.
-- **Never use `npm` or `yarn`:** Strictly `bun` (`bun run typecheck`, `TMPDIR=/tmp bun test`, `bun run context:check`).
+- **Always set `TMPDIR=/tmp` for tests:** Run `TMPDIR=/tmp bun run test` (not bare `bun test`). macOS default `/var/folders/...` temp paths exceed the 104-byte Unix domain socket (`pa.sock`) limit and can hit sandbox write restrictions.
+- **Never use `npm` or `yarn`:** Strictly `bun` (`bun run typecheck`, `TMPDIR=/tmp bun run test`, `bun run context:check`).
 - **Fresh worktree setup:** Run `bun install --frozen-lockfile` inside a fresh `backend/` worktree so workspace `@pa/shared` links resolve cleanly (symlinking `node_modules` from the main checkout breaks `tsc -b` workspace resolution).
 - **Isolated test env:** Tests use `PA_TEST_MODE=1` and `PA_TEST_OSASCRIPT` to mock stdin secrets and Terminal launch without touching `~/.config/personal-assistant/` or `~/.local/state/personal-assistant/`.
+- **Test speed:** Git spawns dominate test time: every write into a Git repo runs several `git` checks in `packages/backend/src/core/safety.ts`. `scripts/test-preload.ts` (loaded via `bunfig.toml`) puts the real git binary ahead of macOS's `/usr/bin/git` xcrun shim (~10 ms per spawn). Harnesses take `git: true` only in tests that assert Git behavior (exclude, tracked, ignored); keep new tests on plain folders unless they check Git.
+- **Property tests:** `fast-check` properties in `packages/backend/test/listText.property.test.ts` and `packages/backend/test/todoMarkdown.property.test.ts` hold the invariants behind past list, marker, parser and adoption fixes; add a fixed bug's case as an `examples` entry or a new property rather than a new example test. A failure prints the seed and a shrunk counterexample.
 - **Targeted suites:**
+  - Part suite while iterating: `TMPDIR=/tmp bun run test:fast` (~6 s; skips the spawn-heavy integration files listed in `package.json`).
   - `TMPDIR=/tmp bun test packages/backend/test/threads.test.ts packages/backend/test/voice.test.ts packages/backend/test/usage.test.ts`
-  - Full verification: `bun run typecheck && TMPDIR=/tmp bun test && bun run context:check`
+  - Full verification: `bun run typecheck && TMPDIR=/tmp bun run test && bun run context:check` (files run in parallel, ~40 s).
