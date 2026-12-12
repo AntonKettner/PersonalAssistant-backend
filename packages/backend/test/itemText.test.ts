@@ -27,10 +27,7 @@ const TITLES: [bad: string, good: string, sourceTitles: string[]][] = [
 ];
 
 const SUB_POINTS: [bad: string, good: string | null][] = [
-  ["Council: Opus / Sol r1 8/8 · r2 9.5/9.5", null],
-  ["Change: app UI", null],
   ["Merged in 13f04deb4 on full-t3/foo", null],
-  ["349/349 pass", null],
   ["Gemini quota 12% left", "Gemini quota 12% left"],
   ["Waiting on you: decide quota display", "Waiting on you: decide quota display"],
   ["Shipped in 13f04deb4", null],

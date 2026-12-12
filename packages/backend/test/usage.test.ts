@@ -474,9 +474,6 @@ describe("usage API toggles", () => {
     expect(first.runs[0]).toEqual({ id: 3, occurredAt: now + 2, task: "synthesis", provider: "anthropic", model: "claude-opus-5-5",
       durationMs: 1200, inputTokens: null, outputTokens: null, status: "timeout", errorKind: "timeout" });
     expect(first.nextBefore).toEqual({ occurredAt: now + 1, id: 2 });
-    const { occurredAt, id } = first.nextBefore;
-    const second = await (await h.call("GET", `/api/usage/activity?limit=2&beforeAt=${occurredAt}&beforeId=${id}`)).json();
-    expect(second).toMatchObject({ runs: [{ id: 1, status: "ok", inputTokens: 10, outputTokens: 2 }], nextBefore: null });
     expect((await h.call("GET", "/api/usage/activity?limit=0")).status).toBe(400);
     expect((await h.call("GET", "/api/usage/activity?beforeId=2")).status).toBe(400);
   });

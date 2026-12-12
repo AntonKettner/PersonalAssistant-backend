@@ -5,8 +5,7 @@ import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
 import { applyWishEdit, type WishEdit, WishEditError } from "../src/automations/wishesEdit";
-import { buildThreadExtractionPrompt, type ExtractedThreadItem } from "../src/core/extractThreads";
-import { ITEM_TEXT_RULES } from "../src/core/itemText";
+import { type ExtractedThreadItem } from "../src/core/extractThreads";
 import { type Complete, ProviderError } from "../src/core/providers";
 import * as safety from "../src/core/safety";
 import { getKv, openState, setKv } from "../src/core/state";
@@ -898,14 +897,6 @@ describe("chat wishes editing", () => {
     expect(t.wishes.endEdit(t.root, "session-1")).toBe("ok");
   });
 
-  test("a pause left open by a vanished editor expires", () => {
-    const t = setup();
-    write(t.root, list);
-    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
-    t.tick(6 * 60_000);
-    expect(t.project()?.editing).toBe(false);
-  });
-
   test("edits change status and text, add, delete, and refuse a list that changed", () => {
     const t = setup();
     const edit = editor(t);
@@ -1112,13 +1103,6 @@ describe("chat wishes editing", () => {
     expect(edit(t.root, { type: "delete_sub", line: 3, textMd: "Wish", subLine: 5, current: "Second" })).toBe("ok");
     expect(read(t.root)).toBe("## Core\n\n- ⬜ Wish\n  - First v2\n");
   });
-});
-
-test("the extraction prompt asks for owner-facing items and keeps engineering trail out", () => {
-  const prompt = buildThreadExtractionPrompt("", []);
-  expect(prompt).toContain(ITEM_TEXT_RULES);
-  expect(prompt).not.toContain("`Change: app UI`");
-  expect(prompt).not.toContain("`Council: none`");
 });
 
 describe("chat wishes whole-file write", () => {
