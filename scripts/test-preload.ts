@@ -15,7 +15,7 @@ function realGit(): string | null {
 
 const gitPath = realGit();
 if (gitPath) {
-  const bin = join(tmpdir(), `pa-test-bin-${userInfo().uid}`);
+  const bin = join(tmpdir(), `pa-test-bin-${userInfo().uid}-${Bun.hash(gitPath).toString(16)}`);
   mkdirSync(bin, { recursive: true });
   // A private link renamed into place, so parallel runs never race on creating it.
   const temp = join(bin, `git.${process.pid}`);
