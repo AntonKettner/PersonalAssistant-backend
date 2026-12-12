@@ -50,12 +50,13 @@ function wishAddItem(prompt: string, text: string, heading: string | null = null
   };
 }
 
-function setup(options: { reply?: (prompt: string) => ExtractedThreadItem[] | string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
+// Only tests that assert Git behavior pass `git: true`; every write into a Git repo costs several git spawns.
+function setup(options: { git?: boolean; reply?: (prompt: string) => ExtractedThreadItem[] | string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-wishes-")));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const root = join(dir, "project");
   mkdirSync(root, { recursive: true });
-  Bun.spawnSync(["git", "init", "-q", root], { stdout: "ignore", stderr: "ignore" });
+  if (options.git) Bun.spawnSync(["git", "init", "-q", root], { stdout: "ignore", stderr: "ignore" });
   const db = openState(dir);
   cleanups.push(() => db.close());
   let clock = Date.parse("2026-11-30T10:00:00Z");
@@ -108,7 +109,7 @@ function setup(options: { reply?: (prompt: string) => ExtractedThreadItem[] | st
 
 describe("chat wishes automation", () => {
   test("old threads are baselined, new messages and final answers are cached once", async () => {
-    const t = setup();
+    const t = setup({ git: true });
     t.thread("old", "2026-11-29T10:00:00Z", "completed", [{ role: "user", text: "old wish" }, { role: "assistant", text: "old answer" }]);
     expect(await t.wishes.capture()).toBe(0);
     expect(existsSync(t.cachePath)).toBe(false);
