@@ -221,7 +221,7 @@ export function buildMeetingExtractionPrompt(params: {
     "6. **Read-only items**: items marked `[readonly]` have no writable ID; never emit `todo.done`, `wish.status`, or `wish.detail` for them.",
     `7. **Progress date**: use YYYY-MM-DD (default ${meetingDate} when no other date is stated).`,
     "8. **Language**: match the existing list's language and concise style.",
-    "9. **Parked items**: items under `## Parked items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
+    "9. **Parked or snoozed items**: items under `## Parked or snoozed items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
     "",
     ITEM_TEXT_RULES,
     "",

@@ -186,7 +186,7 @@ export function stripPaMarkerFromLine(line: string): string {
 
 const SNOOZE_TOKEN = "snooze=";
 
-// The ISO time in a marker's `snooze=` token until which the to-do stays off Home, or null.
+// The ISO time in a marker's `snooze=` token until which the item stays set aside, or null.
 export function markerSnooze(marker: PaMarker | null | undefined): string | null {
   const value = marker?.extraTokens.find((token) => token.startsWith(SNOOZE_TOKEN))?.slice(SNOOZE_TOKEN.length);
   return value && !Number.isNaN(Date.parse(value)) ? value : null;
@@ -197,3 +197,18 @@ export function withSnoozeToken(tokens: readonly string[], until: string | null)
   const rest = tokens.filter((token) => !token.startsWith(SNOOZE_TOKEN));
   return until ? [...rest, `${SNOOZE_TOKEN}${until}`] : rest;
 }
+
+// Second precision keeps the marker token short; callers have already checked it is an ISO time.
+export const snoozeTokenValue = (until: string | null): string | null =>
+  until === null ? null : new Date(until).toISOString().replace(/\.\d{3}Z$/, "Z");
+
+// Replaces only the marker's `snooze=` token, so every other byte of the marker stays as written.
+export function spliceSnooze(raw: string, until: string | null): string {
+  const tokens = raw.slice("<!-- pa ".length, -" -->".length).split(" ").filter((token) => !token.startsWith(SNOOZE_TOKEN));
+  if (until) tokens.push(`${SNOOZE_TOKEN}${until}`);
+  return `<!-- pa ${tokens.join(" ")} -->`;
+}
+
+// Whether a snooze time is still ahead of `now`.
+export const isSnoozed = (until: string | null | undefined, now: Date): boolean =>
+  Boolean(until) && Date.parse(until!) > now.getTime();

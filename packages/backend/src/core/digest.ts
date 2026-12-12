@@ -2,7 +2,7 @@ import { parseWishes, type WishStatus } from "../automations/wishesMarkdown";
 import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
-import { parseTrailingMarker } from "./markers";
+import { isSnoozed, parseTrailingMarker } from "./markers";
 import { type ProjectRegistry } from "./registry";
 import { readText } from "./safety";
 
@@ -103,8 +103,9 @@ export function buildProjectDigest(params: {
   registry: Pick<ProjectRegistry, "isFileWriteAllowed">;
   maxChars?: number;
   reextractSource?: ReextractDigestFilter;
+  now?: Date;
 }): ProjectDigest {
-  const { projectId, projectName, effectiveMap, registry, maxChars = DEFAULT_DIGEST_MAX_CHARS, reextractSource } = params;
+  const { projectId, projectName, effectiveMap, registry, maxChars = DEFAULT_DIGEST_MAX_CHARS, reextractSource, now = new Date() } = params;
   const isAllowed = (rel: string) => registry.isFileWriteAllowed(projectId, rel);
 
   const wishesDecision = classifyListWrite(effectiveMap.wishes, isAllowed);
@@ -129,7 +130,7 @@ export function buildProjectDigest(params: {
   const doneWishes: DigestWishEntry[] = [];
   const openTodos: DigestTodoEntry[] = [];
   const doneTodos: DigestTodoEntry[] = [];
-  // Items the user parked: shown so nothing re-adds them, but without an id, so nothing can target or link them.
+  // Items the user parked, and wishes snoozed until later: shown so nothing re-adds them, but without an id, so nothing can target or link them.
   const parkedItems: string[] = [];
 
   if (wishesDecision.readable && wishesDecision.absPath) {
@@ -148,7 +149,7 @@ export function buildProjectDigest(params: {
         const trailing = parseTrailingMarker(rawLine);
         const hasRealMarkerId = Boolean(trailing.marker?.id && wish.id === trailing.marker.id);
         if (hasRealMarkerId && reextractSource?.uneditedItemIds.has(wish.id)) continue;
-        if (wish.status === "parked") {
+        if (wish.status === "parked" || isSnoozed(wish.snoozedUntil, now)) {
           parkedItems.push(`wish | ${wish.textMd.replace(/\s+/g, " ").trim()}`);
           continue;
         }
@@ -288,7 +289,7 @@ export function buildProjectDigest(params: {
     }
 
     out.push("");
-    out.push("## Parked items (set aside by the user; never act on them)");
+    out.push("## Parked or snoozed items (set aside by the user; never act on them)");
     if (parkedItems.length === 0) out.push("(none)");
     else for (const line of parkedItems) out.push(`- ${line}`);
 

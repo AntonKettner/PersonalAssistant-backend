@@ -1,7 +1,7 @@
 import { type TodoEdit, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
-import { formatPaMarker, generateItemId, markerSnooze, withSnoozeToken } from "../core/markers";
+import { formatPaMarker, generateItemId, markerSnooze, snoozeTokenValue, spliceSnooze, withSnoozeToken } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { adoptTodosText, rollbackPreAdoptionSnapshot, stampedTaskLine, type IndexedOwnerMatch } from "./adopt";
 import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
@@ -34,17 +34,6 @@ function oneLineNote(note: string): string {
   const value = note.replace(/\s+/g, " ").trim();
   if (value.includes("<!--")) throw new TodoEditError("unsupported");
   return value;
-}
-
-// Second precision keeps the marker token short; the schema already checked it is an ISO time.
-const snoozeToken = (until: string | null): string | null =>
-  until === null ? null : new Date(until).toISOString().replace(/\.\d{3}Z$/, "Z");
-
-// Replaces only the marker's `snooze=` token, so every other byte of the marker stays as written.
-function spliceSnooze(raw: string, until: string | null): string {
-  const tokens = raw.slice("<!-- pa ".length, -" -->".length).split(" ").filter((token) => !token.startsWith("snooze="));
-  if (until) tokens.push(`snooze=${until}`);
-  return `<!-- pa ${tokens.join(" ")} -->`;
 }
 
 function resolveNextStatus(edit: { status?: TodoStatus; done?: boolean }, fallback: TodoStatus): TodoStatus {
@@ -131,7 +120,7 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   const nextWishCoverage: WishCoverage =
     nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? found.marker?.wishCoverage ?? "full");
   const prevExtra = found.marker?.extraTokens ?? [];
-  const nextExtra = edit.snoozedUntil !== undefined ? withSnoozeToken(prevExtra, snoozeToken(edit.snoozedUntil)) : prevExtra;
+  const nextExtra = edit.snoozedUntil !== undefined ? withSnoozeToken(prevExtra, snoozeTokenValue(edit.snoozedUntil)) : prevExtra;
   const linksChanged =
     !Bun.deepEquals(prevWishIds, nextWishIds) || (found.marker?.wishCoverage ?? "full") !== nextWishCoverage;
   const extraChanged = !Bun.deepEquals([...prevExtra], nextExtra);
@@ -140,7 +129,7 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   let nextMarkerRaw: string | null = found.marker?.raw ?? null;
   let markerChanged = false;
   if (!linksChanged && extraChanged && found.marker?.id) {
-    nextMarkerRaw = spliceSnooze(found.marker.raw, edit.snoozedUntil === undefined ? null : snoozeToken(edit.snoozedUntil));
+    nextMarkerRaw = spliceSnooze(found.marker.raw, edit.snoozedUntil === undefined ? null : snoozeTokenValue(edit.snoozedUntil));
     markerChanged = nextMarkerRaw !== found.marker.raw;
   } else if (linksChanged || extraChanged) {
     if (found.marker?.id) {
@@ -402,7 +391,7 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
       const nextWishIds = edit.linkedWishIds !== undefined ? dedupeIds(edit.linkedWishIds) : row.wishIds;
       const nextWishCoverage: WishCoverage =
         nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? row.wishCoverage);
-      const nextSnooze = edit.snoozedUntil === undefined ? row.snoozedUntil : snoozeToken(edit.snoozedUntil);
+      const nextSnooze = edit.snoozedUntil === undefined ? row.snoozedUntil : snoozeTokenValue(edit.snoozedUntil);
       const stamps = row.itemId === null && (nextWishIds.length > 0 || nextSnooze !== null);
       const stampedId = stamps ? (addedId ?? next[at]?.row.itemId ?? null) : row.itemId;
       if (stamps && (!stampedId || expected.some((r, idx) => idx !== at && r.itemId === stampedId))) {

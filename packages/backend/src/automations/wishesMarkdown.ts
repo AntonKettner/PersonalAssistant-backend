@@ -1,6 +1,6 @@
 import { type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
+import { isPaMarkerComment, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
 
 export type { WishSubItem } from "@pa/shared";
 
@@ -37,6 +37,8 @@ export type Wish = {
   subItems?: WishSubItem[];
   // The authenticated pa marker id on the line, before duplicate ids are made unique.
   markerId?: string;
+  // The snooze time in that marker, while the wish is set aside until then.
+  snoozedUntil?: string;
   note: string | null;
   review: Review | null;
   source: Source | null;
@@ -395,6 +397,7 @@ export function parseWishes(markdown: string): WishesModel {
     const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
     const slicedLines = rawSliced.split("\n");
     let markerId: string | null = null;
+    let snoozedUntil: string | null = null;
     const stripped = slicedLines.map((lineText, idx) => {
       const parsed = parseTrailingMarker(lineText);
       if (!parsed.marker) return lineText;
@@ -406,7 +409,10 @@ export function parseWishes(markdown: string): WishesModel {
         (span) => span.line === lineNum && span.value === parsed.marker!.raw && span.endCol === expectedEndCol,
       );
       if (!matched) return lineText;
-      if (parsed.marker.id && markerId === null) markerId = parsed.marker.id;
+      if (parsed.marker.id && markerId === null) {
+        markerId = parsed.marker.id;
+        snoozedUntil = markerSnooze(parsed.marker);
+      }
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();
     const textMd = stripped
@@ -447,6 +453,7 @@ export function parseWishes(markdown: string): WishesModel {
       detailMd,
       subItems,
       ...(markerId ? { markerId } : {}),
+      ...(snoozedUntil ? { snoozedUntil } : {}),
       note,
       review,
       source: primarySource,

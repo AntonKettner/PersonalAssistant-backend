@@ -47,3 +47,14 @@ test("to-dos read [-] as parked and a status edit writes it", () => {
   const reopened = applyTodoEdit(file, { type: "set", line: 4, current: "Old idea", status: "open" });
   expect(reopened).toContain("- [ ] Old idea");
 });
+
+test("a wish snooze rewrites only its marker's snooze token, reads back, and clears", () => {
+  const md = ["# Chat wishes", "", "## Core", "- ⬜ Later wish <!-- pa id=snz00001 n=7 -->", "- ⬜ Unmarked wish", ""].join("\n");
+  const snoozed = applyWishEdit(md, { type: "set", line: 4, textMd: "Later wish", snoozedUntil: "2026-12-20T09:00:00.000Z" });
+  expect(snoozed).toContain("- ⬜ Later wish <!-- pa id=snz00001 n=7 snooze=2026-12-20T09:00:00Z -->");
+  expect(parseWishes(snoozed).sections[0]?.wishes[0]?.snoozedUntil).toBe("2026-12-20T09:00:00Z");
+  const woken = applyWishEdit(snoozed, { type: "set", line: 4, textMd: "Later wish", snoozedUntil: null });
+  expect(woken).toBe(md);
+  expect(() => applyWishEdit(md, { type: "set", line: 5, textMd: "Unmarked wish", snoozedUntil: "2026-12-20T09:00:00Z" })).toThrow();
+  expect(() => applyWishEdit(md, { type: "set", line: 4, textMd: "Later wish", status: "done", snoozedUntil: null })).toThrow();
+});

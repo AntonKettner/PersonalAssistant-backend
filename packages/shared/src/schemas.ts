@@ -1170,6 +1170,7 @@ export const WishEditSchema = z.discriminatedUnion("type", [
     status: wishEditStatusSchema.optional(),
     text: wishEditText.optional(),
     note: wishEditNote.optional(),
+    snoozedUntil: z.iso.datetime().nullable().optional(),
   }),
   z.object({
     type: z.literal("delete"),

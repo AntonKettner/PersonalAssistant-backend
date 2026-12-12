@@ -269,10 +269,29 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
       effectiveMap: ws.registry.effectiveMap(entry.id, true)!,
       registry: ws.registry,
     });
-    expect(digest.text).toContain("## Parked items");
+    expect(digest.text).toContain("## Parked or snoozed items");
     expect(digest.text).toContain("- wish | Set aside wish");
     expect(digest.text).not.toContain("park0001");
     expect([...digest.lookup.wishStatusById.keys()]).toEqual(["live0001"]);
+  });
+
+  test("digest sets a snoozed wish aside until its snooze passes", () => {
+    const ws = makeWorkspace();
+    const root = join(ws.projectsRoot, "snoozed-proj");
+    initGitRepo(root);
+    mkdirSync(join(root, WISHES_DIR), { recursive: true });
+    writeFileSync(
+      join(root, WISHES_DIR, WISHES_FILE),
+      ["# Chat wishes", "", "## Core", "- ⬜ Snoozed wish <!-- pa id=snz00001 snooze=2026-12-20T09:00:00Z -->", ""].join("\n"),
+    );
+    expect(ws.registry.addToWishes("Snoozed", root)).toBe("ok");
+    const entry = ws.registry.list().find((e) => e.root === root)!;
+    const digestAt = (now: Date) =>
+      buildProjectDigest({ projectId: entry.id, projectName: "Snoozed", effectiveMap: ws.registry.effectiveMap(entry.id, true)!, registry: ws.registry, now });
+    const asleep = digestAt(new Date("2026-12-19T09:00:00Z"));
+    expect(asleep.text).toContain("- wish | Snoozed wish");
+    expect(asleep.lookup.wishStatusById.size).toBe(0);
+    expect([...digestAt(new Date("2026-12-21T09:00:00Z")).lookup.wishStatusById.keys()]).toEqual(["snz00001"]);
   });
 
   test("quote check, ordering check, local refs, and from-status conflict guard work end-to-end", async () => {
