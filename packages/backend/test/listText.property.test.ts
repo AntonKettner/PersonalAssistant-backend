@@ -85,6 +85,15 @@ describe("item text post-check", () => {
     }));
   });
 
+  test("a due word, a link or URL and a date side by side read once and stay put", () => {
+    const span = fc.oneof(bareUrl, keptPhrase.filter((phrase) => phrase.startsWith("[") && !phrase.startsWith("[due")));
+    fc.assert(fc.property(ownerSentence, pick(["by", "on", "until"]), span, (owner, word, link) => {
+      const text = `${owner} ${word} ${link} 2026-12-20`;
+      expect(cleanItemTitle(text)).toBe(text);
+      expect(cleanSubPoint(text)).toBe(text);
+    }));
+  });
+
   test("cleaning is idempotent", () => {
     fc.assert(fc.property(fc.oneof(owned, withTrail), (text) => {
       const once = cleanItemTitle(text);
@@ -106,6 +115,7 @@ describe("item text post-check", () => {
     const review = fc.tuple(pick(["Council", "Change", "Review", "Commit", "Tests", "Merged as"]), ownerSentence).map(([head, rest]) => `${head}: ${rest}`);
     fc.assert(fc.property(review, (text) => expect(cleanSubPoint(text)).toBeNull()));
     fc.assert(fc.property(trail, (text) => expect(cleanSubPoint(text)).toBeNull()));
+    fc.assert(fc.property(trail, pick(URLS), (text, url) => expect(cleanSubPoint(`[${text}](${url})`)).toBeNull()));
     fc.assert(fc.property(owned, (text) => expect(cleanSubPoint(text)).toBe(text)), { examples: [["Read https://example.com/src/a.ts"]] });
     fc.assert(fc.property(withTrail, (text) => {
       const clean = cleanSubPoint(text);

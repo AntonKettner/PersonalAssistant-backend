@@ -76,10 +76,10 @@ const replaceSpans = (text: string, fill: (span: string, index: number) => strin
   return out + text.slice(last);
 };
 
-// The due phrases and Markdown links in `text` (besides its own source suffix) that no clean or rewrite may drop; a due word inside a URL is not one.
+// The due phrases and Markdown links in `text` (besides its own source suffix) that no clean or rewrite may drop; links and URLs are blanked with non-spaces, so no due phrase starts in or runs across one.
 export function keptPhrases(text: string, sources: readonly string[] = []): string[] {
   const own = withoutSourceSuffix(text, sources);
-  const blanked = replaceSpans(own, (span) => " ".repeat(span.length));
+  const blanked = replaceSpans(own, (span) => "\u0000".repeat(span.length));
   return [...own.matchAll(MARKDOWN_LINK), ...blanked.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
 }
 
@@ -142,7 +142,8 @@ export function cleanSubPoint(text: string, sources: readonly string[] = []): st
   if (!line || PATTERNS.some(([issue, pattern]) => issue === "review_line" && pattern.test(line))) return null;
   const unlinked = withoutSourceSuffix(line, sources);
   const out = withKeptPhrases(unlinked, withoutTrailSegments(unlinked), sources);
-  return out.length >= 3 && itemTextIssues(replaceSpans(out, () => "link")).length === 0 ? out : null;
+  const targetsHidden = replaceSpans(out, (span) => (span.startsWith("[") ? span.replace(/\]\((?:<[^>]*>|[^)]*)\)$/, "](link)") : "link"));
+  return out.length >= 3 && itemTextIssues(targetsHidden).length === 0 ? out : null;
 }
 
 // The prompt block every extractor and the list cleanup share, so the model and the post-check agree.
