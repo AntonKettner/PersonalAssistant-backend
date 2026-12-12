@@ -94,7 +94,7 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
     ] };
   });
   expect((await h.watcher.sync({ dryRun: false, noteId: 41, forceResync: false })).processed).toEqual([41]);
-  for (const instruction of ["`mine`", "`waiting_on`", "`now`", "`today 13:30`", "No duplicates", "No false done", "Verbatim quote", "Sensible placement"]) {
+  for (const instruction of ["`mine`", "`waiting_on`", "`now`", "`today 13:30`", "No duplicates", "No false done", "Verbatim quote", "**Placement**", "## Unsorted"]) {
     expect(prompt).toContain(instruction);
   }
   const tasks = parseTodoLines(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).tasks;
@@ -758,7 +758,7 @@ process.stdout.write(JSON.stringify({ structured_output: { model } }));
       },
     });
 
-    // Meeting 1 completes the human-authored task, updates the human-authored wish, adds its own wish (with ordinary link), todo (null heading -> ## New), and progress.
+    // Meeting 1 completes the human-authored task, updates the human-authored wish, adds its own wish (with ordinary link), todo (null heading -> ## Unsorted), and progress.
     h.addNote(1, {
       title: "Kickoff",
       createdAt: "2026-12-01T10:00:00.000Z",
@@ -780,9 +780,9 @@ process.stdout.write(JSON.stringify({ structured_output: { model } }));
     const wishesPath = join(h.alphaRoot, ".chat-wishes", "wishes.md");
     const timelinePath = join(h.alphaRoot, ".meetings", "timeline.md");
 
-    // Verify placement rules: null-heading todo landed under ## New; the wish keeps its own link and gets no source link.
+    // Verify placement rules: null-heading todo landed under ## Unsorted; the wish keeps its own link and gets no source link.
     const todos1 = readFileSync(todosPath, "utf8");
-    expect(todos1).toContain("## New");
+    expect(todos1).toContain("## Unsorted");
     expect(todos1).toContain("Follow up on launch");
     const wishes1 = readFileSync(wishesPath, "utf8");
     expect(wishes1).not.toContain("pa-meeting://1");

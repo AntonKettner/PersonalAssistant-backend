@@ -37,6 +37,10 @@ export function lineEnding(line: string): string {
   return /\r?\n$/.exec(line)?.[0] ?? "";
 }
 
+/** A heading's title: no opening `#`s, no CommonMark closing run (` ##`, so `C#` stays), single spaces. */
+export const headingTitle = (heading: string) =>
+  heading.replace(/^#{1,6}[ \t]+/, "").replace(/(?:^|[ \t]+)#+[ \t]*$/, "").replace(/\s+/g, " ").trim();
+
 export function splitLinesPreservingEndings(source: string): string[] {
   return source ? source.split(/(?<=\n)/) : [];
 }
@@ -45,7 +49,7 @@ type MdPosition = {
   start?: { line?: number; column?: number; offset?: number };
   end?: { line?: number; column?: number; offset?: number };
 };
-type MdNode = { type: string; value?: string; url?: string; identifier?: string; position?: MdPosition; children?: MdNode[] };
+type MdNode = { type: string; depth?: number; value?: string; url?: string; identifier?: string; position?: MdPosition; children?: MdNode[] };
 
 type HtmlSpan = { startCol: number; endCol: number; value: string };
 type ListItemMeta = {
@@ -66,6 +70,7 @@ type MarkdownFacts = {
   fenced: Set<number>;
   codeBlockSignatures: string[];
   headingSignatures: string[];
+  headingDepths: Map<number, number>;
   listItems: Map<number, ListItemMeta>;
 };
 
@@ -92,6 +97,7 @@ function inspectMarkdown(source: string, name: string): MarkdownFacts {
     fenced: new Set(facts.fenced),
     codeBlockSignatures: [...facts.codeBlockSignatures],
     headingSignatures: [...facts.headingSignatures],
+    headingDepths: new Map(facts.headingDepths),
     listItems: facts.listItems,
   };
 }
@@ -104,9 +110,11 @@ function inspectMarkdownNow(source: string, name: string): MarkdownFacts {
   const fenced = new Set<number>();
   const codeBlockSignatures: string[] = [];
   const headingSignatures: string[] = [];
+  const headingDepths = new Map<number, number>();
   const listItems = new Map<number, ListItemMeta>();
 
   const walk = (node: MdNode, enclosingEndLine?: number) => {
+    if (node.type === "heading" && node.position?.start?.line && node.depth) headingDepths.set(node.position.start.line - 1, node.depth);
     if (node.type === "heading" && node.position?.start?.offset !== undefined && node.position?.end?.offset !== undefined) {
       headingSignatures.push(normalized.slice(node.position.start.offset, node.position.end.offset));
     }
@@ -214,12 +222,24 @@ function inspectMarkdownNow(source: string, name: string): MarkdownFacts {
     }
   };
   walk(tree);
-  return { fenced, codeBlockSignatures, headingSignatures, listItems };
+  return { fenced, codeBlockSignatures, headingSignatures, headingDepths, listItems };
 }
 
 export function fencedLines(lines: readonly string[], name: string): Set<number> {
   const source = lines.some((line) => line.endsWith("\n")) ? lines.join("") : lines.join("\n");
   return inspectMarkdown(source, name).fenced;
+}
+
+/** The file's ATX headings as CommonMark reads them (untitled ones only bound sections): what the digest lists is what the writer finds. */
+export function sectionHeadings(lines: readonly string[]): { index: number; level: number; title: string }[] {
+  const source = lines.some((line) => line.endsWith("\n")) ? lines.join("") : lines.join("\n");
+  const { headingDepths } = inspectMarkdown(source, "Markdown file");
+  const headings: { index: number; level: number; title: string }[] = [];
+  for (const [index, level] of [...headingDepths].sort(([a], [b]) => a - b)) {
+    const line = (lines[index] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
+    if (/^#{1,6}(?:[ \t]|$)/.test(line)) headings.push({ index, level, title: headingTitle(line) });
+  }
+  return headings;
 }
 
 // Serializes the structural shape of a list item, ignoring an inserted PA html marker and its preceding separator space.
