@@ -1,0 +1,125 @@
+import { describe, expect, test } from "bun:test";
+import fc from "fast-check";
+import { cleanItemTitle, cleanSubPoint, itemTextIssues, keptPhrases, saysPhrase } from "../src/core/itemText";
+import { type TidyCompress, tidyListText } from "../src/core/tidyList";
+
+// Invariants of the item text post-check (fix(lists) commits 7c02e828, c71378d7, fb39eaff, 5b02396b, 17519698, 350e534e).
+
+const pick = <T>(values: readonly T[]) => fc.constantFrom(...values);
+
+// Owner text, including words the trail patterns once mistook for trail (7c02e828): quota, percentages, library names, bare folders, a single model name.
+const ownerSentence = fc.array(pick([
+  "Show", "the", "quota", "bars", "20% left", "warns in amber", "use three.js", "into docs/", "under the app", "Try drafting with Opus 5",
+  "city council letter", "Call", "bank", "Export", "wish list", "keep the window size", "Budget", "sidebar", "Reply to Anna",
+]), { minLength: 1, maxLength: 6 }).map((words) => words.join(" "));
+
+// Due phrases and Markdown links that no clean may drop (fb39eaff), plus bare URLs whose paths must never read as trail (350e534e).
+const keptPhrase = pick([
+  "by 2026-12-20", "until 2027-01-05", "tomorrow", "next week", "[due: Friday]",
+  "[guide](https://example.com/g)", "[Spec](<https://example.com/src/spec.ts>)", "[notes](https://example.com/n/a.md)",
+]);
+const bareUrl = pick(["https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md"]);
+
+// Engineering trail the post-check must remove.
+const hex = fc.tuple(fc.integer({ min: 0, max: 9 }), fc.constantFrom("a", "b", "c", "d", "e", "f"), fc.stringMatching(/^[0-9a-f]{5,10}$/))
+  .map(([digit, letter, rest]) => `${digit}${letter}${rest}`);
+const trail = fc.oneof(
+  hex.map((h) => `merged in ${h}`),
+  pick(["on full-t3/fast-list", "on fix/csv-export", "see src/Sidebar.tsx", "349/349 pass", "12 tests pass", "Opus / Sol 9.5 / 9", "r3–r4", "typecheck clean"]),
+);
+const joiner = pick([" — ", " – ", "; "]);
+// Issues outside bare URLs; a URL's path may look like a file path but is owner text.
+const issues = (text: string) => itemTextIssues(text.replace(/https?:\/\/[^\s)>]+/g, "URL"));
+
+const ownerClause = fc.tuple(ownerSentence, fc.array(fc.oneof(keptPhrase, bareUrl), { maxLength: 2 })).map(([owner, kept]) => [owner, ...kept].join(" "));
+const owned = fc.tuple(ownerClause, fc.option(fc.tuple(pick([" — ", " – "]), ownerSentence))).map(([text, more]) => (more ? `${text}${more[0]}${more[1]}` : text));
+const withTrail = fc.tuple(owned, joiner, trail).map(([text, join, tail]) => `${text}${join}${tail}`);
+
+describe("item text post-check", () => {
+  test("owner text without trail is never changed", () => {
+    fc.assert(fc.property(owned, (text) => {
+      expect(cleanItemTitle(text)).toBe(text);
+      expect(issues(text)).toEqual([]);
+    }));
+  });
+
+  test("trail segments are removed and every due phrase, link and bare URL survives", () => {
+    fc.assert(fc.property(withTrail, (text) => {
+      const clean = cleanItemTitle(text);
+      expect(issues(clean)).toEqual([]);
+      for (const phrase of keptPhrases(text)) expect(saysPhrase(clean, phrase)).toBe(true);
+      for (const url of text.match(/https?:\/\/[^\s)>;]+/g) ?? []) expect(clean).toContain(url);
+    }), { examples: [["Read the notes — 12 tests pass ([notes](https://example.com/n))"], ["Read the guide — https://example.com/src/a.ts"], ["Show https://example.com/src/a.ts; 12 tests pass"]] });
+  });
+
+  test("cleaning is idempotent", () => {
+    fc.assert(fc.property(fc.oneof(owned, withTrail), (text) => {
+      const once = cleanItemTitle(text);
+      expect(cleanItemTitle(once)).toBe(once);
+    }));
+  });
+
+  test("a (title) or ([title](<url>)) suffix goes only when it names the item's own source", () => {
+    const sourceTitle = pick(["Nav thread", "Budget chat", "Chat about windows"]);
+    const url = pick(["https://app.t3.codes/threads/p/t", "https://example.com/g"]);
+    fc.assert(fc.property(ownerSentence, sourceTitle, url, fc.boolean(), fc.nat(2), (owner, title, link, own, form) => {
+      const suffix = [` (${title})`, ` ([${title}](<${link}>))`, ` ([chat](<${link}>))`][form]!;
+      const sources = own ? [form === 2 ? link : title] : ["Other chat"];
+      expect(cleanItemTitle(`${owner}${suffix}`, sources)).toBe(own ? owner : `${owner}${suffix}`);
+    }));
+  });
+
+  test("a sub-point that is a review line or only trail is dropped; an owner fact keeps its phrases", () => {
+    const review = fc.tuple(pick(["Council", "Change", "Review", "Commit", "Tests", "Merged as"]), ownerSentence).map(([head, rest]) => `${head}: ${rest}`);
+    fc.assert(fc.property(review, (text) => expect(cleanSubPoint(text)).toBeNull()));
+    fc.assert(fc.property(trail, (text) => expect(cleanSubPoint(text)).toBeNull()));
+    fc.assert(fc.property(withTrail, (text) => {
+      const clean = cleanSubPoint(text);
+      if (clean === null) return;
+      expect(issues(clean)).toEqual([]);
+      for (const phrase of keptPhrases(text)) expect(saysPhrase(clean, phrase)).toBe(true);
+    }));
+  });
+});
+
+// Invariants of list cleanup (a1a0f5fe, 17519698, fb39eaff): ids, statuses and headings never change, a title's due phrases and links stay in the title, and tidy is idempotent.
+const subPoint = fc.oneof(owned, withTrail, pick(["Note: mine", "Waiting on you: pick a design", "Council: Opus r1 9"]));
+const listItem = (kind: "wishes" | "todos") => fc.tuple(
+  kind === "wishes" ? pick(["⬜", "🟡", "✅"]) : pick(["[ ]", "[x]", "[/]"]),
+  fc.oneof(owned, withTrail),
+  fc.stringMatching(/^[0-9a-f]{8}$/),
+  fc.array(subPoint, { maxLength: 5 }),
+).map(([box, title, itemId, subs]) => [`- ${box} ${title} <!-- pa id=${itemId} -->`, ...subs.map((sub) => `  - ${sub}`)]);
+const listFile = (kind: "wishes" | "todos") => fc.tuple(fc.array(fc.oneof(
+  { weight: 5, arbitrary: listItem(kind) },
+  { weight: 1, arbitrary: pick([["", "## Section", ""], ["", "Plain paragraph.", ""]]) },
+), { minLength: 1, maxLength: 8 }), fc.boolean()).map(([blocks, crlf]) => `${blocks.flat().join(crlf ? "\r\n" : "\n")}\n`);
+const titles = (text: string) => [...text.matchAll(/^- (?:⬜|🟡|✅|\[[ x/]\]) (.*?) <!-- pa id=(\w+) -->/gmu)].map((m) => [m[2]!, m[1]!] as const);
+
+describe("list cleanup", () => {
+  const kinds = ["wishes", "todos"] as const;
+  test.each(kinds)("%s: tidy keeps ids, statuses and headings, every title's kept phrases, and is idempotent", async (kind) => {
+    await fc.assert(fc.asyncProperty(listFile(kind), async (text) => {
+      const after = await tidyListText(text, kind);
+      const before = new Map(titles(text));
+      for (const [itemId, title] of titles(after)) {
+        for (const phrase of keptPhrases(before.get(itemId)!)) expect(saysPhrase(title, phrase)).toBe(true);
+      }
+      expect(await tidyListText(after, kind)).toBe(after);
+    }), { numRuns: 60 });
+  });
+
+  test.each(kinds)("%s: whatever the model returns, a title keeps its due phrases and links and no item status changes", async (kind) => {
+    const rewrite = fc.record({ title: fc.oneof(owned, withTrail, pick(["✅ Done", "# Heading", "[x] Finished", "Send it <!-- pa id=ffff0000 -->"])), subPoints: fc.array(subPoint, { maxLength: 5 }) });
+    await fc.assert(fc.asyncProperty(listFile(kind), fc.array(rewrite, { minLength: 1, maxLength: 4 }), async (text, rewrites) => {
+      const compress: TidyCompress = async (items) => new Map(items.map((item, index) => [item.key, rewrites[index % rewrites.length]!]));
+      const after = await tidyListText(text, kind, { compress });
+      const before = new Map(titles(text));
+      const statuses = (t: string) => [...t.matchAll(/^- (⬜|🟡|✅|\[[ x/]\])/gmu)].map((m) => m[1]);
+      expect(statuses(after)).toEqual(statuses(text));
+      for (const [itemId, title] of titles(after)) {
+        for (const phrase of keptPhrases(before.get(itemId)!)) expect(saysPhrase(title, phrase)).toBe(true);
+      }
+    }), { numRuns: 60 });
+  });
+});

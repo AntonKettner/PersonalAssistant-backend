@@ -73,15 +73,6 @@ describe("list cleanup", () => {
     expect(after).toBe("﻿# Chat wishes\r\n\r\n- ⬜ Wish <!-- pa id=aaaa1111 -->\r\n  - One\r\n  - Two\r\n  - Kept <!-- pa id=bbbb2222 -->\r\n");
   });
 
-  test("a rewrite can't change an item's status or turn it into a heading", async () => {
-    const titles = ["[x] Done already", "# Big heading", "✅ Finished"];
-    const compress: TidyCompress = async (items) => new Map(items.map((item, index) => [item.key, { title: titles[index]!, subPoints: [] }]));
-    const todos = "- [ ] a <!-- pa id=aaaa1111 -->\n- [ ] b <!-- pa id=bbbb2222 -->\n- [/] c <!-- pa id=cccc3333 -->\n";
-    expect(await tidyListText(todos, "todos", { compress })).toBe(
-      "- [ ] Done already <!-- pa id=aaaa1111 -->\n- [ ] Big heading <!-- pa id=bbbb2222 -->\n- [/] Finished <!-- pa id=cccc3333 -->\n",
-    );
-  });
-
   test("a (title) suffix goes only when it is the item's own source; due phrases and links survive", async () => {
     const todos = [
       "- [ ] Call the bank (Budget chat) <!-- pa id=aaaa1111 -->",
@@ -97,12 +88,6 @@ describe("list cleanup", () => {
       "- [ ] Read the [spec](https://example.com/spec) <!-- pa id=dddd4444 -->",
       "",
     ].join("\n"));
-  });
-
-  test("a model rewrite that drops a due phrase or link falls back to the deterministic clean", async () => {
-    const compress: TidyCompress = async (items) => new Map(items.map((item) => [item.key, { title: item.title.startsWith("Pay") ? "Pay rent" : "Read the spec", subPoints: [] }]));
-    const todos = "- [ ] Pay rent tomorrow <!-- pa id=aaaa1111 -->\n- [ ] Read the [spec](https://example.com/spec) <!-- pa id=bbbb2222 -->\n";
-    expect(await tidyListText(todos, "todos", { compress })).toBe(todos);
   });
 
   test("an angle-bracket link suffix stays unless it names the item's own source", async () => {
@@ -137,12 +122,6 @@ describe("list cleanup", () => {
     expect(await tidyListText(todos, "todos", { compress: recase })).toBe(todos);
     const wish = "- ⬜ Launch — 349/349 pass <!-- pa id=aaaa1111 -->\n  - Council: by 2026-12-20\n";
     expect(await tidyListText(wish, "wishes")).toBe(wish);
-  });
-
-  test("a title's due phrase stays in the title, where the app reads deadlines", async () => {
-    const wish = "- ⬜ Send the form by 2026-12-18 <!-- pa id=aaaa1111 -->\n  - Ask Max first\n";
-    const move: TidyCompress = async (items) => new Map(items.map((item) => [item.key, { title: "Send the form", subPoints: ["Due by 2026-12-18", ...item.subPoints] }]));
-    expect(await tidyListText(wish, "wishes", { compress: move })).toBe(wish);
   });
 
   test("unified diff", () => {
