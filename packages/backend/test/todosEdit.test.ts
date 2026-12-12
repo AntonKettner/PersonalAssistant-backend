@@ -364,6 +364,37 @@ describe("snooze marker token", () => {
   });
 });
 
+describe("category marker token", () => {
+  const marked = "## Server\n\n- [ ] Call Ana  <!-- pa id=abcd1234 n=7 snooze=2026-12-10T09:00:00Z -->\n- [ ] Plain one\n";
+
+  test("sets, replaces and clears cat= beside the snooze, and lists category and heading", () => {
+    const set = applyTodoEdit(marked, { type: "set", line: 3, current: "Call Ana", category: "infra" });
+    expect(set.split("\n")[2]).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 snooze=2026-12-10T09:00:00Z cat=infra -->");
+    expect(listsAsEdited(marked, set, { type: "set", line: 3, current: "Call Ana", category: "infra" })).toBe(true);
+    const moved = applyTodoEdit(set, { type: "set", line: 3, current: "Call Ana", category: "people" });
+    expect(moved).toContain("snooze=2026-12-10T09:00:00Z cat=people -->");
+    expect(applyTodoEdit(moved, { type: "set", line: 3, current: "Call Ana", category: null })).toBe(marked);
+    expect(parseTodos(set, () => null).map(({ category, heading }) => [category ?? null, heading ?? null])).toEqual([["infra", "Server"], [null, "Server"]]);
+  });
+
+  test("stamps an id on an unmarked task", () => {
+    const edit = { type: "set", line: 4, current: "Plain one", category: "app" } as const;
+    const next = applyTodoEdit(marked, edit);
+    expect(next).toMatch(/^- \[ \] Plain one <!-- pa id=[0-9a-f]{8} cat=app -->$/m);
+    expect(listsAsEdited(marked, next, edit)).toBe(true);
+  });
+
+  test("a heading keeps a trailing # and inner underscores, and drops closing #s and edge emphasis", () => {
+    const text = "## C#\n- [ ] A\n## **snake_case cleanup** ##\n- [ ] B\n";
+    expect(parseTodos(text, () => null).map((item) => item.heading)).toEqual(["C#", "snake_case cleanup"]);
+  });
+
+  test("a heading in a fence or the file title is no topic", () => {
+    const text = "# To-dos\n\n- [ ] First\n\n```\n## Not a heading\n```\n\n- [ ] Second\n";
+    expect(parseTodos(text, () => null).map((item) => item.heading ?? null)).toEqual([null, null]);
+  });
+});
+
 describe("snooze keeps every byte but its token", () => {
   test("an [X] box, zero-padded note id, wish order and cov=full survive set and clear", () => {
     const line = "- [X] Ship it\\  <!-- pa n=007 id=abcd1234 w=b,a cov=full -->\n";

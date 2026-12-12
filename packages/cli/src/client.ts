@@ -1,6 +1,6 @@
 import { ApiErrorSchema } from "@pa/shared";
 import { resolveRuntimeDirs } from "@pa/shared/paths";
-import { type z } from "zod";
+import { z } from "zod";
 
 export class CliError extends Error {}
 
@@ -18,7 +18,10 @@ export async function request<T>(schema: z.ZodType<T>, method: string, path: str
     throw new CliError(`pa-backend is not reachable at ${socket}`);
   }
   const data: unknown = await response.json().catch(() => undefined);
-  if (!response.ok) throw new CliError(ApiErrorSchema.safeParse(data).data?.error.message ?? `Request failed with status ${response.status}`);
+  if (!response.ok) {
+    const reason = ApiErrorSchema.safeParse(data).data?.error.message ?? z.object({ error: z.string() }).safeParse(data).data?.error;
+    throw new CliError(reason ?? `Request failed with status ${response.status}`);
+  }
   const parsed = schema.safeParse(data);
   if (!parsed.success) throw new CliError("Unexpected response from pa-backend");
   return parsed.data;

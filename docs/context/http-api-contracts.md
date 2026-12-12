@@ -25,13 +25,14 @@
   - Sheet writes (`/api/todos/file`, `/api/chat-wishes/file`, `packages/backend/src/core/sheetFile.ts`): `{ root, session, revision, text, file? }` replaces the whole file under the edit lease and list revision; `200 { revision }`, `409 stale|not_editing`, `422 { error: "unsupported", reason }`, `404 unknown_root|unknown_file`.
   - `GET /api/activity`, `POST /api/activity/undo`.
   - `POST /api/lists/tidy` (`ListTidyRequestSchema` → `ListTidyResponseSchema`): read-only cleanup proposal for one wishes or to-do file; `404 NOT_FOUND` unknown root/file, `409 CONFLICT` not editable or unsafe rewrite, `503 UNAVAILABLE` provider. Saving goes through the sheet writes above (see `docs/context/wishes-todos-writer.md`).
+  - `POST /api/lists/categorize` (`ListCategorizeRequestSchema` → `ListCategorizeResponseSchema`): up to 100 `{ key, text }` items → a category (or null) per key the model returned; writes nothing; `503 UNAVAILABLE` provider. Wish and to-do `set` edits take `category` (see `docs/context/wishes-todos-writer.md`).
 - **Threads & voice:**
   - `GET/POST /api/threads`, `GET /api/threads/:id`, `POST /api/threads/:id/messages`, `PUT /api/threads/:id/category`, `PUT /api/threads/voice-target`, `GET/POST/PATCH/DELETE /api/thread-categories`.
   - `POST /api/voice/dispatch`, `POST /api/voice/launch/:id/consume`.
 - **Providers, automations & usage:**
   - `GET /api/providers`, `POST /api/providers/:id/reset`, `GET/PUT /api/automations/settings`.
   - `GET/PUT /api/usage/settings`, `GET /api/usage/(limits|history|activity|features|rates)`.
-- **Change events:** `work.changed` (`scopes`: `todos | wishes | activity | threads`) goes out through `events.workChanged(scopes)` in `packages/backend/src/api/events.ts`, which merges a burst and sends one notice 100 ms after it settles. Sources: every activity-log append (`onLogAppended` in `core/activityLog.ts`, wired in `main.ts`), wish edits, snooze-only to-do edits, sheet writes that change a file (`POST /api/todos/file`, `POST /api/chat-wishes/file`), every `routes.updated` (PUT /api/routes, triage or reassign creating a project), project add/remove/parent changes, and a started or unconfirmed thread once an index read begun after the start finishes (`onStarted` in `threads/service.ts`).
+- **Change events:** `work.changed` (`scopes`: `todos | wishes | activity | threads`) goes out through `events.workChanged(scopes)` in `packages/backend/src/api/events.ts`, which merges a burst and sends one notice 100 ms after it settles. Sources: every activity-log append (`onLogAppended` in `core/activityLog.ts`, wired in `main.ts`), wish edits, snooze- or category-only to-do edits, sheet writes that change a file (`POST /api/todos/file`, `POST /api/chat-wishes/file`), every `routes.updated` (PUT /api/routes, triage or reassign creating a project), project add/remove/parent changes, and a started or unconfirmed thread once an index read begun after the start finishes (`onStarted` in `threads/service.ts`).
 - **Limits & errors:** 1 MB body cap (`413 PAYLOAD_TOO_LARGE`); Zod failures return `400 VALIDATION_ERROR`; registry conflicts return `409 CONFLICT`.
 
 ## CLI & Cross-Repo Checklist

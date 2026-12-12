@@ -1,4 +1,5 @@
 import { type Database } from "bun:sqlite";
+import { ItemCategorySchema } from "@pa/shared";
 import { z } from "zod";
 import { getIndexedItem } from "./activityIndex";
 import {
@@ -8,6 +9,7 @@ import {
   type LogItem,
   type SourceRef,
 } from "./activityLog";
+import { CATEGORY_RULES } from "./categorize";
 import { type DigestLookup } from "./digest";
 import { sortEntriesChronologically, type InboxEntry } from "./inbox";
 import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
@@ -30,6 +32,7 @@ export const ExtractedThreadItemSchema = z.object({
   due: z.string().nullable(),
   wish_ids: z.array(z.string().min(1)).nullable(),
   coverage: z.enum(["full", "partial"]).nullable(),
+  category: ItemCategorySchema.nullable(),
 });
 
 export const ThreadExtractionSchema = z.object({
@@ -91,7 +94,8 @@ export function buildThreadExtractionPrompt(digestText: string, entries: readonl
     "6. **No engineering trail**: commits, branches, review or council rounds, check results and file names stay out of items and details; the source entry keeps them in the activity log.",
     "7. **Read-only items**: items marked `[readonly]` in `<project_digest>` have no writable ID; never emit `wish.status`, `wish.detail`, or `todo.done` for them.",
     "8. **Language**: match the existing list's language and concise style.",
-    "9. **Parked or snoozed items**: items under `## Parked or snoozed items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
+    `9. **Category**: set \`category\` on every \`wish.add\` and \`todo.add\`: ${CATEGORY_RULES}. Use \`null\` only when none fits; other kinds always get \`null\`.`,
+    "10. **Parked or snoozed items**: items under `## Parked or snoozed items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
     "",
     ITEM_TEXT_RULES,
     "",
@@ -213,6 +217,7 @@ export function validateAndConvertThreadExtraction(params: {
         text,
         status: initialStatus,
         requester: item.requester?.trim() || "user",
+        category: item.category,
         quote: item.quote.trim(),
       });
       continue;
@@ -261,6 +266,7 @@ export function validateAndConvertThreadExtraction(params: {
         kind: "todo.add",
         file: targetFile,
         heading: item.heading?.trim() || null,
+        category: item.category,
         text: parts.join(" "),
         owner: item.owner?.trim() || null,
         due: item.due?.trim() || null,

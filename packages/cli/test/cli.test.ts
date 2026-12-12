@@ -5,6 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { categorizeLists, categoryTargets } from "../src/main";
+
 const cli = join(import.meta.dir, "../src/main.ts");
 const backendEntry = join(import.meta.dir, "../../backend/src/main.ts");
 const root = mkdtempSync(join(tmpdir(), "pa-cli-"));
@@ -125,6 +127,41 @@ test("pa lists tidy --apply saves only a stored dry-run proposal", async () => {
   expect(applied.code).toBe(1);
   expect(applied.stderr).not.toContain("run the dry run first");
   expect(existsSync(stored)).toBe(true);
+});
+
+test("categoryTargets tags only items an edit can take, keyed by kind, id and file", () => {
+  const long = "Renew the TLS certificate for the staging cluster before it expires at the end of next week";
+  const targets = categoryTargets(
+    [{ id: "aaaa1111", line: 3, textMd: "Export", snoozable: true }, { id: "wish-4", line: 4, textMd: "Unmarked" }, { id: "bbbb2222", line: 5, textMd: "Done", category: "app", snoozable: true }],
+    [
+      { id: `12:${long}`, line: 12, text: long, status: "open", done: false, note: null, linkedWishIds: [], wishCoverage: "full", source: null, file: "a.md" },
+      { id: `12:${long}`, line: 12, text: long, status: "open", done: false, note: null, linkedWishIds: [], wishCoverage: "full", source: null, file: "b.md", editable: false },
+    ],
+  );
+  expect(targets).toEqual([{ kind: "wish", id: "aaaa1111", text: "Export" }, { kind: "todo", id: `12:${long}`, file: "a.md", text: long }]);
+});
+
+test("categorizeLists sets each found category on its own item, leases only lists it edits, and goes on past a vanished item", async () => {
+  const project = "/projects/alpha";
+  const todo = (line: number, text: string, file = "a.md") => ({ id: `${line}:${text}`, line, text, status: "open", done: false, note: null, linkedWishIds: [], wishCoverage: "full", source: null, file, fileRevision: `r${line}` });
+  let todos = [todo(1, "Renew the certificate"), todo(2, "Ask Ana"), todo(1, "Renew the certificate", "b.md")];
+  const calls: [string, unknown][] = [];
+  const fake = (async (_schema: unknown, method: string, path: string, body?: unknown) => {
+    calls.push([`${method} ${path}`, body]);
+    if (path === "/api/chat-wishes") return { projects: [] };
+    if (path === "/api/todos") return { version: 1, observedAt: "", projects: [{ projectId: "alpha", name: "alpha", root: project, path: "", state: "ready", revision: null, editable: true, items: todos }] };
+    if (path === "/api/lists/categorize") {
+      const { items } = body as { items: { key: string }[] };
+      return { categories: items.map(({ key }) => ({ key, category: ["infra", "people", "app"][Number(key)] })) };
+    }
+    if (path === "/api/todos/items") todos = todos.filter((item) => item.text !== "Ask Ana");
+    return {};
+  }) as unknown as Parameters<typeof categorizeLists>[1];
+  expect(await categorizeLists(["--root", project], fake)).toBe(0);
+  const posts = calls.filter(([call]) => call.startsWith("POST"));
+  expect(posts.map(([call]) => call)).toEqual(["POST /api/lists/categorize", "POST /api/todos/edit/begin", "POST /api/todos/items", "POST /api/todos/items", "POST /api/todos/edit/end"]);
+  const edits = posts.filter(([call]) => call === "POST /api/todos/items").map(([, body]) => body as { file: string; edit: { line: number; category: string } });
+  expect(edits.map(({ file, edit }) => [file, edit.line, edit.category])).toEqual([["a.md", 1, "infra"], ["b.md", 1, "app"]]);
 });
 
 test("pa --help prints usage and exits 0 without a backend", async () => {

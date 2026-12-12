@@ -152,7 +152,7 @@ describe("thread extraction post-check", () => {
     const entry = { v: 1 as const, entryId: "e1", kind: "final" as const, threadId: "t1", title: "CSV thread", link: null, occurredAt: "2026-12-01T10:00:00.000Z", text };
     const base: ExtractedThreadItem = {
       kind: "wish.add", entryId: "e1", quote: "CSV export shipped", ref: null, id: null, file: null, heading: null, text: null,
-      status: null, requester: null, owner: null, due: null, wish_ids: null, coverage: null,
+      status: null, requester: null, owner: null, due: null, wish_ids: null, coverage: null, category: null,
     };
     const lookup = {
       wishesRelPath: ".chat-wishes/wishes.md", wishesWritable: true, todoTargetRelPath: ".todos/README.md", todoTargetWritable: true,

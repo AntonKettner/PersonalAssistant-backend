@@ -1358,7 +1358,7 @@ export function createChatWishes(options: {
       if (error instanceof WishEditError) return error.code;
       throw error;
     }
-    const keepsEnding = edit.type === "set_sub" || edit.type === "delete_sub" || (edit.type === "set" && edit.snoozedUntil !== undefined);
+    const keepsEnding = edit.type === "set_sub" || edit.type === "delete_sub" || (edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined));
     const content = keepsEnding || next.endsWith("\n") ? next : `${next}\n`;
     const normalizedStatus = edit.type === "set" && edit.status === "reopened" ? "open" : edit.type === "set" ? edit.status : undefined;
     const events = !targetMarkerId

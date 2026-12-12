@@ -92,6 +92,7 @@ function item(partial: Partial<ExtractedThreadItem> & Pick<ExtractedThreadItem, 
     due: null,
     wish_ids: null,
     coverage: null,
+    category: null,
     ...partial,
   };
 }
@@ -363,7 +364,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
         // 2. Rejected by quote check (fabricated quote).
         item({ kind: "wish.add", entryId: "e_new", text: "Hallucinated feature", requester: "user", quote: "definitely not in text" }),
         // 3. Valid new wish with local ref n1 + attached detail referencing n1.
-        item({ kind: "wish.add", entryId: "e_new", ref: "n1", heading: "Core", text: "Export to CSV", requester: "user", status: "open", quote: "add export to CSV" }),
+        item({ kind: "wish.add", entryId: "e_new", ref: "n1", heading: "Core", text: "Export to CSV", requester: "user", status: "open", quote: "add export to CSV", category: "app" }),
         item({ kind: "wish.detail", entryId: "e_new", id: "n1", text: "Include headers by default", quote: "include headers by default" }),
       ],
     });
@@ -381,7 +382,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     expect(validated.batches).toHaveLength(1);
     expect(validated.batches[0]!.items).toHaveLength(2);
     const [addedWish, addedDetail] = validated.batches[0]!.items;
-    expect(addedWish!.kind).toBe("wish.add");
+    expect(addedWish).toMatchObject({ kind: "wish.add", category: "app" });
     expect(addedDetail!.kind).toBe("wish.detail");
     expect(addedDetail!.id).toBe(addedWish!.id);
 
@@ -395,7 +396,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     expect(wishesMd).toContain("  - Include headers by default");
     expect(wishesMd).not.toContain("https://app.t3.codes/threads/p1/t-new");
     const csvLine = wishesMd.split("\n").find((line) => line.includes("Export to CSV"));
-    expect(csvLine).toMatch(/^- ⬜ Export to CSV <!-- pa id=[0-9a-f]{8} -->$/);
+    expect(csvLine).toMatch(/^- ⬜ Export to CSV <!-- pa id=[0-9a-f]{8} cat=app -->$/);
   });
 
   test("new project uses .personal-assistant/inbox/ and .personal-assistant/wishes.md with backlog batching in source order", async () => {

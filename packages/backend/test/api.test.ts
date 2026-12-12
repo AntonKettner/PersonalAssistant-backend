@@ -199,6 +199,7 @@ describe("pa.sock API", () => {
             due: null,
             wish_ids: null,
             coverage: null,
+            category: null,
           }],
         }),
         providerId: "anthropic",
@@ -1098,6 +1099,20 @@ describe("whole-file sheet writes", () => {
 
     await expectError(await h.send("POST", "/api/lists/tidy", { root: join(h.root, "nowhere"), list: "todos" }), 404, "NOT_FOUND");
     await expectError(await h.send("POST", "/api/lists/tidy", { root, list: "todos", file: ".todos/other.md" }), 404, "NOT_FOUND");
+  });
+
+  test("list categorize asks the model and returns a category per key, or 503 when no provider answers", async () => {
+    const categorize: Complete = async (_task, prompt, schema) => {
+      const items = JSON.parse(/<list_items>\n(.*)\n<\/list_items>/s.exec(prompt)![1]!) as { key: string; text: string }[];
+      return { data: schema.parse({ items: items.map(({ key }) => ({ key, category: "infra" })) }), providerId: "anthropic", model: "m" };
+    };
+    const h = harness(undefined, categorize);
+    const response = await h.send("POST", "/api/lists/categorize", { items: [{ key: "0", text: "Renew the TLS certificate" }] });
+    expect(await response.json()).toEqual({ categories: [{ key: "0", category: "infra" }] });
+    const down = harness(undefined, async () => {
+      throw new ProviderError("cli_missing");
+    });
+    expect((await down.send("POST", "/api/lists/categorize", { items: [{ key: "0", text: "x" }] })).status).toBe(503);
   });
 
   test("a todos sheet keeps one history copy per session for a .personal-assistant file", async () => {
