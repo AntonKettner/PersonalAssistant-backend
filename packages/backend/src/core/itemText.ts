@@ -35,12 +35,15 @@ const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|arou
 
 type Span = { start: number; end: number };
 
-// End of the bare URL starting at `start`: a bracketed IPv6 host and balanced parentheses stay in it, trailing punctuation does not.
+// End of the bare URL starting at `start`: balanced parentheses and closed brackets (IPv6 hosts, `a[]=` queries) stay in it, trailing punctuation does not.
 function urlEnd(text: string, start: number): number {
-  let end = text.indexOf("://", start) + 3;
-  if (text[end] === "[" && /^\[[\da-f:.]+\]/i.test(text.slice(end))) end = text.indexOf("]", end) + 1;
-  for (let depth = 0; end < text.length && !/[\s<>"[\]]/.test(text[end]!); end++) {
-    if (text[end] === "(") depth++;
+  let end = start;
+  for (let depth = 0; end < text.length && !/[\s<>"\]]/.test(text[end]!); end++) {
+    if (text[end] === "[") {
+      const closed = /^\[[^\s<>"[\]]*\]/.exec(text.slice(end));
+      if (!closed) break;
+      end += closed[0].length - 1;
+    } else if (text[end] === "(") depth++;
     else if (text[end] === ")" && depth-- === 0) break;
   }
   while (end > start && /[.,;:!?]/.test(text[end - 1]!)) end--;
@@ -81,7 +84,7 @@ const replaceSpans = (text: string, fill: (span: string, index: number) => strin
 export function keptPhrases(text: string, sources: readonly string[] = []): string[] {
   const own = withoutSourceSuffix(text, sources);
   const blanked = replaceSpans(own, (span) => "\u0000".repeat(span.length));
-  return [...own.matchAll(MARKDOWN_LINK), ...blanked.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
+  return [...own.matchAll(MARKDOWN_LINK), ...blanked.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => own.slice(m.index, m.index + m[0].length));
 }
 
 const LINK_ONLY = new RegExp(`^(?:${MARKDOWN_LINK.source})$`);

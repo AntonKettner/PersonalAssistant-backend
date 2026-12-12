@@ -15,12 +15,12 @@ const ownerSentence = fc.array(pick([
 
 // Due phrases and Markdown links that no clean may drop (fb39eaff), plus bare URLs whose paths must never read as trail (350e534e).
 const KEPT = [
-  "by 2026-12-20", "until 2027-01-05", "tomorrow", "next week", "[due: Friday]",
+  "by 2026-12-20", "until 2027-01-05", "tomorrow", "next week", "[due: Friday]", "[due: Friday https://example.com/date]",
   "[guide](https://example.com/g)", "[Spec](<https://example.com/src/spec.ts>)", "[notes](https://example.com/n/a.md)",
 ];
 const URLS = [
   "https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md", "https://en.wikipedia.org/wiki/Mercury_(planet)",
-  "https://example.com/a_(b(r2))", "HTTPS://example.com/Up", "https://example.com/today/notes", "http://[::1]:8080/docs/r2",
+  "https://example.com/a_(b(r2))", "HTTPS://example.com/Up", "https://example.com/today/notes", "http://[::1]:8080/docs/r2", "https://example.com/export?fields[]=file.ts",
 ];
 const keptPhrase = pick(KEPT);
 const bareUrl = pick(URLS);
