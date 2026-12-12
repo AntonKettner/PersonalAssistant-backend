@@ -8,6 +8,7 @@ import {
   ROUTE_SOURCES,
   TRIAGE_STATUSES,
 } from "./sql";
+import { ItemCategorySchema } from "./todos";
 
 export const ProviderIdSchema = z.enum(PROVIDER_IDS);
 export const ProviderErrorKindSchema = z.enum(PROVIDER_ERROR_KINDS);
@@ -987,6 +988,16 @@ export const ListTidyResponseSchema = z.object({
 });
 export type ListTidyResponse = z.infer<typeof ListTidyResponseSchema>;
 
+export const ListCategorizeRequestSchema = z.object({
+  items: z.array(z.object({ key: z.string().min(1).max(80), text: z.string().min(1).max(2000) })).min(1).max(100),
+}).strict();
+export type ListCategorizeRequest = z.infer<typeof ListCategorizeRequestSchema>;
+
+export const ListCategorizeResponseSchema = z.object({
+  categories: z.array(z.object({ key: z.string(), category: ItemCategorySchema.nullable() })),
+});
+export type ListCategorizeResponse = z.infer<typeof ListCategorizeResponseSchema>;
+
 export const TriageKindSchema = z.enum(["choose_project", "review_new_project"]);
 export type TriageKind = z.infer<typeof TriageKindSchema>;
 
@@ -1126,10 +1137,12 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
       linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
       wishCoverage: z.enum(["full", "partial"]).optional(),
       snoozedUntil: z.iso.datetime().nullable().optional(),
+      category: ItemCategorySchema.nullable().optional(),
     })
     .refine(
       (edit) =>
         edit.snoozedUntil !== undefined ||
+        edit.category !== undefined ||
         edit.done !== undefined ||
         edit.status !== undefined ||
         edit.text !== undefined ||
@@ -1171,6 +1184,7 @@ export const WishEditSchema = z.discriminatedUnion("type", [
     text: wishEditText.optional(),
     note: wishEditNote.optional(),
     snoozedUntil: z.iso.datetime().nullable().optional(),
+    category: ItemCategorySchema.nullable().optional(),
   }),
   z.object({
     type: z.literal("delete"),

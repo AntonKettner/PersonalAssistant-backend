@@ -10,7 +10,7 @@ import {
   ThreadsResponseSchema, ThreadStartRequestSchema, UsageActivityQuerySchema, UsageActivityResponseSchema, UsageHistoryQuerySchema, UsageHistoryResponseSchema, UsageLimitsResponseSchema,
   AutomationSettingsPatchSchema, AutomationSettingsSchema, UsageSettingsPatchSchema, UsageSettingsSchema, VoiceTargetRequestSchema, VoiceTargetSchema, type UsageSettings, PROVIDER_RUNS_RETENTION_MS,
 } from "@pa/shared";
-import { ListTidyRequestSchema, type ListTidyResponse } from "@pa/shared";
+import { type ItemCategory, ListCategorizeRequestSchema, type ListCategorizeResponse, ListTidyRequestSchema, type ListTidyResponse } from "@pa/shared";
 import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
   ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
@@ -36,6 +36,7 @@ import { backupToPaHistory, classifyListWrite, ensurePersonalAssistantDir, type 
 import { createMeetingActionsAnalyzer, resolveMeetingNotePath } from "../core/meetingActions";
 import { type ParentSuggestionsService } from "../core/parentSuggestions";
 import { ProviderError } from "../core/providers";
+import { suggestCategories } from "../core/categorize";
 import { tidyCompressor, TidyListError, tidyListText, unifiedDiff } from "../core/tidyList";
 import { RegistryConflictError } from "../core/registry";
 import { assertGitIgnored, atomicTempName, ensureDirGitIgnored, inspectRawPathGitAsync, PathSafetyError, readText, resolveSafePath } from "../core/safety";
@@ -770,8 +771,8 @@ export function createApi(deps: ApiDeps) {
       const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
-      // A snooze only hides the to-do for a while: it is no user edit, so it neither logs nor takes ownership.
-      const snoozeOnly = edit.type === "set" && edit.snoozedUntil !== undefined && edit.done === undefined
+      // A snooze or category only changes how the to-do is shown: no user edit, so it neither logs nor takes ownership.
+      const snoozeOnly = edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined) && edit.done === undefined
         && edit.status === undefined && edit.text === undefined && edit.note === undefined
         && edit.linkedWishIds === undefined && edit.wishCoverage === undefined;
       const result = await watcher.locks.withProject(project.projectId, () => {
@@ -805,7 +806,7 @@ export function createApi(deps: ApiDeps) {
         const existingIds = getProjectKnownIds(db, project.projectId);
         const mayStampNewId =
           (edit.type === "add" && (edit.noteId !== undefined || (edit.linkedWishIds?.length ?? 0) > 0)) ||
-          (edit.type === "set" && ((edit.linkedWishIds?.length ?? 0) > 0 || Boolean(edit.snoozedUntil)));
+          (edit.type === "set" && ((edit.linkedWishIds?.length ?? 0) > 0 || Boolean(edit.snoozedUntil) || Boolean(edit.category)));
         if (mayStampNewId) {
           const seen = new Set([resolved.path]);
           for (const sibling of [resolved.freshMap.todo_target, ...resolved.freshMap.todos]) {
@@ -1008,6 +1009,18 @@ export function createApi(deps: ApiDeps) {
       const body: ListTidyResponse = {
         path: source.path, file: source.relPath, revision: source.revision, changed: text !== source.text, text, diff: unifiedDiff(source.text, text, source.relPath),
       };
+      return json(body);
+    }],
+    ["POST", /^\/api\/lists\/categorize$/, async (request) => {
+      const { items } = ListCategorizeRequestSchema.parse(await readJson(request));
+      let found: Map<string, ItemCategory | null>;
+      try {
+        found = await suggestCategories(watcher.complete, items);
+      } catch (error) {
+        if (error instanceof ProviderError) throw new HttpError(503, "UNAVAILABLE", "Categorizing is unavailable");
+        throw error;
+      }
+      const body: ListCategorizeResponse = { categories: [...found].map(([key, category]) => ({ key, category })) };
       return json(body);
     }],
     ["GET", /^\/api\/chat-wishes$/, () => {

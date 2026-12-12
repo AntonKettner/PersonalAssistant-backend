@@ -62,6 +62,7 @@ function wishAddItem(prompt: string, text: string, heading: string | null = null
     due: null,
     wish_ids: null,
     coverage: null,
+    category: null,
   };
 }
 
@@ -776,6 +777,19 @@ describe("chat wishes editing", () => {
     expect(wishes()[0]!.snoozedUntil).toBe("2026-12-20T09:00:00Z");
     expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, snoozedUntil: null })).toBe("ok");
     expect(read(t.root)).toBe("# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 -->\n- ⬜ name speakers");
+  });
+
+  test("a category edit sets only its marker token, stands alone, and shows on the list", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 snooze=2026-12-20T09:00:00Z -->\n");
+    const wishes = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap((section) => section.wishes);
+    expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, category: "app" })).toBe("ok");
+    expect(read(t.root)).toBe("# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 snooze=2026-12-20T09:00:00Z cat=app -->\n");
+    expect(wishes()[0]!.category).toBe("app");
+    expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, category: "infra", status: "done" })).toBe("unsupported");
+    expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, category: null })).toBe("ok");
+    expect(read(t.root)).toBe("# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 snooze=2026-12-20T09:00:00Z -->\n");
   });
 
   test("a wish line copied with its marker leaves neither copy marked", async () => {

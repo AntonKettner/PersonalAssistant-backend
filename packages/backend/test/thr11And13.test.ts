@@ -343,12 +343,12 @@ describe("THR-11: markers, 3-status to-dos & wishes, notes, rollup, and extracti
           {
             kind: "wish.add", entryId: "e1", quote: "add dark theme", ref: "n1", id: null, file: null,
             heading: "Core", text: "Add dark theme", status: "open", requester: "user", owner: null, due: null,
-            wish_ids: null, coverage: null,
+            wish_ids: null, coverage: null, category: null,
           },
           {
             kind: "todo.add", entryId: "e1", quote: "wire arrow keys", ref: null, id: null, file: null,
             heading: null, text: "Wire arrow keys", status: null, requester: null, owner: null, due: null,
-            wish_ids: ["w1111111", "n1", "hallucinated"], coverage: "partial",
+            wish_ids: ["w1111111", "n1", "hallucinated"], coverage: "partial", category: null,
           },
         ],
       },

@@ -41,7 +41,7 @@ import {
   type ListWriteDecision,
   type OwnedBackup,
 } from "./fileMap";
-import { formatPaMarker, markerSnooze, parseTrailingMarker } from "./markers";
+import { formatPaMarker, markerSnooze, parseTrailingMarker, withMarkerTokens } from "./markers";
 import { isSetAside, isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { createProjectLocks, type ProjectLocks } from "./projectLock";
 import { type ProjectRegistry } from "./registry";
@@ -353,6 +353,7 @@ export function applyItemsToTodoFile(
         noteId,
         wishIds: item.wishIds,
         wishCoverage: item.wishCoverage,
+        extraTokens: withMarkerTokens([], { category: item.category ?? undefined }),
       });
       const lineText = `- [${box}] ${cleanText} ${marker}`;
       // Extracted to-dos without a heading land under `## Unsorted` when the file already has headings; empty/headingless files append directly.
@@ -598,7 +599,7 @@ export function applyItemsToWishFile(
         continue;
       }
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : status === "parked" ? "⏸️" : "⬜";
-      const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, noteId)}`;
+      const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, { noteId, extraTokens: withMarkerTokens([], { category: item.category ?? undefined }) })}`;
       const lines = splitLinesPreservingEndings(content);
       const { name: heading, insertAt } = sectionFor(lines, item.heading);
       const tryInsert = (withBlankGap: boolean): string => {

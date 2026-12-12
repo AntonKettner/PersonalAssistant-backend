@@ -1,6 +1,6 @@
-import { type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
+import { type ItemCategory, type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
+import { isPaMarkerComment, markerCategory, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
 
 export type { WishSubItem } from "@pa/shared";
 
@@ -41,6 +41,8 @@ export type Wish = {
   markerOnHeadline?: boolean;
   // The snooze time in that marker, while the wish is set aside until then.
   snoozedUntil?: string;
+  // The category in that marker.
+  category?: ItemCategory;
   // Set on the list DTO when the wish's own marker is unique, so a snooze can be stored.
   snoozable?: boolean;
   note: string | null;
@@ -403,6 +405,7 @@ export function parseWishes(markdown: string): WishesModel {
     let markerId: string | null = null;
     let markerOnHeadline = false;
     let snoozedUntil: string | null = null;
+    let category: ItemCategory | null = null;
     const stripped = slicedLines.map((lineText, idx) => {
       const parsed = parseTrailingMarker(lineText);
       if (!parsed.marker) return lineText;
@@ -418,6 +421,7 @@ export function parseWishes(markdown: string): WishesModel {
         markerId = parsed.marker.id;
         markerOnHeadline = idx === 0;
         snoozedUntil = markerSnooze(parsed.marker);
+        category = markerCategory(parsed.marker);
       }
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();
@@ -460,6 +464,7 @@ export function parseWishes(markdown: string): WishesModel {
       subItems,
       ...(markerId ? { markerId, markerOnHeadline } : {}),
       ...(snoozedUntil ? { snoozedUntil } : {}),
+      ...(category ? { category } : {}),
       note,
       review,
       source: primarySource,

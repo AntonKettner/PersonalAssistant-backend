@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { type WishCoverage } from "@pa/shared";
+import { ITEM_CATEGORIES, type ItemCategory, type WishCoverage } from "@pa/shared";
 
 export type PaMarker = {
   id: string | null;
@@ -185,27 +185,48 @@ export function stripPaMarkerFromLine(line: string): string {
 }
 
 const SNOOZE_TOKEN = "snooze=";
+const CATEGORY_TOKEN = "cat=";
+
+const tokenValue = (marker: PaMarker | null | undefined, prefix: string) =>
+  marker?.extraTokens.find((token) => token.startsWith(prefix))?.slice(prefix.length);
 
 // The ISO time in a marker's `snooze=` token until which the item stays set aside, or null.
 export function markerSnooze(marker: PaMarker | null | undefined): string | null {
-  const value = marker?.extraTokens.find((token) => token.startsWith(SNOOZE_TOKEN))?.slice(SNOOZE_TOKEN.length);
+  const value = tokenValue(marker, SNOOZE_TOKEN);
   return value && !Number.isNaN(Date.parse(value)) ? value : null;
 }
 
-// Extra tokens with the `snooze=` token replaced by `until`, or removed when `until` is null.
-export function withSnoozeToken(tokens: readonly string[], until: string | null): string[] {
-  const rest = tokens.filter((token) => !token.startsWith(SNOOZE_TOKEN));
-  return until ? [...rest, `${SNOOZE_TOKEN}${until}`] : rest;
+// The category in a marker's `cat=` token, or null when it has none or an unknown one.
+export function markerCategory(marker: PaMarker | null | undefined): ItemCategory | null {
+  const value = tokenValue(marker, CATEGORY_TOKEN);
+  return ITEM_CATEGORIES.find((category) => category === value) ?? null;
+}
+
+// The marker-token values an edit sets: undefined keeps a token, null removes it.
+export type MarkerTokenEdit = { snoozedUntil?: string | null; category?: ItemCategory | null };
+
+const tokenChanges = (edit: MarkerTokenEdit): [string, string | null][] => [
+  ...(edit.snoozedUntil !== undefined ? [[SNOOZE_TOKEN, snoozeTokenValue(edit.snoozedUntil)] as [string, string | null]] : []),
+  ...(edit.category !== undefined ? [[CATEGORY_TOKEN, edit.category] as [string, string | null]] : []),
+];
+
+// Extra tokens with each token the edit names replaced, or removed when its value is null.
+export function withMarkerTokens(tokens: readonly string[], edit: MarkerTokenEdit): string[] {
+  let next = [...tokens];
+  for (const [prefix, value] of tokenChanges(edit)) {
+    next = next.filter((token) => !token.startsWith(prefix));
+    if (value) next.push(`${prefix}${value}`);
+  }
+  return next;
 }
 
 // Second precision keeps the marker token short; callers have already checked it is an ISO time.
 export const snoozeTokenValue = (until: string | null): string | null =>
   until === null ? null : new Date(until).toISOString().replace(/\.\d{3}Z$/, "Z");
 
-// Replaces only the marker's `snooze=` token, so every other byte of the marker stays as written.
-export function spliceSnooze(raw: string, until: string | null): string {
-  const tokens = raw.slice("<!-- pa ".length, -" -->".length).split(" ").filter((token) => !token.startsWith(SNOOZE_TOKEN));
-  if (until) tokens.push(`${SNOOZE_TOKEN}${until}`);
+// Replaces only the tokens the edit names, so every other byte of the marker stays as written.
+export function spliceMarkerTokens(raw: string, edit: MarkerTokenEdit): string {
+  const tokens = withMarkerTokens(raw.slice("<!-- pa ".length, -" -->".length).split(" "), edit);
   return `<!-- pa ${tokens.join(" ")} -->`;
 }
 

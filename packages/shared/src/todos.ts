@@ -3,6 +3,11 @@ import { z } from "zod";
 export const TodoStatusSchema = z.enum(["open", "partly", "done", "parked"]);
 export type TodoStatus = z.infer<typeof TodoStatusSchema>;
 
+// The fixed categories wishes and to-dos are grouped by: Application, Infrastructure, Research, People & follow-ups.
+export const ITEM_CATEGORIES = ["app", "infra", "research", "people"] as const;
+export const ItemCategorySchema = z.enum(ITEM_CATEGORIES);
+export type ItemCategory = z.infer<typeof ItemCategorySchema>;
+
 export const WishCoverageSchema = z.enum(["full", "partial"]);
 export type WishCoverage = z.infer<typeof WishCoverageSchema>;
 
@@ -29,6 +34,9 @@ export const TodoItemSchema = z.object({
   itemRevision: z.string().optional(),
   fileRevision: z.string().optional(),
   snoozedUntil: z.string().nullable().optional(),
+  category: ItemCategorySchema.optional(),
+  // Plain text of the nearest heading above the item in its file.
+  heading: z.string().optional(),
 });
 
 export const TodosProjectSchema = z.object({

@@ -1,5 +1,6 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, parseTrailingMarker, snoozeTokenValue, spliceSnooze } from "../core/markers";
+import { isPaMarkerComment, parseTrailingMarker, spliceMarkerTokens } from "../core/markers";
+import { type ItemCategory } from "@pa/shared";
 import { diffSheetItems } from "../core/sheetFile";
 import {
   collectHtmlComments,
@@ -14,7 +15,7 @@ import {
 export type EditStatus = ActiveWishStatus;
 export type InputEditStatus = EditStatus | "reopened";
 export type WishEdit =
-  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null; snoozedUntil?: string | null }
+  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null; snoozedUntil?: string | null; category?: ItemCategory | null }
   | { type: "delete"; line: number; textMd: string }
   | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null }
   | { type: "set_sub"; line: number; textMd: string; subLine: number; current: string; text: string }
@@ -348,8 +349,8 @@ function findWish(markdown: string, line: number, textMd: string) {
   return wish;
 }
 
-// A snooze rewrites only the snooze token of the headline's own AST-authenticated marker naming the wish, and stands alone.
-function snoozeWishLine(
+// A snooze or category rewrites only its token in the headline's own AST-authenticated marker naming the wish, and stands alone.
+function markerTokenWishLine(
   lines: string[],
   edit: Extract<WishEdit, { type: "set" }>,
   markerId: string | undefined,
@@ -363,7 +364,7 @@ function snoozeWishLine(
   const at = body.lastIndexOf(marker.raw);
   const endCol = at + marker.raw.length + 1 - (body.startsWith("\uFEFF") ? 1 : 0);
   if (!htmlEndCols.some((span) => span.value === marker.raw && span.endCol === endCol)) throw new WishEditError("unsupported");
-  const next = spliceSnooze(marker.raw, snoozeTokenValue(edit.snoozedUntil ?? null));
+  const next = spliceMarkerTokens(marker.raw, edit);
   lines[edit.line - 1] = `${body.slice(0, at)}${next}${body.slice(at + marker.raw.length)}${endingOf(original)}`;
   return lines.join("");
 }
@@ -420,8 +421,8 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const lineBom = edit.line === 1 && original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const rawLineBody = bodyOf(lineBom ? original.slice(1) : original);
   const meta = itemMeta(markdown, edit.line, rawLineBody);
-  if (edit.type === "set" && edit.snoozedUntil !== undefined) {
-    return restoreBom(snoozeWishLine(lines, edit, wish.markerId, meta?.htmlEndCols ?? []));
+  if (edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined)) {
+    return restoreBom(markerTokenWishLine(lines, edit, wish.markerId, meta?.htmlEndCols ?? []));
   }
   if (edit.type === "set_sub" || edit.type === "delete_sub") {
     if (!meta) throw new WishEditError("unsupported");

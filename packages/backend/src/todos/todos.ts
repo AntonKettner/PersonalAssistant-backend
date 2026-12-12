@@ -1,8 +1,8 @@
 import { join } from "node:path";
 import { type TodoItem, type TodosProject, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { readRegularFile } from "../core/safety";
-import { markerSnooze } from "../core/markers";
-import { parseTaskLine, parseTodoLines } from "./parser";
+import { markerCategory, markerSnooze } from "../core/markers";
+import { fencedLines, parseTaskLine, parseTodoLines } from "./parser";
 
 export const MAX_BYTES = 1024 * 1024;
 
@@ -24,12 +24,14 @@ export const todoItemRevision = (
   linkedWishIds: readonly string[] = [],
   wishCoverage: WishCoverage = "full",
   snoozedUntil: string | null = null,
+  category: string | null = null,
 ) => {
   const status: TodoStatus = typeof statusOrDone === "boolean" ? (statusOrDone ? "done" : "open") : statusOrDone;
   const snooze = snoozedUntil ? `\0${snoozedUntil}` : "";
+  const cat = category ? `\0cat=${category}` : "";
   return Bun.CryptoHasher.hash(
     "sha256",
-    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}${snooze}`,
+    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}${snooze}${cat}`,
     "hex",
   ).slice(0, 16);
 };
@@ -60,9 +62,25 @@ export const sqliteUtcToIso = (value: string | null) =>
 
 export { parseTaskLine as taskLine };
 
+// The plain text of the nearest `##`-or-deeper heading above each 1-based line (the `#` title names the file, not a topic).
+function headingsByLine(source: string): (line: number) => string | null {
+  const lines = source.split(/\r?\n/);
+  const fenced = fencedLines(lines, "Todos file");
+  const nearest: (string | null)[] = [];
+  let current: string | null = null;
+  lines.forEach((raw, index) => {
+    const match = fenced.has(index) ? null : /^\uFEFF?#{2,6}\s+(.+?)\s*#*\s*$/.exec(raw);
+    if (match) current = match[1]!.replace(/[*_`]/g, "").trim() || null;
+    else if (!fenced.has(index) && /^\uFEFF?#\s/.test(raw)) current = null;
+    nearest.push(current);
+  });
+  return (line) => nearest[line - 1] ?? null;
+}
+
 // Task lines of a todos file (top-level and nested); a trailing PA marker names the item id and/or meeting. Throws on an unclosed fence.
 export function parseTodos(source: string, meeting: (noteId: number) => TodoMeeting | null): TodoItem[] {
   const { tasks } = parseTodoLines(source, "Todos file");
+  const headingOf = headingsByLine(source);
   const markerCounts = new Map<string, number>();
   for (const { marker } of tasks) {
     if (marker?.id) markerCounts.set(marker.id, (markerCounts.get(marker.id) ?? 0) + 1);
@@ -73,8 +91,12 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
     const noteId = task.marker?.noteId ?? null;
     const found = noteId === null ? null : meeting(noteId);
     const snoozedUntil = markerSnooze(task.marker);
+    const category = markerCategory(task.marker);
+    const heading = headingOf(task.line);
     return {
       ...(snoozedUntil ? { snoozedUntil } : {}),
+      ...(category ? { category } : {}),
+      ...(heading ? { heading } : {}),
       id,
       line: task.line,
       text: task.text,
@@ -176,7 +198,7 @@ export function listTodos<T extends Project>(projects: readonly T[], deps: {
             editable: fileEditable,
             // Only a marker id resolves a per-item revision; an unmarked row edits against its file revision.
             ...(isMarkerId(item.id)
-              ? { itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage, item.snoozedUntil ?? null) }
+              ? { itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage, item.snoozedUntil ?? null, item.category ?? null) }
               : {}),
             fileRevision: fileRev,
           });

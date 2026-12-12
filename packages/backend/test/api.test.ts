@@ -199,6 +199,7 @@ describe("pa.sock API", () => {
             due: null,
             wish_ids: null,
             coverage: null,
+            category: null,
           }],
         }),
         providerId: "anthropic",

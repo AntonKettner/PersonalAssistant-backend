@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  HealthResponseSchema, ListTidyResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
+  HealthResponseSchema, ITEM_CATEGORIES, ListCategorizeResponseSchema, ListTidyResponseSchema, TodosResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
   VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema,
 } from "@pa/shared";
 import { resolveRuntimeDirs } from "@pa/shared/paths";
@@ -20,7 +20,9 @@ const USAGE = `Usage:
   pa meetings dry-run [--limit N]
   pa triage apply <id> (--attach <project> | --new <name> [--parent privat|projects] [--git-init] | --dismiss)
   pa lists tidy --root <project root> [--todos [--file <relative path>]] [--apply]
-    (the dry run stores its proposal; --apply saves exactly that proposal, or refuses if there is none or the file changed)`;
+    (the dry run stores its proposal; --apply saves exactly that proposal, or refuses if there is none or the file changed)
+  pa lists categorize --root <project root> [--dry-run]
+    (sorts the project's uncategorized wishes and to-dos into categories; only the PA marker of each item changes)`;
 
 class UsageError extends Error {}
 
@@ -116,6 +118,81 @@ async function tidyList(args: string[]): Promise<number> {
   return 0;
 }
 
+const WishesSnapshotSchema = z.object({
+  projects: z.array(z.looseObject({
+    root: z.string(),
+    list: z.looseObject({
+      revision: z.string().nullable().optional(),
+      sections: z.array(z.looseObject({
+        wishes: z.array(z.looseObject({ id: z.string(), line: z.number(), textMd: z.string(), category: z.string().optional(), snoozable: z.boolean().optional() })),
+      })).optional(),
+    }),
+  })),
+});
+
+const CATEGORY_CHUNK = 100;
+
+// Asks PA for each uncategorized item's category, then sets it one item at a time under edit leases, rereading the lists for fresh revisions.
+async function categorizeLists(args: string[]): Promise<number> {
+  const { values } = parseArgs({ args, options: { root: { type: "string" }, "dry-run": { type: "boolean" } } });
+  const root = values.root;
+  if (!root?.startsWith("/")) throw new UsageError("--root must be an absolute path");
+  const readWishes = async () =>
+    (await request(WishesSnapshotSchema, "GET", "/api/chat-wishes")).projects.find((project) => project.root === root);
+  const readTodos = async () =>
+    (await request(TodosResponseSchema, "GET", "/api/todos")).projects.find((project) => project.root === root && project.state === "ready");
+  const wishes = (await readWishes())?.list.sections?.flatMap((section) => section.wishes) ?? [];
+  const todos = (await readTodos())?.items ?? [];
+  const openWishes = wishes.filter((wish) => !wish.category);
+  const pending = [
+    ...openWishes.filter((wish) => wish.snoozable).map((wish) => ({ key: `w:${wish.id}`, text: wish.textMd })),
+    ...todos.filter((todo) => !todo.category && todo.editable !== false).map((todo) => ({ key: `t:${todo.id}`, text: todo.text })),
+  ];
+  const unmarked = openWishes.length - openWishes.filter((wish) => wish.snoozable).length;
+  const found = new Map<string, string>();
+  for (let at = 0; at < pending.length; at += CATEGORY_CHUNK) {
+    const { categories } = await request(ListCategorizeResponseSchema, "POST", "/api/lists/categorize", { items: pending.slice(at, at + CATEGORY_CHUNK) }, 6 * 60_000);
+    for (const { key, category } of categories) if (category && ITEM_CATEGORIES.includes(category)) found.set(key, category);
+  }
+  if (values["dry-run"]) {
+    for (const { key, text } of pending) process.stdout.write(`${(found.get(key) ?? "-").padEnd(9)} ${text.replace(/\s+/g, " ").slice(0, 100)}\n`);
+  } else {
+    const session = crypto.randomUUID();
+    const ok = z.looseObject({});
+    let done = 0;
+    let failed = 0;
+    for (const base of ["/api/chat-wishes", "/api/todos"]) await request(ok, "POST", `${base}/edit/begin`, { root, session });
+    try {
+      for (const [key, category] of found) {
+        const id = key.slice(2);
+        try {
+          if (key.startsWith("w:")) {
+            const project = await readWishes();
+            const wish = project?.list.sections?.flatMap((section) => section.wishes).find((item) => item.id === id);
+            if (!wish) throw new CliError("gone");
+            const edit = { type: "set", line: wish.line, textMd: wish.textMd, category };
+            await request(ok, "POST", "/api/chat-wishes/items", { root, session, revision: project?.list.revision ?? null, edit });
+          } else {
+            const todo = (await readTodos())?.items.find((item) => item.id === id);
+            const revision = todo?.itemRevision ?? todo?.fileRevision;
+            if (!todo || !revision) throw new CliError("gone");
+            const edit = { type: "set", line: todo.line, current: todo.text, category };
+            await request(ok, "POST", "/api/todos/items", { root, session, revision, ...(todo.file ? { file: todo.file } : {}), edit });
+          }
+          done++;
+        } catch {
+          failed++;
+        }
+      }
+    } finally {
+      for (const base of ["/api/chat-wishes", "/api/todos"]) await request(ok, "POST", `${base}/edit/end`, { root, session }).catch(() => {});
+    }
+    process.stdout.write(`Categorized ${done} of ${pending.length} items${failed ? `, ${failed} failed` : ""}.\n`);
+  }
+  if (unmarked > 0) process.stdout.write(`${unmarked} wishes have no PA id yet, so they can't take a category until PA adopts the file.\n`);
+  return 0;
+}
+
 export async function run(argv: string[]): Promise<number> {
   const [group, command, ...rest] = argv;
   if (argv.length === 1 && (group === "--help" || group === "-h" || group === "help")) {
@@ -156,6 +233,7 @@ export async function run(argv: string[]): Promise<number> {
     return 0;
   }
   if (group === "lists" && command === "tidy") return tidyList(rest);
+  if (group === "lists" && command === "categorize") return categorizeLists(rest);
   if (group === "triage" && command === "apply") {
     const { id, body } = triageRequest(rest);
     print(await request(z.looseObject({ status: z.string().optional() }), "POST", `/api/triage/${encodeURIComponent(id)}/apply`, body));

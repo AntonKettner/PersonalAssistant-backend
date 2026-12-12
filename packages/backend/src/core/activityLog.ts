@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readSync, writeSync } from "node:fs";
 import { join } from "node:path";
-import { TodoResponsibilitySchema, TodoStatusSchema, WishCoverageSchema } from "@pa/shared";
+import { ItemCategorySchema, TodoResponsibilitySchema, TodoStatusSchema, WishCoverageSchema } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { z } from "zod";
 import { ensurePersonalAssistantDir, inspectPathSegments, PA_DIR } from "./fileMap";
@@ -71,6 +71,7 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
     noteId: z.int().positive().optional(),
     wishIds: z.array(z.string().min(1)).optional(),
     wishCoverage: WishCoverageSchema.optional(),
+    category: ItemCategorySchema.nullable().optional(),
     quote: z.string().nullable().optional(),
   }),
   z.object({
@@ -103,6 +104,7 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
     text: z.string(),
     status: WishStatusValueSchema.optional(),
     requester: z.string().nullable().optional(),
+    category: ItemCategorySchema.nullable().optional(),
     quote: z.string().nullable().optional(),
   }),
   z.object({
