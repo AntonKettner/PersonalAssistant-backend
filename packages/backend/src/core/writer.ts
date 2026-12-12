@@ -165,8 +165,6 @@ export function safeRemoveTodoLines(lines: string[], removeIndexes: readonly num
   return removed;
 }
 
-const normalizeHeading = (h: string) => headingTitle(h).toLowerCase();
-
 // Items without a heading land here; `New` is the name older files still carry.
 const UNSORTED = "Unsorted";
 const LEGACY_UNSORTED = "New";
@@ -177,17 +175,20 @@ const sectionName = (heading: string | null | undefined) => {
   return name && !name.includes("<!--") ? name : UNSORTED;
 };
 
-/** Where an item for `heading` goes: that section, or for Unsorted also a legacy `New` one. */
-const sectionInsertIndex = (lines: readonly string[], heading: string) => {
-  const at = findHeadingInsertIndex(lines, heading);
-  const fallback = normalizeHeading(heading) === normalizeHeading(UNSORTED);
-  return at < 0 && fallback ? findHeadingInsertIndex(lines, LEGACY_UNSORTED) : at;
+/** Where an item for the requested heading goes: that section as named, else its cleaned name, Unsorted, or a legacy `New`. */
+const sectionFor = (lines: readonly string[], requested: string | null | undefined) => {
+  const name = sectionName(requested);
+  const exact = requested ? findHeadingInsertIndex(lines, requested.replace(/\s+/g, " ").trim()) : -1;
+  if (exact >= 0) return { name, insertAt: exact };
+  const insertAt = findHeadingInsertIndex(lines, name);
+  const fallback = name.toLowerCase() === UNSORTED.toLowerCase();
+  return { name, insertAt: insertAt < 0 && fallback ? findHeadingInsertIndex(lines, LEGACY_UNSORTED) : insertAt };
 };
 
-function findHeadingInsertIndex(lines: readonly string[], heading: string): number {
-  const target = normalizeHeading(heading);
+function findHeadingInsertIndex(lines: readonly string[], title: string): number {
+  const target = title.toLowerCase();
   const headings = sectionHeadings(lines);
-  const at = headings.findIndex((h) => h.title.toLowerCase() === target);
+  const at = headings.findIndex((h) => h.title && h.title.toLowerCase() === target);
   if (at < 0) return -1;
   const { index, level } = headings[at]!;
   let end = headings.slice(at + 1).find((h) => h.level <= level)?.index ?? lines.length;
@@ -213,19 +214,21 @@ function appendTodoLineSafely(base: string, lineText: string, id: string, expect
   };
   if (heading) {
     const lines = splitLinesPreservingEndings(base);
-    const insertAt = sectionInsertIndex(lines, heading);
+    const { name, insertAt } = sectionFor(lines, heading);
     if (insertAt >= 0) {
       const copy = [...lines];
       if (insertAt > 0 && !lineEnding(copy[insertAt - 1] ?? "")) {
         copy[insertAt - 1] = `${copy[insertAt - 1]}${newline}`;
       }
-      copy.splice(insertAt, 0, `${lineText}${newline}`);
-      const placed = copy.join("");
-      if (parsesCleanly(placed)) return placed;
+      // A section ending in an HTML block needs a blank line, or the block absorbs the item.
+      for (const gap of [[], [newline]]) {
+        const placed = [...copy.slice(0, insertAt), ...gap, `${lineText}${newline}`, ...copy.slice(insertAt)].join("");
+        if (parsesCleanly(placed)) return placed;
+      }
     } else {
       // A heading the file doesn't have yet starts a new section at the end.
       const gap = !base || /(?:^|\n)\r?\n$/.test(base) ? "" : base.endsWith("\n") ? newline : newline + newline;
-      const withSection = `${base}${gap}## ${heading}${newline}${newline}${lineText}${newline}`;
+      const withSection = `${base}${gap}## ${name}${newline}${newline}${lineText}${newline}`;
       if (parsesCleanly(withSection)) return withSection;
     }
   }
@@ -341,7 +344,7 @@ export function applyItemsToTodoFile(
       // Extracted to-dos without a heading land under `## Unsorted` when the file already has headings; empty/headingless files append directly.
       const hasHeadings = parseTodoLines(content, "Todos file").headingSignatures.length > 0;
       const fallback = item.heading === null && options?.source?.kind !== "app" && hasHeadings ? UNSORTED : null;
-      const targetHeading = item.heading ? sectionName(item.heading) : fallback;
+      const targetHeading = item.heading || fallback;
       const next = appendTodoLineSafely(content, lineText, item.id, cleanText, targetHeading);
       if (next === null || Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsafe_append" });
@@ -570,8 +573,7 @@ export function applyItemsToWishFile(
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : "⬜";
       const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, noteId)}`;
       const lines = splitLinesPreservingEndings(content);
-      const heading = sectionName(item.heading);
-      const insertAt = sectionInsertIndex(lines, heading);
+      const { name: heading, insertAt } = sectionFor(lines, item.heading);
       const tryInsert = (withBlankGap: boolean): string => {
         if (insertAt >= 0) {
           const copy = [...lines];

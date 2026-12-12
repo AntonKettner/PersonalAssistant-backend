@@ -49,7 +49,7 @@ type MdPosition = {
   start?: { line?: number; column?: number; offset?: number };
   end?: { line?: number; column?: number; offset?: number };
 };
-type MdNode = { type: string; value?: string; url?: string; identifier?: string; position?: MdPosition; children?: MdNode[] };
+type MdNode = { type: string; depth?: number; value?: string; url?: string; identifier?: string; position?: MdPosition; children?: MdNode[] };
 
 type HtmlSpan = { startCol: number; endCol: number; value: string };
 type ListItemMeta = {
@@ -71,6 +71,7 @@ function inspectMarkdown(source: string, name: string): {
   fenced: Set<number>;
   codeBlockSignatures: string[];
   headingSignatures: string[];
+  headingDepths: Map<number, number>;
   listItems: Map<number, ListItemMeta>;
 } {
   const normalized = source.startsWith("\uFEFF") ? source.slice(1) : source;
@@ -79,9 +80,11 @@ function inspectMarkdown(source: string, name: string): {
   const fenced = new Set<number>();
   const codeBlockSignatures: string[] = [];
   const headingSignatures: string[] = [];
+  const headingDepths = new Map<number, number>();
   const listItems = new Map<number, ListItemMeta>();
 
   const walk = (node: MdNode, enclosingEndLine?: number) => {
+    if (node.type === "heading" && node.position?.start?.line && node.depth) headingDepths.set(node.position.start.line - 1, node.depth);
     if (node.type === "heading" && node.position?.start?.offset !== undefined && node.position?.end?.offset !== undefined) {
       headingSignatures.push(normalized.slice(node.position.start.offset, node.position.end.offset));
     }
@@ -189,7 +192,7 @@ function inspectMarkdown(source: string, name: string): {
     }
   };
   walk(tree);
-  return { fenced, codeBlockSignatures, headingSignatures, listItems };
+  return { fenced, codeBlockSignatures, headingSignatures, headingDepths, listItems };
 }
 
 export function fencedLines(lines: readonly string[], name: string): Set<number> {
@@ -197,16 +200,15 @@ export function fencedLines(lines: readonly string[], name: string): Set<number>
   return inspectMarkdown(source, name).fenced;
 }
 
-/** The ATX headings outside code fences: what the digest lists is exactly what the writer can find. */
+/** The file's ATX headings as CommonMark reads them (untitled ones only bound sections): what the digest lists is what the writer finds. */
 export function sectionHeadings(lines: readonly string[]): { index: number; level: number; title: string }[] {
-  const fenced = fencedLines(lines, "Markdown file");
+  const source = lines.some((line) => line.endsWith("\n")) ? lines.join("") : lines.join("\n");
+  const { headingDepths } = inspectMarkdown(source, "Markdown file");
   const headings: { index: number; level: number; title: string }[] = [];
-  lines.forEach((raw, index) => {
-    const line = raw.replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
-    const level = /^(#{1,6})\s/.exec(line)?.[1]?.length;
-    const title = level && !fenced.has(index) ? headingTitle(line) : "";
-    if (level && title) headings.push({ index, level, title });
-  });
+  for (const [index, level] of [...headingDepths].sort(([a], [b]) => a - b)) {
+    const line = (lines[index] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
+    if (line.startsWith("#")) headings.push({ index, level, title: headingTitle(line) });
+  }
   return headings;
 }
 

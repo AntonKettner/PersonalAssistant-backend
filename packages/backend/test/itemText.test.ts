@@ -109,6 +109,9 @@ describe("writer sub-point cap", () => {
       "## C#\n\n- ITEM\n\n## Core ##\n\n- ITEM\n",
       "\uFEFF## Release  work\r\n\r\n- ITEM\r\n\r\n## Next\r\n",
       "## Core\n\n```sh\n# not a heading\n```\n\n- ITEM\n\n## Later\n\n- ITEM\n",
+      "## Core\n\n- ITEM\n\n<!--\n## Hidden\n-->\n\n## Later\n\n- ITEM\n",
+      "## Core\n\n- ITEM\n\n<details>\n## Inside\n</details>\n\n## Later\n\n- ITEM\n",
+      "## # Release\n\n- ITEM\n\n## ###\n\n- ITEM\n\n## Release <!-- notes -->\n\n- ITEM\n",
     ];
     const lists = [
       { item: "⬜ Old <!-- pa id=aaaa1111 -->", add: (base: string, heading: string) => applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file: "w.md", heading, text: "Fix A" }]) },
@@ -118,7 +121,7 @@ describe("writer sub-point cap", () => {
       for (const list of lists) {
         const base = fixture.replace(/ITEM/g, () => list.item).replace("aaaa1111", "aaaa0000");
         const listed = sectionHeadings(splitLinesPreservingEndings(base));
-        for (const { title } of listed) {
+        for (const { title } of listed.filter((h) => h.title)) {
           const lines = splitLinesPreservingEndings(list.add(base, title).content);
           const added = lines.findIndex((line) => line.includes("bbbb2222"));
           expect(sectionHeadings(lines).length).toBe(listed.length);
