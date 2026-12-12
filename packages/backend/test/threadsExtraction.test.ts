@@ -259,6 +259,11 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
       { id: "plan0002", kind: "wish.add", file: map.wishes.path, heading: "**Release planning**", text: "Ship it" },
     ]);
     expect(added.content.match(/^## /gm)?.length).toBe(1);
+
+    // A wish under no ATX heading shows no label the writer could not find.
+    writeFileSync(wishesPath, "Ideas\n=====\n\n- ⬜ Plan it <!-- pa id=plan0001 -->\n");
+    const unlabeled = buildProjectDigest({ projectId: entry.id, projectName: "Budget", effectiveMap: map, registry: ws.registry });
+    expect(unlabeled.text).toContain("(open) Plan it");
   });
 
   test("quote check, ordering check, local refs, and from-status conflict guard work end-to-end", async () => {

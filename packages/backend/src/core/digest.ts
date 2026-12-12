@@ -39,7 +39,7 @@ export type ProjectDigest = {
 type DigestWishEntry = {
   id: string | null;
   status: WishStatus;
-  sectionTitle: string;
+  sectionTitle: string | null;
   title: string;
   detail: string | null;
   editedSurvivor?: boolean;
@@ -153,7 +153,7 @@ export function buildProjectDigest(params: {
         const entry: DigestWishEntry = {
           id,
           status: wish.status,
-          sectionTitle: headingForLine(headings, wish.line) ?? section.title,
+          sectionTitle: headingForLine(headings, wish.line),
           title: wish.textMd.replace(/\s+/g, " ").trim(),
           detail: wish.detailMd,
           editedSurvivor: Boolean(hasRealMarkerId && reextractSource?.editedSurvivorIds.has(wish.id)),
@@ -254,7 +254,8 @@ export function buildProjectDigest(params: {
         const w = openWishes[i]!;
         const idPart = w.id ?? "readonly";
         const editedTag = w.editedSurvivor ? " [from this meeting, edited]" : "";
-        out.push(`- [${idPart}] (${w.status}) [${w.sectionTitle}]${editedTag} ${w.title}`);
+        const label = w.sectionTitle ? ` [${w.sectionTitle}]` : "";
+        out.push(`- [${idPart}] (${w.status})${label}${editedTag} ${w.title}`);
         if (w.detail && i >= shortenWishCount) {
           for (const dLine of w.detail.split(/\r?\n/)) {
             if (dLine.trim()) out.push(`  ${dLine}`);
