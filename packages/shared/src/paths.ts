@@ -121,8 +121,31 @@ export function isLexicallyWithinRoot(
   return c.startsWith(prefix);
 }
 
-// Canonicalizes the nearest existing ancestor via lstatSync, failing closed on dangling symlinks.
+let canonicalMemo: Map<string, string> | null = null;
+
+// Runs a synchronous read with canonicalizePath answers shared inside it, so one request resolves each path once.
+export function withCanonicalMemo<T>(read: () => T): T {
+  if (canonicalMemo) return read();
+  canonicalMemo = new Map();
+  try {
+    return read();
+  } finally {
+    canonicalMemo = null;
+  }
+}
+
 export function canonicalizePath(inputPath: string, homeDir = os.homedir()): string {
+  if (!canonicalMemo) return canonicalizeNow(inputPath, homeDir);
+  const key = `${homeDir}\0${inputPath}`;
+  const known = canonicalMemo.get(key);
+  if (known !== undefined) return known;
+  const canonical = canonicalizeNow(inputPath, homeDir);
+  canonicalMemo.set(key, canonical);
+  return canonical;
+}
+
+// Canonicalizes the nearest existing ancestor via lstatSync, failing closed on dangling symlinks.
+function canonicalizeNow(inputPath: string, homeDir: string): string {
   if (inputPath.split(/[\\/]/).some((segment) => segment === "..")) {
     throw new Error(`Path must not contain '..' segments: ${inputPath}`);
   }
@@ -191,7 +214,7 @@ export function assertConfinedPath(
       return false;
     }
     try {
-      return isWithinRoot(canonicalRoute, canonicalizePath(root, homeDir), homeDir);
+      return isExactWithin(canonicalRoute, canonicalizePath(root, homeDir));
     } catch {
       return false;
     }
@@ -199,7 +222,7 @@ export function assertConfinedPath(
   if (!routeWithinConfigured) {
     throw new Error(`Route root '${routeRoot}' is outside configured roots`);
   }
-  if (!isWithinRoot(canonicalCandidate, canonicalRoute, homeDir)) {
+  if (!isExactWithin(canonicalCandidate, canonicalRoute)) {
     throw new Error(`Path '${candidatePath}' escapes route root '${routeRoot}'`);
   }
   return canonicalCandidate;

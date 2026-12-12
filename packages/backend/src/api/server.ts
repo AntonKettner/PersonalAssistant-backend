@@ -15,7 +15,7 @@ import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
   ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
 } from "@pa/shared";
-import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical } from "@pa/shared/paths";
+import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical, withCanonicalMemo } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
 import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts } from "../core/activityIndex";
@@ -734,7 +734,7 @@ export function createApi(deps: ApiDeps) {
       await threadCall(() => threadsService().deleteCategory(decodeURIComponent(id)));
       return json({ ok: true });
     }],
-    ["GET", /^\/api\/todos$/, () => {
+    ["GET", /^\/api\/todos$/, () => withCanonicalMemo(() => {
       const roots = allowedRoots();
       const rawMarkers = new Map<string, Map<string, number>>();
       return json(TodosResponseSchema.parse({
@@ -754,7 +754,7 @@ export function createApi(deps: ApiDeps) {
           onMultiFileRead: (primaryPath, primaryRev, secTexts) => revisionSnapshots.recordSecondaryTexts(primaryPath, primaryRev, secTexts),
         }).map((project) => markDerivedTodos(project, rawMarkers)),
       }));
-    }],
+    })],
     ["POST", /^\/api\/todos\/edit\/(begin|touch|end)$/, async (request, [action = ""]) => {
       const { session } = z.object({ session: EditSession }).parse(await readJson(request));
       if (action === "end") {
@@ -1011,7 +1011,7 @@ export function createApi(deps: ApiDeps) {
       return json(body);
     }],
     ["GET", /^\/api\/chat-wishes$/, () => {
-      return json(chatWishesDeps().snapshot());
+      return json(withCanonicalMemo(() => chatWishesDeps().snapshot()));
     }],
     ["POST", /^\/api\/chat-wishes\/fold$/, async (request) => {
       const automation = chatWishesDeps();
@@ -1126,14 +1126,14 @@ export function createApi(deps: ApiDeps) {
       try {
         return json(
           ActivityResponseSchema.parse(
-            activityApi.listActivity({
+            withCanonicalMemo(() => activityApi.listActivity({
               ...(projectIds.length > 0 ? { projectIds } : {}),
               ...(projectRoots.length > 0 ? { projectRoots } : {}),
               includeSubprojects,
               limit,
               cursor,
               before,
-            }),
+            })),
           ),
         );
       } catch (error) {
