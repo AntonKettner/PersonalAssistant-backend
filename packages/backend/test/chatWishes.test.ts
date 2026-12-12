@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow } from "@pa/shared";
 import { CACHE_FILE, createChatWishes, firstEntries, WISHES_DIR, WISHES_FILE, type WishesDiscovery } from "../src/automations/chatWishes";
 import { applyWishEdit, type WishEdit, WishEditError } from "../src/automations/wishesEdit";
-import { type ExtractedThreadItem } from "../src/core/extractThreads";
+import { buildThreadExtractionPrompt, type ExtractedThreadItem } from "../src/core/extractThreads";
+import { ITEM_TEXT_RULES } from "../src/core/itemText";
 import { type Complete, ProviderError } from "../src/core/providers";
 import * as safety from "../src/core/safety";
 import { getKv, openState, setKv } from "../src/core/state";
@@ -15,16 +16,19 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
-// Retries `check` until it passes; requested merges run detached, so tests wait for their outcome instead of a fixed sleep.
+// Retries `check` until it passes, then checks again after a pause so a stray detached merge still shows up.
 async function eventually(check: () => void) {
   for (let attempt = 0; ; attempt++) {
     try {
-      return check();
+      check();
+      break;
     } catch (error) {
       if (attempt >= 400) throw error;
       await Bun.sleep(5);
     }
   }
+  await Bun.sleep(20);
+  check();
 }
 
 function manualStore() {
@@ -1103,6 +1107,13 @@ describe("chat wishes editing", () => {
     expect(edit(t.root, { type: "delete_sub", line: 3, textMd: "Wish", subLine: 5, current: "Second" })).toBe("ok");
     expect(read(t.root)).toBe("## Core\n\n- ⬜ Wish\n  - First v2\n");
   });
+});
+
+test("the extraction prompt asks for owner-facing items and keeps engineering trail out", () => {
+  const prompt = buildThreadExtractionPrompt("", []);
+  expect(prompt).toContain(ITEM_TEXT_RULES);
+  expect(prompt).not.toContain("`Change: app UI`");
+  expect(prompt).not.toContain("`Council: none`");
 });
 
 describe("chat wishes whole-file write", () => {

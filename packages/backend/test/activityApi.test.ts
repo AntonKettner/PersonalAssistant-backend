@@ -21,13 +21,7 @@ const tempDir = (prefix: string) => {
 };
 afterAll(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
-function runGit(cwd: string, ...args: string[]) {
-  const proc = Bun.spawnSync({ cmd: ["git", ...args], cwd, stdout: "pipe", stderr: "pipe" });
-  if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
-}
-
-// Only tests that assert Git behavior pass `git: true`; every write into a Git repo costs several git spawns.
-function makeEnv(prefix = "pa-c6-", { git = false } = {}) {
+function makeEnv(prefix = "pa-c6-") {
   const root = tempDir(prefix);
   const configDir = join(root, "config");
   const stateDir = join(root, "state");
@@ -40,7 +34,6 @@ function makeEnv(prefix = "pa-c6-", { git = false } = {}) {
   mkdirSync(join(alpha, ".todos"), { recursive: true });
   mkdirSync(join(alpha, ".chat-wishes"), { recursive: true });
   mkdirSync(join(alpha, ".meetings"), { recursive: true });
-  if (git) runGit(alpha, "init", "-q");
   writeFileSync(join(configDir, "config.yaml"), stringify({ version: 1, roots: { privat, projects } }));
   writeFileSync(
     join(configDir, "routes.yaml"),

@@ -42,8 +42,7 @@ function runGit(cwd: string, ...args: string[]) {
   if (proc.exitCode !== 0) throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString()}`);
 }
 
-// Only tests that assert Git behavior pass `git: true`; every write into a Git repo costs several git spawns.
-function makeEnv(prefix = "pa-c3-", { git = false } = {}) {
+function makeEnv(prefix = "pa-c3-") {
   const root = tempDir(prefix);
   const configDir = join(root, "config");
   const stateDir = join(root, "state");
@@ -54,7 +53,6 @@ function makeEnv(prefix = "pa-c3-", { git = false } = {}) {
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(projects, { recursive: true });
   mkdirSync(alpha, { recursive: true });
-  if (git) runGit(alpha, "init", "-q");
   writeFileSync(join(configDir, "config.yaml"), stringify({ version: 1, roots: { privat, projects } }));
   writeFileSync(
     join(configDir, "routes.yaml"),

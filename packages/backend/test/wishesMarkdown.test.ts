@@ -173,6 +173,22 @@ test("only the exact Council grammar parses; every other shape stays a detail", 
   for (const [value, expected] of cases) expect([value, parseCouncil(value)]).toEqual([value, expected]);
 });
 
+test("removing review lines keeps loose-list gaps and fenced code in the details unchanged", () => {
+  const [wish] = parseWishes([
+    "## Changes", "",
+    "- ✅ Wish",
+    "  - First", "",
+    "  - Change: backend", "",
+    "  - Second",
+    "",
+    "    ```",
+    "    a", "", "", "", "    b",
+    "    ```",
+  ].join("\n")).sections[0]?.wishes ?? [];
+  expect(wish?.review).toEqual({ change: "backend", council: null });
+  expect(wish?.detailMd).toBe("- First\n\n- Second\n\n  ```\n  a\n\n\n\n  b\n  ```");
+});
+
 test("review lines at any position leave a wish's details exactly as they read without them", () => {
   const shapes: { items: string[]; loose: boolean; bullet?: string }[] = [
     { items: ["First", "Second", "Third"], loose: false },
