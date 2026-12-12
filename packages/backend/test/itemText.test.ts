@@ -103,9 +103,9 @@ describe("writer sub-point cap", () => {
     expect(reused.content).toBe(`${added.content}- ⬜ Fix B <!-- pa id=cccc3333 -->\n`);
   });
 
-  test("a heading with a literal trailing # or doubled spaces is still found", () => {
+  test("a heading is found the way the digest shows it: without # markers and with single spaces", () => {
     const file = ".chat-wishes/wishes.md";
-    for (const [stored, asked] of [["C#", "c#"], ["Release  work", "Release work"], ["Core ##", "Core"]] as const) {
+    for (const [stored, asked] of [["C#", "C"], ["Release  work", "Release work"], ["Core ##", "## core ##"]] as const) {
       const base = `## ${stored}\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n`;
       const result = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file, heading: asked, text: "Fix A" }]);
       expect(result.content).toBe(`${base}- ⬜ Fix A <!-- pa id=bbbb2222 -->\n`);

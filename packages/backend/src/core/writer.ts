@@ -165,7 +165,9 @@ export function safeRemoveTodoLines(lines: string[], removeIndexes: readonly num
   return removed;
 }
 
-const normalizeHeading = (h: string) => h.replace(/^#{1,6}\s+/, "").replace(/\s+/g, " ").trim().toLowerCase();
+// Heading text as the digest shows it: no `#` markers on either side, single spaces.
+const headingTitle = (h: string) => h.replace(/^#{1,6}\s+/, "").replace(/\s*#*\s*$/, "").replace(/\s+/g, " ").trim();
+const normalizeHeading = (h: string) => headingTitle(h).toLowerCase();
 
 // Items without a heading land here; `New` is the name older files still carry.
 const UNSORTED = "Unsorted";
@@ -173,7 +175,7 @@ const LEGACY_UNSORTED = "New";
 
 /** The section an extracted item goes to: its own one-line heading, or Unsorted. */
 const sectionName = (heading: string | null | undefined) => {
-  const name = (heading ?? "").replace(/^#{1,6}\s+/, "").replace(/\s+/g, " ").trim();
+  const name = headingTitle(heading ?? "");
   return name && !name.includes("<!--") ? name : UNSORTED;
 };
 
@@ -189,7 +191,7 @@ function findHeadingInsertIndex(lines: readonly string[], heading: string): numb
   for (let i = 0; i < lines.length; i++) {
     if (fenced.has(i)) continue;
     const raw = (lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
-    const match = /^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/.exec(raw);
+    const match = /^(#{1,6})\s+(.+)$/.exec(raw);
     if (!match) continue;
     if (normalizeHeading(match[2]!) !== target) continue;
     const level = match[1]!.length;
@@ -235,11 +237,12 @@ function appendTodoLineSafely(base: string, lineText: string, id: string, expect
       copy.splice(insertAt, 0, `${lineText}${newline}`);
       const placed = copy.join("");
       if (parsesCleanly(placed)) return placed;
+    } else {
+      // A heading the file doesn't have yet starts a new section at the end.
+      const gap = !base || /(?:^|\n)\r?\n$/.test(base) ? "" : base.endsWith("\n") ? newline : newline + newline;
+      const withSection = `${base}${gap}## ${heading}${newline}${newline}${lineText}${newline}`;
+      if (parsesCleanly(withSection)) return withSection;
     }
-    // A heading the file doesn't have yet starts a new section at the end.
-    const gap = !base || /(?:^|\n)\r?\n$/.test(base) ? "" : base.endsWith("\n") ? newline : newline + newline;
-    const withSection = `${base}${gap}## ${heading}${newline}${newline}${lineText}${newline}`;
-    if (parsesCleanly(withSection)) return withSection;
   }
   const tight = `${base}${base && !base.endsWith("\n") ? newline : ""}${lineText}${newline}`;
   if (parsesCleanly(tight)) return tight;
