@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { validateAndConvertThreadExtraction, type ExtractedThreadItem } from "../src/core/extractThreads";
 import { applyItemsToTodoFile, applyItemsToWishFile } from "../src/core/writer";
 import { cleanItemTitle, cleanSubPoint, itemTextIssues } from "../src/core/itemText";
+import { sectionHeadings, splitLinesPreservingEndings } from "../src/todos/parser";
 
 const TITLES: [bad: string, good: string, sourceTitles: string[]][] = [
   [
@@ -103,12 +104,27 @@ describe("writer sub-point cap", () => {
     expect(reused.content).toBe(`${added.content}- ⬜ Fix B <!-- pa id=cccc3333 -->\n`);
   });
 
-  test("a heading is found the way the digest shows it: CommonMark title, single spaces", () => {
-    const file = ".chat-wishes/wishes.md";
-    for (const [stored, asked] of [["C#", "c#"], ["Release  work", "Release work"], ["Core ##", "## core ##"]] as const) {
-      const base = `## ${stored}\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n`;
-      const result = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file, heading: asked, text: "Fix A" }]);
-      expect(result.content).toBe(`${base}- ⬜ Fix A <!-- pa id=bbbb2222 -->\n`);
+  test("every heading the digest lists takes an item back verbatim, for wishes and to-dos", () => {
+    const fixtures = [
+      "## C#\n\n- ITEM\n\n## Core ##\n\n- ITEM\n",
+      "\uFEFF## Release  work\r\n\r\n- ITEM\r\n\r\n## Next\r\n",
+      "## Core\n\n```sh\n# not a heading\n```\n\n- ITEM\n\n## Later\n\n- ITEM\n",
+    ];
+    const lists = [
+      { item: "⬜ Old <!-- pa id=aaaa1111 -->", add: (base: string, heading: string) => applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file: "w.md", heading, text: "Fix A" }]) },
+      { item: "[ ] Old <!-- pa id=aaaa1111 -->", add: (base: string, heading: string) => applyItemsToTodoFile(base, [{ id: "bbbb2222", kind: "todo.add", file: "t.md", heading, text: "Fix A" }]) },
+    ];
+    for (const fixture of fixtures) {
+      for (const list of lists) {
+        const base = fixture.replace(/ITEM/g, () => list.item).replace("aaaa1111", "aaaa0000");
+        const listed = sectionHeadings(splitLinesPreservingEndings(base));
+        for (const { title } of listed) {
+          const lines = splitLinesPreservingEndings(list.add(base, title).content);
+          const added = lines.findIndex((line) => line.includes("bbbb2222"));
+          expect(sectionHeadings(lines).length).toBe(listed.length);
+          expect(sectionHeadings(lines).findLast((h) => h.index < added)?.title).toBe(title);
+        }
+      }
     }
   });
 

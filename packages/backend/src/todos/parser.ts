@@ -197,6 +197,19 @@ export function fencedLines(lines: readonly string[], name: string): Set<number>
   return inspectMarkdown(source, name).fenced;
 }
 
+/** The ATX headings outside code fences: what the digest lists is exactly what the writer can find. */
+export function sectionHeadings(lines: readonly string[]): { index: number; level: number; title: string }[] {
+  const fenced = fencedLines(lines, "Markdown file");
+  const headings: { index: number; level: number; title: string }[] = [];
+  lines.forEach((raw, index) => {
+    const line = raw.replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
+    const level = /^(#{1,6})\s/.exec(line)?.[1]?.length;
+    const title = level && !fenced.has(index) ? headingTitle(line) : "";
+    if (level && title) headings.push({ index, level, title });
+  });
+  return headings;
+}
+
 // Serializes the structural shape of a list item, ignoring an inserted PA html marker and its preceding separator space.
 function blockShape(markdown: string, ignoreHtml?: string): { shape: string; sawIgnored: boolean } {
   const normalized = markdown.startsWith("\uFEFF") ? markdown.slice(1) : markdown;

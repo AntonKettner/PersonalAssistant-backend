@@ -1,5 +1,5 @@
 import { parseWishes, type WishStatus } from "../automations/wishesMarkdown";
-import { headingTitle, parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
+import { parseTodoLines, sectionHeadings, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
 import { parseTrailingMarker } from "./markers";
@@ -79,22 +79,11 @@ function stripMeetingTimelineBlock(markdown: string, noteId: number): string {
 }
 
 function extractMarkdownHeadings(text: string): string[] {
-  const headings: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const clean = line.replace(/^\uFEFF/, "");
-    const title = /^#{1,6}\s/.test(clean) ? headingTitle(clean) : "";
-    if (title) headings.push(title);
-  }
-  return headings;
+  return sectionHeadings(splitLinesPreservingEndings(text)).map((h) => h.title);
 }
 
 function headingForLine(lines: readonly string[], lineNum: number): string | null {
-  for (let i = Math.min(lineNum - 2, lines.length - 1); i >= 0; i--) {
-    const line = (lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
-    const title = /^#{1,6}\s/.test(line) ? headingTitle(line) : "";
-    if (title) return title;
-  }
-  return null;
+  return sectionHeadings(lines).findLast((h) => h.index <= lineNum - 2)?.title ?? null;
 }
 
 // Builds a fixed-budget per-project digest of headings, open items (full), done items (one-line), and recent timeline entries.

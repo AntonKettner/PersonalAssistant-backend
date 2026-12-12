@@ -6,7 +6,7 @@ import { applyWishEdit, WishEditError } from "../automations/wishesEdit";
 import { adoptWishFile } from "../automations/wishesAdopt";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { adoptTodoFile, type IndexedOwnerMatch } from "../todos/adopt";
-import { fencedLines, headingTitle, lineEnding, parseTodoLines, splitLinesPreservingEndings, survivingBlockStructure } from "../todos/parser";
+import { fencedLines, headingTitle, lineEnding, parseTodoLines, sectionHeadings, splitLinesPreservingEndings, survivingBlockStructure } from "../todos/parser";
 import { editableText, MAX_BYTES, readTodos, TodosTooLargeError } from "../todos/todos";
 import { applyTodoEdit, TodoEditError } from "../todos/todosEdit";
 import {
@@ -186,27 +186,13 @@ const sectionInsertIndex = (lines: readonly string[], heading: string) => {
 
 function findHeadingInsertIndex(lines: readonly string[], heading: string): number {
   const target = normalizeHeading(heading);
-  const fenced = fencedLines(lines, "Markdown file");
-  for (let i = 0; i < lines.length; i++) {
-    if (fenced.has(i)) continue;
-    const raw = (lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
-    const match = /^(#{1,6})\s+(.+)$/.exec(raw);
-    if (!match) continue;
-    if (normalizeHeading(match[2]!) !== target) continue;
-    const level = match[1]!.length;
-    let end = i + 1;
-    while (end < lines.length) {
-      if (!fenced.has(end)) {
-        const nextRaw = (lines[end] ?? "").replace(/\r?\n$/, "");
-        const nextHeading = /^(#{1,6})\s+/.exec(nextRaw);
-        if (nextHeading && nextHeading[1]!.length <= level) break;
-      }
-      end++;
-    }
-    while (end > i + 1 && (lines[end - 1] ?? "").trim() === "") end--;
-    return end;
-  }
-  return -1;
+  const headings = sectionHeadings(lines);
+  const at = headings.findIndex((h) => h.title.toLowerCase() === target);
+  if (at < 0) return -1;
+  const { index, level } = headings[at]!;
+  let end = headings.slice(at + 1).find((h) => h.level <= level)?.index ?? lines.length;
+  while (end > index + 1 && (lines[end - 1] ?? "").trim() === "") end--;
+  return end;
 }
 
 function appendTodoLineSafely(base: string, lineText: string, id: string, expectedText: string, heading?: string | null): string | null {
