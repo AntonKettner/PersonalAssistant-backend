@@ -37,6 +37,10 @@ export function lineEnding(line: string): string {
   return /\r?\n$/.exec(line)?.[0] ?? "";
 }
 
+/** A heading's title: no opening `#`s, no CommonMark closing run (` ##`, so `C#` stays), single spaces. */
+export const headingTitle = (heading: string) =>
+  heading.replace(/^#{1,6}\s+/, "").replace(/(?:^|\s+)#+\s*$/, "").replace(/\s+/g, " ").trim();
+
 export function splitLinesPreservingEndings(source: string): string[] {
   return source ? source.split(/(?<=\n)/) : [];
 }

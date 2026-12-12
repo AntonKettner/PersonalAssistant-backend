@@ -6,7 +6,7 @@ import { applyWishEdit, WishEditError } from "../automations/wishesEdit";
 import { adoptWishFile } from "../automations/wishesAdopt";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { adoptTodoFile, type IndexedOwnerMatch } from "../todos/adopt";
-import { fencedLines, lineEnding, parseTodoLines, splitLinesPreservingEndings, survivingBlockStructure } from "../todos/parser";
+import { fencedLines, headingTitle, lineEnding, parseTodoLines, splitLinesPreservingEndings, survivingBlockStructure } from "../todos/parser";
 import { editableText, MAX_BYTES, readTodos, TodosTooLargeError } from "../todos/todos";
 import { applyTodoEdit, TodoEditError } from "../todos/todosEdit";
 import {
@@ -165,8 +165,6 @@ export function safeRemoveTodoLines(lines: string[], removeIndexes: readonly num
   return removed;
 }
 
-// Heading text as the digest shows it: no `#` markers on either side, single spaces.
-const headingTitle = (h: string) => h.replace(/^#{1,6}\s+/, "").replace(/\s*#*\s*$/, "").replace(/\s+/g, " ").trim();
 const normalizeHeading = (h: string) => headingTitle(h).toLowerCase();
 
 // Items without a heading land here; `New` is the name older files still carry.
@@ -182,7 +180,8 @@ const sectionName = (heading: string | null | undefined) => {
 /** Where an item for `heading` goes: that section, or for Unsorted also a legacy `New` one. */
 const sectionInsertIndex = (lines: readonly string[], heading: string) => {
   const at = findHeadingInsertIndex(lines, heading);
-  return at < 0 && heading === UNSORTED ? findHeadingInsertIndex(lines, LEGACY_UNSORTED) : at;
+  const fallback = normalizeHeading(heading) === normalizeHeading(UNSORTED);
+  return at < 0 && fallback ? findHeadingInsertIndex(lines, LEGACY_UNSORTED) : at;
 };
 
 function findHeadingInsertIndex(lines: readonly string[], heading: string): number {

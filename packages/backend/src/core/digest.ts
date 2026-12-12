@@ -1,5 +1,5 @@
 import { parseWishes, type WishStatus } from "../automations/wishesMarkdown";
-import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
+import { headingTitle, parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
 import { parseTrailingMarker } from "./markers";
@@ -81,16 +81,18 @@ function stripMeetingTimelineBlock(markdown: string, noteId: number): string {
 function extractMarkdownHeadings(text: string): string[] {
   const headings: string[] = [];
   for (const line of text.split(/\r?\n/)) {
-    const m = /^#{1,6}\s+(.+?)\s*#*$/.exec(line.replace(/^\uFEFF/, ""));
-    if (m?.[1]) headings.push(m[1].trim());
+    const clean = line.replace(/^\uFEFF/, "");
+    const title = /^#{1,6}\s/.test(clean) ? headingTitle(clean) : "";
+    if (title) headings.push(title);
   }
   return headings;
 }
 
 function headingForLine(lines: readonly string[], lineNum: number): string | null {
   for (let i = Math.min(lineNum - 2, lines.length - 1); i >= 0; i--) {
-    const m = /^#{1,6}\s+(.+?)\s*#*$/.exec((lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, ""));
-    if (m?.[1]) return m[1].trim();
+    const line = (lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
+    const title = /^#{1,6}\s/.test(line) ? headingTitle(line) : "";
+    if (title) return title;
   }
   return null;
 }
