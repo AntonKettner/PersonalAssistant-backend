@@ -53,8 +53,8 @@ function urlEnd(text: string, start: number): number {
 // Markdown links and bare URLs in `text`, in order; one scan decides where every link or URL starts and ends.
 function linkSpans(text: string): Span[] {
   const spans: Span[] = [];
+  const link = new RegExp(MARKDOWN_LINK.source, "y");
   for (let at = 0; at < text.length; ) {
-    const link = new RegExp(MARKDOWN_LINK.source, "y");
     link.lastIndex = at;
     const match = link.exec(text);
     if (match) {
