@@ -38,7 +38,7 @@ export function sanitizeWishIds(ids: readonly string[] | undefined): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const raw of ids) {
-    if (!WISH_ID_VALUE.test(raw) || seen.has(raw)) continue;
+    if (!WISH_ID_VALUE.test(raw) || raw.includes("--") || seen.has(raw)) continue;
     seen.add(raw);
     out.push(raw);
   }
