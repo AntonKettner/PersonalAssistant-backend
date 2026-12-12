@@ -165,7 +165,7 @@ export function safeRemoveTodoLines(lines: string[], removeIndexes: readonly num
   return removed;
 }
 
-const normalizeHeading = (h: string) => h.replace(/^#{1,6}\s+/, "").trim().toLowerCase();
+const normalizeHeading = (h: string) => h.replace(/^#{1,6}\s+/, "").replace(/\s+/g, " ").trim().toLowerCase();
 
 // Items without a heading land here; `New` is the name older files still carry.
 const UNSORTED = "Unsorted";
@@ -189,7 +189,7 @@ function findHeadingInsertIndex(lines: readonly string[], heading: string): numb
   for (let i = 0; i < lines.length; i++) {
     if (fenced.has(i)) continue;
     const raw = (lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
-    const match = /^(#{1,6})\s+(.+?)\s*#*$/.exec(raw);
+    const match = /^(#{1,6})\s+(.+?)(?:\s+#+)?\s*$/.exec(raw);
     if (!match) continue;
     if (normalizeHeading(match[2]!) !== target) continue;
     const level = match[1]!.length;

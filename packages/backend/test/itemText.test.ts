@@ -103,6 +103,15 @@ describe("writer sub-point cap", () => {
     expect(reused.content).toBe(`${added.content}- ⬜ Fix B <!-- pa id=cccc3333 -->\n`);
   });
 
+  test("a heading with a literal trailing # or doubled spaces is still found", () => {
+    const file = ".chat-wishes/wishes.md";
+    for (const [stored, asked] of [["C#", "c#"], ["Release  work", "Release work"], ["Core ##", "Core"]] as const) {
+      const base = `## ${stored}\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n`;
+      const result = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file, heading: asked, text: "Fix A" }]);
+      expect(result.content).toBe(`${base}- ⬜ Fix A <!-- pa id=bbbb2222 -->\n`);
+    }
+  });
+
   test("items without a heading join a legacy New section before an Unsorted one is made", () => {
     const base = "## New\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n";
     const result = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file: ".chat-wishes/wishes.md", heading: null, text: "Fix A" }]);
