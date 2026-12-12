@@ -41,7 +41,8 @@ import {
   type OwnedBackup,
   type ValidatedMapEntry,
 } from "../../core/fileMap";
-import { formatPaMarker, generateItemId } from "../../core/markers";
+import { formatPaMarker, generateItemId, markerSnooze } from "../../core/markers";
+import { setAsideTodoLines } from "../../core/setAside";
 import { type Complete } from "../../core/providers";
 import { type ProjectRegistry } from "../../core/registry";
 import { untrustedBlock } from "../../core/router";
@@ -909,8 +910,10 @@ export function removeMeetingFiles(options: {
           if (key === "todos") {
             const parsed = parseTodoLines(source, "Todos file");
             const tasks = parsed.tasks.map((t) => ({ index: t.index, id: t.marker?.id ?? null, text: t.text, open: !t.done, owned: t.marker?.noteId === noteId }));
-            const toRemove = resolveIndexedOwnedIndexes(tasks, todoItems ?? []);
-            const actuallyRemoved = safeRemoveTodoLines(lines, [...toRemove], newline);
+            const aside = setAsideTodoLines(parsed.tasks);
+            const kept = new Set(parsed.tasks.filter((t) => aside.has(t.line) || markerSnooze(t.marker)).map((t) => t.index));
+            const toRemove = [...resolveIndexedOwnedIndexes(tasks, todoItems ?? [])].filter((index) => !kept.has(index));
+            const actuallyRemoved = safeRemoveTodoLines(lines, toRemove, newline);
             for (const task of tasks) {
               if (actuallyRemoved.has(task.index) && task.id) removedThisFile.push({ id: task.id, kind: "todo" });
             }

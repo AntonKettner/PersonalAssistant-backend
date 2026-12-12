@@ -293,6 +293,7 @@ export function applyItemsToTodoFile(
       if (
         only &&
         !removeAside.has(only.line) &&
+        !markerSnooze(only.marker) &&
         only.text === rem.expectedText &&
         (rem.expectedStatus === undefined || rem.expectedStatus === null || only.status === rem.expectedStatus)
       ) {

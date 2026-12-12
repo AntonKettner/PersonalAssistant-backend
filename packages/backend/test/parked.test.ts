@@ -1,8 +1,13 @@
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ConfigSchema, ProjectRouteSchema } from "@pa/shared";
 import { expect, test } from "bun:test";
 import { applyWishEdit } from "../src/automations/wishesEdit";
 import { computeDerivedWishStatus, computeEffectiveWishStatus, parseWishes } from "../src/automations/wishesMarkdown";
 import { isSetAside, isUserMarked } from "../src/core/setAside";
 import { applyItemsToTodoFile, applyItemsToWishFile } from "../src/core/writer";
+import { removeMeetingFiles } from "../src/ingest/openwhispr/executor";
 import { parseTodoLines } from "../src/todos/parser";
 import { applyTodoEdit } from "../src/todos/todosEdit";
 
@@ -107,4 +112,38 @@ test("write time keeps parked subtrees, snoozed wishes and set-aside titles safe
   expect(applyItemsToWishFile(wishes, [], { removeIds: [{ itemId: "wish0001", expectedText: "Dark mode" }] }).skippedRemoveIds).toEqual(["wish0001"]);
   const wishAdd = applyItemsToWishFile(wishes, [{ id: "wish0002", kind: "wish.add", file: wishFile, text: "dark mode ([thread](<t3-thread://abc>))" }]);
   expect(wishAdd.results[0]).toMatchObject({ status: "skipped", reason: "set_aside" });
+});
+
+test("moving a meeting away keeps the to-dos the user parked or snoozed, and those nested under them", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "pa-parked-reroute-")));
+  try {
+    const projectRoot = join(root, "old-proj");
+    mkdirSync(join(projectRoot, ".todos"), { recursive: true });
+    const todosPath = join(projectRoot, ".todos", "README.md");
+    writeFileSync(
+      todosPath,
+      [
+        "- [ ] Plain task <!-- pa id=todo0001 n=42 -->",
+        "- [-] Parked task <!-- pa id=todo0002 n=42 -->",
+        "  - [ ] Nested task <!-- pa id=todo0003 n=42 -->",
+        "- [ ] Snoozed task <!-- pa id=todo0004 n=42 snooze=2099-01-01T00:00:00Z -->",
+        "",
+      ].join("\n"),
+    );
+    const route = ProjectRouteSchema.parse({ id: "old-proj", root_path: projectRoot, notes_dir: ".meetings", raw_transcripts_dir: ".meetings/raw", todos_path: ".todos/README.md", timeline_path: ".meetings/timeline.md" });
+    const owned = [["todo0001", "Plain task"], ["todo0002", "Parked task"], ["todo0003", "Nested task"], ["todo0004", "Snoozed task"]];
+    removeMeetingFiles({
+      noteId: 42,
+      route,
+      root: projectRoot,
+      config: ConfigSchema.parse({ version: 1, roots: { privat: root, projects: root } }),
+      ownership: { raw: "unused", note: "unused", timeline: null },
+      ownedTodoItems: owned.map(([itemId, text]) => ({ itemId: itemId!, text: text!, fileRel: ".todos/README.md" })),
+      homeDir: root,
+      keepPaths: [],
+    });
+    expect(parseTodoLines(readFileSync(todosPath, "utf8")).tasks.map((task) => task.text)).toEqual(["Parked task", "Nested task", "Snoozed task"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
