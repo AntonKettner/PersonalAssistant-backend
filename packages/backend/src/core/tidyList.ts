@@ -98,10 +98,11 @@ const cleanSubs = (subs: readonly string[], sources: readonly string[]) => [...n
   return clean && !clean.includes("<!--") ? [clean] : [];
 }))];
 
-// The first `room` sub-points, except that one carrying a due phrase or link is never cut.
+// The first `room` sub-points, except that one carrying a due phrase, link or URL is never cut.
 function capSubs(subs: readonly string[], room: number): string[] {
-  let spare = room - subs.filter((sub) => keptPhrases(sub).length > 0).length;
-  return subs.filter((sub) => keptPhrases(sub).length > 0 || spare-- > 0);
+  const kept = (sub: string) => keptPhrases(sub).length > 0 || bareUrls(sub).length > 0;
+  let spare = room - subs.filter(kept).length;
+  return subs.filter((sub) => kept(sub) || spare-- > 0);
 }
 
 // The final item: the model's rewrite, else the deterministic clean, else null (left as is) when neither passes the post-check and keeps every due phrase and link.
@@ -110,7 +111,7 @@ function settle(plan: Plan, rewrite: TidyRewrite | undefined, room: number): Tid
   const originalIssues = new Set(itemTextIssues(plan.title));
   const fallbackTitle = cleanItemTitle(plan.title, plan.sources) || plan.title;
   const titleKept = [...keptPhrases(plan.title, plan.sources), ...bareUrls(fallbackTitle)];
-  const required = originalSubs.flatMap((text) => [...keptPhrases(text, plan.sources), ...bareUrls(cleanSubPoint(text, plan.sources) ?? "")]);
+  const required = [...originalSubs.flatMap((text) => keptPhrases(text, plan.sources)), ...cleanSubs(originalSubs, plan.sources).flatMap(bareUrls)];
   const candidates = [
     rewrite && { title: cleanItemTitle(rewrite.title, plan.sources).replace(LEADING_STATUS, "").trim(), subPoints: rewrite.subPoints },
     { title: fallbackTitle, subPoints: originalSubs },

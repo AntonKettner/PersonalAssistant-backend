@@ -109,7 +109,9 @@ describe("list cleanup", () => {
     ].join("\n"));
   });
 
-  test("the detail cap never drops a detail with a due phrase or link", async () => {
+  test("the detail cap never drops a detail with a due phrase, link or URL", async () => {
+    expect(await tidyListText("- [ ] Ship login — 5/5 tests pass <!-- pa id=aaaa1111 -->\n  - One\n  - Two\n  - Three\n  - notes https://a.example/4\n", "todos"))
+      .toBe("- [ ] Ship login <!-- pa id=aaaa1111 -->\n  - One\n  - Two\n  - notes https://a.example/4\n");
     const wish = "- ⬜ Launch <!-- pa id=aaaa1111 -->\n  - One\n  - Two\n  - Three\n  - Sign off by 2026-12-20 in [doc](<https://example.com/d>)\n";
     expect(await tidyListText(wish, "wishes")).toBe("- ⬜ Launch <!-- pa id=aaaa1111 -->\n  - One\n  - Two\n  - Sign off by 2026-12-20 in [doc](<https://example.com/d>)\n");
     const compress: TidyCompress = async (items) => new Map(items.map((item) => [item.key, { title: "Launch it", subPoints: item.subPoints }]));
