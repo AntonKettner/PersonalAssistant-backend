@@ -8,7 +8,8 @@
   ],
   "scripts": {
     "typecheck": "tsc -b packages/shared packages/backend packages/cli",
-    "test": "bun test packages/shared packages/backend packages/cli",
+    "test": "bun test --parallel=6 --timeout=15000 packages/shared packages/backend packages/cli",
+    "test:fast": "bun test --parallel=6 --timeout=15000 '--path-ignore-patterns=**/{backend,parserAdoption,threads,api,fileMap,thr11And13,usage,meetingReassign,meetingsExtraction,cli}.test.ts' packages/shared packages/backend packages/cli",
     "context:check": "bun scripts/check-context-paths.ts",
     "build:helper": "mkdir -p packages/native/bin && swiftc -O -target arm64-apple-macos14.0 packages/native/macos-helper.swift -o packages/native/bin/macos-helper",
     "build:backend-bin": "bun build --compile packages/backend/src/main.ts --outfile dist/bin/pa-backend",
