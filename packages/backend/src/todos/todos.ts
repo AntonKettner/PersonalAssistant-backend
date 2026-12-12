@@ -69,8 +69,8 @@ function headingsByLine(source: string): (line: number) => string | null {
   const nearest: (string | null)[] = [];
   let current: string | null = null;
   lines.forEach((raw, index) => {
-    const match = fenced.has(index) ? null : /^\uFEFF?#{2,6}\s+(.+?)\s*#*\s*$/.exec(raw);
-    if (match) current = match[1]!.replace(/[*_`]/g, "").trim() || null;
+    const match = fenced.has(index) ? null : /^\uFEFF?#{2,6}\s+(.+?)(?:\s+#+)?\s*$/.exec(raw);
+    if (match) current = match[1]!.replace(/(^|\s)[*_`]+|[*_`]+(?=\s|$)/g, "$1").trim() || null;
     else if (!fenced.has(index) && /^\uFEFF?#\s/.test(raw)) current = null;
     nearest.push(current);
   });

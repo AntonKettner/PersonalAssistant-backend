@@ -384,6 +384,11 @@ describe("category marker token", () => {
     expect(listsAsEdited(marked, next, edit)).toBe(true);
   });
 
+  test("a heading keeps a trailing # and inner underscores, and drops closing #s and edge emphasis", () => {
+    const text = "## C#\n- [ ] A\n## **snake_case cleanup** ##\n- [ ] B\n";
+    expect(parseTodos(text, () => null).map((item) => item.heading)).toEqual(["C#", "snake_case cleanup"]);
+  });
+
   test("a heading in a fence or the file title is no topic", () => {
     const text = "# To-dos\n\n- [ ] First\n\n```\n## Not a heading\n```\n\n- [ ] Second\n";
     expect(parseTodos(text, () => null).map((item) => item.heading ?? null)).toEqual([null, null]);
