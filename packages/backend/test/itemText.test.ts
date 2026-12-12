@@ -131,6 +131,21 @@ describe("writer sub-point cap", () => {
     }
   });
 
+  test("asking twice for the same section name starts one section that holds both items", () => {
+    const names: [string, string][] = [["C#", "## Core\n"], ["Foo ## #", "## Core\n"], ["## # Release", "## Core\n"], ["Release  work ##", "## Core\n"], ["\u00dcber", "## U\u0308ber\n"]];
+    for (const [heading, base] of names) {
+      const before = sectionHeadings(splitLinesPreservingEndings(base)).length;
+      const adds = (text: string, id: string) => [{ id, kind: "wish.add" as const, file: "w.md", heading, text }];
+      const once = applyItemsToWishFile(base, adds("Fix A", "aaaa1111")).content;
+      const twice = applyItemsToWishFile(once, adds("Fix B", "bbbb2222")).content;
+      const lines = splitLinesPreservingEndings(twice);
+      const headings = sectionHeadings(lines);
+      const under = (id: string) => headings.findLast((h) => h.index < lines.findIndex((l) => l.includes(id)))?.index;
+      expect(headings.length - before).toBeLessThanOrEqual(1);
+      expect(under("aaaa1111")).toBe(under("bbbb2222"));
+    }
+  });
+
   test("items without a heading join a legacy New section before an Unsorted one is made", () => {
     const base = "## New\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n";
     const result = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file: ".chat-wishes/wishes.md", heading: null, text: "Fix A" }]);

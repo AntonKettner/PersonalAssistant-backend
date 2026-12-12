@@ -169,26 +169,30 @@ export function safeRemoveTodoLines(lines: string[], removeIndexes: readonly num
 const UNSORTED = "Unsorted";
 const LEGACY_UNSORTED = "New";
 
-/** The section an extracted item goes to: its own one-line heading, or Unsorted. */
+/** Heading identity for matching: Unicode-normalized and case-insensitive. */
+const headingKey = (title: string) => title.normalize("NFC").toLowerCase();
+
+/** The heading a new section gets: the model's name if it reads back as itself, else Unsorted. */
 const sectionName = (heading: string | null | undefined) => {
   const name = headingTitle(heading ?? "");
-  return name && !name.includes("<!--") ? name : UNSORTED;
+  return name && !name.includes("<!--") && headingTitle(`## ${name}`) === name ? name : UNSORTED;
 };
 
 /** Where an item for the requested heading goes: that section as named, else its cleaned name, Unsorted, or a legacy `New`. */
 const sectionFor = (lines: readonly string[], requested: string | null | undefined) => {
+  const headings = sectionHeadings(lines);
   const name = sectionName(requested);
-  const exact = requested ? findHeadingInsertIndex(lines, requested.replace(/\s+/g, " ").trim()) : -1;
-  if (exact >= 0) return { name, insertAt: exact };
-  const insertAt = findHeadingInsertIndex(lines, name);
-  const fallback = name.toLowerCase() === UNSORTED.toLowerCase();
-  return { name, insertAt: insertAt < 0 && fallback ? findHeadingInsertIndex(lines, LEGACY_UNSORTED) : insertAt };
+  const fallback = headingKey(name) === headingKey(UNSORTED);
+  const keys = [requested?.replace(/\s+/g, " ").trim() ?? "", name, fallback ? LEGACY_UNSORTED : ""].filter(Boolean);
+  for (const key of keys) {
+    const insertAt = sectionEnd(lines, headings, key);
+    if (insertAt >= 0) return { name, insertAt };
+  }
+  return { name, insertAt: -1 };
 };
 
-function findHeadingInsertIndex(lines: readonly string[], title: string): number {
-  const target = title.toLowerCase();
-  const headings = sectionHeadings(lines);
-  const at = headings.findIndex((h) => h.title && h.title.toLowerCase() === target);
+function sectionEnd(lines: readonly string[], headings: ReturnType<typeof sectionHeadings>, title: string): number {
+  const at = headings.findIndex((h) => h.title && headingKey(h.title) === headingKey(title));
   if (at < 0) return -1;
   const { index, level } = headings[at]!;
   let end = headings.slice(at + 1).find((h) => h.level <= level)?.index ?? lines.length;
@@ -343,8 +347,9 @@ export function applyItemsToTodoFile(
       const lineText = `- [${box}] ${cleanText} ${marker}`;
       // Extracted to-dos without a heading land under `## Unsorted` when the file already has headings; empty/headingless files append directly.
       const hasHeadings = parseTodoLines(content, "Todos file").headingSignatures.length > 0;
-      const fallback = item.heading === null && options?.source?.kind !== "app" && hasHeadings ? UNSORTED : null;
-      const targetHeading = item.heading || fallback;
+      const blank = item.heading !== undefined && !item.heading?.trim();
+      const fallback = blank && options?.source?.kind !== "app" && hasHeadings ? UNSORTED : null;
+      const targetHeading = item.heading?.trim() || fallback;
       const next = appendTodoLineSafely(content, lineText, item.id, cleanText, targetHeading);
       if (next === null || Buffer.byteLength(next) > MAX_BYTES || !editableText(next)) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "unsafe_append" });
