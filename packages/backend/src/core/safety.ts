@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { basename, dirname, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { dlopen, FFIType } from "bun:ffi";
 import { assertConfinedPath } from "@pa/shared/paths";
@@ -171,12 +171,65 @@ function* isTracked(gitRoot: string, relPath: string): GitSteps<boolean> {
   throw new PathSafetyError("Git index check failed");
 }
 
+type Repo = { root: string; index: string; tracked?: { stamp: string; files: Set<string> } };
+const repoCache = new Map<string, { stamp: string; repo: Repo }>();
+const statStamp = (path: string) => {
+  const stat = fs.statSync(path, { throwIfNoEntry: false });
+  return stat ? `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : "none";
+};
+
+// A plain .git directory, or a worktree's "gitdir:" file, names the repo without asking git.
+function repoFromMarker(root: string, marker: string, stat: fs.Stats): Repo | null {
+  if (stat.isDirectory()) return fs.existsSync(join(marker, "HEAD")) ? { root, index: join(marker, "index") } : null;
+  if (!stat.isFile()) return null;
+  const gitDir = /^gitdir: (.+)$/m.exec(fs.readFileSync(marker, "utf8"))?.[1]?.trim();
+  return gitDir ? { root, index: join(resolve(root, gitDir), "index") } : null;
+}
+
+function repoFromGit(dir: string): Repo {
+  const result = git(dir, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
+  const [root, gitDir] = result.stdout.toString().split(/\r?\n/);
+  if (result.exitCode !== 0 || !root || !gitDir) throw new PathSafetyError("Cannot identify Git worktree");
+  return { root, index: join(gitDir, "index") };
+}
+
+// Worktree root and index file of `dir`'s repo, found once per nearest .git marker until that marker changes.
+function repoOf(dir: string): Repo | null {
+  let existingDir = dir;
+  while (!fs.existsSync(existingDir)) existingDir = dirname(existingDir);
+  for (let cursor = existingDir; ; cursor = dirname(cursor)) {
+    const marker = join(cursor, ".git");
+    const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+    if (stat) {
+      const stamp = `${stat.ino}:${stat.mtimeMs}`;
+      const cached = repoCache.get(marker);
+      if (cached?.stamp === stamp) return cached.repo;
+      const repo = repoFromMarker(cursor, marker, stat) ?? repoFromGit(cursor);
+      repoCache.set(marker, { stamp, repo });
+      return repo;
+    }
+    if (cursor === dirname(cursor)) return null;
+  }
+}
+
+// Lists the repo's tracked files once per index state, so each check is a set lookup instead of a git process.
 export function isGitTracked(path: string): boolean {
-  return runGitSync((function* () {
-    const gitRoot = yield* gitRootOf(dirname(path));
-    if (gitRoot === null) return false;
-    return yield* isTracked(gitRoot, relative(gitRoot, path));
-  })());
+  const repo = repoOf(dirname(path));
+  if (repo === null) return false;
+  const stamp = statStamp(repo.index);
+  if (repo.tracked?.stamp !== stamp) {
+    const result = git(repo.root, ["ls-files", "-z"]);
+    if (result.exitCode !== 0) throw new PathSafetyError("Git index check failed");
+    repo.tracked = { stamp, files: new Set(result.stdout.toString().split("\0").filter(Boolean)) };
+  }
+  const rel = relative(repo.root, path);
+  // A path outside git's own view of the root keeps the old answer: git itself fails the check.
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return runGitSync(isTracked(repo.root, rel));
+  if (repo.tracked.files.has(rel)) return true;
+  const dirPrefix = `${rel}/`;
+  for (const file of repo.tracked.files) if (file.startsWith(dirPrefix)) return true;
+  // Git lists names in its own Unicode form, so a non-ASCII miss asks git itself.
+  return /[^\x00-\x7f]/.test(rel) && runGitSync(isTracked(repo.root, rel));
 }
 
 function* assertUntracked(gitRoot: string, relPath: string, label: string): GitSteps<void> {
