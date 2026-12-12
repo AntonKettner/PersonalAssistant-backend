@@ -171,12 +171,50 @@ function* isTracked(gitRoot: string, relPath: string): GitSteps<boolean> {
   throw new PathSafetyError("Git index check failed");
 }
 
+type Repo = { root: string; index: string; tracked?: { stamp: string; files: Set<string> } };
+const repoCache = new Map<string, { stamp: string; repo: Repo }>();
+const statStamp = (path: string) => {
+  const stat = fs.statSync(path, { throwIfNoEntry: false });
+  return stat ? `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : "none";
+};
+
+// Worktree root and index file of `dir`'s repo, asked of git once per nearest .git marker until that marker changes.
+function repoOf(dir: string): Repo | null {
+  let existingDir = dir;
+  while (!fs.existsSync(existingDir)) existingDir = dirname(existingDir);
+  for (let cursor = existingDir; ; cursor = dirname(cursor)) {
+    const marker = join(cursor, ".git");
+    const stat = fs.lstatSync(marker, { throwIfNoEntry: false });
+    if (stat) {
+      const stamp = `${stat.ino}:${stat.mtimeMs}`;
+      const cached = repoCache.get(marker);
+      if (cached?.stamp === stamp) return cached.repo;
+      const result = git(cursor, ["rev-parse", "--show-toplevel", "--absolute-git-dir"]);
+      const [root, gitDir] = result.stdout.toString().split(/\r?\n/);
+      if (result.exitCode !== 0 || !root || !gitDir) throw new PathSafetyError("Cannot identify Git worktree");
+      const repo: Repo = { root, index: join(gitDir, "index") };
+      repoCache.set(marker, { stamp, repo });
+      return repo;
+    }
+    if (cursor === dirname(cursor)) return null;
+  }
+}
+
+// Lists the repo's tracked files once per index state, so each check is a set lookup instead of a git process.
 export function isGitTracked(path: string): boolean {
-  return runGitSync((function* () {
-    const gitRoot = yield* gitRootOf(dirname(path));
-    if (gitRoot === null) return false;
-    return yield* isTracked(gitRoot, relative(gitRoot, path));
-  })());
+  const repo = repoOf(dirname(path));
+  if (repo === null) return false;
+  const stamp = statStamp(repo.index);
+  if (repo.tracked?.stamp !== stamp) {
+    const result = git(repo.root, ["ls-files", "-z"]);
+    if (result.exitCode !== 0) throw new PathSafetyError("Git index check failed");
+    repo.tracked = { stamp, files: new Set(result.stdout.toString().split("\0").filter(Boolean)) };
+  }
+  const rel = relative(repo.root, path);
+  if (repo.tracked.files.has(rel)) return true;
+  const dirPrefix = `${rel}/`;
+  for (const file of repo.tracked.files) if (file.startsWith(dirPrefix)) return true;
+  return false;
 }
 
 function* assertUntracked(gitRoot: string, relPath: string, label: string): GitSteps<void> {
