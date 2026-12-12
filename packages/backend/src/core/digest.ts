@@ -1,5 +1,5 @@
 import { parseWishes, type WishStatus } from "../automations/wishesMarkdown";
-import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
+import { parseTodoLines, sectionHeadings, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
 import { parseTrailingMarker } from "./markers";
@@ -39,7 +39,7 @@ export type ProjectDigest = {
 type DigestWishEntry = {
   id: string | null;
   status: WishStatus;
-  sectionTitle: string;
+  sectionTitle: string | null;
   title: string;
   detail: string | null;
   editedSurvivor?: boolean;
@@ -78,22 +78,19 @@ function stripMeetingTimelineBlock(markdown: string, noteId: number): string {
   return kept.join("\n");
 }
 
-function extractMarkdownHeadings(text: string): string[] {
-  const headings: string[] = [];
-  for (const line of text.split(/\r?\n/)) {
-    const m = /^#{1,6}\s+(.+?)\s*#*$/.exec(line.replace(/^\uFEFF/, ""));
-    if (m?.[1]) headings.push(m[1].trim());
+/** A file's headings, untitled ones included as boundaries; a file the Markdown check rejects has none instead of failing the digest. */
+function digestHeadings(lines: readonly string[]): { index: number; title: string }[] {
+  try {
+    return sectionHeadings(lines);
+  } catch {
+    return [];
   }
-  return headings;
 }
 
-function headingForLine(lines: readonly string[], lineNum: number): string | null {
-  for (let i = Math.min(lineNum - 2, lines.length - 1); i >= 0; i--) {
-    const m = /^#{1,6}\s+(.+?)\s*#*$/.exec((lines[i] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, ""));
-    if (m?.[1]) return m[1].trim();
-  }
-  return null;
-}
+const titled = (headings: readonly { title: string }[]) => headings.map((h) => h.title).filter(Boolean);
+
+const headingForLine = (headings: readonly { index: number; title: string }[], lineNum: number) =>
+  headings.findLast((h) => h.index <= lineNum - 2)?.title || null;
 
 // Builds a fixed-budget per-project digest of headings, open items (full), done items (one-line), and recent timeline entries.
 export function buildProjectDigest(params: {
@@ -132,13 +129,14 @@ export function buildProjectDigest(params: {
 
   if (wishesDecision.readable && wishesDecision.absPath) {
     const md = readText(wishesDecision.absPath) ?? "";
+    const rawLines = splitLinesPreservingEndings(md);
+    const headings = digestHeadings(rawLines);
     fileHeadings.push({
       file: effectiveMap.wishes.path,
       kind: "wishes",
       writable: wishesDecision.writable,
-      headings: extractMarkdownHeadings(md),
+      headings: titled(headings),
     });
-    const rawLines = splitLinesPreservingEndings(md);
     const model = parseWishes(md);
     for (const section of model.sections) {
       for (const wish of section.wishes) {
@@ -155,7 +153,7 @@ export function buildProjectDigest(params: {
         const entry: DigestWishEntry = {
           id,
           status: wish.status,
-          sectionTitle: section.title,
+          sectionTitle: headingForLine(headings, wish.line),
           title: wish.textMd.replace(/\s+/g, " ").trim(),
           detail: wish.detailMd,
           editedSurvivor: Boolean(hasRealMarkerId && reextractSource?.editedSurvivorIds.has(wish.id)),
@@ -183,11 +181,12 @@ export function buildProjectDigest(params: {
     try {
       const file = readTodos(decision.absPath);
       const md = file?.text ?? "";
+      const headings = digestHeadings(splitLinesPreservingEndings(md));
       fileHeadings.push({
         file: entry.path,
         kind: "todos",
         writable: decision.writable,
-        headings: extractMarkdownHeadings(md),
+        headings: titled(headings),
       });
       if (!md) continue;
       const parsed = parseTodoLines(md, "Todos file");
@@ -202,7 +201,7 @@ export function buildProjectDigest(params: {
         const todo: DigestTodoEntry = {
           id,
           file: entry.path,
-          heading: headingForLine(parsed.lines, task.line),
+          heading: headingForLine(headings, task.line),
           done: task.done,
           text: task.text,
           editedSurvivor: Boolean(markerId && reextractSource?.editedSurvivorIds.has(markerId)),
@@ -255,7 +254,8 @@ export function buildProjectDigest(params: {
         const w = openWishes[i]!;
         const idPart = w.id ?? "readonly";
         const editedTag = w.editedSurvivor ? " [from this meeting, edited]" : "";
-        out.push(`- [${idPart}] (${w.status}) [${w.sectionTitle}]${editedTag} ${w.title}`);
+        const label = w.sectionTitle ? ` [${w.sectionTitle}]` : "";
+        out.push(`- [${idPart}] (${w.status})${label}${editedTag} ${w.title}`);
         if (w.detail && i >= shortenWishCount) {
           for (const dLine of w.detail.split(/\r?\n/)) {
             if (dLine.trim()) out.push(`  ${dLine}`);

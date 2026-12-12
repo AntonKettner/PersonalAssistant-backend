@@ -1,8 +1,9 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { validateAndConvertThreadExtraction, type ExtractedThreadItem } from "../src/core/extractThreads";
-import { applyItemsToWishFile } from "../src/core/writer";
+import { applyItemsToTodoFile, applyItemsToWishFile } from "../src/core/writer";
 import { cleanItemTitle, cleanSubPoint, itemTextIssues } from "../src/core/itemText";
+import { sectionHeadings, splitLinesPreservingEndings } from "../src/todos/parser";
 
 const TITLES: [bad: string, good: string, sourceTitles: string[]][] = [
   [
@@ -91,7 +92,71 @@ describe("writer sub-point cap", () => {
   test("a new wish gets no source link appended", () => {
     const thread = { kind: "thread", threadId: "t-1", title: "Chat", link: "https://app.t3.codes/threads/p/t-1", occurredAt: "2026-01-01T00:00:00.000Z" } as const;
     const result = applyItemsToWishFile("", [{ id: "bbbb2222", kind: "wish.add", file: ".chat-wishes/wishes.md", text: "Export to CSV" }], { source: thread });
-    expect(result.content).toBe("## New\n\n- ⬜ Export to CSV <!-- pa id=bbbb2222 -->\n");
+    expect(result.content).toBe("## Unsorted\n\n- ⬜ Export to CSV <!-- pa id=bbbb2222 -->\n");
+  });
+
+  test("a heading the file lacks starts its own section; an existing one is reused whatever its case", () => {
+    const file = ".chat-wishes/wishes.md";
+    const base = "## Core\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n";
+    const added = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file, heading: "Habermas fixes", text: "Fix A" }]);
+    expect(added.content).toBe(`${base}\n## Habermas fixes\n\n- ⬜ Fix A <!-- pa id=bbbb2222 -->\n`);
+    const reused = applyItemsToWishFile(added.content, [{ id: "cccc3333", kind: "wish.add", file, heading: "habermas  FIXES", text: "Fix B" }]);
+    expect(reused.content).toBe(`${added.content}- ⬜ Fix B <!-- pa id=cccc3333 -->\n`);
+  });
+
+  test("every heading the digest lists takes an item back verbatim, for wishes and to-dos", () => {
+    const fixtures = [
+      "## C#\n\n- ITEM\n\n## Core ##\n\n- ITEM\n",
+      "\uFEFF## Release  work\r\n\r\n- ITEM\r\n\r\n## Next\r\n",
+      "## Core\n\n```sh\n# not a heading\n```\n\n- ITEM\n\n## Later\n\n- ITEM\n",
+      "## Core\n\n- ITEM\n\n<!--\n## Hidden\n-->\n\n## Later\n\n- ITEM\n",
+      "## Core\n\n- ITEM\n\n<details>\n## Inside\n</details>\n\n## Later\n\n- ITEM\n",
+      "## # Release\n\n- ITEM\n\n## ###\n\n- ITEM\n\n## Release <!-- notes -->\n\n- ITEM\n",
+      "## Release\n\n- ITEM\n\n## Release\u00a0#\n\n- ITEM\n\n#Setext\n---\n",
+    ];
+    const lists = [
+      { item: "⬜ Old <!-- pa id=aaaa1111 -->", add: (base: string, heading: string) => applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file: "w.md", heading, text: "Fix A" }]) },
+      { item: "[ ] Old <!-- pa id=aaaa1111 -->", add: (base: string, heading: string) => applyItemsToTodoFile(base, [{ id: "bbbb2222", kind: "todo.add", file: "t.md", heading, text: "Fix A" }]) },
+    ];
+    for (const fixture of fixtures) {
+      for (const list of lists) {
+        const base = fixture.replace(/ITEM/g, () => list.item).replace("aaaa1111", "aaaa0000");
+        const listed = sectionHeadings(splitLinesPreservingEndings(base));
+        for (const { title } of listed.filter((h) => h.title)) {
+          const lines = splitLinesPreservingEndings(list.add(base, title).content);
+          const added = lines.findIndex((line) => line.includes("bbbb2222"));
+          expect(sectionHeadings(lines).length).toBe(listed.length);
+          expect(sectionHeadings(lines).findLast((h) => h.index < added)?.title).toBe(title);
+        }
+      }
+    }
+  });
+
+  test("asking twice for the same section name starts one section that holds both items", () => {
+    const names: [string, string][] = [["C#", "## Core\n"], ["Foo ## #", "## Core\n"], ["## # Release", "## Core\n"], ["Release  work ##", "## Core\n"], ["\u00dcber", "## U\u0308ber\n"]];
+    for (const [heading, base] of names) {
+      const before = sectionHeadings(splitLinesPreservingEndings(base)).length;
+      const adds = (text: string, id: string) => [{ id, kind: "wish.add" as const, file: "w.md", heading, text }];
+      const once = applyItemsToWishFile(base, adds("Fix A", "aaaa1111")).content;
+      const twice = applyItemsToWishFile(once, adds("Fix B", "bbbb2222")).content;
+      const lines = splitLinesPreservingEndings(twice);
+      const headings = sectionHeadings(lines);
+      const under = (id: string) => headings.findLast((h) => h.index < lines.findIndex((l) => l.includes(id)))?.index;
+      expect(headings.length - before).toBeLessThanOrEqual(1);
+      expect(under("aaaa1111")).toBe(under("bbbb2222"));
+    }
+  });
+
+  test("items without a heading join a legacy New section before an Unsorted one is made", () => {
+    const base = "## New\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n";
+    const result = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file: ".chat-wishes/wishes.md", heading: null, text: "Fix A" }]);
+    expect(result.content).toBe(`${base}- ⬜ Fix A <!-- pa id=bbbb2222 -->\n`);
+  });
+
+  test("an extracted to-do with a new heading starts that section", () => {
+    const base = "## Core\n\n- [ ] Old <!-- pa id=aaaa1111 -->\n";
+    const result = applyItemsToTodoFile(base, [{ id: "bbbb2222", kind: "todo.add", file: "TODO.md", heading: "Release", text: "Tag the build" }]);
+    expect(result.content).toBe(`${base}\n## Release\n\n- [ ] Tag the build <!-- pa id=bbbb2222 -->\n`);
   });
 });
 
