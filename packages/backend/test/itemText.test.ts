@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { validateAndConvertThreadExtraction, type ExtractedThreadItem } from "../src/core/extractThreads";
-import { applyItemsToWishFile } from "../src/core/writer";
+import { applyItemsToTodoFile, applyItemsToWishFile } from "../src/core/writer";
 import { cleanItemTitle, cleanSubPoint, itemTextIssues } from "../src/core/itemText";
 
 const TITLES: [bad: string, good: string, sourceTitles: string[]][] = [
@@ -91,7 +91,28 @@ describe("writer sub-point cap", () => {
   test("a new wish gets no source link appended", () => {
     const thread = { kind: "thread", threadId: "t-1", title: "Chat", link: "https://app.t3.codes/threads/p/t-1", occurredAt: "2026-01-01T00:00:00.000Z" } as const;
     const result = applyItemsToWishFile("", [{ id: "bbbb2222", kind: "wish.add", file: ".chat-wishes/wishes.md", text: "Export to CSV" }], { source: thread });
-    expect(result.content).toBe("## New\n\n- ⬜ Export to CSV <!-- pa id=bbbb2222 -->\n");
+    expect(result.content).toBe("## Unsorted\n\n- ⬜ Export to CSV <!-- pa id=bbbb2222 -->\n");
+  });
+
+  test("a heading the file lacks starts its own section; an existing one is reused whatever its case", () => {
+    const file = ".chat-wishes/wishes.md";
+    const base = "## Core\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n";
+    const added = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file, heading: "Habermas fixes", text: "Fix A" }]);
+    expect(added.content).toBe(`${base}\n## Habermas fixes\n\n- ⬜ Fix A <!-- pa id=bbbb2222 -->\n`);
+    const reused = applyItemsToWishFile(added.content, [{ id: "cccc3333", kind: "wish.add", file, heading: "habermas  FIXES", text: "Fix B" }]);
+    expect(reused.content).toBe(`${added.content}- ⬜ Fix B <!-- pa id=cccc3333 -->\n`);
+  });
+
+  test("items without a heading join a legacy New section before an Unsorted one is made", () => {
+    const base = "## New\n\n- ⬜ Old <!-- pa id=aaaa1111 -->\n";
+    const result = applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file: ".chat-wishes/wishes.md", heading: null, text: "Fix A" }]);
+    expect(result.content).toBe(`${base}- ⬜ Fix A <!-- pa id=bbbb2222 -->\n`);
+  });
+
+  test("an extracted to-do with a new heading starts that section", () => {
+    const base = "## Core\n\n- [ ] Old <!-- pa id=aaaa1111 -->\n";
+    const result = applyItemsToTodoFile(base, [{ id: "bbbb2222", kind: "todo.add", file: "TODO.md", heading: "Release", text: "Tag the build" }]);
+    expect(result.content).toBe(`${base}\n## Release\n\n- [ ] Tag the build <!-- pa id=bbbb2222 -->\n`);
   });
 });
 

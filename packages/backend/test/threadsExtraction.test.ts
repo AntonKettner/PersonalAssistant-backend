@@ -417,7 +417,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     // - 8 discussion/planning messages (must NOT trigger false done or duplicate add)
     // - 6 duplicate restatements of existing open/done wishes (must NOT create duplicate bullets)
     // - 6 genuine new wishes matching existing headings (Dictation & Voice, Navigation & Layout, Meetings & Pipeline)
-    // - 3 genuine new wishes with no matching heading (must land under ## New)
+    // - 3 genuine new wishes with no matching heading (must land under ## Unsorted)
     // - 4 genuine status updates (2 wish -> done, 1 wish -> partly, 1 todo -> done)
     // - 2 genuine concrete to-dos (must land in .todos/README.md)
     // - 1 hallucinated/stale update rejected by code checks
@@ -446,7 +446,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
       { kind: "user", threadId: "t18", title: "Split pane", text: "Support side-by-side split view for wishes and threads." },
       { kind: "user", threadId: "t19", title: "Speaker names", text: "Remember speaker names per recurring meeting series." },
       { kind: "user", threadId: "t20", title: "Export notes", text: "Export meeting summary to Markdown clipboard in one click." },
-      // 20..22: 3 genuine new wishes with no matching heading (-> ## New)
+      // 20..22: 3 genuine new wishes with no matching heading (-> ## Unsorted)
       { kind: "user", threadId: "t21", title: "Backup", text: "Encrypt daily state backups before syncing to iCloud." },
       { kind: "user", threadId: "t22", title: "Themes", text: "Add a high-contrast theme for bright sunlight." },
       { kind: "user", threadId: "t23", title: "CLI", text: "Add JSON output flag to pa health command." },
@@ -503,7 +503,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
       addIf("t18", (entryId) => item({ kind: "wish.add", entryId, heading: "Navigation & Layout", text: "Support side-by-side split view for wishes and threads", requester: "user", status: "open", quote: "side-by-side split view for wishes and threads" }));
       addIf("t19", (entryId) => item({ kind: "wish.add", entryId, heading: "Meetings & Pipeline", text: "Remember speaker names per recurring meeting series", requester: "user", status: "open", quote: "speaker names per recurring meeting series" }));
       addIf("t20", (entryId) => item({ kind: "wish.add", entryId, heading: "Meetings & Pipeline", text: "Export meeting summary to Markdown clipboard", requester: "user", status: "open", quote: "Export meeting summary to Markdown clipboard" }));
-      // 3 new wishes with no matching heading (-> ## New)
+      // 3 new wishes with no matching heading (-> ## Unsorted)
       addIf("t21", (entryId) => item({ kind: "wish.add", entryId, heading: null, text: "Encrypt daily state backups before iCloud sync", requester: "user", status: "open", quote: "Encrypt daily state backups" }));
       addIf("t22", (entryId) => item({ kind: "wish.add", entryId, heading: null, text: "Add high-contrast theme for bright sunlight", requester: "user", status: "open", quote: "high-contrast theme for bright sunlight" }));
       addIf("t23", (entryId) => item({ kind: "wish.add", entryId, heading: null, text: "Add JSON output flag to pa health command", requester: "user", status: "open", quote: "JSON output flag to pa health" }));
@@ -574,11 +574,11 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
     // 2. No duplicate adds: original 8 wishes + 9 genuine new wishes = 17 total.
     expect(allWishes).toHaveLength(17);
 
-    // 3. Sensible placement: matching headings got their wishes, unmatched got ## New.
+    // 3. Sensible placement: matching headings got their wishes, unmatched got ## Unsorted.
     expect(bySection.get("Dictation & Voice")?.length).toBe(5);
     expect(bySection.get("Navigation & Layout")?.length).toBe(5);
     expect(bySection.get("Meetings & Pipeline")?.length).toBe(4);
-    expect(bySection.get("New")?.length).toBe(3);
+    expect(bySection.get("Unsorted")?.length).toBe(3);
 
     // 4. Todos updated: t_back01 marked done, 2 new concrete todos added.
     const finalTodosMd = readFileSync(todosPath, "utf8");
