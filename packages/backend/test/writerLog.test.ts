@@ -53,7 +53,6 @@ function makeEnv(prefix = "pa-c3-") {
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(projects, { recursive: true });
   mkdirSync(alpha, { recursive: true });
-  runGit(alpha, "init", "-q");
   writeFileSync(join(configDir, "config.yaml"), stringify({ version: 1, roots: { privat, projects } }));
   writeFileSync(
     join(configDir, "routes.yaml"),

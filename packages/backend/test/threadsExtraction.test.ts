@@ -42,9 +42,10 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
-function initGitRepo(root: string): void {
+// Only tests that assert Git behavior pass `git: true`; every write into a Git repo costs several git spawns.
+function makeRoot(root: string, { git = false } = {}): void {
   mkdirSync(root, { recursive: true });
-  Bun.spawnSync(["git", "init", "-q", root], { stdout: "ignore", stderr: "ignore" });
+  if (git) Bun.spawnSync(["git", "init", "-q", root], { stdout: "ignore", stderr: "ignore" });
 }
 
 function makeWorkspace() {
@@ -99,7 +100,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
   test("wishes adoption stamps unmarked bullets, keeps untouched lines byte-identical, creates permanent snapshot, and is idempotent", () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "legacy-proj");
-    initGitRepo(root);
+    makeRoot(root);
     mkdirSync(join(root, WISHES_DIR), { recursive: true });
     const wishesPath = join(root, WISHES_DIR, WISHES_FILE);
     const original = [
@@ -203,7 +204,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
   test("digest enforces fixed budget (drops done oldest first, then shortens oldest open wishes) and hides IDs on read-only files", () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "budget-proj");
-    initGitRepo(root);
+    makeRoot(root);
     mkdirSync(join(root, WISHES_DIR), { recursive: true });
     const wishesPath = join(root, WISHES_DIR, WISHES_FILE);
     writeFileSync(
@@ -255,7 +256,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
   test("quote check, ordering check, local refs, and from-status conflict guard work end-to-end", async () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "checks-proj");
-    initGitRepo(root);
+    makeRoot(root);
     mkdirSync(join(root, PA_DIR), { recursive: true });
     expect(ws.registry.addToWishes("Checks", root)).toBe("ok");
     const entry = ws.registry.list().find((e) => e.root === root)!;
@@ -344,7 +345,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
   test("new project uses .personal-assistant/inbox/ and .personal-assistant/wishes.md with backlog batching in source order", async () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "fresh-proj");
-    initGitRepo(root);
+    makeRoot(root);
     expect(ws.registry.addToWishes("Fresh", root)).toBe("ok");
     const entry = ws.registry.list().find((e) => e.root === root)!;
     const map = ws.registry.effectiveMap(entry.id, true)!;
@@ -383,7 +384,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
   test("Proof: hand-labelled 30-entry evaluation set — no false done, no duplicate add, sensible placement, and live thread message lands after switch", async () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "large-proj");
-    initGitRepo(root);
+    makeRoot(root);
     mkdirSync(join(root, WISHES_DIR), { recursive: true });
 
     // Large existing wish list with multiple sections, open/partly/done wishes, and a to-dos file.
@@ -621,7 +622,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
   test("R1 regressions: crash recovery via inboxEntryId, cache preamble + byte-identical entries, adopted lastStatusTs, intra-batch chaining, title-only quote, HTML block guard, daily cap & meeting yield", async () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "r1-proj");
-    initGitRepo(root);
+    makeRoot(root);
     mkdirSync(join(root, WISHES_DIR), { recursive: true });
     const wishesPath = join(root, WISHES_DIR, WISHES_FILE);
     writeFileSync(
@@ -769,7 +770,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
   test("R2 regressions: crash between cache trim and trimmed_at on byte-identical entries, out-of-order legacy cache n1 chaining, pre-edit backup of custom wishes, and tracked inbox protection", async () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "r2-proj");
-    initGitRepo(root);
+    makeRoot(root, { git: true });
     mkdirSync(join(root, "docs", "history"), { recursive: true });
     writeFileSync(join(root, "docs", "wishes.md"), "# Wishes\n\n## Core\n- ⬜ Keep me\n- ⬜ Delete me\n");
     writeFileSync(join(root, "docs", "history", "wishes-roadmap.md"), "user maintained roadmap\n");
@@ -897,7 +898,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
   test("R3 regressions: 3 byte-identical copies after crash never misattribute trimmed IDs, invalid timestamp comparator is transitive, and chronological sort runs before 20-entry batch cap", () => {
     const ws = makeWorkspace();
     const root = join(ws.projectsRoot, "r3-proj");
-    initGitRepo(root);
+    makeRoot(root);
     mkdirSync(join(root, WISHES_DIR), { recursive: true });
     const cachePath = join(root, WISHES_DIR, CACHE_FILE);
     const dupSlice = formatCacheEntry({

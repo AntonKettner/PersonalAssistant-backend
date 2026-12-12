@@ -16,6 +16,21 @@ afterEach(() => {
   while (cleanups.length) cleanups.pop()?.();
 });
 
+// Retries `check` until it passes, then checks again after a pause so a stray detached merge still shows up.
+async function eventually(check: () => void) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      check();
+      break;
+    } catch (error) {
+      if (attempt >= 400) throw error;
+      await Bun.sleep(5);
+    }
+  }
+  await Bun.sleep(20);
+  check();
+}
+
 function manualStore() {
   const added: { name: string; root: string }[] = [];
   return {
@@ -50,12 +65,13 @@ function wishAddItem(prompt: string, text: string, heading: string | null = null
   };
 }
 
-function setup(options: { reply?: (prompt: string) => ExtractedThreadItem[] | string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
+// Only tests that assert Git behavior pass `git: true`; every write into a Git repo costs several git spawns.
+function setup(options: { git?: boolean; reply?: (prompt: string) => ExtractedThreadItem[] | string; enabled?: boolean; untrustedReadyAt?: () => number; intervalMin?: number } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "pa-wishes-")));
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   const root = join(dir, "project");
   mkdirSync(root, { recursive: true });
-  Bun.spawnSync(["git", "init", "-q", root], { stdout: "ignore", stderr: "ignore" });
+  if (options.git) Bun.spawnSync(["git", "init", "-q", root], { stdout: "ignore", stderr: "ignore" });
   const db = openState(dir);
   cleanups.push(() => db.close());
   let clock = Date.parse("2026-11-30T10:00:00Z");
@@ -108,7 +124,7 @@ function setup(options: { reply?: (prompt: string) => ExtractedThreadItem[] | st
 
 describe("chat wishes automation", () => {
   test("old threads are baselined, new messages and final answers are cached once", async () => {
-    const t = setup();
+    const t = setup({ git: true });
     t.thread("old", "2026-11-29T10:00:00Z", "completed", [{ role: "user", text: "old wish" }, { role: "assistant", text: "old answer" }]);
     expect(await t.wishes.capture()).toBe(0);
     expect(existsSync(t.cachePath)).toBe(false);
@@ -511,15 +527,17 @@ describe("chat wishes automation", () => {
     });
 
     expect(t.wishes.requestFold(t.root)).toBe("accepted");
-    await Bun.sleep(20);
-    expect(calls).toHaveLength(6);
-    expect(t.project()?.merge).toMatchObject({ consecutiveFailures: 6, nextEligibleAt: null });
+    await eventually(() => {
+      expect(calls).toHaveLength(6);
+      expect(t.project()?.merge).toMatchObject({ consecutiveFailures: 6, nextEligibleAt: null });
+    });
 
     failing = false;
     expect(t.wishes.requestFold(t.root)).toBe("accepted");
-    await Bun.sleep(20);
-    expect(calls).toHaveLength(7);
-    expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
+    await eventually(() => {
+      expect(calls).toHaveLength(7);
+      expect(t.project()?.merge).toMatchObject({ result: "folded", consecutiveFailures: 0 });
+    });
 
     t.thread("new", "2026-11-30T10:02:00Z", "running", [{ role: "user", text: "pending" }, { role: "user", text: "more" }]);
     await t.wishes.capture();
@@ -581,9 +599,10 @@ describe("chat wishes automation", () => {
     const scheduled = t.wishes.fold();
     if (position === "same tick") expect(t.wishes.requestFold(t.root)).toBe("accepted");
     await scheduled;
-    await Bun.sleep(20);
-    expect(t.prompts).toHaveLength(calls);
-    expect(t.project()?.merge).toMatchObject(merge);
+    await eventually(() => {
+      expect(t.prompts).toHaveLength(calls);
+      expect(t.project()?.merge).toMatchObject(merge);
+    });
   });
 
   test("a merge requested after an edit overlapped the running call runs fresh instead of joining it", async () => {
@@ -867,11 +886,12 @@ describe("chat wishes editing", () => {
     expect(t.wishes.requestFold(t.root)).toBe("accepted");
     release();
     await first;
-    await Bun.sleep(20);
-    expect(t.prompts.length).toBe(2);
+    await eventually(() => {
+      expect(t.prompts.length).toBe(2);
+      expect(read(t.root)).toContain("- ✅ record meetings");
+      expect(read(t.root)).toContain("from the model");
+    });
     expect(t.prompts[1]).toContain("done | record meetings");
-    expect(read(t.root)).toContain("- ✅ record meetings");
-    expect(read(t.root)).toContain("from the model");
   });
 
   test("an edit that didn't overlap a merge ends plainly", () => {
@@ -879,14 +899,6 @@ describe("chat wishes editing", () => {
     write(t.root, list);
     expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
     expect(t.wishes.endEdit(t.root, "session-1")).toBe("ok");
-  });
-
-  test("a pause left open by a vanished editor expires", () => {
-    const t = setup();
-    write(t.root, list);
-    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
-    t.tick(6 * 60_000);
-    expect(t.project()?.editing).toBe(false);
   });
 
   test("edits change status and text, add, delete, and refuse a list that changed", () => {

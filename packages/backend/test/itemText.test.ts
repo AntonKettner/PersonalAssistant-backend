@@ -4,31 +4,20 @@ import { validateAndConvertThreadExtraction, type ExtractedThreadItem } from "..
 import { applyItemsToWishFile } from "../src/core/writer";
 import { cleanItemTitle, cleanSubPoint, itemTextIssues } from "../src/core/itemText";
 
+// Exact cleanups of fixed cases; owner-text, phrase and source-suffix invariants live in listText.property.test.ts.
 const TITLES: [bad: string, good: string, sourceTitles: string[]][] = [
   [
     "Slice 4: To-dos use the same left project list as wishes — app UI, Opus / Sol / Gemini 9.5 / 9 / – (r3–r4, Gemini quota), app 13f04deb4",
     "To-dos use the same left project list as wishes",
     [],
   ],
-  ["Add keyboard navigation to the sidebar (Nav thread)", "Add keyboard navigation to the sidebar", ["Nav thread"]],
-  ["Add keyboard navigation ([Nav thread](<https://app.t3.codes/threads/p/t>))", "Add keyboard navigation", ["Nav thread"]],
-  ["Add keyboard navigation ([chat](<https://app.t3.codes/threads/p/t>))", "Add keyboard navigation", ["https://app.t3.codes/threads/p/t"]],
-  ["Read the guide ([guide](<https://example.com/g>))", "Read the guide ([guide](<https://example.com/g>))", ["Nav thread"]],
   ["Fix the sidebar crash in packages/app/src/Sidebar.tsx", "Fix the sidebar crash", []],
   ["Meeting list loads faster (merged in 13f04deb4 on full-t3/fast-list)", "Meeting list loads faster", []],
   ["Search finds archived notes; 349/349 pass", "Search finds archived notes", []],
   ["Issue 12: Snooze a to-do until tomorrow", "Snooze a to-do until tomorrow", []],
-  ["Dark mode toggle in settings page", "Dark mode toggle in settings page", []],
   ["Ship export — on fix/csv-export by 2026-12-20", "Ship export by 2026-12-20", []],
   ["Read the notes — 12 tests pass ([notes](https://example.com/n))", "Read the notes [notes](https://example.com/n)", []],
   ["Call the bank tomorrow (r2)", "Call the bank tomorrow", []],
-  ["Call the bank (Budget chat)", "Call the bank (Budget chat)", ["Other chat"]],
-  ["Usage tab — show the quota bars", "Usage tab — show the quota bars", []],
-  ["Show how much is left — 20% left warns in amber", "Show how much is left — 20% left warns in amber", []],
-  ["Spinning globe — use three.js", "Spinning globe — use three.js", []],
-  ["Move the guide — into docs/ under the app", "Move the guide — into docs/ under the app", []],
-  ["Try drafting with Opus 5 — compare to the old model", "Try drafting with Opus 5 — compare to the old model", []],
-  ["Prepare the city council letter", "Prepare the city council letter", []],
   ["Export works — on fix/csv-export", "Export works", []],
   ["Search is faster — 9.5 / 9", "Search is faster", []],
   ["Bulk edit (r2)", "Bulk edit", []],
@@ -38,10 +27,7 @@ const TITLES: [bad: string, good: string, sourceTitles: string[]][] = [
 ];
 
 const SUB_POINTS: [bad: string, good: string | null][] = [
-  ["Council: Opus / Sol r1 8/8 · r2 9.5/9.5", null],
-  ["Change: app UI", null],
   ["Merged in 13f04deb4 on full-t3/foo", null],
-  ["349/349 pass", null],
   ["Gemini quota 12% left", "Gemini quota 12% left"],
   ["Waiting on you: decide quota display", "Waiting on you: decide quota display"],
   ["Shipped in 13f04deb4", null],
@@ -118,8 +104,5 @@ describe("thread extraction post-check", () => {
     });
     expect(rejected.map((item) => item.reason)).toEqual(["technical_detail"]);
     expect(batches[0]?.items.map((item) => ("text" in item ? item.text : null))).toEqual(["CSV export", "Installed Dec 8"]);
-  });
-  test("a bare URL is never cut as trail", () => {
-    expect(cleanItemTitle("Read the guide — https://example.com/src/a.ts")).toBe("Read the guide — https://example.com/src/a.ts");
   });
 });

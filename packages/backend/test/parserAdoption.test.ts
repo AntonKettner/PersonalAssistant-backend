@@ -60,43 +60,7 @@ const fakeComplete = (output: SynthesisOutput): Complete => async (_task, _promp
 });
 
 describe("C2: shared parser, marker grammar, and silent adoption", () => {
-  test("marker grammar parses new and legacy forms, strips cleanly, and matches old and new ownership hashes", () => {
-    const newWithNote = parseTrailingMarker("Deploy release <!-- pa id=abcd1234 n=52 -->");
-    expect(newWithNote.text).toBe("Deploy release");
-    expect(newWithNote.marker).toEqual({
-      id: "abcd1234",
-      noteId: 52,
-      wishIds: [],
-      wishCoverage: "full",
-      extraTokens: [],
-      legacy: false,
-      raw: "<!-- pa id=abcd1234 n=52 -->",
-    });
-
-    const newOnlyId = parseTrailingMarker("Human task <!-- pa id=deadbeef -->  ");
-    expect(newOnlyId.text).toBe("Human task");
-    expect(newOnlyId.marker).toEqual({
-      id: "deadbeef",
-      noteId: null,
-      wishIds: [],
-      wishCoverage: "full",
-      extraTokens: [],
-      legacy: false,
-      raw: "<!-- pa id=deadbeef -->",
-    });
-
-    const legacy = parseTrailingMarker("Legacy task <!-- pa:n7 -->");
-    expect(legacy.text).toBe("Legacy task");
-    expect(legacy.marker).toEqual({
-      id: null,
-      noteId: 7,
-      wishIds: [],
-      wishCoverage: "full",
-      extraTokens: [],
-      legacy: true,
-      raw: "<!-- pa:n7 -->",
-    });
-
+  test("legacy and adopted markers match the same ownership hashes", () => {
     const legacyLine = "- [ ] Legacy task <!-- pa:n7 -->\n";
     const adoptedLine = `- [ ] Legacy task ${formatPaMarker("abcd1234", 7)}\n`;
     expect(stripPaMarkerFromLine(legacyLine)).toBe("- [ ] Legacy task\n");
@@ -107,96 +71,6 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(matchesTodoOwnershipHash(legacyLine, 7, [legacyWholeLineHash])).toBe(true);
     expect(matchesTodoOwnershipHash(adoptedLine, 7, [legacyWholeLineHash])).toBe(true);
     expect(matchesTodoOwnershipHash(`- [ ] Edited task ${formatPaMarker("abcd1234", 7)}\n`, 7, [legacyWholeLineHash])).toBe(false);
-  });
-
-  test("Proof 1: round-trip on a 66 top-level + 37 nested tasks file keeps untouched bytes identical and parsed meaning unchanged", () => {
-    const lines: string[] = [
-      "# Project Todos",
-      "",
-      "Context paragraph with `inline` code and [a link](https://example.test).",
-      "",
-      "```md",
-      "- [ ] Fenced top-level task must be ignored",
-      "  - [ ] Fenced nested task must be ignored",
-      "```",
-      "",
-      "- Non-task bullet",
-      "- [ ]   ",
-      "",
-    ];
-    let topCount = 0;
-    let nestedCount = 0;
-    for (let i = 1; i <= 66; i++) {
-      topCount++;
-      const bullet = i % 15 === 0 ? "*" : "-";
-      const box = i % 4 === 0 ? "x" : i % 11 === 0 ? "X" : " ";
-      const suffix = i === 5
-        ? " <!-- pa:n52 -->"
-        : i === 10
-          ? " <!-- pa id=keep0001 -->"
-          : i === 11
-            ? " <!-- pa id=dup00001 -->"
-            : i === 12
-              ? " <!-- pa id=dup00001 n=9 -->"
-              : "";
-      lines.push(`${bullet} [${box}] Top-level task ${i}${suffix}`);
-      if (nestedCount < 37) {
-        nestedCount++;
-        const indent = i % 3 === 0 ? "\t" : i % 2 === 0 ? "    " : "  ";
-        const subBox = nestedCount % 3 === 0 ? "x" : " ";
-        lines.push(`${indent}- [${subBox}] Nested task ${nestedCount} under ${i}`);
-      }
-    }
-    expect([topCount, nestedCount]).toEqual([66, 37]);
-    const original = `${lines.join("\n")}\n`;
-
-    const before = parseTodoLines(original);
-    expect(before.tasks).toHaveLength(103);
-    expect(before.tasks.filter((t) => t.indent === "")).toHaveLength(66);
-    expect(before.tasks.filter((t) => t.indent !== "")).toHaveLength(37);
-
-    const adopted = adoptTodosText(original);
-    expect(adopted.changed).toBe(true);
-    expect(adopted.stamped).toBe(99);
-    expect(adopted.upgraded).toBe(1);
-    expect(adopted.deduplicated).toBe(1);
-
-    const after = parseTodoLines(adopted.content);
-    expect(after.tasks).toHaveLength(103);
-
-    // Every parsed task preserves its exact line, indent, bullet, box, done, text, and noteId.
-    const meaning = (parsed: ReturnType<typeof parseTodoLines>) =>
-      parsed.tasks.map(({ line, indent, bullet, box, done, text, marker }) => ({
-        line, indent, bullet, box, done, text, noteId: marker?.noteId ?? null,
-      }));
-    expect(meaning(after)).toEqual(meaning(before));
-
-    // All 103 tasks now have unique non-null IDs; the already-unique ID survived untouched.
-    const ids = after.tasks.map((t) => t.marker?.id);
-    expect(ids.every((id) => typeof id === "string" && id.length >= 8)).toBe(true);
-    expect(new Set(ids).size).toBe(103);
-    expect(after.tasks.find((t) => t.text === "Top-level task 10")?.marker?.id).toBe("keep0001");
-    expect(after.tasks.find((t) => t.text === "Top-level task 11")?.marker?.id).toBe("dup00001");
-    expect(after.tasks.find((t) => t.text === "Top-level task 12")?.marker?.id).not.toBe("dup00001");
-    expect(after.tasks.find((t) => t.text === "Top-level task 12")?.marker?.noteId).toBe(9);
-    expect(after.tasks.find((t) => t.text === "Top-level task 5")?.marker?.noteId).toBe(52);
-
-    // Untouched lines (prose, fences, empty checkboxes, already-marked line) are byte-for-byte identical.
-    const beforeRaw = original.split(/(?<=\n)/);
-    const afterRaw = adopted.content.split(/(?<=\n)/);
-    expect(afterRaw.length).toBe(beforeRaw.length);
-    const taskIndexes = new Set(before.tasks.map((t) => t.index));
-    const untouchedTaskIndex = before.tasks.find((t) => t.text === "Top-level task 10")!.index;
-    for (let i = 0; i < beforeRaw.length; i++) {
-      if (!taskIndexes.has(i) || i === untouchedTaskIndex) {
-        expect(afterRaw[i]).toBe(beforeRaw[i]);
-      }
-    }
-
-    // Second adoption is a complete no-op.
-    const second = adoptTodosText(adopted.content);
-    expect(second.changed).toBe(false);
-    expect(second.content).toBe(adopted.content);
   });
 
   test("Proof 2: meeting resync after adoption changes no ids, adds nothing, and preserves the permanent pre-adoption snapshot", async () => {

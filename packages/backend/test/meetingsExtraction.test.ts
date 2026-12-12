@@ -115,10 +115,12 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
   ]);
 });
 
+// Only tests that assert Git behavior pass `git: true`; every write into a Git repo costs several git spawns.
 function makeHarness(options?: {
   dailyCap?: number;
   handler?: (task: string, prompt: string) => unknown;
   beforeInit?: (alphaRoot: string) => void;
+  git?: boolean;
 }) {
   const root = tempDir();
   const stateDir = join(root, "state");
@@ -127,7 +129,7 @@ function makeHarness(options?: {
   mkdirSync(stateDir, { recursive: true });
   mkdirSync(configDir, { recursive: true });
   mkdirSync(alphaRoot, { recursive: true });
-  runGit(alphaRoot, "init", "-q");
+  if (options?.git) runGit(alphaRoot, "init", "-q");
   options?.beforeInit?.(alphaRoot);
 
   const dbPath = join(root, "openwhispr.db");
@@ -703,7 +705,7 @@ process.stdout.write(JSON.stringify({ structured_output: { model } }));
   });
 
   test("read-only todo target still writes wishes, timeline, raw, and note, logging skipped to-dos", async () => {
-    const h = makeHarness({
+    const h = makeHarness({ git: true,
       beforeInit: (alphaRoot) => {
         mkdirSync(join(alphaRoot, ".todos"), { recursive: true });
         writeFileSync(join(alphaRoot, ".todos", "README.md"), "# Tracked todos\n\n- [ ] Existing\n");

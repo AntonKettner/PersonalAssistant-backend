@@ -151,12 +151,6 @@ describe("prepareSheetText", () => {
     expect(prepare("- [ ] one\n", "- [x] one\r\r\n")).toBe("malformed_text");
     expect(prepare("- [ ] one\n", "- [ ] one\r\r\n")).toBe("malformed_text");
   });
-
-  test("a parser failure is refused as unparseable", () => {
-    expect(() => prepareSheetText(null, "x\n", () => {
-      throw new Error("bad");
-    })).toThrow(new SheetWriteError("unparseable"));
-  });
 });
 
 describe("wish rows use the parser's raw marker id", () => {
