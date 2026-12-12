@@ -1,5 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, parseTrailingMarker } from "../core/markers";
+import { isPaMarkerComment, parseTrailingMarker, snoozeTokenValue, spliceSnooze } from "../core/markers";
 import { diffSheetItems } from "../core/sheetFile";
 import {
   collectHtmlComments,
@@ -14,7 +14,7 @@ import {
 export type EditStatus = ActiveWishStatus;
 export type InputEditStatus = EditStatus | "reopened";
 export type WishEdit =
-  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null }
+  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null; snoozedUntil?: string | null }
   | { type: "delete"; line: number; textMd: string }
   | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null }
   | { type: "set_sub"; line: number; textMd: string; subLine: number; current: string; text: string }
@@ -27,10 +27,10 @@ export class WishEditError extends Error {
 }
 
 const normalizeEditStatus = (status: InputEditStatus): EditStatus => (status === "reopened" ? "open" : status);
-const MARKERS: Record<EditStatus, string> = { open: "⬜", partly: "🟡", done: "✅" };
-const GFM_MARKERS: Record<EditStatus, string> = { open: "[ ]", partly: "[/]", done: "[x]" };
+const MARKERS: Record<EditStatus, string> = { open: "⬜", partly: "🟡", done: "✅", parked: "⏸️" };
+const GFM_MARKERS: Record<EditStatus, string> = { open: "[ ]", partly: "[/]", done: "[x]", parked: "[-]" };
 // Only plain one-line bullets are edited; anything fancier is left to the file itself.
-const BULLET = /^(\s*[-*+] )(?:(\[[ /xX]\]) |[✅🟡⬜🔁]\uFE0F? ?)?(.*)$/u;
+const BULLET = /^(\s*[-*+] )(?:(\[[ /xX-]\]) |[✅🟡⬜⏸🔁]\uFE0F? ?)?(.*)$/u;
 const NOTE_SUB_BULLET = /^([ \t]+[-*+])[ \t]+Note:[ \t]+(.+)$/i;
 // Matches the exact legacy reopened-wish grammar on flattened statusText so edits strip stale `🔁` marks cleanly.
 const REOPENED_TAIL = /(\s+)(🔁\uFE0F?)$/u;
@@ -348,6 +348,26 @@ function findWish(markdown: string, line: number, textMd: string) {
   return wish;
 }
 
+// A snooze rewrites only the snooze token of the headline's own AST-authenticated marker naming the wish, and stands alone.
+function snoozeWishLine(
+  lines: string[],
+  edit: Extract<WishEdit, { type: "set" }>,
+  markerId: string | undefined,
+  htmlEndCols: readonly { endCol: number; value: string }[],
+): string {
+  if (edit.status !== undefined || edit.text !== undefined || edit.note !== undefined || !markerId) throw new WishEditError("unsupported");
+  const original = lines[edit.line - 1] ?? "";
+  const body = bodyOf(original);
+  const marker = parseTrailingMarker(body.replace(/^\uFEFF/, "")).marker;
+  if (marker?.id !== markerId || !/^<!-- pa .* -->$/.test(marker.raw)) throw new WishEditError("unsupported");
+  const at = body.lastIndexOf(marker.raw);
+  const endCol = at + marker.raw.length + 1 - (body.startsWith("\uFEFF") ? 1 : 0);
+  if (!htmlEndCols.some((span) => span.value === marker.raw && span.endCol === endCol)) throw new WishEditError("unsupported");
+  const next = spliceSnooze(marker.raw, snoozeTokenValue(edit.snoozedUntil ?? null));
+  lines[edit.line - 1] = `${body.slice(0, at)}${next}${body.slice(at + marker.raw.length)}${endingOf(original)}`;
+  return lines.join("");
+}
+
 function applyOne(markdown: string, edit: WishEdit): string {
   const hadBom = markdown.startsWith("\uFEFF");
   const lines = markdown ? markdown.split(/(?<=\n)/) : [];
@@ -400,6 +420,9 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const lineBom = edit.line === 1 && original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const rawLineBody = bodyOf(lineBom ? original.slice(1) : original);
   const meta = itemMeta(markdown, edit.line, rawLineBody);
+  if (edit.type === "set" && edit.snoozedUntil !== undefined) {
+    return restoreBom(snoozeWishLine(lines, edit, wish.markerId, meta?.htmlEndCols ?? []));
+  }
   if (edit.type === "set_sub" || edit.type === "delete_sub") {
     if (!meta) throw new WishEditError("unsupported");
     const { range, subBullets } = meta;
@@ -452,7 +475,7 @@ function applyOne(markdown: string, edit: WishEdit): string {
   let nextLineBody = rawLineBody;
 
   if (headlineChanged) {
-    if (/^(\*{1,2}|_{1,2})[✅🟡⬜🔁]/u.test(rest)) throw new WishEditError("unsupported");
+    if (/^(\*{1,2}|_{1,2})[✅🟡⬜⏸🔁]/u.test(rest)) throw new WishEditError("unsupported");
     let parsed = parseTrailingMarker(rest);
     // Authenticate any trailing marker against the CommonMark HTML AST span so code-span text is never touched.
     if (parsed.marker) {

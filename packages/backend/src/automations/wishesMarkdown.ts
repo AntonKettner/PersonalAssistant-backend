@@ -1,6 +1,6 @@
 import { type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
+import { isPaMarkerComment, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
 
 export type { WishSubItem } from "@pa/shared";
 
@@ -9,7 +9,7 @@ type Paragraph = Extract<Block, { type: "paragraph" }>;
 type Inline = Paragraph["children"][number];
 type Link = Extract<Inline, { type: "link" }>;
 
-export type ActiveWishStatus = "open" | "partly" | "done";
+export type ActiveWishStatus = "open" | "partly" | "done" | "parked";
 export type WishStatus = ActiveWishStatus | "none";
 export type Counts = Record<WishStatus, number>;
 export type Source = { threadId: string; title: string | null; link: string | null };
@@ -37,6 +37,12 @@ export type Wish = {
   subItems?: WishSubItem[];
   // The authenticated pa marker id on the line, before duplicate ids are made unique.
   markerId?: string;
+  // Whether that marker ends the headline line, the only place a snooze edit can rewrite.
+  markerOnHeadline?: boolean;
+  // The snooze time in that marker, while the wish is set aside until then.
+  snoozedUntil?: string;
+  // Set on the list DTO when the wish's own marker is unique, so a snooze can be stored.
+  snoozable?: boolean;
   note: string | null;
   review: Review | null;
   source: Source | null;
@@ -47,12 +53,14 @@ export type Wish = {
 type Section = { id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };
 export type WishesModel = { sections: Section[]; counts: Counts };
 
-export const emptyWishes = (): WishesModel => ({ sections: [], counts: { open: 0, partly: 0, done: 0, none: 0 } });
+export const emptyWishes = (): WishesModel => ({ sections: [], counts: { open: 0, partly: 0, done: 0, parked: 0, none: 0 } });
 
 // Computes derived wish status from linked to-dos: all done + full coverage -> done; any progress or partial done -> partly; all open -> open.
 export function computeDerivedWishStatus(
-  linkedTodos: readonly Pick<LinkedTodoSummary, "status" | "coverage">[],
+  allLinked: readonly Pick<LinkedTodoSummary, "status" | "coverage">[],
 ): ActiveWishStatus | null {
+  // A parked to-do is set aside, so it neither advances nor holds back its wish.
+  const linkedTodos = allLinked.filter((todo) => todo.status !== "parked");
   if (linkedTodos.length === 0) return null;
   if (linkedTodos.every((todo) => todo.status === "done")) {
     return linkedTodos.some((todo) => todo.coverage === "partial") ? "partly" : "done";
@@ -72,7 +80,7 @@ export function computeEffectiveWishStatus(
   const own: ActiveWishStatus = wishStatus === "none" ? "open" : wishStatus;
   if (derivedStatus === null) return own;
   if (hasManualOverride) return own;
-  if (wishStatus === "done") return "done";
+  if (wishStatus === "done" || wishStatus === "parked") return wishStatus;
   return derivedStatus;
 }
 
@@ -155,18 +163,18 @@ function sourceLine(nodes: Inline[]): Source | null {
   return threadSource(link, true);
 }
 
-const GFM_BOX = /^\[([ /xX])\]\s+/;
+const GFM_BOX = /^\[([ /xX-])\]\s+/;
 
-// Parses wish status into the 3 active statuses (open, partly, done) or none; legacy reopened (🔁) maps to open.
+// Parses wish status into the 4 active statuses (open, partly, done, parked) or none; legacy reopened (🔁) maps to open.
 function wishStatus(nodes: Inline[]): WishStatus {
   const line = statusText(nodes).split("\n", 1)[0]?.trim() ?? "";
   const gfm = GFM_BOX.exec(line);
   if (gfm) {
-    return gfm[1] === "x" || gfm[1] === "X" ? "done" : gfm[1] === "/" ? "partly" : "open";
+    return gfm[1] === "x" || gfm[1] === "X" ? "done" : gfm[1] === "/" ? "partly" : gfm[1] === "-" ? "parked" : "open";
   }
-  const leading = /^[✅🟡⬜🔁]/u.exec(line)?.[0];
+  const leading = /^[✅🟡⬜⏸🔁]/u.exec(line)?.[0];
   if (leading === "✅" && (/\s🔁\uFE0F?$/u.test(line) || /[.!?;:]\s+🔁\uFE0F?(?=\s)/u.test(line))) return "open";
-  return leading === "✅" ? "done" : leading === "🟡" ? "partly" : leading === "⬜" || leading === "🔁" ? "open" : "none";
+  return leading === "✅" ? "done" : leading === "🟡" ? "partly" : leading === "⏸" ? "parked" : leading === "⬜" || leading === "🔁" ? "open" : "none";
 }
 
 const CHANGES = new Map<string, Change>([
@@ -393,6 +401,8 @@ export function parseWishes(markdown: string): WishesModel {
     const rawSliced = slice(position.start.offset ?? 0, position.end.offset ?? 0, position.start.column - 1);
     const slicedLines = rawSliced.split("\n");
     let markerId: string | null = null;
+    let markerOnHeadline = false;
+    let snoozedUntil: string | null = null;
     const stripped = slicedLines.map((lineText, idx) => {
       const parsed = parseTrailingMarker(lineText);
       if (!parsed.marker) return lineText;
@@ -404,14 +414,18 @@ export function parseWishes(markdown: string): WishesModel {
         (span) => span.line === lineNum && span.value === parsed.marker!.raw && span.endCol === expectedEndCol,
       );
       if (!matched) return lineText;
-      if (parsed.marker.id && markerId === null) markerId = parsed.marker.id;
+      if (parsed.marker.id && markerId === null) {
+        markerId = parsed.marker.id;
+        markerOnHeadline = idx === 0;
+        snoozedUntil = markerSnooze(parsed.marker);
+      }
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();
     const textMd = stripped
-      .replace(/^\[[ /xX]\]\s+/, "")
-      .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+\1\s*/u, "")
-      .replace(/^[✅🟡⬜🔁\uFE0F\s]+/u, "")
-      .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜🔁\uFE0F\s]+/u, "$1");
+      .replace(/^\[[ /xX-]\]\s+/, "")
+      .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜⏸🔁\uFE0F\s]+\1\s*/u, "")
+      .replace(/^[✅🟡⬜⏸🔁\uFE0F\s]+/u, "")
+      .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜⏸🔁\uFE0F\s]+/u, "$1");
     if (!textMd || isPaMarkerComment(textMd)) return;
     if (!section) {
       section = { id: `section-${headingLine}`, title, source, wishes: [], counts: emptyWishes().counts };
@@ -444,7 +458,8 @@ export function parseWishes(markdown: string): WishesModel {
       textMd,
       detailMd,
       subItems,
-      ...(markerId ? { markerId } : {}),
+      ...(markerId ? { markerId, markerOnHeadline } : {}),
+      ...(snoozedUntil ? { snoozedUntil } : {}),
       note,
       review,
       source: primarySource,
@@ -472,7 +487,7 @@ export function parseWishes(markdown: string): WishesModel {
         source = from;
         continue;
       }
-      if (!documentHeading || /^[✅🟡⬜🔁]/u.test(statusText(block.children))) add(block, null);
+      if (!documentHeading || /^[✅🟡⬜⏸🔁]/u.test(statusText(block.children))) add(block, null);
     } else if (block.type === "list") {
       for (const item of block.children) {
         const [first, ...details] = item.children;

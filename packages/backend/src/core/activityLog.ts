@@ -53,7 +53,7 @@ export function wishHeadlineWithSource(cleanText: string, source: SourceRef | un
 export const ActiveWishStatusSchema = z.enum(["open", "partly", "done"]);
 export type ActiveWishStatus = z.infer<typeof ActiveWishStatusSchema>;
 // Retains legacy "reopened" for parsing historical JSONL logs; new writes emit only 3 active statuses.
-export const WishStatusValueSchema = z.enum(["open", "partly", "done", "reopened"]);
+export const WishStatusValueSchema = z.enum(["open", "partly", "done", "parked", "reopened"]);
 export type WishStatusValue = z.infer<typeof WishStatusValueSchema>;
 
 export const LogItemSchema = z.discriminatedUnion("kind", [

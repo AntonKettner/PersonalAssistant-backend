@@ -14,7 +14,8 @@ import {
 import { type DigestLookup } from "./digest";
 import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
-import { generateItemId, parseTrailingMarker } from "./markers";
+import { generateItemId, markerSnooze, parseTrailingMarker } from "./markers";
+import { isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { untrustedBlock } from "./router";
 import { readText } from "./safety";
@@ -92,6 +93,7 @@ export function classifyMeetingOwnedItems(params: {
       const file = readTodos(decision.absPath);
       if (!file) continue;
       const parsed = parseTodoLines(file.text, "Todos file");
+      const aside = setAsideTodoLines(parsed.tasks);
       const idCounts = new Map<string, number>();
       for (const task of parsed.tasks) {
         if (task.marker?.id) idCounts.set(task.marker.id, (idCounts.get(task.marker.id) ?? 0) + 1);
@@ -119,6 +121,8 @@ export function classifyMeetingOwnedItems(params: {
           indexed.fileRel === entry.path &&
           uniqueInFile &&
           !hasChildLines &&
+          !aside.has(task.line) &&
+          !isUserMarked({ status: task.status, snoozedUntil: markerSnooze(task.marker) }) &&
           task.text === indexed.text &&
           (indexed.status === null || task.status === indexed.status);
         if (matchesIndexed && decision.writable) uneditedItemIds.add(id);
@@ -136,7 +140,7 @@ export function classifyMeetingOwnedItems(params: {
       const rawLines = splitLinesPreservingEndings(md);
       const model = parseWishes(md);
       const idCounts = new Map<string, number>();
-      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null }[] = [];
+      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null; snoozedUntil?: string }[] = [];
       for (const section of model.sections) {
         for (const wish of section.wishes) {
           const rawLine = (rawLines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
@@ -150,6 +154,7 @@ export function classifyMeetingOwnedItems(params: {
               status: wish.status,
               detailMd: wish.detailMd,
               note: wish.note,
+              snoozedUntil: wish.snoozedUntil,
             });
           }
         }
@@ -172,6 +177,7 @@ export function classifyMeetingOwnedItems(params: {
           indexed.fileRel === effectiveMap.wishes.path &&
           uniqueInFile &&
           !hasDetails &&
+          !isUserMarked(wish) &&
           textMatches &&
           (indexed.status === null || wish.status === indexed.status);
         if (matchesIndexed && wishesDecision.writable) uneditedItemIds.add(wish.id);
@@ -221,6 +227,7 @@ export function buildMeetingExtractionPrompt(params: {
     "6. **Read-only items**: items marked `[readonly]` have no writable ID; never emit `todo.done`, `wish.status`, or `wish.detail` for them.",
     `7. **Progress date**: use YYYY-MM-DD (default ${meetingDate} when no other date is stated).`,
     "8. **Language**: match the existing list's language and concise style.",
+    "9. **Parked or snoozed items**: items under `## Parked or snoozed items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
     "",
     ITEM_TEXT_RULES,
     "",
@@ -329,15 +336,6 @@ export function validateAndConvertMeetingExtraction(params: {
         reject(item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
-      const explicitFile = item.file?.trim() || null;
-      const targetFile = explicitFile ?? lookup.todoTargetRelPath;
-      const id = nextId(knownIds);
-      knownIds.add(id);
-      effectiveTodoDone.set(id, false);
-      if (Number.isFinite(meetingTs)) effectiveLastStatusTs.set(id, meetingTs);
-      if (item.ref && LOCAL_REF.test(item.ref)) {
-        localRefMap.set(item.ref, { id, kind: "todo", file: targetFile });
-      }
       const owner = item.owner ? toSingleLine(item.owner, 80) : "";
       const due = item.due ? toSingleLine(item.due, 80) : "";
       const timing = toSingleLine((item.timing ?? "").replaceAll("<!--", " ").replaceAll("[", "(").replaceAll("]", ")"), 120);
@@ -349,6 +347,19 @@ export function validateAndConvertMeetingExtraction(params: {
       if (!appendWaitingTag && ownerMissing) parts.push(`(${owner})`);
       if (due && !includesPhrase(parts.join(" "), due)) parts.push(`[due: ${due}]`);
       if (timing && !includesPhrase(parts.join(" "), timing)) parts.push(`[when: ${timing}]`);
+      if (lookup.setAsideTitles.has(titleKey(cleanText)) || lookup.setAsideTitles.has(titleKey(parts.join(" ")))) {
+        reject(item, "set_aside", undefined, lookup.todoTargetRelPath);
+        continue;
+      }
+      const explicitFile = item.file?.trim() || null;
+      const targetFile = explicitFile ?? lookup.todoTargetRelPath;
+      const id = nextId(knownIds);
+      knownIds.add(id);
+      effectiveTodoDone.set(id, false);
+      if (Number.isFinite(meetingTs)) effectiveLastStatusTs.set(id, meetingTs);
+      if (item.ref && LOCAL_REF.test(item.ref)) {
+        localRefMap.set(item.ref, { id, kind: "todo", file: targetFile });
+      }
       const linkedWishIds: string[] = [];
       const seenWishIds = new Set<string>();
       for (const rawWishId of item.wish_ids ?? []) {
@@ -417,6 +428,10 @@ export function validateAndConvertMeetingExtraction(params: {
       const cleanText = cleanItemTitle(toSingleLine(item.text ?? "", 400));
       if (!cleanText || cleanText.includes("<!--")) {
         reject(item, "invalid_text", undefined, lookup.wishesRelPath);
+        continue;
+      }
+      if (lookup.setAsideTitles.has(titleKey(cleanText))) {
+        reject(item, "set_aside", undefined, lookup.wishesRelPath);
         continue;
       }
       const id = nextId(knownIds);

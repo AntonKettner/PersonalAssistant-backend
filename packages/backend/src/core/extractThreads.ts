@@ -12,6 +12,7 @@ import { type DigestLookup } from "./digest";
 import { sortEntriesChronologically, type InboxEntry } from "./inbox";
 import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
 import { generateItemId } from "./markers";
+import { titleKey } from "./setAside";
 
 // Flat, nullable schema compatible with Anthropic, Codex, and Google structured-output JSON schemas.
 export const ExtractedThreadItemSchema = z.object({
@@ -90,6 +91,7 @@ export function buildThreadExtractionPrompt(digestText: string, entries: readonl
     "6. **No engineering trail**: commits, branches, review or council rounds, check results and file names stay out of items and details; the source entry keeps them in the activity log.",
     "7. **Read-only items**: items marked `[readonly]` in `<project_digest>` have no writable ID; never emit `wish.status`, `wish.detail`, or `todo.done` for them.",
     "8. **Language**: match the existing list's language and concise style.",
+    "9. **Parked or snoozed items**: items under `## Parked or snoozed items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
     "",
     ITEM_TEXT_RULES,
     "",
@@ -191,6 +193,10 @@ export function validateAndConvertThreadExtraction(params: {
         reject(entry, item, "invalid_text", undefined, lookup.wishesRelPath);
         continue;
       }
+      if (lookup.setAsideTitles.has(titleKey(text))) {
+        reject(entry, item, "set_aside", undefined, lookup.wishesRelPath);
+        continue;
+      }
       const id = nextId(knownIds);
       knownIds.add(id);
       const initialStatus = item.status ?? "open";
@@ -218,6 +224,17 @@ export function validateAndConvertThreadExtraction(params: {
         reject(entry, item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
+      const parts = [text];
+      if (item.owner?.trim() && !text.toLowerCase().includes(item.owner.trim().toLowerCase())) {
+        parts.push(`(${item.owner.trim()})`);
+      }
+      if (item.due?.trim() && !text.includes(item.due.trim())) {
+        parts.push(`[due: ${item.due.trim()}]`);
+      }
+      if (lookup.setAsideTitles.has(titleKey(text)) || lookup.setAsideTitles.has(titleKey(parts.join(" ")))) {
+        reject(entry, item, "set_aside", undefined, lookup.todoTargetRelPath);
+        continue;
+      }
       // Reserve default todo_target for omitted file; preserve explicit file so writer logs read-only targets as skipped.
       const explicitFile = item.file?.trim() || null;
       const targetFile = explicitFile ?? lookup.todoTargetRelPath;
@@ -227,13 +244,6 @@ export function validateAndConvertThreadExtraction(params: {
       if (Number.isFinite(entryTs)) effectiveLastStatusTs.set(id, entryTs);
       if (item.ref && LOCAL_REF.test(item.ref)) {
         localRefMap.set(item.ref, { id, kind: "todo", file: targetFile });
-      }
-      const parts = [text];
-      if (item.owner?.trim() && !text.toLowerCase().includes(item.owner.trim().toLowerCase())) {
-        parts.push(`(${item.owner.trim()})`);
-      }
-      if (item.due?.trim() && !text.includes(item.due.trim())) {
-        parts.push(`[due: ${item.due.trim()}]`);
       }
       const linkedWishIds: string[] = [];
       const seenWishIds = new Set<string>();

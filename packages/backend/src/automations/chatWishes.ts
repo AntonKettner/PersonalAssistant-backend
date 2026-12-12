@@ -848,9 +848,11 @@ export function createChatWishes(options: {
     const sections = list.sections.map((section) => ({
       ...section,
       wishes: section.wishes.map((wish) => {
-        const { markerId, ...rest } = wish;
+        const { markerId, markerOnHeadline, ...rest } = wish;
         const from = markerId && copied.has(markerId) ? null : derivedWishFrom(derived, wish.id, wish);
-        return from ? { ...rest, derivedFrom: from } : rest;
+        // Only a wish whose own marker names it alone can carry a snooze.
+        const own = markerId && markerOnHeadline && !copied.has(markerId) ? { snoozable: true } : {};
+        return from ? { ...rest, ...own, derivedFrom: from } : { ...rest, ...own };
       }),
     }));
     return { ...list, sections };
@@ -997,6 +999,8 @@ export function createChatWishes(options: {
           if (override && override.status === wish.status) {
             let maxTodoTs = -Infinity;
             for (const todo of linkedTodos) {
+              // A parked to-do counts toward no rollup, so parking it can't outdate a manual status either.
+              if (todo.status === "parked") continue;
               const ts = todoStatusTs.get(`${todo.projectId}\0${todo.id}`);
               if (ts !== undefined && ts > maxTodoTs) maxTodoTs = ts;
             }
@@ -1354,7 +1358,8 @@ export function createChatWishes(options: {
       if (error instanceof WishEditError) return error.code;
       throw error;
     }
-    const content = edit.type === "set_sub" || edit.type === "delete_sub" ? next : next.endsWith("\n") ? next : `${next}\n`;
+    const keepsEnding = edit.type === "set_sub" || edit.type === "delete_sub" || (edit.type === "set" && edit.snoozedUntil !== undefined);
+    const content = keepsEnding || next.endsWith("\n") ? next : `${next}\n`;
     const normalizedStatus = edit.type === "set" && edit.status === "reopened" ? "open" : edit.type === "set" ? edit.status : undefined;
     const events = !targetMarkerId
       ? []

@@ -247,7 +247,7 @@ describe("THR-11: markers, 3-status to-dos & wishes, notes, rollup, and extracti
       "",
     ].join("\n");
     const model = parseWishes(md);
-    expect(model.counts).toEqual({ open: 2, partly: 1, done: 1, none: 0 });
+    expect(model.counts).toEqual({ open: 2, partly: 1, done: 1, parked: 0, none: 0 });
     expect(model.sections[0]?.wishes).toMatchObject([
       { id: "w1111111", status: "open", effectiveStatus: "open", derivedStatus: null, note: "Needs follow-up", detailMd: "- Extra detail bullet", review: { change: "backend", council: null } },
       { id: "w2222222", status: "open", effectiveStatus: "open", note: null },
@@ -321,6 +321,7 @@ describe("THR-11: markers, 3-status to-dos & wishes, notes, rollup, and extracti
       wishStatusById: new Map<string, "open" | "partly" | "done">([["w1111111", "open"]]),
       todoDoneById: new Map<string, boolean>(),
       fileById: new Map<string, string>([["w1111111", ".chat-wishes/wishes.md"]]),
+      setAsideTitles: new Set<string>(),
     };
 
     const threadPrompt = buildThreadExtractionPrompt("digest", [{
@@ -546,7 +547,7 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
       ]);
       expect(searchWish1.derivedStatus).toBe("partly");
       expect(searchWish1.effectiveStatus).toBe("partly");
-      expect(suiteProj.list.counts).toEqual({ open: 1, partly: 1, done: 0, none: 0 });
+      expect(suiteProj.list.counts).toEqual({ open: 1, partly: 1, done: 0, parked: 0, none: 0 });
 
       // Legacy gamma wish maps 🔁 -> open.
       const gammaProj = wishes1.projects.find((p) => p.projectId === "gamma")!;
