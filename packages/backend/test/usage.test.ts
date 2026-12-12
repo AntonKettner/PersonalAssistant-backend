@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import fc from "fast-check";
 import { type Database } from "bun:sqlite";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -492,22 +493,26 @@ describe("usage API toggles", () => {
     expect((await h.call("GET", "/api/usage/rates")).status).toBe(400);
   });
 
-  test("activity pages by (occurred_at, id), so a run recorded late with an earlier time keeps its place", async () => {
+  test("activity pages by (occurred_at, id): every run appears once, newest first, whatever the times and page size", async () => {
     const h = api();
     const now = Date.now();
-    for (const at of [now - 10, now - 30, now - 20, now - 30]) {
-      h.db.run(`INSERT INTO provider_runs (occurred_at, task, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
-        VALUES (?, 'synthesis', 'anthropic', 'claude-opus-5-5', 10, NULL, NULL, 'ok', NULL)`, [at]);
-    }
-    const seen: Array<[number, number]> = [];
-    let query = "limit=2";
-    for (;;) {
-      const page = await (await h.call("GET", `/api/usage/activity?${query}`)).json();
-      seen.push(...page.runs.map((run: { occurredAt: number; id: number }) => [run.occurredAt - now, run.id] as [number, number]));
-      if (!page.nextBefore) break;
-      query = `limit=2&beforeAt=${page.nextBefore.occurredAt}&beforeId=${page.nextBefore.id}`;
-    }
-    expect(seen).toEqual([[-10, 1], [-20, 3], [-30, 4], [-30, 2]]);
+    await fc.assert(fc.asyncProperty(fc.array(fc.nat(5), { minLength: 1, maxLength: 12 }), fc.integer({ min: 1, max: 5 }), async (ages, limit) => {
+      h.db.run("DELETE FROM provider_runs");
+      for (const age of ages) {
+        h.db.run(`INSERT INTO provider_runs (occurred_at, task, provider, model, duration_ms, input_tokens, output_tokens, status, error_kind)
+          VALUES (?, 'synthesis', 'anthropic', 'claude-opus-5-5', 10, NULL, NULL, 'ok', NULL)`, [now - age]);
+      }
+      const seen: Array<[number, number]> = [];
+      let query = `limit=${limit}`;
+      for (;;) {
+        const page = await (await h.call("GET", `/api/usage/activity?${query}`)).json();
+        seen.push(...page.runs.map((run: { occurredAt: number; id: number }) => [run.occurredAt, run.id] as [number, number]));
+        if (!page.nextBefore) break;
+        query = `limit=${limit}&beforeAt=${page.nextBefore.occurredAt}&beforeId=${page.nextBefore.id}`;
+      }
+      const all = h.db.query<{ occurred_at: number; id: number }, []>("SELECT occurred_at, id FROM provider_runs").all();
+      expect(seen).toEqual(all.map((r): [number, number] => [r.occurred_at, r.id]).sort((x, y) => y[0] - x[0] || y[1] - x[1]));
+    }), { numRuns: 40 });
   });
 
   test("activity hides runs past the 90-day retention, and pruning removes them at startup without a new attempt", async () => {

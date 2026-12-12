@@ -52,4 +52,4 @@ Every project's to-dos, wishes, and timeline flow through **one** registry, **on
 - `TMPDIR=/tmp bun test packages/backend/test/registry.test.ts packages/backend/test/fileMap.test.ts packages/backend/test/projectTree.test.ts packages/backend/test/parentSuggestions.test.ts`
 - `TMPDIR=/tmp bun test packages/backend/test/parserAdoption.test.ts packages/backend/test/writerLog.test.ts packages/backend/test/threadsExtraction.test.ts packages/backend/test/activityApi.test.ts`
 - `TMPDIR=/tmp bun test packages/backend/test/todos.test.ts packages/backend/test/todosEdit.test.ts packages/backend/test/chatWishes.test.ts packages/backend/test/wishesMarkdown.test.ts`
-- `TMPDIR=/tmp bun test packages/backend/test/itemText.test.ts packages/backend/test/tidyList.test.ts`
+- `TMPDIR=/tmp bun test packages/backend/test/itemText.test.ts packages/backend/test/tidyList.test.ts packages/backend/test/listText.property.test.ts packages/backend/test/todoMarkdown.property.test.ts`
