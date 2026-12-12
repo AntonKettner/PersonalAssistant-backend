@@ -33,24 +33,61 @@ const INLINE_TOKENS = [
 // Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the extractors' `[due: …]` tag.
 const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
 
-// A URL written outside Markdown link syntax: balanced parentheses stay in it, trailing punctuation does not.
-const BARE_URL = /https?:\/\/(?:[^\s()]|\([^\s()]*\))*(?:[^\s().,;:!?]|\([^\s()]*\))/g;
+type Span = { start: number; end: number };
 
-// The due phrases and Markdown links in `text` (besides its own source suffix) that no clean or rewrite may drop.
-export function keptPhrases(text: string, sources: readonly string[] = []): string[] {
-  const own = withoutSourceSuffix(text, sources);
-  return [...own.matchAll(MARKDOWN_LINK), ...own.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
+// End of the bare URL starting at `start`: balanced parentheses stay in it, trailing punctuation does not.
+function urlEnd(text: string, start: number): number {
+  let end = start;
+  for (let depth = 0; end < text.length && !/[\s<>"[\]]/.test(text[end]!); end++) {
+    if (text[end] === "(") depth++;
+    else if (text[end] === ")" && depth-- === 0) break;
+  }
+  while (end > start && /[.,;:!?]/.test(text[end - 1]!)) end--;
+  return end;
 }
 
-// The URLs in `text` outside Markdown links; a rewrite keeps those the deterministic clean keeps, so trail URLs may go.
-export const bareUrls = (text: string): string[] => [...text.replace(MARKDOWN_LINK, " ").matchAll(BARE_URL)].map((m) => m[0]);
+// Markdown links and bare URLs in `text`, in order; one scan decides where every link or URL starts and ends.
+function linkSpans(text: string): Span[] {
+  const spans: Span[] = [];
+  for (let at = 0; at < text.length; ) {
+    const link = new RegExp(MARKDOWN_LINK.source, "y");
+    link.lastIndex = at;
+    const match = link.exec(text);
+    if (match) {
+      spans.push({ start: at, end: at + match[0].length });
+      at += match[0].length;
+    } else if (/^https?:\/\//i.test(text.slice(at, at + 8)) && (at === 0 || !/[\w/]/.test(text[at - 1]!))) {
+      const end = urlEnd(text, at);
+      spans.push({ start: at, end });
+      at = Math.max(end, at + 1);
+    } else at++;
+  }
+  return spans;
+}
+
+// `text` with every link and URL replaced by `fill(span text, index)`.
+const replaceSpans = (text: string, fill: (span: string, index: number) => string) => {
+  let out = "";
+  let last = 0;
+  linkSpans(text).forEach(({ start, end }, index) => {
+    out += text.slice(last, start) + fill(text.slice(start, end), index);
+    last = end;
+  });
+  return out + text.slice(last);
+};
+
+// The due phrases and Markdown links in `text` (besides its own source suffix) that no clean or rewrite may drop; a due word inside a URL is not one.
+export function keptPhrases(text: string, sources: readonly string[] = []): string[] {
+  const own = withoutSourceSuffix(text, sources);
+  const blanked = replaceSpans(own, (span) => " ".repeat(span.length));
+  return [...own.matchAll(MARKDOWN_LINK), ...blanked.matchAll(DUE_PHRASE)].sort((a, b) => a.index - b.index).map((m) => m[0]);
+}
 
 const LINK_ONLY = new RegExp(`^(?:${MARKDOWN_LINK.source})$`);
 
-// Whether `text` still says `phrase`: a link as written, a URL as a whole token, a due phrase in any case.
+// Whether `text` still says `phrase`: a link exactly as written, a due phrase in any case.
 export const saysPhrase = (text: string, phrase: string) =>
-  /^https?:\/\//.test(phrase) ? [...text.matchAll(BARE_URL)].some((m) => m[0] === phrase)
-  : LINK_ONLY.test(phrase) ? text.includes(phrase) : text.toLowerCase().includes(phrase.toLowerCase());
+  LINK_ONLY.test(phrase) ? text.includes(phrase) : text.toLowerCase().includes(phrase.toLowerCase());
 
 // `out` with every kept phrase of `original` it lost appended again, in their original order.
 const withKeptPhrases = (original: string, out: string, sources: readonly string[]) => {
@@ -82,8 +119,7 @@ function withoutSourceSuffix(text: string, sources: readonly string[]): string {
 function withoutTrailSegments(text: string): string {
   // Links are masked so a URL's path never reads as trail and gets cut out of its own link.
   const links: string[] = [];
-  const mask = (link: string) => `\u0000${links.push(link) - 1}\u0000`;
-  const masked = text.replace(MARKDOWN_LINK, mask).replace(BARE_URL, mask);
+  const masked = replaceSpans(text, (link) => `\u0000${links.push(link) - 1}\u0000`);
   // Odd entries are the separators, so the kept text reads exactly as written up to the trail.
   const parts = masked.split(SEGMENT_SPLIT);
   const cut = parts.findIndex((part, index) => index > 0 && index % 2 === 0 && itemTextIssues(part).length > 0);
@@ -106,7 +142,7 @@ export function cleanSubPoint(text: string, sources: readonly string[] = []): st
   if (!line || PATTERNS.some(([issue, pattern]) => issue === "review_line" && pattern.test(line))) return null;
   const unlinked = withoutSourceSuffix(line, sources);
   const out = withKeptPhrases(unlinked, withoutTrailSegments(unlinked), sources);
-  return out.length >= 3 && itemTextIssues(out).length === 0 ? out : null;
+  return out.length >= 3 && itemTextIssues(replaceSpans(out, () => "link")).length === 0 ? out : null;
 }
 
 // The prompt block every extractor and the list cleanup share, so the model and the post-check agree.

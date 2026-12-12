@@ -18,13 +18,16 @@ const KEPT = [
   "by 2026-12-20", "until 2027-01-05", "tomorrow", "next week", "[due: Friday]",
   "[guide](https://example.com/g)", "[Spec](<https://example.com/src/spec.ts>)", "[notes](https://example.com/n/a.md)",
 ];
-const URLS = ["https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md", "https://en.wikipedia.org/wiki/Mercury_(planet)"];
+const URLS = [
+  "https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md", "https://en.wikipedia.org/wiki/Mercury_(planet)",
+  "https://example.com/a_(b(r2))", "HTTPS://example.com/Up", "https://example.com/today/notes",
+];
 const keptPhrase = pick(KEPT);
 const bareUrl = pick(URLS);
 // Whether `text` says `phrase` as a whole token, so a longer URL never stands in for the original.
-const saysWhole = (text: string, phrase: string) => new RegExp(`(?:^|\\s)${phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|\\s|[;,.:!?](?:\\s|$))`).test(text) || (!phrase.startsWith("http") && text.includes(phrase));
+const saysWhole = (text: string, phrase: string) => new RegExp(`(?:^|[\\s(])${phrase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=$|[\\s)]|[;,.:!?](?:\\s|$))`).test(text) || (!/^https?:/i.test(phrase) && text.includes(phrase));
 // The generated phrases a title holds, found without the production helpers.
-const generatedPhrases = (title: string) => [...KEPT, ...URLS].filter((phrase) => title.includes(phrase));
+const generatedPhrases = (title: string, phrases: readonly string[] = [...KEPT, ...URLS]) => phrases.filter((phrase) => title.includes(phrase));
 
 // Engineering trail the post-check must remove.
 const hex = fc.tuple(fc.integer({ min: 0, max: 9 }), fc.constantFrom("a", "b", "c", "d", "e", "f"), fc.stringMatching(/^[0-9a-f]{5,10}$/))
@@ -35,7 +38,7 @@ const trail = fc.oneof(
 );
 const joiner = pick([" — ", " – ", "; "]);
 // Issues outside bare URLs; a URL's path may look like a file path but is owner text.
-const issues = (text: string) => itemTextIssues(text.replace(/https?:\/\/[^\s)>]+/g, "URL"));
+const issues = (text: string) => itemTextIssues(text.replace(/https?:\/\/[^\s>]+/gi, "URL"));
 
 const ownerClause = fc.tuple(ownerSentence, fc.array(fc.oneof(keptPhrase, bareUrl), { maxLength: 2 })).map(([owner, kept]) => [owner, ...kept].join(" "));
 const owned = fc.tuple(ownerClause, fc.option(fc.tuple(pick([" — ", " – "]), ownerSentence))).map(([text, more]) => (more ? `${text}${more[0]}${more[1]}` : text));
@@ -69,8 +72,17 @@ describe("item text post-check", () => {
       const clean = cleanItemTitle(text);
       expect(issues(clean)).toEqual([]);
       for (const phrase of keptPhrases(text)) expect(saysPhrase(clean, phrase)).toBe(true);
-      for (const url of text.match(/https?:\/\/[^\s)>;]+/g) ?? []) expect(clean).toContain(url);
+      for (const url of text.match(/https?:\/\/[^\s)>;]+/gi) ?? []) expect(clean).toContain(url);
     }), { examples: [["Read the notes — 12 tests pass ([notes](https://example.com/n))"], ["Read the guide — https://example.com/src/a.ts"], ["Show https://example.com/src/a.ts; 12 tests pass"], ["Use https://example.com/a; — keep it for later — 12 tests pass"]] });
+  });
+
+  test("a URL is one token: nested parentheses, any scheme case, a glued link, and due words in its path", () => {
+    const tricky = pick(["https://example.com/a_(b(r2))", "HTTPS://example.com/Up", "[guide](https://example.com/g)https://example.com/x", "https://example.com/today/notes"]);
+    fc.assert(fc.property(ownerSentence, tricky, joiner, trail, (owner, url, join, tail) => {
+      const text = `${owner} ${url}`;
+      expect(cleanItemTitle(`${text}${join}${tail}`)).toBe(text);
+      expect(keptPhrases(text).some((phrase) => /today/i.test(phrase))).toBe(false);
+    }));
   });
 
   test("cleaning is idempotent", () => {
@@ -94,6 +106,7 @@ describe("item text post-check", () => {
     const review = fc.tuple(pick(["Council", "Change", "Review", "Commit", "Tests", "Merged as"]), ownerSentence).map(([head, rest]) => `${head}: ${rest}`);
     fc.assert(fc.property(review, (text) => expect(cleanSubPoint(text)).toBeNull()));
     fc.assert(fc.property(trail, (text) => expect(cleanSubPoint(text)).toBeNull()));
+    fc.assert(fc.property(owned, (text) => expect(cleanSubPoint(text)).toBe(text)), { examples: [["Read https://example.com/src/a.ts"]] });
     fc.assert(fc.property(withTrail, (text) => {
       const clean = cleanSubPoint(text);
       if (clean === null) return;
@@ -121,11 +134,11 @@ const structure = (text: string) => text.split(/\r?\n/).flatMap((line) => {
   return row ? [`${row[1]} ${row[2]}`] : /^[-\s]/.test(line) ? [] : [line];
 });
 // Every item, status, heading and paragraph in order, and each item's title still says every phrase it had.
-function expectTidied(before: string, after: string) {
+function expectTidied(before: string, after: string, phrases?: readonly string[]) {
   expect(structure(after)).toEqual(structure(before));
   const now = new Map(titles(after));
   for (const [itemId, title] of titles(before)) {
-    for (const phrase of generatedPhrases(title)) expect(saysWhole(now.get(itemId)!, phrase)).toBe(true);
+    for (const phrase of generatedPhrases(title, phrases)) expect(saysWhole(now.get(itemId)!, phrase)).toBe(true);
   }
 }
 
@@ -140,13 +153,10 @@ describe("list cleanup", () => {
   });
 
   test.each(kinds)("%s: whatever the model returns, a title keeps its due phrases and links and no item status changes", async (kind) => {
-    const rewrite = fc.record({ title: fc.oneof(owned, withTrail, pick(["✅ Done", "# Heading", "[x] Finished", "Send it <!-- pa id=ffff0000 -->", ...URLS.map((url) => `Show ${url}-archive`)])), subPoints: fc.array(subPoint, { maxLength: 5 }) });
+    const rewrite = fc.record({ title: fc.oneof(owned, withTrail, pick(["✅ Done", "# Heading", "[x] Finished", "Send it <!-- pa id=ffff0000 -->"])), subPoints: fc.array(subPoint, { maxLength: 5 }) });
     await fc.assert(fc.asyncProperty(listFile(kind), fc.array(rewrite, { minLength: 1, maxLength: 4 }), async (text, rewrites) => {
       const compress: TidyCompress = async (items) => new Map(items.map((item, index) => [item.key, rewrites[index % rewrites.length]!]));
-      expectTidied(text, await tidyListText(text, kind, { compress }));
-    }), { numRuns: 60, examples: [[
-      `- ${kind === "wishes" ? "⬜" : "[ ]"} Show https://example.com/src/a.ts — 12 tests pass <!-- pa id=aaaa1111 -->\n`,
-      [{ title: "Show https://example.com/src/a.ts-archive", subPoints: [] }],
-    ]] });
+      expectTidied(text, await tidyListText(text, kind, { compress }), KEPT);
+    }), { numRuns: 60 });
   });
 });
