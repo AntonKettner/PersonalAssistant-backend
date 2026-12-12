@@ -9,7 +9,7 @@ import {
 } from "@pa/shared";
 import { resolveRuntimeDirs } from "@pa/shared/paths";
 import { z } from "zod";
-import { CliError, request } from "./client";
+import { CliError, request, request as requestBackend } from "./client";
 
 const USAGE = `Usage:
   pa --help
@@ -144,7 +144,7 @@ export function categoryTargets(wishes: readonly WishRow[], todos: readonly Todo
 }
 
 // Asks PA for each uncategorized item's category, then sets it one item at a time under edit leases, rereading the lists for fresh revisions.
-async function categorizeLists(args: string[]): Promise<number> {
+export async function categorizeLists(args: string[], request: typeof requestBackend = requestBackend): Promise<number> {
   const { values } = parseArgs({ args, options: { root: { type: "string" }, "dry-run": { type: "boolean" } } });
   const root = values.root;
   if (!root?.startsWith("/")) throw new UsageError("--root must be an absolute path");
@@ -157,7 +157,7 @@ async function categorizeLists(args: string[]): Promise<number> {
   const unmarked = wishes.filter((wish) => !wish.category && !wish.snoozable).length;
   const found = new Map<number, ItemCategory>();
   for (let at = 0; at < targets.length; at += CATEGORY_CHUNK) {
-    const items = targets.slice(at, at + CATEGORY_CHUNK).map((target, index) => ({ key: String(at + index), text: target.text }));
+    const items = targets.slice(at, at + CATEGORY_CHUNK).map((target, index) => ({ key: String(at + index), text: target.text.slice(0, 2000) }));
     const { categories } = await request(ListCategorizeResponseSchema, "POST", "/api/lists/categorize", { items }, 6 * 60_000);
     for (const { key, category } of categories) if (category) found.set(Number(key), category);
   }
