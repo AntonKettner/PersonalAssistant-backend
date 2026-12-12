@@ -743,6 +743,19 @@ describe("chat wishes editing", () => {
     expect(wish().derivedFrom).toBeUndefined();
   });
 
+  test("a snooze edit sets only the marker token, keeps the file ending, and shows on the list", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 -->\n- ⬜ name speakers");
+    const wishes = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap((section) => section.wishes);
+    expect(wishes().map((wish) => wish.snoozable ?? false)).toEqual([true, false]);
+    expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, snoozedUntil: "2026-12-20T09:00:00Z" })).toBe("ok");
+    expect(read(t.root)).toBe("# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 snooze=2026-12-20T09:00:00Z -->\n- ⬜ name speakers");
+    expect(wishes()[0]!.snoozedUntil).toBe("2026-12-20T09:00:00Z");
+    expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, snoozedUntil: null })).toBe("ok");
+    expect(read(t.root)).toBe("# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 -->\n- ⬜ name speakers");
+  });
+
   test("a wish line copied with its marker leaves neither copy marked", async () => {
     const t = setup({ reply: (prompt) => [wishAddItem(prompt, "Show a checkmark in the export")] });
     write(t.root, "# Chat wishes\n");

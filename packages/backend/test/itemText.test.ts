@@ -106,7 +106,7 @@ describe("thread extraction post-check", () => {
     const lookup = {
       wishesRelPath: ".chat-wishes/wishes.md", wishesWritable: true, todoTargetRelPath: ".todos/README.md", todoTargetWritable: true,
       timelineRelPath: ".meetings/timeline.md", timelineWritable: true, writableTodoFiles: new Set<string>(),
-      wishStatusById: new Map(), todoDoneById: new Map(), fileById: new Map(),
+      wishStatusById: new Map(), todoDoneById: new Map(), fileById: new Map(), setAsideTitles: new Set<string>(),
     };
     const { batches, rejected } = validateAndConvertThreadExtraction({
       db: new Database(":memory:"), projectId: "p", entries: [entry], lookup, knownIds: new Set(), nextId: () => "cccc3333",

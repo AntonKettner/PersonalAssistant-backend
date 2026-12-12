@@ -2,7 +2,8 @@ import { parseWishes, type WishStatus } from "../automations/wishesMarkdown";
 import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
 import { readTodos } from "../todos/todos";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
-import { isSnoozed, parseTrailingMarker } from "./markers";
+import { parseTrailingMarker } from "./markers";
+import { isSetAside, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { readText } from "./safety";
 
@@ -20,6 +21,8 @@ export type DigestLookup = {
   wishStatusById: Map<string, Exclude<WishStatus, "none" | "parked">>;
   todoDoneById: Map<string, boolean>;
   fileById: Map<string, string>;
+  // Title keys of set-aside items, which extraction may not add again.
+  setAsideTitles: Set<string>;
 };
 
 export type ReextractDigestFilter = {
@@ -55,6 +58,8 @@ type DigestTodoEntry = {
 };
 
 const MAX_TIMELINE_LINES = 30;
+// Set-aside items still count against re-adds by title when they no longer fit the digest.
+const MAX_PARKED_LINES = 100;
 const MAX_TIMELINE_CHARS = 4000;
 
 function stripMeetingTimelineBlock(markdown: string, noteId: number): string {
@@ -123,6 +128,7 @@ export function buildProjectDigest(params: {
     wishStatusById: new Map(),
     todoDoneById: new Map(),
     fileById: new Map(),
+    setAsideTitles: new Set(),
   };
 
   const fileHeadings: { file: string; kind: "wishes" | "todos"; writable: boolean; headings: string[] }[] = [];
@@ -130,8 +136,12 @@ export function buildProjectDigest(params: {
   const doneWishes: DigestWishEntry[] = [];
   const openTodos: DigestTodoEntry[] = [];
   const doneTodos: DigestTodoEntry[] = [];
-  // Items the user parked, and wishes snoozed until later: shown so nothing re-adds them, but without an id, so nothing can target or link them.
+  // Set-aside items are shown so nothing re-adds them, but without an id, so nothing can target or link them.
   const parkedItems: string[] = [];
+  const setAside = (kind: "wish" | "todo", title: string) => {
+    lookup.setAsideTitles.add(titleKey(title));
+    parkedItems.push(`${kind} | ${title.replace(/\s+/g, " ").trim()}`);
+  };
 
   if (wishesDecision.readable && wishesDecision.absPath) {
     const md = readText(wishesDecision.absPath) ?? "";
@@ -149,13 +159,13 @@ export function buildProjectDigest(params: {
         const trailing = parseTrailingMarker(rawLine);
         const hasRealMarkerId = Boolean(trailing.marker?.id && wish.id === trailing.marker.id);
         if (hasRealMarkerId && reextractSource?.uneditedItemIds.has(wish.id)) continue;
-        if (wish.status === "parked" || isSnoozed(wish.snoozedUntil, now)) {
-          parkedItems.push(`wish | ${wish.textMd.replace(/\s+/g, " ").trim()}`);
+        if (isSetAside(wish, now)) {
+          setAside("wish", wish.textMd);
           continue;
         }
         // Items of read-only files or status-less wishes appear without an ID so they are not re-added or targeted.
         const id = wishesDecision.writable && hasRealMarkerId && wish.status !== "none" ? wish.id : null;
-        if (id && wish.status !== "none") {
+        if (id && wish.status !== "none" && wish.status !== "parked") {
           lookup.wishStatusById.set(id, wish.status);
           lookup.fileById.set(id, effectiveMap.wishes.path);
         }
@@ -198,11 +208,14 @@ export function buildProjectDigest(params: {
       });
       if (!md) continue;
       const parsed = parseTodoLines(md, "Todos file");
+      // A parked to-do sets its nested tasks aside with it.
+      let parkedThrough = 0;
       for (const task of parsed.tasks) {
         const markerId = task.marker?.id ?? null;
         if (markerId && reextractSource?.uneditedItemIds.has(markerId)) continue;
-        if (task.status === "parked") {
-          parkedItems.push(`todo | ${task.text}`);
+        if (task.line <= parkedThrough || isSetAside({ status: task.status })) {
+          if (task.status === "parked") parkedThrough = Math.max(parkedThrough, task.endLine);
+          setAside("todo", task.text);
           continue;
         }
         const id = decision.writable && markerId ? markerId : null;
@@ -291,7 +304,7 @@ export function buildProjectDigest(params: {
     out.push("");
     out.push("## Parked or snoozed items (set aside by the user; never act on them)");
     if (parkedItems.length === 0) out.push("(none)");
-    else for (const line of parkedItems) out.push(`- ${line}`);
+    else for (const line of parkedItems.slice(-MAX_PARKED_LINES)) out.push(`- ${line}`);
 
     // Done items: one line each (`id | kind | status | title`), dropped oldest-first when over budget.
     const allDone = [

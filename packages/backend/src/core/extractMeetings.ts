@@ -14,7 +14,8 @@ import {
 import { type DigestLookup } from "./digest";
 import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
-import { generateItemId, parseTrailingMarker } from "./markers";
+import { generateItemId, markerSnooze, parseTrailingMarker } from "./markers";
+import { isUserMarked, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { untrustedBlock } from "./router";
 import { readText } from "./safety";
@@ -119,6 +120,7 @@ export function classifyMeetingOwnedItems(params: {
           indexed.fileRel === entry.path &&
           uniqueInFile &&
           !hasChildLines &&
+          !isUserMarked({ status: task.status, snoozedUntil: markerSnooze(task.marker) }) &&
           task.text === indexed.text &&
           (indexed.status === null || task.status === indexed.status);
         if (matchesIndexed && decision.writable) uneditedItemIds.add(id);
@@ -136,7 +138,7 @@ export function classifyMeetingOwnedItems(params: {
       const rawLines = splitLinesPreservingEndings(md);
       const model = parseWishes(md);
       const idCounts = new Map<string, number>();
-      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null }[] = [];
+      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null; snoozedUntil?: string }[] = [];
       for (const section of model.sections) {
         for (const wish of section.wishes) {
           const rawLine = (rawLines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
@@ -150,6 +152,7 @@ export function classifyMeetingOwnedItems(params: {
               status: wish.status,
               detailMd: wish.detailMd,
               note: wish.note,
+              snoozedUntil: wish.snoozedUntil,
             });
           }
         }
@@ -172,6 +175,7 @@ export function classifyMeetingOwnedItems(params: {
           indexed.fileRel === effectiveMap.wishes.path &&
           uniqueInFile &&
           !hasDetails &&
+          !isUserMarked(wish) &&
           textMatches &&
           (indexed.status === null || wish.status === indexed.status);
         if (matchesIndexed && wishesDecision.writable) uneditedItemIds.add(wish.id);
@@ -330,6 +334,10 @@ export function validateAndConvertMeetingExtraction(params: {
         reject(item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
+      if (lookup.setAsideTitles.has(titleKey(cleanText))) {
+        reject(item, "set_aside", undefined, lookup.todoTargetRelPath);
+        continue;
+      }
       const explicitFile = item.file?.trim() || null;
       const targetFile = explicitFile ?? lookup.todoTargetRelPath;
       const id = nextId(knownIds);
@@ -418,6 +426,10 @@ export function validateAndConvertMeetingExtraction(params: {
       const cleanText = cleanItemTitle(toSingleLine(item.text ?? "", 400));
       if (!cleanText || cleanText.includes("<!--")) {
         reject(item, "invalid_text", undefined, lookup.wishesRelPath);
+        continue;
+      }
+      if (lookup.setAsideTitles.has(titleKey(cleanText))) {
+        reject(item, "set_aside", undefined, lookup.wishesRelPath);
         continue;
       }
       const id = nextId(knownIds);

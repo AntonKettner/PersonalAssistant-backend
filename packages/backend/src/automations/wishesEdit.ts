@@ -348,14 +348,21 @@ function findWish(markdown: string, line: number, textMd: string) {
   return wish;
 }
 
-// A snooze rewrites only the snooze token of the marker naming the wish, and stands alone.
-function snoozeWishLine(lines: string[], edit: Extract<WishEdit, { type: "set" }>, markerId: string | undefined): string {
+// A snooze rewrites only the snooze token of the headline's own AST-authenticated marker naming the wish, and stands alone.
+function snoozeWishLine(
+  lines: string[],
+  edit: Extract<WishEdit, { type: "set" }>,
+  markerId: string | undefined,
+  htmlEndCols: readonly { endCol: number; value: string }[],
+): string {
   if (edit.status !== undefined || edit.text !== undefined || edit.note !== undefined || !markerId) throw new WishEditError("unsupported");
   const original = lines[edit.line - 1] ?? "";
   const body = bodyOf(original);
   const marker = parseTrailingMarker(body.replace(/^\uFEFF/, "")).marker;
   if (marker?.id !== markerId || !/^<!-- pa .* -->$/.test(marker.raw)) throw new WishEditError("unsupported");
   const at = body.lastIndexOf(marker.raw);
+  const endCol = at + marker.raw.length + 1 - (body.startsWith("\uFEFF") ? 1 : 0);
+  if (!htmlEndCols.some((span) => span.value === marker.raw && span.endCol === endCol)) throw new WishEditError("unsupported");
   const next = spliceSnooze(marker.raw, snoozeTokenValue(edit.snoozedUntil ?? null));
   lines[edit.line - 1] = `${body.slice(0, at)}${next}${body.slice(at + marker.raw.length)}${endingOf(original)}`;
   return lines.join("");
@@ -410,10 +417,12 @@ function applyOne(markdown: string, edit: WishEdit): string {
   }
   const wish = findWish(markdown, edit.line, edit.textMd);
   const original = lines[edit.line - 1] ?? "";
-  if (edit.type === "set" && edit.snoozedUntil !== undefined) return restoreBom(snoozeWishLine(lines, edit, wish.markerId));
   const lineBom = edit.line === 1 && original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const rawLineBody = bodyOf(lineBom ? original.slice(1) : original);
   const meta = itemMeta(markdown, edit.line, rawLineBody);
+  if (edit.type === "set" && edit.snoozedUntil !== undefined) {
+    return restoreBom(snoozeWishLine(lines, edit, wish.markerId, meta?.htmlEndCols ?? []));
+  }
   if (edit.type === "set_sub" || edit.type === "delete_sub") {
     if (!meta) throw new WishEditError("unsupported");
     const { range, subBullets } = meta;

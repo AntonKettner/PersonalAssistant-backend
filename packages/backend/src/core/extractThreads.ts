@@ -12,6 +12,7 @@ import { type DigestLookup } from "./digest";
 import { sortEntriesChronologically, type InboxEntry } from "./inbox";
 import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
 import { generateItemId } from "./markers";
+import { titleKey } from "./setAside";
 
 // Flat, nullable schema compatible with Anthropic, Codex, and Google structured-output JSON schemas.
 export const ExtractedThreadItemSchema = z.object({
@@ -192,6 +193,10 @@ export function validateAndConvertThreadExtraction(params: {
         reject(entry, item, "invalid_text", undefined, lookup.wishesRelPath);
         continue;
       }
+      if (lookup.setAsideTitles.has(titleKey(text))) {
+        reject(entry, item, "set_aside", undefined, lookup.wishesRelPath);
+        continue;
+      }
       const id = nextId(knownIds);
       knownIds.add(id);
       const initialStatus = item.status ?? "open";
@@ -217,6 +222,10 @@ export function validateAndConvertThreadExtraction(params: {
       const text = cleanItemTitle(item.text ?? "", [entry.title, entry.link ?? ""]);
       if (!text || text.includes("<!--")) {
         reject(entry, item, "invalid_text", undefined, lookup.todoTargetRelPath);
+        continue;
+      }
+      if (lookup.setAsideTitles.has(titleKey(text))) {
+        reject(entry, item, "set_aside", undefined, lookup.todoTargetRelPath);
         continue;
       }
       // Reserve default todo_target for omitted file; preserve explicit file so writer logs read-only targets as skipped.

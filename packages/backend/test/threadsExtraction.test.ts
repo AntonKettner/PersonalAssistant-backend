@@ -988,6 +988,7 @@ describe("C4: Threads through the new extraction (old wishes merge off)", () => 
       wishStatusById: new Map(),
       todoDoneById: new Map(),
       fileById: new Map(),
+      setAsideTitles: new Set<string>(),
     };
     const res = validateAndConvertThreadExtraction({
       db: ws.db,

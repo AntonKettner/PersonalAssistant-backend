@@ -41,7 +41,8 @@ import {
   type ListWriteDecision,
   type OwnedBackup,
 } from "./fileMap";
-import { formatPaMarker, parseTrailingMarker } from "./markers";
+import { formatPaMarker, markerSnooze, parseTrailingMarker } from "./markers";
+import { isSetAside } from "./setAside";
 import { createProjectLocks, type ProjectLocks } from "./projectLock";
 import { type ProjectRegistry } from "./registry";
 import {
@@ -337,7 +338,7 @@ export function applyItemsToTodoFile(
         continue;
       }
       const addStatus = item.status ?? "open";
-      const box = addStatus === "done" ? "x" : addStatus === "partly" ? "/" : " ";
+      const box = addStatus === "done" ? "x" : addStatus === "partly" ? "/" : addStatus === "parked" ? "-" : " ";
       const marker = formatPaMarker(item.id, {
         noteId,
         wishIds: item.wishIds,
@@ -380,6 +381,10 @@ export function applyItemsToTodoFile(
       const target = matches[0]!;
       if (target.done) {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.text, itemStatus: "done" });
+        continue;
+      }
+      if (isSetAside({ status: target.status })) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "set_aside" });
         continue;
       }
       if (item.from !== undefined && target.done !== item.from) {
@@ -502,14 +507,14 @@ export function applyItemsToWishFile(
   const findWishById = (md: string, id: string) => {
     const lines = splitLinesPreservingEndings(md);
     const parsed = parseWishes(md);
-    const matches: { line: number; textMd: string; status: string; detailMd: string | null; note: string | null }[] = [];
+    const matches: { line: number; textMd: string; status: string; detailMd: string | null; note: string | null; snoozedUntil: string | null }[] = [];
     for (const section of parsed.sections) {
       for (const wish of section.wishes) {
         if (wish.id !== id) continue;
         const rawLine = (lines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
         const trailing = parseTrailingMarker(rawLine);
         if (trailing.marker?.id === id) {
-          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status, detailMd: wish.detailMd, note: wish.note });
+          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status, detailMd: wish.detailMd, note: wish.note, snoozedUntil: markerSnooze(trailing.marker) });
         }
       }
     }
@@ -575,7 +580,7 @@ export function applyItemsToWishFile(
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "invalid_text" });
         continue;
       }
-      const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : "⬜";
+      const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : status === "parked" ? "⏸️" : "⬜";
       const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, noteId)}`;
       const lines = splitLinesPreservingEndings(content);
       const heading = item.heading ?? "New";
@@ -620,6 +625,10 @@ export function applyItemsToWishFile(
       const target = matches[0]!;
       const normalizedStatus = item.status === "reopened" ? "open" : item.status;
       if (item.kind === "wish.status") {
+        if (isSetAside(target)) {
+          results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "set_aside" });
+          continue;
+        }
         const expectedFrom = item.from === "reopened" ? "open" : item.from;
         if (target.status === normalizedStatus) {
           results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.textMd, itemStatus: normalizedStatus });
@@ -663,6 +672,10 @@ export function applyItemsToWishFile(
           status: "skipped",
           reason: matches.length === 0 ? "item_not_found" : "duplicate_id",
         });
+        continue;
+      }
+      if (isSetAside(matches[0]!)) {
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "set_aside" });
         continue;
       }
       const detailLine = `  - ${item.text.replace(/\s+/g, " ").trim()}`;

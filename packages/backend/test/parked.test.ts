@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { applyWishEdit } from "../src/automations/wishesEdit";
 import { computeDerivedWishStatus, computeEffectiveWishStatus, parseWishes } from "../src/automations/wishesMarkdown";
+import { isSetAside, isUserMarked } from "../src/core/setAside";
+import { applyItemsToTodoFile, applyItemsToWishFile } from "../src/core/writer";
 import { parseTodoLines } from "../src/todos/parser";
 import { applyTodoEdit } from "../src/todos/todosEdit";
 
@@ -57,4 +59,35 @@ test("a wish snooze rewrites only its marker's snooze token, reads back, and cle
   expect(woken).toBe(md);
   expect(() => applyWishEdit(md, { type: "set", line: 5, textMd: "Unmarked wish", snoozedUntil: "2026-12-20T09:00:00Z" })).toThrow();
   expect(() => applyWishEdit(md, { type: "set", line: 4, textMd: "Later wish", status: "done", snoozedUntil: null })).toThrow();
+});
+
+test("one set-aside rule: parked, or not done and snoozed ahead; any snooze token or parking marks a user edit", () => {
+  const now = new Date("2026-12-12T12:00:00Z");
+  expect(isSetAside({ status: "parked" }, now)).toBe(true);
+  expect(isSetAside({ status: "open", snoozedUntil: "2026-12-13T00:00:00Z" }, now)).toBe(true);
+  expect(isSetAside({ status: "open", snoozedUntil: "2026-12-11T00:00:00Z" }, now)).toBe(false);
+  expect(isSetAside({ status: "done", snoozedUntil: "2026-12-13T00:00:00Z" }, now)).toBe(false);
+  expect(isUserMarked({ status: "open", snoozedUntil: "2026-12-11T00:00:00Z" })).toBe(true);
+  expect(isUserMarked({ status: "open" })).toBe(false);
+});
+
+test("a deferred extraction never completes a parked to-do or changes a set-aside wish", () => {
+  const file = ".todos/todos.md";
+  const todos = applyItemsToTodoFile("- [-] Old idea <!-- pa id=todo0001 -->\n", [{ id: "todo0001", kind: "todo.done", file, from: false }]);
+  expect(todos.changed).toBe(false);
+  expect(todos.results[0]).toMatchObject({ status: "skipped", reason: "set_aside" });
+  const later = new Date(Date.now() + 86_400_000).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const md = `- ⬜ Snoozed wish <!-- pa id=wish0001 snooze=${later} -->\n- ⏸️ Parked wish <!-- pa id=wish0002 -->\n`;
+  const wishes = applyItemsToWishFile(md, [
+    { id: "wish0001", kind: "wish.status", file: ".chat-wishes/wishes.md", from: "open", status: "done", quote: "q" },
+    { id: "wish0002", kind: "wish.detail", file: ".chat-wishes/wishes.md", text: "More" },
+  ]);
+  expect(wishes.changed).toBe(false);
+  expect(wishes.results.map((result) => result.reason)).toEqual(["set_aside", "set_aside"]);
+});
+
+test("a snooze never rewrites marker-like text outside the headline's own marker", () => {
+  const md = ["- ⬜ Wish `code <!-- pa id=wish0001 -->", "  more` <!-- pa id=wish0001 -->", ""].join("\n");
+  const wish = parseWishes(md).sections[0]?.wishes[0];
+  expect(() => applyWishEdit(md, { type: "set", line: 1, textMd: wish!.textMd, snoozedUntil: "2026-12-20T09:00:00Z" })).toThrow();
 });

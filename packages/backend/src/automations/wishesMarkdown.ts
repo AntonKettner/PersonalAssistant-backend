@@ -39,6 +39,8 @@ export type Wish = {
   markerId?: string;
   // The snooze time in that marker, while the wish is set aside until then.
   snoozedUntil?: string;
+  // Set on the list DTO when the wish's own marker is unique, so a snooze can be stored.
+  snoozable?: boolean;
   note: string | null;
   review: Review | null;
   source: Source | null;

@@ -321,6 +321,7 @@ describe("THR-11: markers, 3-status to-dos & wishes, notes, rollup, and extracti
       wishStatusById: new Map<string, "open" | "partly" | "done">([["w1111111", "open"]]),
       todoDoneById: new Map<string, boolean>(),
       fileById: new Map<string, string>([["w1111111", ".chat-wishes/wishes.md"]]),
+      setAsideTitles: new Set<string>(),
     };
 
     const threadPrompt = buildThreadExtractionPrompt("digest", [{
