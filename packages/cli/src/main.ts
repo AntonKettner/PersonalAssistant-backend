@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
-  HealthResponseSchema, ITEM_CATEGORIES, ListCategorizeResponseSchema, ListTidyResponseSchema, TodosResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
+  HealthResponseSchema, type ItemCategory, ListCategorizeResponseSchema, ListTidyResponseSchema, type TodoItem, TodosResponseSchema, MeetingsDryRunResponseSchema, MeetingsDryRunSchema, MeetingsSyncResponseSchema, type MeetingsSyncRequest, type TriageApplyRequest,
   VoiceDispatchResponseSchema, VoiceLaunchConsumeResponseSchema,
 } from "@pa/shared";
 import { resolveRuntimeDirs } from "@pa/shared/paths";
@@ -132,6 +132,17 @@ const WishesSnapshotSchema = z.object({
 
 const CATEGORY_CHUNK = 100;
 
+type WishRow = { id: string; line: number; textMd: string; category?: string; snoozable?: boolean };
+export type CategoryTarget = { kind: "wish"; id: string; text: string } | { kind: "todo"; id: string; file: string | undefined; text: string };
+
+// The uncategorized items an edit can tag; a wish needs its own PA id, a to-do an editable file.
+export function categoryTargets(wishes: readonly WishRow[], todos: readonly TodoItem[]): CategoryTarget[] {
+  return [
+    ...wishes.filter((wish) => !wish.category && wish.snoozable).map((wish) => ({ kind: "wish" as const, id: wish.id, text: wish.textMd })),
+    ...todos.filter((todo) => !todo.category && todo.editable !== false).map((todo) => ({ kind: "todo" as const, id: todo.id, file: todo.file, text: todo.text })),
+  ];
+}
+
 // Asks PA for each uncategorized item's category, then sets it one item at a time under edit leases, rereading the lists for fresh revisions.
 async function categorizeLists(args: string[]): Promise<number> {
   const { values } = parseArgs({ args, options: { root: { type: "string" }, "dry-run": { type: "boolean" } } });
@@ -142,52 +153,54 @@ async function categorizeLists(args: string[]): Promise<number> {
   const readTodos = async () =>
     (await request(TodosResponseSchema, "GET", "/api/todos")).projects.find((project) => project.root === root && project.state === "ready");
   const wishes = (await readWishes())?.list.sections?.flatMap((section) => section.wishes) ?? [];
-  const todos = (await readTodos())?.items ?? [];
-  const openWishes = wishes.filter((wish) => !wish.category);
-  const pending = [
-    ...openWishes.filter((wish) => wish.snoozable).map((wish) => ({ key: `w:${wish.id}`, text: wish.textMd })),
-    ...todos.filter((todo) => !todo.category && todo.editable !== false).map((todo) => ({ key: `t:${todo.id}`, text: todo.text })),
-  ];
-  const unmarked = openWishes.length - openWishes.filter((wish) => wish.snoozable).length;
-  const found = new Map<string, string>();
-  for (let at = 0; at < pending.length; at += CATEGORY_CHUNK) {
-    const { categories } = await request(ListCategorizeResponseSchema, "POST", "/api/lists/categorize", { items: pending.slice(at, at + CATEGORY_CHUNK) }, 6 * 60_000);
-    for (const { key, category } of categories) if (category && ITEM_CATEGORIES.includes(category)) found.set(key, category);
+  const targets = categoryTargets(wishes, (await readTodos())?.items ?? []);
+  const unmarked = wishes.filter((wish) => !wish.category && !wish.snoozable).length;
+  const found = new Map<number, ItemCategory>();
+  for (let at = 0; at < targets.length; at += CATEGORY_CHUNK) {
+    const items = targets.slice(at, at + CATEGORY_CHUNK).map((target, index) => ({ key: String(at + index), text: target.text }));
+    const { categories } = await request(ListCategorizeResponseSchema, "POST", "/api/lists/categorize", { items }, 6 * 60_000);
+    for (const { key, category } of categories) if (category) found.set(Number(key), category);
   }
+  const label = (text: string) => text.replace(/\s+/g, " ").slice(0, 100);
   if (values["dry-run"]) {
-    for (const { key, text } of pending) process.stdout.write(`${(found.get(key) ?? "-").padEnd(9)} ${text.replace(/\s+/g, " ").slice(0, 100)}\n`);
+    targets.forEach((target, index) => process.stdout.write(`${(found.get(index) ?? "-").padEnd(9)} ${label(target.text)}\n`));
   } else {
     const session = crypto.randomUUID();
     const ok = z.looseObject({});
+    const leases = [
+      ...(targets.some((target) => target.kind === "wish") ? ["/api/chat-wishes"] : []),
+      ...(targets.some((target) => target.kind === "todo") ? ["/api/todos"] : []),
+    ];
     let done = 0;
-    let failed = 0;
-    for (const base of ["/api/chat-wishes", "/api/todos"]) await request(ok, "POST", `${base}/edit/begin`, { root, session });
+    const failures: string[] = [];
     try {
-      for (const [key, category] of found) {
-        const id = key.slice(2);
+      for (const base of leases) await request(ok, "POST", `${base}/edit/begin`, { root, session });
+      for (const [index, category] of found) {
+        const target = targets[index]!;
         try {
-          if (key.startsWith("w:")) {
+          if (target.kind === "wish") {
             const project = await readWishes();
-            const wish = project?.list.sections?.flatMap((section) => section.wishes).find((item) => item.id === id);
-            if (!wish) throw new CliError("gone");
+            const wish = project?.list.sections?.flatMap((section) => section.wishes).find((item) => item.id === target.id);
+            if (!wish) throw new CliError("no longer in the list");
             const edit = { type: "set", line: wish.line, textMd: wish.textMd, category };
             await request(ok, "POST", "/api/chat-wishes/items", { root, session, revision: project?.list.revision ?? null, edit });
           } else {
-            const todo = (await readTodos())?.items.find((item) => item.id === id);
+            const todo = (await readTodos())?.items.find((item) => item.id === target.id && item.file === target.file);
             const revision = todo?.itemRevision ?? todo?.fileRevision;
-            if (!todo || !revision) throw new CliError("gone");
+            if (!todo || !revision) throw new CliError("no longer in the list");
             const edit = { type: "set", line: todo.line, current: todo.text, category };
             await request(ok, "POST", "/api/todos/items", { root, session, revision, ...(todo.file ? { file: todo.file } : {}), edit });
           }
           done++;
-        } catch {
-          failed++;
+        } catch (error) {
+          failures.push(`${label(target.text)}: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     } finally {
-      for (const base of ["/api/chat-wishes", "/api/todos"]) await request(ok, "POST", `${base}/edit/end`, { root, session }).catch(() => {});
+      for (const base of leases) await request(ok, "POST", `${base}/edit/end`, { root, session }).catch(() => {});
     }
-    process.stdout.write(`Categorized ${done} of ${pending.length} items${failed ? `, ${failed} failed` : ""}.\n`);
+    for (const failure of failures) process.stderr.write(`Not categorized: ${failure}\n`);
+    process.stdout.write(`Categorized ${done} of ${targets.length} items.\n`);
   }
   if (unmarked > 0) process.stdout.write(`${unmarked} wishes have no PA id yet, so they can't take a category until PA adopts the file.\n`);
   return 0;

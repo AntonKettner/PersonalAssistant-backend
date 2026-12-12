@@ -790,6 +790,8 @@ describe("chat wishes editing", () => {
     expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, category: "infra", status: "done" })).toBe("unsupported");
     expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, category: null })).toBe("ok");
     expect(read(t.root)).toBe("# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 snooze=2026-12-20T09:00:00Z -->\n");
+    write(t.root, "# Chat wishes\n\n- ⬜ name speakers\n");
+    expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, category: "app" })).toBe("unsupported");
   });
 
   test("a wish line copied with its marker leaves neither copy marked", async () => {
