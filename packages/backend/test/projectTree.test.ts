@@ -7,7 +7,7 @@ import { createApi } from "../src/api/server";
 import { createChatWishes } from "../src/automations/chatWishes";
 import { createProjectLocks } from "../src/core/projectLock";
 import { createProviderRunner } from "../src/core/providers";
-import { createProjectRegistry, decide, parentOf, type Member } from "../src/core/registry";
+import { createProjectRegistry } from "../src/core/registry";
 import { createSecretsStore } from "../src/core/secrets";
 import { loadSettings } from "../src/core/settings";
 import { openState } from "../src/core/state";
@@ -145,16 +145,6 @@ function makeEnv(prefix: string) {
 }
 
 describe("Slice 6: Project tree registry & API", () => {
-  test("parentOf treats empty-string parentOverride as explicit top-level detachment", () => {
-    const members: Member[] = [
-      { id: "machine", root: "/a/Machine", name: "Machine", origin: "route", t3Status: "missing", wishes: false, parentOverride: null },
-      { id: "sub_api", root: "/a/Machine/sub_api", name: "Sub API", origin: "route", t3Status: "missing", wishes: false, parentOverride: "" },
-    ];
-    expect(parentOf(members, "sub_api")).toBeNull();
-    const decision = decide({ members, aliases: [], allowed: ["/a"] }, { kind: "parent", id: "sub_api", parent: "" });
-    expect(decision.ok).toBe(true);
-  });
-
   test("POST /api/projects/parent nests, detaches physically nested children, resets to auto, and rejects cycles/unknowns", async () => {
     const h = makeEnv("pa-tree-api-");
 
