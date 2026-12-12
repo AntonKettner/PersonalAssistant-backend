@@ -78,17 +78,19 @@ function stripMeetingTimelineBlock(markdown: string, noteId: number): string {
   return kept.join("\n");
 }
 
-/** A file's headings for the digest; a file the Markdown check rejects lists none instead of failing the digest. */
+/** A file's headings, untitled ones included as boundaries; a file the Markdown check rejects has none instead of failing the digest. */
 function digestHeadings(lines: readonly string[]): { index: number; title: string }[] {
   try {
-    return sectionHeadings(lines).filter((h) => h.title);
+    return sectionHeadings(lines);
   } catch {
     return [];
   }
 }
 
+const titled = (headings: readonly { title: string }[]) => headings.map((h) => h.title).filter(Boolean);
+
 const headingForLine = (headings: readonly { index: number; title: string }[], lineNum: number) =>
-  headings.findLast((h) => h.index <= lineNum - 2)?.title ?? null;
+  headings.findLast((h) => h.index <= lineNum - 2)?.title || null;
 
 // Builds a fixed-budget per-project digest of headings, open items (full), done items (one-line), and recent timeline entries.
 export function buildProjectDigest(params: {
@@ -132,7 +134,7 @@ export function buildProjectDigest(params: {
       file: effectiveMap.wishes.path,
       kind: "wishes",
       writable: wishesDecision.writable,
-      headings: digestHeadings(rawLines).map((h) => h.title),
+      headings: titled(digestHeadings(rawLines)),
     });
     const model = parseWishes(md);
     for (const section of model.sections) {
@@ -183,7 +185,7 @@ export function buildProjectDigest(params: {
         file: entry.path,
         kind: "todos",
         writable: decision.writable,
-        headings: headings.map((h) => h.title),
+        headings: titled(headings),
       });
       if (!md) continue;
       const parsed = parseTodoLines(md, "Todos file");

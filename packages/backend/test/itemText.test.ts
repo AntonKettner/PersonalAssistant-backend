@@ -112,6 +112,7 @@ describe("writer sub-point cap", () => {
       "## Core\n\n- ITEM\n\n<!--\n## Hidden\n-->\n\n## Later\n\n- ITEM\n",
       "## Core\n\n- ITEM\n\n<details>\n## Inside\n</details>\n\n## Later\n\n- ITEM\n",
       "## # Release\n\n- ITEM\n\n## ###\n\n- ITEM\n\n## Release <!-- notes -->\n\n- ITEM\n",
+      "## Release\n\n- ITEM\n\n## Release\u00a0#\n\n- ITEM\n\n#Setext\n---\n",
     ];
     const lists = [
       { item: "⬜ Old <!-- pa id=aaaa1111 -->", add: (base: string, heading: string) => applyItemsToWishFile(base, [{ id: "bbbb2222", kind: "wish.add", file: "w.md", heading, text: "Fix A" }]) },

@@ -39,7 +39,7 @@ export function lineEnding(line: string): string {
 
 /** A heading's title: no opening `#`s, no CommonMark closing run (` ##`, so `C#` stays), single spaces. */
 export const headingTitle = (heading: string) =>
-  heading.replace(/^#{1,6}\s+/, "").replace(/(?:^|\s+)#+\s*$/, "").replace(/\s+/g, " ").trim();
+  heading.replace(/^#{1,6}[ \t]+/, "").replace(/(?:^|[ \t]+)#+[ \t]*$/, "").replace(/\s+/g, " ").trim();
 
 export function splitLinesPreservingEndings(source: string): string[] {
   return source ? source.split(/(?<=\n)/) : [];
@@ -207,7 +207,7 @@ export function sectionHeadings(lines: readonly string[]): { index: number; leve
   const headings: { index: number; level: number; title: string }[] = [];
   for (const [index, level] of [...headingDepths].sort(([a], [b]) => a - b)) {
     const line = (lines[index] ?? "").replace(/^\uFEFF/, "").replace(/\r?\n$/, "");
-    if (line.startsWith("#")) headings.push({ index, level, title: headingTitle(line) });
+    if (/^#{1,6}(?:[ \t]|$)/.test(line)) headings.push({ index, level, title: headingTitle(line) });
   }
   return headings;
 }
