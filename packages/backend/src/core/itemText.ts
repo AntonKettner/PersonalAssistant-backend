@@ -35,9 +35,10 @@ const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|arou
 
 type Span = { start: number; end: number };
 
-// End of the bare URL starting at `start`: balanced parentheses stay in it, trailing punctuation does not.
+// End of the bare URL starting at `start`: a bracketed IPv6 host and balanced parentheses stay in it, trailing punctuation does not.
 function urlEnd(text: string, start: number): number {
-  let end = start;
+  let end = text.indexOf("://", start) + 3;
+  if (text[end] === "[" && /^\[[\da-f:.]+\]/i.test(text.slice(end))) end = text.indexOf("]", end) + 1;
   for (let depth = 0; end < text.length && !/[\s<>"[\]]/.test(text[end]!); end++) {
     if (text[end] === "(") depth++;
     else if (text[end] === ")" && depth-- === 0) break;

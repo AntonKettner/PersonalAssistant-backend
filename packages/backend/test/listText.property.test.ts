@@ -20,7 +20,7 @@ const KEPT = [
 ];
 const URLS = [
   "https://example.com/src/a.ts", "https://app.t3.codes/threads/p/t-1", "http://example.org/docs/x.md", "https://en.wikipedia.org/wiki/Mercury_(planet)",
-  "https://example.com/a_(b(r2))", "HTTPS://example.com/Up", "https://example.com/today/notes",
+  "https://example.com/a_(b(r2))", "HTTPS://example.com/Up", "https://example.com/today/notes", "http://[::1]:8080/docs/r2",
 ];
 const keptPhrase = pick(KEPT);
 const bareUrl = pick(URLS);
@@ -116,6 +116,7 @@ describe("item text post-check", () => {
     fc.assert(fc.property(review, (text) => expect(cleanSubPoint(text)).toBeNull()));
     fc.assert(fc.property(trail, (text) => expect(cleanSubPoint(text)).toBeNull()));
     fc.assert(fc.property(trail, pick(URLS), (text, url) => expect(cleanSubPoint(`[${text}](${url})`)).toBeNull()));
+    fc.assert(fc.property(pick(["PR 12", "abc1234def", "349/349 pass"]), keptPhrase.filter((phrase) => phrase.startsWith("[") && !phrase.startsWith("[due")), (tail, link) => expect(cleanSubPoint(`${tail}${link}`)).toBeNull()));
     fc.assert(fc.property(owned, (text) => expect(cleanSubPoint(text)).toBe(text)), { examples: [["Read https://example.com/src/a.ts"]] });
     fc.assert(fc.property(withTrail, (text) => {
       const clean = cleanSubPoint(text);
