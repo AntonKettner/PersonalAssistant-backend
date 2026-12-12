@@ -341,18 +341,6 @@ describe("categories and voice target", () => {
   });
 });
 
-test("the thread index shows a running thread with pending requests as waiting", async () => {
-  const h = dispatchHarness();
-  h.fake.reply({
-    list: { stdout: [{ ...row("t-plan", "p-alpha", "Release plan"), status: "running" }, row("t-login", "p-alpha", "Login bug")] },
-    show: { stdout: { thread: { threadId: "t-plan", projectId: "p-alpha", status: "running", pendingRequestCount: 1 }, messages: [] } },
-  });
-  await h.service.refresh();
-  await h.service.checkPending();
-  const threads = (await h.service.list()).projects.flatMap((project) => project.threads);
-  expect(Object.fromEntries(threads.map((thread) => [thread.id, thread.status]))).toMatchObject({ "t-plan": "waiting", "t-login": "completed" });
-});
-
 const statuses = async (h: ReturnType<typeof dispatchHarness>) =>
   Object.fromEntries((await h.service.list()).projects.flatMap((project) => project.threads).map((thread) => [thread.id, thread.status]));
 const showReply = (pendingRequestCount: number, status = "running") =>
