@@ -89,6 +89,11 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
     const markerId = task.marker?.id ?? null;
     const id = markerId && markerCounts.get(markerId) === 1 ? markerId : `${task.line}:${task.text}`;
     const noteId = task.marker?.noteId ?? null;
+    const otherSources = (task.marker?.extraTokens.find(t => t.startsWith("meetings="))?.slice(9).split(",") ?? [])
+      .map(Number).filter(n => Number.isSafeInteger(n) && n > 0).map(id => {
+        const info = meeting(id);
+        return { noteId: id, title: info?.title ?? null, createdAt: info?.createdAt ?? null };
+      });
     const found = noteId === null ? null : meeting(noteId);
     const snoozedUntil = markerSnooze(task.marker);
     const category = markerCategory(task.marker);
@@ -105,6 +110,7 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
       note: task.note,
       linkedWishIds: task.marker?.wishIds ?? [],
       wishCoverage: task.marker?.wishCoverage ?? "full",
+      ...(otherSources.length ? { otherSources } : {}),
       source: noteId === null ? null : { noteId, title: found?.title ?? null, createdAt: found?.createdAt ?? null },
     };
   });

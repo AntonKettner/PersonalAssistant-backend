@@ -1,3 +1,4 @@
+import { mergeItems, type MergeSelection } from "../core/mergeItems";
 import { generateItemId } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { diffSheetItems, prepareSheetText, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
@@ -46,7 +47,7 @@ export function writeTodosFile(
   path: string,
   listed: string,
   revision: string,
-  sent: string,
+  sent: string | MergeSelection,
   validate: () => void,
   options?: {
     prepare?: () => void;
@@ -67,7 +68,7 @@ export function writeTodosFile(
   if (!file.editable) return { ok: false, error: "unsupported", reason: "not_editable" };
   let planned: TodoEditAppliedInfo[] | null = null;
   try {
-    const next = prepareSheetText(file.text, sent, (text) => parseTodoLines(text, "Todos file"));
+    const next = typeof sent !== "string" ? mergeItems(file.text, "todos", sent) : prepareSheetText(file.text, sent, (text) => parseTodoLines(text, "Todos file"));
     if (next === file.text) return { ok: true, revision };
     const changes = todoFileChanges(file.text, next);
     options?.prepare?.();
