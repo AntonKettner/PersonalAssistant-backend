@@ -517,6 +517,31 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
     return { root, privat, projects, parentDir, childDir, otherDir, db, watcher, chatWishes, call };
   }
 
+  test("a combined wish keeps parent and child links in both API directions", async () => {
+    const env = makeFullApiEnv("pa-combine-");
+    try {
+      const suite = async () => ((await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse).projects.find(p => p.projectId === "suite")!;
+      const { revision } = (await suite()).list;
+      const session = "combine-session-1234";
+      const root = env.parentDir;
+      const save = () => env.call("/api/chat-wishes/file", "POST", { root, session, revision, text: { lines: [6, 5] } });
+      expect((await save()).status).toBe(409);
+      expect((await env.call("/api/chat-wishes/edit/begin", "POST", { root, session })).status).toBe(200);
+      expect((await save()).status).toBe(200);
+      expect((await save()).status).toBe(409);
+      const wishes = (await suite()).list.sections[0]!.wishes;
+      expect(wishes).toHaveLength(1);
+      expect(wishes[0]?.id).toBe("w-solo");
+      expect(wishes[0]?.linkedTodos).toHaveLength(2);
+      const todos = TodosResponseSchema.parse(await (await env.call("/api/todos")).json());
+      for (const id of ["suite", "subapp"]) {
+        expect(todos.projects.find(p => p.projectId === id)?.items[0]?.linkedWishIds).toEqual(["w-solo"]);
+      }
+    } finally {
+      env.db.close();
+    }
+  }, 15_000);
+
   test("GET /api/chat-wishes rolls up linked to-dos across parent + sub-project and HTTP edit routes update statuses, notes & links", async () => {
     const env = makeFullApiEnv("pa-thr11-api-");
     try {

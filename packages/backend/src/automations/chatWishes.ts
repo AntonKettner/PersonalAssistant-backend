@@ -42,6 +42,7 @@ import {
   type InboxEntry,
 } from "../core/inbox";
 import { parseTrailingMarker } from "../core/markers";
+import { mergeItems, wishAliases, type MergeSelection } from "../core/mergeItems";
 import { prepareSheetText, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
 import { createProjectLocks } from "../core/projectLock";
 import { type ProviderRunner, ProviderError } from "../core/providers";
@@ -816,7 +817,7 @@ export function createChatWishes(options: {
     const sections = list.sections.map((section) => {
       let secChanged = false;
       const wishes = section.wishes.map((wish) => {
-        const extra = byItem.get(wish.id);
+        const extra = [wish.id, ...(wish.mergedIds ?? [])].flatMap(id => byItem.get(id) ?? []);
         if (!extra || extra.length === 0) return wish;
         const existing = wish.sources ?? (wish.source ? [wish.source] : []);
         const merged = [...existing];
@@ -953,12 +954,14 @@ export function createChatWishes(options: {
     scannedTodos: readonly ScannedLinkedTodo[],
   ): WishList {
     if (scannedTodos.length === 0) return list;
+    const aliases = wishAliases(list.sections.flatMap(s => s.wishes));
     const byWishId = new Map<string, LinkedTodoSummary[]>();
     const seenPerWish = new Map<string, Set<string>>();
     for (const todo of scannedTodos) {
       const { wishIds, ...summary } = todo;
       const dedupeKey = `${summary.projectId}\0${summary.file}\0${summary.id}`;
-      for (const wishId of wishIds) {
+      for (const raw of wishIds) {
+        const wishId = aliases.get(raw) ?? raw;
         let seen = seenPerWish.get(wishId);
         if (!seen) {
           seen = new Set<string>();
@@ -1375,7 +1378,7 @@ export function createChatWishes(options: {
   }
 
   // Replaces the whole wishes file with the app's text under the same lease and revision guard as item edits.
-  function writeWishesFile(root: string, session: string, revision: string | null, text: string):
+  function writeWishesFile(root: string, session: string, revision: string | null, text: string | MergeSelection):
     | { ok: true; revision: string }
     | { ok: false; error: "unknown_root" | "not_editing" | "stale" }
     | { ok: false; error: "unsupported"; reason: SheetRefusal | "not_editable" | "unreadable" } {
@@ -1394,7 +1397,7 @@ export function createChatWishes(options: {
     if ((existing === null ? null : hash(existing)) !== revision) return { ok: false, error: "stale" };
     if (file && !file.editable) return { ok: false, error: "unsupported", reason: "not_editable" };
     try {
-      const content = prepareSheetText(existing, text, (next) => {
+      const content = typeof text !== "string" ? mergeItems(existing ?? "", "wishes", text) : prepareSheetText(existing, text, (next) => {
         fencedLines(splitLinesPreservingEndings(next), "Wishes file");
         parseWishes(next);
       });
@@ -1464,6 +1467,10 @@ export function createChatWishes(options: {
     editWish,
     writeWishesFile,
     wishesFileForTidy,
+    aliasesForProject(projectId: string) {
+      const file = registry?.effectiveMap(projectId)?.wishes;
+      return file?.valid && file.absPath ? wishAliases(readList(file.absPath).sections.flatMap(s => s.wishes)) : new Map<string, string>();
+    },
     addProject,
     removeProject,
     isEditing: editing,

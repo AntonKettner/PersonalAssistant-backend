@@ -26,6 +26,7 @@ export type LinkedTodoSummary = {
   coverage: WishCoverage;
 };
 export type Wish = {
+  mergedIds?: string[];
   id: string;
   status: WishStatus;
   derivedStatus: ActiveWishStatus | null;
@@ -404,6 +405,7 @@ export function parseWishes(markdown: string): WishesModel {
     const slicedLines = rawSliced.split("\n");
     let markerId: string | null = null;
     let markerOnHeadline = false;
+    let mergedIds: string[] = [];
     let snoozedUntil: string | null = null;
     let category: ItemCategory | null = null;
     const stripped = slicedLines.map((lineText, idx) => {
@@ -420,6 +422,7 @@ export function parseWishes(markdown: string): WishesModel {
       if (parsed.marker.id && markerId === null) {
         markerId = parsed.marker.id;
         markerOnHeadline = idx === 0;
+        mergedIds = parsed.marker.extraTokens.find(t => t.startsWith("merged="))?.slice(7).split(",") ?? [];
         snoozedUntil = markerSnooze(parsed.marker);
         category = markerCategory(parsed.marker);
       }
@@ -462,6 +465,7 @@ export function parseWishes(markdown: string): WishesModel {
       textMd,
       detailMd,
       subItems,
+      ...(mergedIds.length ? { mergedIds } : {}),
       ...(markerId ? { markerId, markerOnHeadline } : {}),
       ...(snoozedUntil ? { snoozedUntil } : {}),
       ...(category ? { category } : {}),

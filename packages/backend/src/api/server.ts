@@ -1,3 +1,4 @@
+import { validMergeTitle } from "../core/mergeItems";
 import { type Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -343,8 +344,17 @@ export function createApi(deps: ApiDeps) {
     edit: TodoEditSchema,
   });
   const SheetText = z.string().max(MAX_BODY_BYTES);
-  const WishesFileRequestSchema = z.object({ root: z.string(), session: EditSession, revision: z.string().max(64).nullable(), text: SheetText });
-  const TodosFileRequestSchema = z.object({ root: z.string(), session: EditSession, revision: z.string().max(64), text: SheetText, file: z.string().min(1).optional() });
+  const SheetChange = z.union([
+    SheetText,
+    z
+      .object({
+        lines: z.array(z.number().int().positive()).min(2).max(50),
+        title: z.string().refine(validMergeTitle).optional(),
+      })
+      .strict(),
+  ]);
+  const WishesFileRequestSchema = z.object({ root: z.string(), session: EditSession, revision: z.string().max(64).nullable(), text: SheetChange });
+  const TodosFileRequestSchema = z.object({ root: z.string(), session: EditSession, revision: z.string().max(64), text: SheetChange, file: z.string().min(1).optional() });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
   const todoSessions = deps.todoSessions ?? createTodoSessions();
   const revisionSnapshots = createRevisionSnapshots();
@@ -738,10 +748,28 @@ export function createApi(deps: ApiDeps) {
     ["GET", /^\/api\/todos$/, () => withCanonicalMemo(() => {
       const roots = allowedRoots();
       const rawMarkers = new Map<string, Map<string, number>>();
+      const projects = todoProjects(true);
+      const parents = new Map(projects.map(p => [p.projectId, p.parentId]));
+      const cache = new Map<string, Map<string, string>>();
+      function resolveLinks(project: TodosProject) {
+        if (!deps.chatWishes || !project.items.some(i => i.linkedWishIds.length)) return project;
+        const seen = new Set<string>();
+        const aliases = new Map<string, string>();
+        for (let id: string | null | undefined = project.projectId; id && !seen.has(id); id = parents.get(id)) {
+          seen.add(id);
+          const map = cache.get(id) ?? deps.chatWishes.aliasesForProject(id);
+          cache.set(id, map);
+          for (const [old, current] of map) if (!aliases.has(old)) aliases.set(old, current);
+        }
+        if (!aliases.size) return project;
+        return { ...project, items: project.items.map(item => ({
+          ...item, linkedWishIds: [...new Set(item.linkedWishIds.map(id => aliases.get(id) ?? id))],
+        })) };
+      }
       return json(TodosResponseSchema.parse({
         version: 1,
         observedAt: new Date().toISOString(),
-        projects: listTodos(todoProjects(true), {
+        projects: listTodos(projects, {
           target: (project, relPath) => todoTarget(project, roots, relPath),
           read: readTodos,
           meeting: (noteId) => {
@@ -753,7 +781,7 @@ export function createApi(deps: ApiDeps) {
             countRawMarkers(rawMarkers, listedPath, text);
           },
           onMultiFileRead: (primaryPath, primaryRev, secTexts) => revisionSnapshots.recordSecondaryTexts(primaryPath, primaryRev, secTexts),
-        }).map((project) => markDerivedTodos(project, rawMarkers)),
+        }).map((project) => markDerivedTodos(project, rawMarkers)).map(resolveLinks),
       }));
     })],
     ["POST", /^\/api\/todos\/edit\/(begin|touch|end)$/, async (request, [action = ""]) => {

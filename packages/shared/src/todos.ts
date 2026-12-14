@@ -27,6 +27,7 @@ export const TodoItemSchema = z.object({
   linkedWishIds: z.array(z.string()),
   wishCoverage: WishCoverageSchema,
   source: TodoSourceSchema.nullable(),
+  otherSources: z.array(TodoSourceSchema).optional(),
   // Set while wording, note and wish links are still what a meeting or thread extraction wrote; a status change keeps it.
   derivedFrom: z.object({ kind: z.enum(["meeting", "thread"]), title: z.string().nullable() }).optional(),
   file: z.string().optional(),

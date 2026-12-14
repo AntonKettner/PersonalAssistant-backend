@@ -56,3 +56,9 @@ Every project's to-dos, wishes, and timeline flow through **one** registry, **on
 - `TMPDIR=/tmp bun test packages/backend/test/parserAdoption.test.ts packages/backend/test/writerLog.test.ts packages/backend/test/threadsExtraction.test.ts packages/backend/test/activityApi.test.ts`
 - `TMPDIR=/tmp bun test packages/backend/test/todos.test.ts packages/backend/test/todosEdit.test.ts packages/backend/test/chatWishes.test.ts packages/backend/test/wishesMarkdown.test.ts`
 - `TMPDIR=/tmp bun test packages/backend/test/itemText.test.ts packages/backend/test/tidyList.test.ts packages/backend/test/listText.property.test.ts packages/backend/test/todoMarkdown.property.test.ts`
+
+## Combining list items
+
+Both file endpoints accept a selection in place of the sheet string (`text: { lines: number[], title?: string }`, 2–50 distinct one-based lines). The file lease, revision, project lock, backup, activity log and atomic write still apply. An optional plain single-line title (1–400 characters) replaces the joined title. Differing originals stay in a wish sub-point or the combined to-do note. Only the backend constructs the marker. The first selection keeps its position and identity. Unsupported structures and conflicting metadata fail closed.
+
+A wish's `merged=` marker holds retired wish IDs. Resolve those for source history, rollups and to-do display across the project and its ancestors. To-dos retain one primary meeting and additional `meetings=` IDs, take the union of wish links and use partial coverage when any input was partial.
