@@ -533,6 +533,16 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
       expect(wishes).toHaveLength(1);
       expect(wishes[0]?.id).toBe("w-solo");
       expect(wishes[0]?.linkedTodos).toHaveLength(2);
+      const ts = new Date().toISOString();
+      indexLogEvents(env.db, "subapp", [{
+        v: 1, type: "applied", eventId: "coverage", ts, source: { kind: "app", occurredAt: ts },
+        itemId: "t-child", file: ".todos/README.md", kind: "todo.set", relatedWishIds: ["w-search"],
+        changes: [{ field: "coverage", before: "full", after: "partial" }],
+      }]);
+      const history = "/api/activity/history?" + new URLSearchParams({ root, kind: "wish", id: "w-solo" });
+      const coverage = expect.objectContaining({ id: "coverage", kind: "wish.links", relatedTodoId: "t-child" });
+      expect(await (await env.call(history)).json()).toContainEqual(coverage);
+      expect(await (await env.call(history + "&includeSubprojects=false")).json()).not.toContainEqual(coverage);
       const todos = TodosResponseSchema.parse(await (await env.call("/api/todos")).json());
       for (const id of ["suite", "subapp"]) {
         expect(todos.projects.find(p => p.projectId === id)?.items[0]?.linkedWishIds).toEqual(["w-solo"]);
@@ -541,6 +551,44 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
       env.db.close();
     }
   }, 15_000);
+
+  test("wish IDs survive adoption, subsequent sheet and board writes, stale retries and deletion", async () => {
+    const env = makeFullApiEnv("pa-wish-history-");
+    try {
+      const root = env.parentDir;
+      const session = "pa-agent-" + crypto.randomUUID();
+      const list = async () => ((await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse).projects.find(p => p.root === root)!.list;
+      const route = "/api/chat-wishes/";
+      expect((await env.call(route + "edit/begin", "POST", { root, session })).status).toBe(200);
+      const revision = (await list()).revision;
+      const text = readFileSync(join(root, ".chat-wishes/wishes.md"), "utf8") + "\n- ⬜ New request\n";
+      const save = async (revision: string | null, text: string) => env.call(route + "file", "POST", { root, session, revision, text });
+      const first = await (await save(revision, text)).json() as { text: string; revision: string };
+      const added = (await list()).sections.flatMap(s => s.wishes).find(w => w.textMd === "New request")!;
+      expect(first.text).toContain("New request <!-- pa id=" + added.id + " -->");
+      expect((await save(revision, text)).status).toBe(409);
+      const updated = first.text.replace("New request", "Updated request");
+      expect((await save(first.revision, updated)).status).toBe(200);
+      expect((await save((await list()).revision, updated)).status).toBe(200);
+      const item = async (edit: object) => env.call(route + "items", "POST", {
+        root, session, revision: (await list()).revision, edit: { line: added.line, textMd: "Updated request", ...edit },
+      });
+      expect((await item({ type: "set", status: "parked", note: "Waiting" })).status).toBe(200);
+      expect((await item({ type: "delete" })).status).toBe(200);
+      const query = new URLSearchParams({ root, kind: "wish", id: added.id });
+      const history = await (await env.call(`/api/activity/history?${query}`)).json();
+      expect(history).toMatchObject([
+        { kind: "wish.delete", actor: "agent", text: "Updated request" },
+        { kind: "wish.set", changes: [{ field: "status", before: "open", after: "parked" }, { field: "note", before: null, after: "Waiting" }] },
+        { kind: "wish.set", changes: [{ field: "text", before: "New request", after: "Updated request" }] },
+        { kind: "wish.add", itemId: added.id },
+      ]);
+      const activity = await (await env.call("/api/activity")).json() as { groups: { items: { kind: string; itemId: string }[] }[] };
+      expect(activity.groups.flatMap(g => g.items).filter(i => i.itemId === added.id).map(i => i.kind)).toContain("wish.delete");
+    } finally {
+      env.db.close();
+    }
+  });
 
   test("GET /api/chat-wishes rolls up linked to-dos across parent + sub-project and HTTP edit routes update statuses, notes & links", async () => {
     const env = makeFullApiEnv("pa-thr11-api-");
@@ -606,6 +654,12 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
         edit: { type: "set", line: 3, current: "Wire search UI", wishCoverage: "partial" },
       });
       expect(partialRes.status).toBe(200);
+      const query = new URLSearchParams({ root: env.parentDir, kind: "wish", id: "w-search" });
+      const related = await (await env.call(`/api/activity/history?${query}`)).json();
+      expect(related).toMatchObject([{ kind: "wish.links", relatedTodoId: "t-child", changes: [
+        { field: "coverage", before: "full", after: "partial" },
+      ] }]);
+      expect(await (await env.call(`/api/activity/history?${query}&includeSubprojects=false`)).json()).toEqual([]);
 
       const wishes3 = (await (await env.call("/api/chat-wishes")).json()) as ChatWishesResponse;
       const searchWish3 = wishes3.projects.find((p) => p.projectId === "suite")!.list.sections[0]!.wishes.find((w) => w.id === "w-search")!;
@@ -702,6 +756,12 @@ describe("THR-11 & THR-13: end-to-end API routes, sub-project rollup, cursor syn
         .query<{ byte_offset: number }, [string]>("SELECT byte_offset FROM project_log_cursor WHERE project_id = ?")
         .get("suite");
       expect((cursorRow?.byte_offset ?? 0) > 0).toBe(true);
+
+      const history = new URLSearchParams({ root: env.childDir, kind: "todo", id: "c-todo-00" });
+      const response = await env.call(`/api/activity/history?${history}`);
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject([{ id: "c-ev-00-app", title: "Meeting c-0", text: "Task c-0" }]);
+      expect((await env.call("/api/activity/history?kind=todo")).status).toBe(400);
 
       // Default GET /api/activity returns 30 groups with hasMore=true and valid nextCursor.
       const page1Res = await env.call("/api/activity");

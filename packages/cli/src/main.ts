@@ -9,10 +9,12 @@ import {
 } from "@pa/shared";
 import { resolveRuntimeDirs } from "@pa/shared/paths";
 import { z } from "zod";
+import { workCommand } from "./workCommand";
 import { CliError, request, request as requestBackend } from "./client";
 
 const USAGE = `Usage:
   pa --help
+  pa work --root <absolute project root> <schema|list|read|history|create|update|delete|subpoint|add_subpoint|move|merge|mcp> [JSON]
   pa health
   pa voice dispatch --text "<command>"
   pa voice launch [--socket <path>] <uuid>
@@ -212,6 +214,7 @@ export async function run(argv: string[]): Promise<number> {
     process.stdout.write(`${USAGE}\n`);
     return 0;
   }
+  if (group === "work") return workCommand(argv.slice(1));
   if (group === "health" && command === undefined) {
     print(await request(HealthResponseSchema, "GET", "/api/health", undefined, 5000));
     return 0;

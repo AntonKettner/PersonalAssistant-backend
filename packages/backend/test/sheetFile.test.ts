@@ -119,7 +119,8 @@ describe("file change bookkeeping", () => {
     const before = "- [ ] keep <!-- pa id=keep0001 -->\n- [ ] drop <!-- pa id=drop0001 -->\n- [ ] plain\n";
     const after = "- [x] keep renamed <!-- pa id=keep0001 -->\n- [ ] plain\n  - Note: more\n- [/] brand new\n";
     const changes = todoFileChanges(before, after);
-    expect(changes).toEqual([
+    expect(changes[2]?.changes).toEqual([{ field: "note", before: null, after: "more" }]);
+    expect(changes).toMatchObject([
       { itemId: "drop0001", kind: "todo.delete", text: "drop" },
       { itemId: "keep0001", kind: "todo.set", text: "keep renamed", status: "done", done: true },
       { itemId: expect.any(String), kind: "todo.set", text: "plain" },

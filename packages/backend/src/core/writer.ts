@@ -1,3 +1,4 @@
+import { workChanges } from "./workChanges";
 import { type Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -1364,11 +1365,25 @@ export function createProjectWriter(options: ProjectWriterOptions) {
         });
       }
 
+      const changesById = new Map((pureResult.changed && (kind === "todo" || kind === "wish")
+        ? workChanges(kind, currentText ?? "", pureResult.content) : []).map(row => [row.itemId, row]));
+      // Prefer the explicit operation for each saved field, even when an add precedes it.
+      const owner = new Map<string, (typeof pureResult.results)[number]>();
+      for (const res of pureResult.results) {
+        if (res.status !== "applied") continue;
+        const field = res.kind === "wish.detail" ? "details"
+          : res.kind === "wish.status" || res.kind === "todo.done" ? "status" : "*";
+        owner.set(res.itemId + "\0" + field, res);
+      }
       for (const res of pureResult.results) {
         const resFile = res.file || relPath;
         results.push({ ...res, file: resFile });
         if (res.status === "applied") {
+          const row = changesById.get(res.itemId);
+          const changes = row?.changes.filter(c =>
+            (owner.get(res.itemId + "\0" + c.field) ?? owner.get(res.itemId + "\0*")) === res);
           logEvents.push({
+            changes: changes?.length ? changes : undefined, relatedWishIds: row?.relatedWishIds,
             v: 1,
             eventId: randomUUID(),
             type: "applied",
@@ -1405,6 +1420,10 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           targetEventId: stored.eventId,
           source: stored.source,
           itemId: remId,
+          itemKind: kind,
+          changes: changesById.get(remId)?.changes,
+          relatedWishIds: changesById.get(remId)?.relatedWishIds,
+          text: changesById.get(remId)?.text,
           file: relPath,
           reason: "replaced_on_reextract",
         });
@@ -1682,6 +1701,7 @@ export function createProjectWriter(options: ProjectWriterOptions) {
               if (requireIgnored) assertGitIgnored(absPath);
             },
           });
+          const removed = new Map(workChanges("todo", strict.text, next).map(row => [row.itemId, row]));
           for (const [idx, item] of indexToItem) {
             if (removedSet.has(idx)) {
               removedIds.push(item.itemId);
@@ -1696,6 +1716,9 @@ export function createProjectWriter(options: ProjectWriterOptions) {
                     : { kind: "thread", threadId: params.sourceId, occurredAt: ts },
                 itemId: item.itemId,
                 itemKind: item.kind,
+                changes: removed.get(item.itemId)?.changes,
+                relatedWishIds: removed.get(item.itemId)?.relatedWishIds,
+                text: item.text,
                 file: fileRel,
                 reason: "source_removed",
               });

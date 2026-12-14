@@ -374,3 +374,98 @@ describe("C6: Activity API, undo, refusal reasons, and multi-source wishes", () 
     expect(unblocked.ok).toBe(true);
   }, 15_000);
 });
+
+test("item history scopes actual writes to one project and kind, newest first", () => {
+  const { alpha, db, api } = makeEnv();
+  const ts = "2026-12-10T00:00:00Z";
+  const base = { v: 1, ts, source: { kind: "app", occurredAt: ts }, itemId: "x", file: "tasks.md" } as const;
+  indexLogEvents(db, "alpha", [
+    { ...base, eventId: "first", type: "applied", kind: "todo.add", text: "First" },
+    { ...base, eventId: "other", type: "applied", kind: "wish.set" },
+    { ...base, eventId: "skip", type: "skipped", kind: "todo.set", reason: "write_aborted" },
+    { ...base, eventId: "edit", type: "applied", kind: "todo.set", status: "done" },
+    { ...base, eventId: "undo", type: "undone", itemKind: "todo.done", restoredStatus: "open" },
+  ]);
+  const history = api.itemHistory(alpha, "todo", "x");
+  expect(history.map(row => row.id)).toEqual(["undo", "edit", "first"]);
+  expect(history[0]?.status).toBe("open");
+  expect(api.itemHistory(alpha, "wish", "x").map(row => row.id)).toEqual(["other"]);
+  expect(api.itemHistory(alpha, "todo", "y")).toEqual([]);
+  expect(api.itemHistory(join(alpha, "child"), "todo", "x")).toEqual([]);
+});
+
+test("metadata paginates beside its creator without taking ownership or blocking either Undo check", async () => {
+  const { writer, api, alpha, db } = makeEnv();
+  const file = ".todos/README.md";
+  const { storedEventId } = await writer.storeAndApply({
+    projectId: "alpha",
+    source: { kind: "meeting", noteId: 99, occurredAt: "2026-03-01T10:00:00Z" },
+    items: [{ id: "kept", kind: "todo.add", file, text: "Check draft" }],
+  });
+  const original = getIndexedItem(db, "alpha", "kept");
+  const path = join(alpha, file);
+  writeFileSync(path, readFileSync(path, "utf8").replace("id=kept", "id=kept cat=infra"));
+  const ts = new Date(Date.now() + 1).toISOString();
+  indexLogEvents(db, "alpha", [{
+    v: 1, type: "applied", eventId: "category", ts, kind: "todo.meta", itemId: "kept", file, text: "Check draft",
+    source: { kind: "app", session: "pa-agent-" + crypto.randomUUID(), occurredAt: ts },
+    changes: [{ field: "category", before: null, after: "infra" }],
+  }]);
+  const first = api.listActivity({ limit: 1 });
+  expect(first.groups[0]).toMatchObject({ source: { kind: "agent" }, items: [{ canUndo: false, itemId: "kept" }] });
+  expect(first.hasMore).toBe(true);
+  const second = api.listActivity({ limit: 1, cursor: first.nextCursor! });
+  expect(second.groups[0]?.items[0]).toMatchObject({ canUndo: true, itemId: "kept" });
+  expect(second.hasMore).toBe(false);
+  expect(getIndexedItem(db, "alpha", "kept")).toEqual(original);
+  expect((await api.undoActivity({ projectId: "alpha", storedEventId })).ok).toBe(true);
+  const history = api.itemHistory(alpha, "todo", "kept");
+  expect(history.find(c => c.kind === "undo")).toMatchObject({ actor: "manual", link: "pa-meeting://99" });
+  expect(history.find(c => c.kind === "todo.add")?.changes).toContainEqual({ field: "text", before: null, after: "Check draft" });
+});
+
+test("a later note survives status Undo, but still protects the created wish from deletion", async () => {
+  const { writer, api, alpha, db } = makeEnv();
+  const file = ".chat-wishes/wishes.md";
+  const { storedEventId } = await writer.storeAndApply({
+    projectId: "alpha",
+    source: { kind: "meeting", noteId: 99, occurredAt: "2026-03-01T10:00:00Z" },
+    items: [
+      { id: "w-existing", kind: "wish.status", file, from: "open", status: "done" },
+      { id: "w-created", kind: "wish.add", file, text: "New wish", status: "open" },
+    ],
+  });
+  const path = join(alpha, file);
+  const ts = new Date(Date.now() + 1).toISOString();
+  for (const itemId of ["w-existing", "w-created"]) {
+    const text = readFileSync(path, "utf8").replace(new RegExp(".*id=" + itemId + ".*"), "$&\n  - Note: Keep " + itemId);
+    writeFileSync(path, text);
+    indexLogEvents(db, "alpha", [{
+      v: 1, type: "applied", eventId: "note-" + itemId, ts, kind: "wish.set", itemId, file,
+      source: { kind: "app", occurredAt: ts }, changes: [{ field: "note", before: null, after: "Keep " + itemId }],
+    }]);
+  }
+  const group = api.listActivity().groups.find(g => g.id === storedEventId)!;
+  expect(group.items.map(i => i.canUndo)).toEqual([true, false]);
+  expect((await api.undoActivity({ projectId: "alpha", storedEventId, itemId: "w-existing" })).ok).toBe(true);
+  expect(readFileSync(path, "utf8")).toContain("Note: Keep w-existing");
+  expect((await api.undoActivity({ projectId: "alpha", storedEventId, itemId: "w-created" })).refused[0]?.reason).toBe("changed_by_user");
+});
+
+test("a batch assigns the saved status to the status action only", async () => {
+  const { writer, api, alpha, db } = makeEnv();
+  const file = ".chat-wishes/wishes.md";
+  const id = "w-batch";
+  await writer.storeAndApply({
+    projectId: "alpha",
+    source: { kind: "meeting", noteId: 99, occurredAt: "2026-03-01T10:00:00Z" },
+    items: [
+      { id, kind: "wish.add", file, text: "New wish", status: "open" },
+      { id, kind: "wish.status", file, from: "open", status: "done" },
+    ],
+  });
+  const history = api.itemHistory(alpha, "wish", id);
+  expect(history.find(c => c.kind === "wish.status")?.changes).toEqual([{ field: "status", before: null, after: "done" }]);
+  expect(history.find(c => c.kind === "wish.add")?.changes?.map(c => c.field)).not.toContain("status");
+  db.close();
+});

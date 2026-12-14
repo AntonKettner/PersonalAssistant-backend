@@ -93,7 +93,7 @@ export type SheetChange<T> =
   | { type: "set"; before: T; after: T; id: string | null };
 
 // Pairs items only with the same PA id (or both unmarked): by unique id, then id and text, then order; a wrong pair only mislabels a log entry.
-export function diffSheetItems<T extends SheetItem>(before: readonly T[], after: readonly T[]): SheetChange<T>[] {
+export function pairSheetItems<T extends SheetItem>(before: readonly T[], after: readonly T[]) {
   const count = (items: readonly T[]) => {
     const counts = new Map<string, number>();
     for (const { id } of items) if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
@@ -122,6 +122,11 @@ export function diffSheetItems<T extends SheetItem>(before: readonly T[], after:
   after.forEach((item, index) => {
     if (!pairOf.has(index) && item.id === null) pair(index, unmarked.shift());
   });
+  return { pairOf, taken, unique, beforeIds, afterIds };
+}
+
+export function diffSheetItems<T extends SheetItem>(before: readonly T[], after: readonly T[]): SheetChange<T>[] {
+  const { pairOf, taken, unique, beforeIds, afterIds } = pairSheetItems(before, after);
   const deleted = new Set<string>();
   const changes: SheetChange<T>[] = before.flatMap((item, at) => {
     if (taken.has(at)) return [];

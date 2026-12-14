@@ -1,4 +1,4 @@
-import { validMergeTitle } from "../core/mergeItems";
+import { SheetOperationSchema } from "../core/sheetOperation";
 import { type Database } from "bun:sqlite";
 import { existsSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -294,6 +294,7 @@ export function createApi(deps: ApiDeps) {
   }
 
   const activityApi = createActivityApi({
+    wishAliases: deps.chatWishes?.aliasesForProject,
     db,
     registry: watcher.registry,
     locks: watcher.locks,
@@ -341,18 +342,11 @@ export function createApi(deps: ApiDeps) {
     session: EditSession,
     revision: z.string().max(64),
     file: z.string().min(1).optional(),
+    strictRevision: z.boolean().optional(),
     edit: TodoEditSchema,
   });
   const SheetText = z.string().max(MAX_BODY_BYTES);
-  const SheetChange = z.union([
-    SheetText,
-    z
-      .object({
-        lines: z.array(z.number().int().positive()).min(2).max(50),
-        title: z.string().refine(validMergeTitle).optional(),
-      })
-      .strict(),
-  ]);
+  const SheetChange = z.union([SheetText, SheetOperationSchema]);
   const WishesFileRequestSchema = z.object({ root: z.string(), session: EditSession, revision: z.string().max(64).nullable(), text: SheetChange });
   const TodosFileRequestSchema = z.object({ root: z.string(), session: EditSession, revision: z.string().max(64), text: SheetChange, file: z.string().min(1).optional() });
   // One session covers the whole To-dos view, so "All projects" edits several files under one editor.
@@ -795,11 +789,11 @@ export function createApi(deps: ApiDeps) {
       return result === "ok" ? json({ ok: true }) : json({ error: result }, 409);
     }],
     ["POST", /^\/api\/todos\/items$/, async (request) => {
-      const { root, session, revision, file: requestedFile, edit } = TodoEditRequestSchema.parse(await readJson(request));
+      const { root, session, revision, file: requestedFile, edit, strictRevision } = TodoEditRequestSchema.parse(await readJson(request));
       const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
-      // A snooze or category only changes how the to-do is shown: no user edit, so it neither logs nor takes ownership.
+      // A snooze or category only changes how the to-do is shown: record its history without taking ownership.
       const snoozeOnly = edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined) && edit.done === undefined
         && edit.status === undefined && edit.text === undefined && edit.note === undefined
         && edit.linkedWishIds === undefined && edit.wishCoverage === undefined;
@@ -884,6 +878,7 @@ export function createApi(deps: ApiDeps) {
               }
               : {}),
             adopt: adoptOptions,
+            strictRevision,
             snapshots: revisionSnapshots,
             beforeWriteLog: (info) => {
               if (snoozeOnly) return;
@@ -912,7 +907,6 @@ export function createApi(deps: ApiDeps) {
               indexLogEvents(db, project.projectId, [skippedEvent]);
             },
             onApplied: (info) => {
-              if (snoozeOnly) return;
               const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
               const appliedEvent: ActivityEvent = {
                 v: 1,
@@ -922,7 +916,8 @@ export function createApi(deps: ApiDeps) {
                 storedEventId: pendingStoredEventId,
                 source,
                 itemId: info.itemId,
-                kind: info.kind,
+                kind: snoozeOnly ? "todo.meta" : info.kind,
+                changes: info.changes, relatedWishIds: info.relatedWishIds,
                 file: resolved.relPath,
                 text: info.text,
                 ...(status !== undefined ? { status } : {}),
@@ -976,6 +971,11 @@ export function createApi(deps: ApiDeps) {
               }
               : {}),
             snapshots: revisionSnapshots,
+            adopt: {
+              projectRoot: project.root, projectId: project.projectId, allowedRoots: resolved.roots, relPath: resolved.relPath, homeDir,
+              existingIds: getProjectKnownIds(db, project.projectId),
+              isIndexedOwner: watcher.writer.ownerMatcherFor(project.projectId, resolved.relPath),
+            },
             beforeWriteLog: (infos) => {
               const eventId = crypto.randomUUID();
               record([{ v: 1, eventId, type: "stored", ts, source, items: infos.map((info) => todoLogItem(info, resolved.relPath)) }]);
@@ -992,7 +992,7 @@ export function createApi(deps: ApiDeps) {
               record(infos.map((info) => {
                 const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
                 return {
-                  v: 1, eventId: crypto.randomUUID(), type: "applied", ts, storedEventId, source,
+                  v: 1, eventId: crypto.randomUUID(), type: "applied", ts, storedEventId: info.kind === "todo.meta" ? undefined : storedEventId, source, changes: info.changes, relatedWishIds: info.relatedWishIds,
                   itemId: info.itemId, kind: info.kind, file: resolved.relPath, text: info.text, ...(status !== undefined ? { status } : {}),
                 };
               }));
@@ -1002,7 +1002,7 @@ export function createApi(deps: ApiDeps) {
       });
       if (result.ok) {
         if (result.revision !== revision) events.workChanged(["todos"]);
-        return json({ revision: result.revision });
+        return json({ revision: result.revision, ...(result.text !== undefined ? { text: result.text } : {}) });
       }
       if (result.error === "unknown_file") return json({ error: "unknown_file" }, 404);
       return result.error === "unsupported" ? json({ error: "unsupported", reason: result.reason }, 422) : json({ error: result.error }, 409);
@@ -1090,7 +1090,7 @@ export function createApi(deps: ApiDeps) {
       const result = await watcher.locks.withProject(lockKey, () => automation.writeWishesFile(root, session, revision, text));
       if (result.ok) {
         if (result.revision !== revision) events.workChanged(["wishes", "todos"]);
-        return json({ revision: result.revision });
+        return json({ revision: result.revision, ...(result.text !== undefined ? { text: result.text } : {}) });
       }
       if (result.error === "unsupported") return json({ error: "unsupported", reason: result.reason }, 422);
       return json({ error: result.error }, result.error === "unknown_root" ? 404 : 409);
@@ -1141,6 +1141,16 @@ export function createApi(deps: ApiDeps) {
       }
       if (action === "accept") events.workChanged(["todos", "wishes"]);
       return json(ParentSuggestionActionResponseSchema.parse(result));
+    }],
+    ["GET", /^\/api\/activity\/history$/, (request) => {
+      const params = new URL(request.url).searchParams;
+      const root = params.get("root");
+      const kind = params.get("kind");
+      const id = params.get("id");
+      if (!root?.trim() || !id || (kind !== "wish" && kind !== "todo")) {
+        throw new HttpError(400, "VALIDATION_ERROR", "Invalid activity target");
+      }
+      return json(withCanonicalMemo(() => activityApi.itemHistory(root, kind, id, params.get("includeSubprojects") !== "false")));
     }],
     ["GET", /^\/api\/activity$/, (request) => {
       const params = new URL(request.url).searchParams;

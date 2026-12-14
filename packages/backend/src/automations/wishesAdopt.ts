@@ -118,6 +118,11 @@ export function adoptWishesText(
     const parsed = parseTrailingMarker(rawBody);
     const authed = parsed.marker && isAuthenticatedMarker(rawBody, parsed.marker.raw, htmlByLine.get(wish.line));
     const markerId = authed && parsed.marker?.id ? parsed.marker.id : null;
+    // A marker the parser found off the headline (e.g. after a hard break) already identifies the wish; leave it alone.
+    if (!markerId && wish.markerId) {
+      allIds.add(wish.markerId);
+      continue;
+    }
     const markerNoteId = authed ? (parsed.marker?.noteId ?? null) : null;
     const candidate: Candidate = {
       line: wish.line,

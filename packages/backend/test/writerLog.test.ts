@@ -949,7 +949,7 @@ describe("C3: One writer, activity log, app edits through it", () => {
     }
   });
 
-  test("a snooze-only edit writes its marker but logs nothing and leaves other unmarked lines alone", async () => {
+  test("a snooze-only edit logs metadata and leaves other unmarked lines alone", async () => {
     const h = makeEnv("pa-snooze-log-");
     mkdirSync(join(h.alpha, ".todos"), { recursive: true });
     mkdirSync(join(h.alpha, PA_DIR), { recursive: true });
@@ -970,7 +970,8 @@ describe("C3: One writer, activity log, app edits through it", () => {
     expect(readFileSync(readmePath, "utf8")).toBe(
       "- [ ] Send proposal <!-- pa id=abcd1234 n=42 snooze=2026-12-10T09:00:00Z -->\n- [ ] Hand written\n",
     );
-    expect(readProjectLog(h.alpha, h.allowedRoots(), h.root).length).toBe(before);
+    const saved = readProjectLog(h.alpha, h.allowedRoots(), h.root).slice(before);
+    expect(saved.map(row => row.event)).toMatchObject([{ type: "applied", kind: "todo.meta", changes: [{ field: "snooze", before: null, after: "2026-12-10T09:00:00Z" }] }]);
     expect((await h.send("POST", "/api/todos/edit/end", { session })).status).toBe(200);
   });
 });

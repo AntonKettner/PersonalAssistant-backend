@@ -47,7 +47,7 @@ test("todo merge is revision guarded and keeps notes, links, meetings, CRLF and 
     expect(readFileSync(path, "utf8")).toBe(raw);
     expect(apply(todosRevision(path, raw)).ok).toBe(true);
     const saved = readFileSync(path, "utf8");
-    expect(saved).toEndWith("\r\n- [ ] Other\r\n");
+    expect(saved).toMatch(/\r\n- \[ \] Other <!-- pa id=[0-9a-f]{8} -->\r\n$/);
     expect(saved).toStartWith("\uFEFF- [/] Call");
     expect(parseTodos(saved, () => null)[0]).toMatchObject({
       note: "Today · Here",

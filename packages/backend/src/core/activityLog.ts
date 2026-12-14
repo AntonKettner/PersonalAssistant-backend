@@ -159,10 +159,19 @@ export const StoredEventSchema = z.object({
   migrated: z.boolean().optional(),
 });
 
+export const FieldChangeSchema = z.object({
+  field: z.string(),
+  before: z.string().nullable(),
+  after: z.string().nullable(),
+});
+export type FieldChange = z.infer<typeof FieldChangeSchema>;
+
 export const AppliedEventSchema = z.object({
   v: z.literal(1),
   eventId: z.string().min(1),
   type: z.literal("applied"),
+  changes: z.array(FieldChangeSchema).optional(),
+  relatedWishIds: z.array(z.string()).optional(),
   ts: z.string(),
   storedEventId: z.string().optional(),
   source: SourceRefSchema,
@@ -192,6 +201,8 @@ export const UndoneEventSchema = z.object({
   v: z.literal(1),
   eventId: z.string().min(1),
   type: z.literal("undone"),
+  changes: z.array(FieldChangeSchema).optional(),
+  relatedWishIds: z.array(z.string()).optional(),
   ts: z.string(),
   targetEventId: z.string().optional(),
   source: SourceRefSchema,

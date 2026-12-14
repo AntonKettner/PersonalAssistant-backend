@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
-import { derivedWishFrom, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
+import { getProjectKnownIds, derivedWishFrom, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
 import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
@@ -16,6 +16,7 @@ import {
 } from "../core/extractThreads";
 import {
   backupToPaHistory,
+  writePreAdoptionSnapshot,
   classifyListWrite,
   computeEffectiveMap,
   ensurePersonalAssistantDir,
@@ -41,8 +42,11 @@ import {
   verifyPendingCacheBatch,
   type InboxEntry,
 } from "../core/inbox";
-import { parseTrailingMarker } from "../core/markers";
-import { mergeItems, wishAliases, type MergeSelection } from "../core/mergeItems";
+import { workChanges } from "../core/workChanges";
+import { adoptWishesText } from "./wishesAdopt";
+import { rollbackPreAdoptionSnapshot } from "../todos/adopt";
+import { wishAliases } from "../core/mergeItems";
+import { applySheetOperation, type SheetOperation } from "../core/sheetOperation";
 import { prepareSheetText, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
 import { createProjectLocks } from "../core/projectLock";
 import { type ProviderRunner, ProviderError } from "../core/providers";
@@ -51,8 +55,8 @@ import { assertGitIgnored, atomicTempName, atomicWrite, ensureDirGitIgnored, Pat
 import { getKv, setKv } from "../core/state";
 import { createProjectWriter, type ProjectWriter } from "../core/writer";
 import { fencedLines, parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
-import { readTodos } from "../todos/todos";
-import { applyWishEdit, type WishEdit, WishEditError, wishFileChanges } from "./wishesEdit";
+import { MAX_BYTES, readTodos } from "../todos/todos";
+import { applyWishEdit, type WishEdit, WishEditError } from "./wishesEdit";
 import {
   computeDerivedWishStatus,
   computeEffectiveWishStatus,
@@ -1246,23 +1250,50 @@ export function createChatWishes(options: {
     return { ctx, path: decision.absPath, relPath: decision.relPath, policy: decision.policy, canonicalRoot };
   }
 
-  // Activity events of an app edit to a PA-marked wish: a delete tombstones it, a status or text change is applied.
-  function wishEditEvents(session: string, relPath: string, itemId: string, change: { deleted: true } | { text?: string; status?: string }): ActivityEvent[] {
-    const ts = new Date(now()).toISOString();
-    const source = { kind: "app" as const, session, occurredAt: ts };
-    if ("deleted" in change) {
-      return [{ v: 1, eventId: randomUUID(), type: "undone", ts, source, itemId, itemKind: "wish", file: relPath, reason: "deleted_by_user" }];
-    }
-    return [{ v: 1, eventId: randomUUID(), type: "applied", ts, source, itemId, kind: "wish.set", file: relPath, ...change }];
+  type WishTarget = NonNullable<ReturnType<typeof wishesTarget>>;
+
+  function stampWishes(target: WishTarget, text: string) {
+    return adoptWishesText(text, {
+      existingIds: getProjectKnownIds(db, target.ctx.projectId),
+      isIndexedOwner: options.writer?.ownerMatcherFor(target.ctx.projectId, target.relPath),
+    }).content;
   }
 
-  // Writes an app edit's wishes text, keeps one pre-edit copy per lease, then logs the edit's events.
-  function commitWishes(root: string, target: NonNullable<ReturnType<typeof wishesTarget>>, lease: Lease, existing: string | null, content: string, events: ActivityEvent[]): "ok" | "stale" | "unsupported" {
+  function commitWishes(root: string, target: WishTarget, lease: Lease, session: string, existing: string | null,
+    before: string, submitted: string, content: string, op?: SheetOperation, override?: { itemId: string; from: string; status: string }): "ok" | "stale" | "unsupported" {
+    if (existing === content && !override) return "ok";
+    if (Buffer.byteLength(content) > MAX_BYTES) return "unsupported";
+    const ts = new Date(now()).toISOString();
+    const source = { kind: "app" as const, session, occurredAt: ts };
+    const changes = workChanges("wish", before, content, { submitted, op });
+    if (override) {
+      let row = changes.find(r => r.itemId === override.itemId);
+      if (!row) {
+        row = { itemId: override.itemId, action: "set", text: parseWishes(before).sections.flatMap(s => s.wishes).find(w => w.id === override.itemId)!.textMd, changes: [] };
+        changes.push(row);
+      }
+      row.status = override.status;
+      row.changes.push({ field: "status", before: override.from, after: override.status });
+    }
+    const events = changes.map((row): ActivityEvent => {
+      const base = { v: 1 as const, eventId: randomUUID(), ts, source, itemId: row.itemId, file: target.relPath, text: row.text, changes: row.changes };
+      if (row.action === "delete") return { ...base, type: "undone", itemKind: "wish", reason: "deleted_by_user" };
+      return { ...base, type: "applied", kind: "wish." + row.action, status: row.status === "none" ? undefined : row.status };
+    });
+    const { canonicalRoot, ctx, relPath } = target;
+    let snapshot;
     try {
-      return commitWishesUnsafe(root, target, lease, existing, content, events);
+      if (existing !== null && (before !== existing || submitted !== content)) {
+        snapshot = writePreAdoptionSnapshot(canonicalRoot, ctx.projectId, ctx.allowed, relPath, existing, homeDir);
+      }
+      const result = commitWishesUnsafe(root, target, lease, existing, content, events);
+      if (result === "stale" && snapshot?.created) rollbackPreAdoptionSnapshot(snapshot.absPath, canonicalRoot, ctx.allowed, existing!, homeDir);
+      return result;
     } catch (error) {
-      if (error instanceof PathSafetyError) return "unsupported";
-      throw error;
+      // Path checks fail before the rename; later errors (indexing) come after the file landed and keep the snapshot.
+      if (!(error instanceof PathSafetyError)) throw error;
+      if (snapshot?.created) rollbackPreAdoptionSnapshot(snapshot.absPath, canonicalRoot, ctx.allowed, existing!, homeDir);
+      return "unsupported";
     }
   }
 
@@ -1343,43 +1374,36 @@ export function createChatWishes(options: {
     const existing = readText(ownFile(target.path)) ?? null;
     if ((existing === null ? null : hash(existing)) !== revision) return "stale";
 
-    // Capture authenticated PA marker ID (if any) before applying edit so human status changes & deletes are logged/tombstoned.
-    let targetMarkerId: string | null = null;
-    if (existing !== null && (edit.type === "set" || edit.type === "delete")) {
-      const rawLine = (existing.split(/\r?\n/)[edit.line - 1] ?? "");
-      const parsedWish = parseWishes(existing).sections.flatMap((s) => s.wishes).find((w) => w.line === edit.line);
-      const trailing = parseTrailingMarker(rawLine);
-      if (parsedWish && trailing.marker?.id && parsedWish.id === trailing.marker.id) {
-        targetMarkerId = trailing.marker.id;
-      }
-    }
-
+    const metadata = edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined);
+    const raw = existing ?? TEMPLATE;
+    const current = edit.type === "add" ? undefined : parseWishes(raw).sections.flatMap(s => s.wishes).find(w => w.line === edit.line);
+    const before = metadata || current?.markerId ? raw : stampWishes(target, raw);
     let next: string;
     try {
-      next = applyWishEdit(existing ?? TEMPLATE, edit);
+      next = applyWishEdit(before, edit);
     } catch (error) {
       if (error instanceof WishEditError) return error.code;
       throw error;
     }
     const keepsEnding = edit.type === "set_sub" || edit.type === "delete_sub" || (edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined));
     const content = keepsEnding || next.endsWith("\n") ? next : `${next}\n`;
-    const normalizedStatus = edit.type === "set" && edit.status === "reopened" ? "open" : edit.type === "set" ? edit.status : undefined;
-    const events = !targetMarkerId
-      ? []
-      : edit.type === "delete"
-        ? wishEditEvents(session, target.relPath, targetMarkerId, { deleted: true })
-        : edit.type === "set" && (edit.status !== undefined || edit.text !== undefined)
-          ? wishEditEvents(session, target.relPath, targetMarkerId, {
-            ...(edit.text !== undefined ? { text: edit.text.replace(/\s+/g, " ").trim() } : {}),
-            ...(normalizedStatus !== undefined ? { status: normalizedStatus } : {}),
-          })
-          : [];
-    return commitWishes(root, target, lease, existing, content, events);
+    const saved = edit.type === "add" ? stampWishes(target, content) : content;
+    const ids = (text: string) => parseWishes(text).sections.flatMap(s => s.wishes).map(w => w.markerId);
+    const targetId = edit.type === "set" ? parseWishes(before).sections.flatMap(s => s.wishes).find(w => w.line === edit.line)?.markerId : null;
+    // Text that parses away (e.g. only a status glyph) must not delete or silently drop the item.
+    if (edit.type === "add" ? ids(saved).length !== ids(before).length + 1 : targetId && !ids(saved).includes(targetId)) return "unsupported";
+    // The chosen status can override a linked rollup even when the Markdown already has that box.
+    const status = edit.type === "set" ? edit.status === "reopened" ? "open" : edit.status : undefined;
+    const effective = status && status === current?.status && current.markerId
+      ? snapshot().projects.find(p => p.root === root)?.list.sections.flatMap(s => s.wishes).find(w => w.id === current.id)?.effectiveStatus
+      : undefined;
+    const override = current && status && effective && effective !== status ? { itemId: current.id, from: effective, status } : undefined;
+    return commitWishes(root, target, lease, session, existing, before, content, saved, undefined, override);
   }
 
   // Replaces the whole wishes file with the app's text under the same lease and revision guard as item edits.
-  function writeWishesFile(root: string, session: string, revision: string | null, text: string | MergeSelection):
-    | { ok: true; revision: string }
+  function writeWishesFile(root: string, session: string, revision: string | null, text: string | SheetOperation):
+    | { ok: true; revision: string; text?: string }
     | { ok: false; error: "unknown_root" | "not_editing" | "stale" }
     | { ok: false; error: "unsupported"; reason: SheetRefusal | "not_editable" | "unreadable" } {
     if (!known(root)) return { ok: false, error: "unknown_root" };
@@ -1397,24 +1421,16 @@ export function createChatWishes(options: {
     if ((existing === null ? null : hash(existing)) !== revision) return { ok: false, error: "stale" };
     if (file && !file.editable) return { ok: false, error: "unsupported", reason: "not_editable" };
     try {
-      const content = typeof text !== "string" ? mergeItems(existing ?? "", "wishes", text) : prepareSheetText(existing, text, (next) => {
+      const before = typeof text === "string" ? existing ?? "" : stampWishes(target, existing ?? "");
+      const submitted = typeof text !== "string" ? applySheetOperation(before, "wishes", text) : prepareSheetText(existing, text, (next) => {
         fencedLines(splitLinesPreservingEndings(next), "Wishes file");
         parseWishes(next);
       });
-      if (content === existing) return { ok: true, revision: hash(content) };
-      const events = existing === null ? [] : wishFileChanges(existing, content).flatMap((change) => {
-        if (!change.id || change.type === "add") return [];
-        if (change.type === "delete") return wishEditEvents(session, target.relPath, change.id, { deleted: true });
-        const { before, after } = change;
-        const patch = {
-          ...(before.text !== after.text ? { text: after.text.replace(/\s+/g, " ").trim() } : {}),
-          ...(before.status !== after.status && after.status !== "none" ? { status: after.status } : {}),
-        };
-        return Object.keys(patch).length === 0 ? [] : wishEditEvents(session, target.relPath, change.id, patch);
-      });
-      const result = commitWishes(root, target, lease, existing, content, events);
+      if (submitted === existing) return { ok: true, revision: hash(submitted) };
+      const content = stampWishes(target, submitted);
+      const result = commitWishes(root, target, lease, session, existing, before, submitted, content, typeof text === "string" ? undefined : text);
       if (result === "unsupported") return { ok: false, error: "unsupported", reason: "not_editable" };
-      return result === "ok" ? { ok: true, revision: hash(content) } : { ok: false, error: result };
+      return result === "ok" ? { ok: true, revision: hash(content), ...(content !== submitted ? { text: content } : {}) } : { ok: false, error: result };
     } catch (error) {
       if (error instanceof SheetWriteError) return { ok: false, error: "unsupported", reason: error.reason };
       if (error instanceof PathSafetyError) return { ok: false, error: "unsupported", reason: "not_editable" };
