@@ -1266,3 +1266,10 @@ describe("C2: shared parser, marker grammar, and silent adoption", () => {
     expect(readFileSync(newPath, "utf8")).toBe("- [ ] Other file\n");
   }, 15_000);
 });
+
+test("adoption keeps a wish whose marker sits after a hard break and stamps only unmarked wishes", async () => {
+  const { adoptWishesText } = await import("../src/automations/wishesAdopt");
+  const text = "# Chat wishes\n\n- ⬜ first line\\\n  continued <!-- pa id=abcd1234 -->\n- ⬜ other\n";
+  expect(adoptWishesText(text, { nextId: () => "zzzz9999" }).content)
+    .toBe("# Chat wishes\n\n- ⬜ first line\\\n  continued <!-- pa id=abcd1234 -->\n- ⬜ other <!-- pa id=zzzz9999 -->\n");
+});

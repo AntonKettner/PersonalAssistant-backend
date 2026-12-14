@@ -434,3 +434,27 @@ test("a first snooze stamps its marker exactly as adoption would, and refuses wh
   const openTag = "- [ ] Fix <span\n  class=\"x\">bug</span>\n";
   expect(code(() => applyTodoEdit(openTag, { type: "set", line: 1, current: "Fix <span", snoozedUntil: "2026-12-10T09:00:00Z" }))).toBe("unsupported");
 });
+
+test("strict file revisions reject a moved target before logging while desktop snapshots still resolve it", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pa-strict-"));
+  try {
+    const path = join(dir, "todos.md");
+    const first = "- [ ] Call <!-- pa id=abcd1234 -->\n";
+    const revision = todosRevision(path, first);
+    const snapshots = createRevisionSnapshots();
+    snapshots.record(path, revision, first);
+    const moved = "# Tasks\n" + first;
+    writeFileSync(path, moved);
+    const edit = { type: "set", line: 1, current: "Call", status: "done" } as const;
+    let logged = false;
+    expect(writeTodoEdit(path, path, revision, edit, () => {}, {
+      strictRevision: true, snapshots, beforeWriteLog: () => { logged = true; },
+    })).toBe("stale");
+    expect(logged).toBe(false);
+    expect(readFileSync(path, "utf8")).toBe(moved);
+    expect(writeTodoEdit(path, path, revision, edit, () => {}, { snapshots })).toBe("ok");
+    expect(readFileSync(path, "utf8")).toContain("[x] Call");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

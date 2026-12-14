@@ -460,4 +460,16 @@ export const MIGRATIONS: readonly SqlMigration[] = [
         ON activity_events(project_id, item_id, type, ts DESC);
     `,
   },
+  {
+    version: 16,
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_activity_work_feed
+        ON activity_events(occurred_at DESC, ts DESC, event_id DESC, project_id DESC)
+        WHERE migrated = 0 AND ((type = 'stored' AND source_kind IN ('meeting', 'thread'))
+          OR (source_kind = 'app' AND type IN ('applied', 'undone')));
+      CREATE INDEX IF NOT EXISTS idx_activity_related_wishes
+        ON activity_events(project_id, ts DESC)
+        WHERE json_type(payload_json, '$.relatedWishIds') = 'array';
+    `,
+  },
 ];

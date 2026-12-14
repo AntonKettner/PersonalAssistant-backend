@@ -15,10 +15,11 @@ import {
   syncProjectLogToIndex,
 } from "./activityIndex";
 import {
+  ActivityEventSchema,
+  FieldChangeSchema,
   appendLogEvents,
   normalizeQuote,
   sourceIdOf,
-  StoredEventSchema,
   type ActivityEvent,
   type LogItem,
   type SourceRef,
@@ -45,6 +46,7 @@ import {
   readText,
   resolveSafePath,
 } from "./safety";
+import { workChanges } from "./workChanges";
 import { safeRemoveTodoLines } from "./writer";
 
 export const PipelineItemKindSchema = z.enum([
@@ -76,7 +78,9 @@ export type UndoRefusalReason = z.infer<typeof UndoRefusalReasonSchema>;
 export const ActivityEntrySchema = z.object({
   storedEventId: z.string(),
   itemId: z.string(),
-  kind: PipelineItemKindSchema,
+  kind: PipelineItemKindSchema.or(z.enum(["todo.set", "todo.delete", "todo.meta", "wish.set", "wish.delete", "wish.meta"])),
+  changes: z.array(FieldChangeSchema).optional(),
+  savedAt: z.string().optional(),
   file: z.string(),
   text: z.string(),
   status: z.string().nullable(),
@@ -95,7 +99,7 @@ export const ActivityGroupSchema = z.object({
   projectName: z.string(),
   projectRoot: z.string(),
   source: z.object({
-    kind: z.enum(["meeting", "thread"]),
+    kind: z.enum(["meeting", "thread", "manual", "agent", "ai"]),
     id: z.string(),
     noteId: z.number().int().optional(),
     title: z.string().nullable(),
@@ -197,6 +201,7 @@ export const ActivityUndoResponseSchema = z.object({
 export type ActivityUndoResponse = z.infer<typeof ActivityUndoResponseSchema>;
 
 export type ActivityApiOptions = {
+  wishAliases?: (projectId: string) => ReadonlyMap<string, string>;
   db: Database;
   registry: ProjectRegistry;
   locks: ProjectLocks;
@@ -210,6 +215,7 @@ export type ActivityApiOptions = {
 type PipelineItem = Extract<LogItem, { kind: PipelineItemKind }>;
 
 type SettlementRow = {
+  payload_json?: string;
   rowid: number;
   project_id?: string;
   stored_event_id?: string | null;
@@ -222,7 +228,14 @@ type SettlementRow = {
   reason: string | null;
 };
 
+// Both the feed and Undo must ignore only proven note-only edits when restoring a wish status.
+const noteOnly = `(a.source_kind = 'app' AND a.item_kind = 'wish.set'
+  AND json_array_length(a.payload_json, '$.changes') > 0
+  AND NOT EXISTS (SELECT 1 FROM json_each(a.payload_json, '$.changes') c
+    WHERE json_extract(c.value, '$.field') IS NOT 'note'))`;
+
 type ActiveAppliedRow = {
+  note_only: number | null;
   item_id: string;
   stored_event_id: string | null;
   source_kind: string;
@@ -480,11 +493,13 @@ export function createActivityApi(options: ActivityApiOptions) {
     storedEventId: string,
     itemId: string,
     appliedRow: SettlementRow,
+    restoringStatus: boolean,
   ): { source_kind: string } | null {
     return db
       .query<{ source_kind: string }, [string, string, string, string, string, number]>(
         `SELECT a.source_kind FROM activity_events a
-         WHERE a.project_id = ? AND a.item_id = ? AND a.type = 'applied'
+         WHERE a.project_id = ? AND a.item_id = ? AND a.type = 'applied' AND a.item_kind NOT IN ('wish.meta', 'todo.meta')
+           ${restoringStatus ? `AND (${noteOnly}) IS NOT TRUE` : ""}
            AND (a.stored_event_id IS NULL OR a.stored_event_id != ?)
            AND (a.ts > ? OR (a.ts = ? AND a.rowid > ?))
            AND NOT EXISTS (
@@ -574,13 +589,15 @@ export function createActivityApi(options: ActivityApiOptions) {
     storedEventId: string,
     itemId: string,
     appliedRow: SettlementRow,
+    restoringStatus: boolean,
     cache?: EligibilityCache,
   ): { source_kind: string } | null {
     const byItem = cache?.activeAppliedByProject.get(projectId);
-    if (!byItem) return findLaterAppliedEvent(projectId, storedEventId, itemId, appliedRow);
+    if (!byItem) return findLaterAppliedEvent(projectId, storedEventId, itemId, appliedRow, restoringStatus);
     const rows = byItem.get(itemId);
     if (!rows || rows.length === 0) return null;
     for (const row of rows) {
+      if (restoringStatus && row.note_only) continue;
       if (row.stored_event_id !== null && row.stored_event_id === storedEventId) continue;
       if (row.ts > appliedRow.ts || (row.ts === appliedRow.ts && row.rowid > appliedRow.rowid)) {
         return { source_kind: row.source_kind };
@@ -602,7 +619,7 @@ export function createActivityApi(options: ActivityApiOptions) {
     if (undoneRow) return { ok: false, reason: "already_undone" };
     if (!appliedRow) return { ok: false, reason: "not_applied" };
 
-    const later = findLaterAppliedCached(projectId, storedEventId, item.id, appliedRow, cache);
+    const later = findLaterAppliedCached(projectId, storedEventId, item.id, appliedRow, item.kind === "wish.status", cache);
     if (later) {
       return {
         ok: false,
@@ -754,6 +771,56 @@ export function createActivityApi(options: ActivityApiOptions) {
     return { entries: allEntries.filter((entry) => matchedIds.has(entry.id)), filtered: true };
   }
 
+  function appActor(session?: string | null) {
+    return session?.startsWith("pa-agent-") ? "agent" : session?.startsWith("pa-ai-") ? "ai" : "manual";
+  }
+
+  function itemHistory(root: string, kind: "wish" | "todo", itemId: string, includeSubprojects = true) {
+    const { entries } = resolveFilteredProjects({ projectRoot: root, includeSubprojects: false });
+    if (entries.length !== 1 || !root.trim()) return [];
+    const project = entries[0]!;
+    const projects = kind === "wish" && includeSubprojects ? resolveFilteredProjects({ projectId: project.id }).entries : entries;
+    for (const entry of projects) {
+      syncProjectLogToIndex(db, entry.id, canonicalizePath(entry.root, homeDir), options.allowedRoots(), homeDir, now());
+    }
+    const linkedIds = [itemId];
+    if (kind === "wish") {
+      for (const [alias, survivor] of options.wishAliases?.(project.id) ?? []) {
+        if (survivor === itemId) linkedIds.push(alias);
+      }
+    }
+    const related = kind === "wish" ? `OR (project_id IN (${projects.map(() => "?").join(",")})
+      AND json_type(payload_json, '$.relatedWishIds') = 'array'
+      AND EXISTS (SELECT 1 FROM json_each(payload_json, '$.relatedWishIds') WHERE value IN (SELECT value FROM json_each(?))))` : "";
+    const rows = db.query<{ payload_json: string; project_id: string }, string[]>(`
+      SELECT project_id, payload_json FROM activity_events
+      WHERE migrated = 0 AND type IN ('applied', 'undone')
+        AND ((project_id = ? AND item_id = ? AND (item_kind GLOB ? OR item_kind = ?)) ${related})
+      ORDER BY ts DESC, rowid DESC
+    `).all(project.id, itemId, kind + ".*", kind, ...(related ? [...projects.map(p => p.id), JSON.stringify(linkedIds)] : []));
+    return rows.flatMap(row => {
+      const parsed = ActivityEventSchema.safeParse(JSON.parse(row.payload_json));
+      if (!parsed.success) return [];
+      const event = parsed.data;
+      if (event.type !== "applied" && event.type !== "undone") return [];
+      const src = event.source;
+      const undo = event.type === "undone" && event.reason === "user_undo";
+      const linked = row.project_id !== project.id || event.itemId !== itemId || (kind === "wish" &&
+        (event.type === "applied" ? event.kind : event.itemKind)?.startsWith("todo"));
+      return [{
+        id: event.eventId, itemId, ts: event.ts,
+        kind: linked ? "wish.links" : event.type === "applied" ? event.kind : undo || !event.reason ? "undo" : kind + ".delete",
+        text: event.text ?? null, status: event.type === "applied" ? event.status ?? null : event.restoredStatus ?? null,
+        source: src.kind, actor: undo ? "manual" : src.kind === "app" ? appActor(src.session) : src.kind,
+        title: src.kind === "thread" || src.kind === "meeting" ? src.title ?? null : null,
+        link: src.kind === "thread" ? src.link : src.kind === "meeting" ? `pa-meeting://${src.noteId}` : undefined,
+        sourceId: src.kind === "thread" || src.kind === "meeting" ? sourceIdOf(src) : undefined,
+        ...(linked ? { relatedTodoId: event.itemId } : {}),
+        changes: linked ? event.changes?.filter(c => c.field === "links" || c.field === "coverage") : event.changes,
+      }];
+    });
+  }
+
   function listActivity(params?: ListActivityParams): ActivityResponse {
     const rawLimit = params?.limit ?? DEFAULT_ACTIVITY_LIMIT;
     const limit = Number.isFinite(rawLimit)
@@ -789,7 +856,8 @@ export function createActivityApi(options: ActivityApiOptions) {
       occurredAt: string;
       ts: string;
       eventId: string;
-      stored: StoredEvent;
+      stored: StoredEvent | null;
+      manual?: ActivityGroup;
       pipelineItems: PipelineItem[];
     };
     const validCandidates: StoredCandidate[] = [];
@@ -798,7 +866,8 @@ export function createActivityApi(options: ActivityApiOptions) {
 
     // Fetch keyset-paginated stored rows using partial feed indexes until limit + 1 valid groups are collected or SQL is exhausted.
     while (validCandidates.length < limit + 1) {
-      const clauses: string[] = ["type = 'stored'", "migrated = 0", "source_kind IN ('meeting', 'thread')"];
+      const clauses: string[] = ["migrated = 0", `((type = 'stored' AND source_kind IN ('meeting', 'thread'))
+        OR (source_kind = 'app' AND type IN ('applied', 'undone')))`];
       const bindings: (string | number)[] = [];
       if (filterProjectIds) {
         if (filterProjectIds.length === 1) {
@@ -840,9 +909,32 @@ export function createActivityApi(options: ActivityApiOptions) {
         if (!projectById.has(row.project_id)) continue;
         let stored: StoredEvent;
         try {
-          const parsed = StoredEventSchema.safeParse(JSON.parse(row.payload_json));
+          const parsed = ActivityEventSchema.safeParse(JSON.parse(row.payload_json));
           if (!parsed.success) continue;
-          stored = parsed.data;
+          const event = parsed.data;
+          if ((event.type === "applied" || event.type === "undone") && event.source.kind === "app") {
+            const project = projectById.get(row.project_id)!;
+            const kind = ActivityEntrySchema.shape.kind.safeParse(event.type === "applied" ? event.kind :
+              event.itemKind === "wish" ? "wish.delete" : event.itemKind === "todo" ? "todo.delete" : undefined);
+            if (!kind.success) continue;
+            const actor = appActor(event.source.session);
+            const manual: ActivityGroup = {
+              id: event.eventId, projectId: project.id, projectRoot: project.root, projectName: project.name, ts: event.ts,
+              source: { kind: actor, id: actor, occurredAt: event.ts, title: null, link: null },
+              items: [{
+                storedEventId: event.eventId, itemId: event.itemId, file: event.file ?? "", kind: kind.data,
+                text: event.text ?? event.itemId, changes: event.changes, savedAt: event.ts,
+                status: event.type === "applied" ? event.status ?? null : null,
+                fromStatus: event.changes?.find(c => c.field === "status")?.before ?? null,
+                outcome: "applied", quote: null, reason: null, canUndo: false, undoRefusalReason: null,
+              }],
+            };
+            validCandidates.push({ projectId: project.id, occurredAt, ts: event.ts, eventId: event.eventId, stored: null, pipelineItems: [], manual });
+            if (validCandidates.length >= limit + 1) break;
+            continue;
+          }
+          if (event.type !== "stored") continue;
+          stored = event;
         } catch {
           continue;
         }
@@ -873,6 +965,7 @@ export function createActivityApi(options: ActivityApiOptions) {
     const storedIdsByProject = new Map<string, Set<string>>();
     const itemIdsByProject = new Map<string, Set<string>>();
     for (const candidate of pageCandidates) {
+      if (candidate.manual) continue;
       if (!maps.has(candidate.projectId)) {
         maps.set(candidate.projectId, registry.effectiveMap(candidate.projectId) ?? null);
       }
@@ -893,7 +986,7 @@ export function createActivityApi(options: ActivityApiOptions) {
       const placeholders = storedIds.map(() => "?").join(", ");
       const rows = db
         .query<SettlementRow, string[]>(
-          `SELECT rowid, project_id, stored_event_id, event_id, ts, type, item_id, item_kind, text, reason
+          `SELECT rowid, project_id, stored_event_id, event_id, ts, type, item_id, item_kind, text, reason, payload_json
            FROM activity_events
            WHERE project_id = ? AND stored_event_id IN (${placeholders}) AND type IN ('applied', 'skipped', 'undone')
            ORDER BY rowid ASC`,
@@ -921,9 +1014,9 @@ export function createActivityApi(options: ActivityApiOptions) {
 
         const activeRows = db
           .query<ActiveAppliedRow, string[]>(
-            `SELECT a.item_id, a.stored_event_id, a.source_kind, a.ts, a.rowid
+            `SELECT a.item_id, a.stored_event_id, a.source_kind, a.ts, a.rowid, ${noteOnly} AS note_only
              FROM activity_events a
-             WHERE a.project_id = ? AND a.item_id IN (${itemPlaceholders}) AND a.type = 'applied'
+             WHERE a.project_id = ? AND a.item_id IN (${itemPlaceholders}) AND a.type = 'applied' AND a.item_kind NOT IN ('wish.meta', 'todo.meta')
                AND NOT EXISTS (
                  SELECT 1 FROM activity_events u
                  WHERE u.project_id = a.project_id AND u.type = 'undone'
@@ -957,6 +1050,10 @@ export function createActivityApi(options: ActivityApiOptions) {
       const project = projectById.get(candidate.projectId);
       if (!project) continue;
       const { stored, pipelineItems } = candidate;
+      if (!stored) {
+        if (candidate.manual) groups.push(candidate.manual);
+        continue;
+      }
       const settlements = settlementsByKey.get(`${candidate.projectId}\0${stored.eventId}`) ?? [];
       const { applied: appliedByKey, skipped: skippedByKey, undone: undoneByKey } = indexSettlementRows(settlements);
       const map = maps.get(candidate.projectId) ?? null;
@@ -987,6 +1084,8 @@ export function createActivityApi(options: ActivityApiOptions) {
           value === "reopened" ? "open" : (value ?? null);
         return {
           storedEventId: stored.eventId,
+          savedAt: appliedRow?.ts,
+          changes: appliedRow?.payload_json ? JSON.parse(appliedRow.payload_json).changes : undefined,
           itemId: item.id,
           kind: item.kind,
           file: item.file,
@@ -1252,7 +1351,10 @@ export function createActivityApi(options: ActivityApiOptions) {
 
         const appliedRow = lookupSettlement(appliedByKey, item);
         const undoneDetailText = item.kind === "wish.detail" ? (appliedRow?.text ?? item.text) : undefined;
+        const delta = item.kind === "progress.add" ? undefined :
+          workChanges(item.kind.startsWith("wish.") ? "wish" : "todo", fileContent, nextContent).find(r => r.itemId === item.id);
         const undoneEvent: ActivityEvent = {
+          changes: delta?.changes, relatedWishIds: delta?.relatedWishIds,
           v: 1,
           eventId: randomUUID(),
           type: "undone",
@@ -1294,5 +1396,5 @@ export function createActivityApi(options: ActivityApiOptions) {
     });
   }
 
-  return { listActivity, undoActivity };
+  return { listActivity, itemHistory, undoActivity };
 }

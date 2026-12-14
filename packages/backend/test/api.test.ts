@@ -276,7 +276,7 @@ describe("pa.sock API", () => {
     expect(await stale.json()).toEqual({ error: "stale" });
     const added = await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision, edit: { type: "add", sectionLine: null, status: "partly", text: "by hand" } });
     expect(added.status).toBe(200);
-    expect(readFileSync(join(dir, WISHES_FILE), "utf8")).toContain("- 🟡 by hand\n");
+    expect(readFileSync(join(dir, WISHES_FILE), "utf8")).toMatch(/- 🟡 by hand <!-- pa id=[0-9a-f]{8} -->\n/);
     expect((await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "set", line: 1, textMd: "nope", status: "done" } })).status).toBe(409);
     expect((await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "add", sectionLine: null, status: "bad", text: "x" } })).status).toBe(400);
     expect(await (await h.call(path)).json()).toMatchObject({ projects: [{ editing: true, manual: false }] });
@@ -1013,10 +1013,12 @@ describe("whole-file sheet writes", () => {
     const ok = await send({});
     expect(ok.status).toBe(200);
     const written = readFileSync(file, "utf8");
-    expect(written).toBe("- [x] Ship it <!-- pa id=ship0001 -->\r\n- [ ] New task\r\n");
+    const newId = /New task <!-- pa id=([0-9a-f]{8}) -->/.exec(written)?.[1];
+    expect(newId).toBeTruthy();
+    expect(written).toBe(`- [x] Ship it <!-- pa id=ship0001 -->\r\n- [ ] New task <!-- pa id=${newId} -->\r\n`);
     const next = (await list()).projects[0]!.revision;
-    expect(await ok.json()).toEqual({ revision: next });
-    const again = await send({ revision: next });
+    expect(await ok.json()).toEqual({ revision: next, text: written });
+    const again = await send({ revision: next, text: written });
     expect([again.status, await again.json()]).toEqual([200, { revision: next }]);
     expect(h.changed).toEqual([["todos"]]);
 
@@ -1024,7 +1026,7 @@ describe("whole-file sheet writes", () => {
     expect(events).toEqual(expect.arrayContaining([
       expect.objectContaining({ type: "stored", source: expect.objectContaining({ kind: "app", session }), items: [
         { id: "ship0001", kind: "todo.set", file: ".todos/README.md", text: "Ship it", done: true, status: "done" },
-        { id: expect.any(String), kind: "todo.set", file: ".todos/README.md", text: "New task" },
+        { id: newId, kind: "todo.set", file: ".todos/README.md", text: "New task" },
       ] }),
       expect.objectContaining({ type: "applied", itemId: "ship0001", kind: "todo.set", status: "done" }),
     ]));
@@ -1046,9 +1048,10 @@ describe("whole-file sheet writes", () => {
     expect(h.changed).toEqual([]);
     const created = await send({});
     expect(created.status).toBe(200);
-    const { revision } = (await created.json()) as { revision: string };
-    expect((await send({ revision })).status).toBe(200);
-    expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).toBe(text);
+    const { revision, text: stamped } = (await created.json()) as { revision: string; text: string };
+    expect(stamped).toMatch(/^# Chat wishes\n\n## Wishes\n\n- ⬜ first <!-- pa id=[0-9a-f]{8} -->\n$/);
+    expect((await send({ revision, text: stamped })).status).toBe(200);
+    expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).toBe(stamped);
     const listed = (await (await h.call("/api/chat-wishes")).json()) as { projects: { root: string; list: { revision: string } }[] };
     expect(listed.projects.find((project) => project.root === root)?.list.revision).toBe(revision);
     const stale = await send({ text: `${text}- ⬜ second\n` });
@@ -1125,14 +1128,19 @@ describe("whole-file sheet writes", () => {
     const revision = async () => ((await (await h.call("/api/todos")).json()) as { projects: { revision: string }[] }).projects[0]!.revision;
     const save = async (session: string, text: string) =>
       (await h.send("POST", "/api/todos/file", { root: realpathSync(h.alpha), session, revision: await revision(), text })).status;
-    const batches = () => readdirSync(join(h.alpha, ".personal-assistant", "history")).length;
+    const batches = () => readdirSync(join(h.alpha, ".personal-assistant", "history")).filter(name => name !== "pre-adoption").length;
     expect((await h.send("POST", "/api/todos/edit/begin", { session: "sheet-pa-1" })).status).toBe(200);
     expect(await save("sheet-pa-1", "- [x] A\n")).toBe(200);
-    expect(await save("sheet-pa-1", "- [x] A\n- [ ] B\n")).toBe(200);
-    expect([readFileSync(file, "utf8"), batches()]).toEqual(["- [x] A\n- [ ] B\n", 1]);
+    const stamped = readFileSync(file, "utf8");
+    expect(stamped).toMatch(/^- \[x\] A <!-- pa id=[0-9a-f]{8} -->\n$/);
+    expect(await save("sheet-pa-1", stamped + "- [ ] B\n")).toBe(200);
+    const saved = readFileSync(file, "utf8");
+    expect(saved).toStartWith(stamped);
+    expect(saved.slice(stamped.length)).toMatch(/^- \[ \] B <!-- pa id=[0-9a-f]{8} -->\n$/);
+    expect(batches()).toBe(1);
     expect((await h.send("POST", "/api/todos/edit/end", { session: "sheet-pa-1" })).status).toBe(200);
     expect((await h.send("POST", "/api/todos/edit/begin", { session: "sheet-pa-2" })).status).toBe(200);
-    expect(await save("sheet-pa-2", "- [x] A\n")).toBe(200);
+    expect(await save("sheet-pa-2", stamped)).toBe(200);
     expect(batches()).toBe(2);
   }, 30_000);
 });

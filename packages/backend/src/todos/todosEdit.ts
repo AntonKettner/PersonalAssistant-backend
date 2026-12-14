@@ -1,5 +1,6 @@
 import { type TodoEdit, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
+import { workChanges, type WorkChange } from "../core/workChanges";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { formatPaMarker, generateItemId, markerCategory, markerSnooze, snoozeTokenValue, spliceMarkerTokens, withMarkerTokens } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
@@ -440,7 +441,9 @@ export type TodoEditAdoptOptions = {
 
 export type TodoEditAppliedInfo = {
   itemId: string;
-  kind: "todo.add" | "todo.set" | "todo.delete";
+  kind: "todo.add" | "todo.set" | "todo.delete" | "todo.meta";
+  changes?: WorkChange["changes"];
+  relatedWishIds?: string[];
   text: string;
   status?: TodoStatus;
   done?: boolean;
@@ -458,6 +461,7 @@ export function writeTodoEdit(
     prepare?: () => void;
     beforeWrite?: (temp: string) => void;
     adopt?: TodoEditAdoptOptions;
+    strictRevision?: boolean;
     snapshots?: RevisionSnapshots;
     beforeWriteLog?: (planned: TodoEditAppliedInfo) => void;
     onWriteAborted?: (planned: TodoEditAppliedInfo) => void;
@@ -475,6 +479,7 @@ export function writeTodoEdit(
   let effectiveEdit: TodoEdit = edit;
   const wholeMatch = todosRevision(listed, file.text) === revision;
   if (!wholeMatch) {
+    if (options?.strictRevision) return "stale";
     if (edit.type === "set" || edit.type === "delete") {
       let resolvedLine: number | null = null;
       // 1. Check direct per-item revision hash against current tasks with a stable marker ID (unmarked tasks require whole-file revision or unique snapshot).
@@ -607,6 +612,11 @@ export function writeTodoEdit(
               ...(setStatusChanged ? { status: nextSetStatus, done: nextSetStatus === "done" } : {}),
             };
 
+    const change = workChanges("todo", file.text, next, { target: effectiveEdit })[0];
+    if (change) {
+      plannedInfo.changes = change.changes;
+      plannedInfo.relatedWishIds = change.relatedWishIds;
+    }
     options?.prepare?.();
     if (needsSnapshot && options?.adopt) {
       const canonicalRoot = canonicalizePath(options.adopt.projectRoot, options.adopt.homeDir);

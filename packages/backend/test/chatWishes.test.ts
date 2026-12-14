@@ -746,6 +746,18 @@ describe("chat wishes editing", () => {
     return t.wishes.editWish(root, session, revision, edit);
   };
 
+  test("an edit whose text parses away is refused instead of dropping the wish", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, list);
+    const wishes = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap((section) => section.wishes);
+    const before = read(t.root);
+    expect(edit(t.root, { type: "set", line: 5, textMd: "record meetings", text: "✅" } as WishEdit)).toBe("unsupported");
+    expect(edit(t.root, { type: "add", sectionLine: null, text: "✅", status: "open" } as WishEdit)).toBe("unsupported");
+    expect(wishes().map((w) => w.textMd)).toEqual(["record meetings", "name speakers", "ship it"]);
+    expect(read(t.root).replace(/ <!-- pa[^>]*-->/g, "")).toBe(before);
+  });
+
   test("a wish PA wrote keeps its AI mark through a status change and loses it when the headline is reworded", async () => {
     const t = setup({ reply: (prompt) => [wishAddItem(prompt, "Show a checkmark in the export")] });
     const edit = editor(t);
@@ -811,6 +823,8 @@ describe("chat wishes editing", () => {
     expect(wishes().map((wish) => wish.derivedFrom ?? null)).toEqual([null, null]);
   });
 
+  const visible = (text: string) => text.replace(/ <!-- pa id=[a-f0-9]{8} -->/g, "");
+
   test("an edit pauses merging until every editor is done, and incoming messages keep queueing", async () => {
     const t = setup({ reply: () => "# Chat wishes\n\n## Meetings\n\n- ⬜ record meetings\n- 🟡 name speakers\n- ⬜ new wish\n" });
     const edit = editor(t);
@@ -831,7 +845,7 @@ describe("chat wishes editing", () => {
     await t.wishes.fold();
     expect(t.prompts.length).toBe(0);
     expect(t.wishes.requestFold(t.root)).toBe("editing");
-    expect(read(t.root)).toContain("- ✅ record meetings\n  - detail\n");
+    expect(visible(read(t.root))).toContain("- ✅ record meetings\n  - detail\n");
 
     t.wishes.endEdit(t.root, "session-1");
     t.wishes.endEdit(t.root, "unknown");
@@ -869,13 +883,13 @@ describe("chat wishes editing", () => {
     const edit = editor(t);
     write(t.root, "## Work\n\n- ⬜ a\n\n## Waiting on the user\n\n- ⬜ decide\n");
     expect(edit(t.root, { type: "add", sectionLine: null, status: "partly", text: "b" })).toBe("ok");
-    expect(read(t.root)).toBe("## Work\n\n- ⬜ a\n- 🟡 b\n\n## Waiting on the user\n\n- ⬜ decide\n");
+    expect(visible(read(t.root))).toBe("## Work\n\n- ⬜ a\n- 🟡 b\n\n## Waiting on the user\n\n- ⬜ decide\n");
     t.tick(1000);
     expect(edit(t.root, { type: "add", sectionLine: null, status: "open", text: "c" })).toBe("ok");
     expect(readdirSync(join(t.root, WISHES_DIR, "history")).length).toBe(1);
     write(t.root, "# Chat wishes\n\n# Waiting on the user\n\n- ⬜ decide\n");
     expect(edit(t.root, { type: "add", sectionLine: null, status: "open", text: "d" })).toBe("ok");
-    expect(read(t.root)).toBe("# Chat wishes\n\n## Wishes\n\n- ⬜ d\n\n# Waiting on the user\n\n- ⬜ decide\n");
+    expect(visible(read(t.root))).toBe("# Chat wishes\n\n## Wishes\n\n- ⬜ d\n\n# Waiting on the user\n\n- ⬜ decide\n");
     expect(t.project()?.list.sections[0]?.wishes[0]).toMatchObject({ textMd: "d", waitingOnUser: false });
   });
 
@@ -920,8 +934,8 @@ describe("chat wishes editing", () => {
     await first;
     await eventually(() => {
       expect(t.prompts.length).toBe(2);
-      expect(read(t.root)).toContain("- ✅ record meetings");
-      expect(read(t.root)).toContain("from the model");
+      expect(visible(read(t.root))).toContain("- ✅ record meetings");
+      expect(visible(read(t.root))).toContain("from the model");
     });
     expect(t.prompts[1]).toContain("done | record meetings");
   });
@@ -939,13 +953,13 @@ describe("chat wishes editing", () => {
     write(t.root, list);
     const old = t.project()?.list.revision ?? null;
     expect(edit(t.root, { type: "set", line: 7, textMd: "name speakers", text: "name every speaker" })).toBe("ok");
-    expect(read(t.root)).toContain("- 🟡 name every speaker\n");
+    expect(visible(read(t.root))).toContain("- 🟡 name every speaker\n");
     expect(t.wishes.editWish(t.root, "session-1", old, { type: "delete", line: 5, textMd: "record meetings" })).toBe("stale");
     expect(edit(t.root, { type: "set", line: 7, textMd: "name speakers", status: "done" })).toBe("stale");
     expect(edit(t.root, { type: "add", sectionLine: 3, status: "open", text: "  export\nnotes " })).toBe("ok");
-    expect(read(t.root)).toContain("- 🟡 name every speaker\n- ⬜ export notes\n\n## Later");
+    expect(visible(read(t.root))).toContain("- 🟡 name every speaker\n- ⬜ export notes\n\n## Later");
     expect(edit(t.root, { type: "delete", line: 5, textMd: "record meetings" })).toBe("ok");
-    expect(read(t.root)).toContain("## Meetings\n\n- 🟡 name every speaker\n");
+    expect(visible(read(t.root))).toContain("## Meetings\n\n- 🟡 name every speaker\n");
     expect(readdirSync(join(t.root, WISHES_DIR, "history")).length).toBeGreaterThan(0);
   });
 
@@ -955,7 +969,7 @@ describe("chat wishes editing", () => {
     write(t.root, "## A\n\n- ⬜ first\ncontinued\n - ✅ second\n- ⬜ third\n");
     expect(t.project()?.list.sections[0]?.wishes.map((wish) => wish.line)).toEqual([3, 5, 6]);
     expect(edit(t.root, { type: "delete", line: 3, textMd: "first\ncontinued" })).toBe("ok");
-    expect(read(t.root)).toBe("## A\n\n - ✅ second\n- ⬜ third\n");
+    expect(visible(read(t.root))).toBe("## A\n\n - ✅ second\n- ⬜ third\n");
   });
 
   test("reopened markers and bold-wrapped bullets", () => {
@@ -963,7 +977,7 @@ describe("chat wishes editing", () => {
     const edit = editor(t);
     write(t.root, "## A\n\n- ✅ came back 🔁\n- **✅ fancy**\n- ✅ First. 🔁 Second\n");
     expect(edit(t.root, { type: "set", line: 3, textMd: "came back 🔁", status: "partly" })).toBe("ok");
-    expect(read(t.root)).toContain("- 🟡 came back\n");
+    expect(visible(read(t.root))).toContain("- 🟡 came back\n");
     expect(edit(t.root, { type: "set", line: 4, textMd: "**fancy**", status: "open" })).toBe("unsupported");
     expect(edit(t.root, { type: "set", line: 5, textMd: "First. 🔁 Second", status: "done" })).toBe("ok");
     expect(t.project()?.list.sections[0]?.wishes[2]).toMatchObject({ status: "done", textMd: "First. Second" });
@@ -982,7 +996,7 @@ describe("chat wishes editing", () => {
     const added = t.wishes.snapshot().projects.find((project) => project.root === extra);
     expect(added).toMatchObject({ name: "Extra one", manual: true, list: { state: "missing", revision: null } });
     expect(edit(extra, { type: "add", sectionLine: null, status: "open", text: "first" })).toBe("ok");
-    expect(read(extra)).toBe("# Chat wishes\n\n## Wishes\n\n- ⬜ first\n");
+    expect(visible(read(extra))).toBe("# Chat wishes\n\n## Wishes\n\n- ⬜ first\n");
     await t.wishes.capture();
     expect(existsSync(join(extra, WISHES_DIR, CACHE_FILE))).toBe(false);
     expect(t.wishes.removeProject(t.root)).toBe(false);
@@ -1134,10 +1148,10 @@ describe("chat wishes editing", () => {
     write(t.root, noFinalNl);
     const staleRev = t.project()?.list.revision ?? null;
     expect(edit(t.root, { type: "set_sub", line: 3, textMd: "Wish", subLine: 4, current: "First", text: "First v2" })).toBe("ok");
-    expect(read(t.root)).toBe("## Core\n\n- ⬜ Wish\n  - First v2\n  - Second");
+    expect(visible(read(t.root))).toBe("## Core\n\n- ⬜ Wish\n  - First v2\n  - Second");
     expect(t.wishes.editWish(t.root, "session-1", staleRev, { type: "delete_sub", line: 3, textMd: "Wish", subLine: 5, current: "Second" })).toBe("stale");
     expect(edit(t.root, { type: "delete_sub", line: 3, textMd: "Wish", subLine: 5, current: "Second" })).toBe("ok");
-    expect(read(t.root)).toBe("## Core\n\n- ⬜ Wish\n  - First v2\n");
+    expect(visible(read(t.root))).toBe("## Core\n\n- ⬜ Wish\n  - First v2\n");
   });
 });
 
@@ -1170,8 +1184,8 @@ describe("chat wishes whole-file write", () => {
     expect(readFileSync(path(t.root), "utf8")).toBe(old);
 
     const result = t.wishes.writeWishesFile(t.root, "session-1", revision, text);
-    expect(readFileSync(path(t.root), "utf8")).toBe("\uFEFF# Chat wishes\r\n\r\n## Meetings\r\n\r\n- ✅ record meetings <!-- pa id=wish0001 -->\r\n- ⬜ new wish\r\n");
-    expect(result).toEqual({ ok: true, revision: t.project()?.list.revision ?? "" });
+    expect(readFileSync(path(t.root), "utf8").replace(/ <!-- pa id=[a-f0-9]{8} -->/g, "")).toBe("\uFEFF# Chat wishes\r\n\r\n## Meetings\r\n\r\n- ✅ record meetings <!-- pa id=wish0001 -->\r\n- ⬜ new wish\r\n");
+    expect(result).toEqual({ ok: true, revision: t.project()?.list.revision ?? "", text: readFileSync(path(t.root), "utf8") });
     const events = t.db.query("SELECT type, item_id, reason, payload_json FROM activity_events ORDER BY ts, type").all() as {
       type: string; item_id: string; reason: string | null; payload_json: string;
     }[];
@@ -1192,6 +1206,6 @@ describe("chat wishes whole-file write", () => {
     expect(t.wishes.requestFold(t.root)).toBe("editing");
     await t.wishes.fold();
     expect(t.prompts.length).toBe(0);
-    expect(readFileSync(path(t.root), "utf8")).toBe("# Chat wishes\n\n## Meetings\n\n- ✅ record meetings\n");
+    expect(readFileSync(path(t.root), "utf8").replace(/ <!-- pa id=[a-f0-9]{8} -->/g, "")).toBe("# Chat wishes\n\n## Meetings\n\n- ✅ record meetings\n");
   });
 });
