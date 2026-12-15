@@ -19,7 +19,7 @@ import {
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical, withCanonicalMemo } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts, wasDeletedFrom } from "../core/activityIndex";
+import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts, canRestoreRun } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityCursorError,
@@ -317,7 +317,8 @@ export function createApi(deps: ApiDeps) {
       return await work();
     } catch (error) {
       if (error instanceof ThreadsError) {
-        throw new HttpError(error.status, error.status === 404 ? "NOT_FOUND" : error.status === 409 ? "CONFLICT" : "UNAVAILABLE", error.message);
+        const code = ({ 403: "SANDBOXED", 404: "NOT_FOUND", 409: "CONFLICT", 503: "UNAVAILABLE" } as const)[error.status];
+        throw new HttpError(error.status, code, error.message);
       }
       throw error;
     }
@@ -401,7 +402,7 @@ export function createApi(deps: ApiDeps) {
     if (info.kind === "todo.add") {
       return { id: info.itemId, kind: "todo.add", file, text: info.text, ...(info.status && info.status !== "open" ? { status: info.status } : {}), noteId: info.noteId };
     }
-    if (info.kind === "todo.delete") return { id: info.itemId, kind: "todo.delete", file, text: info.text };
+    if (info.kind === "todo.delete" || info.kind === "todo.restore") return { id: info.itemId, kind: info.kind, file, text: info.text };
     return { id: info.itemId, kind: "todo.set", file, text: info.text, done: info.done, ...(info.status ? { status: info.status } : {}) };
   }
   // Counts each raw pa marker id per listed to-do file, before parsing makes copied ids unique.
@@ -923,6 +924,7 @@ export function createApi(deps: ApiDeps) {
                 file: resolved.relPath,
                 text: info.text,
                 ...(status !== undefined ? { status } : {}),
+                ...(info.run ? { run: info.run } : {}),
               };
               appendLogEvents(project.root, project.projectId, resolved.roots, [appliedEvent], homeDir);
               indexLogEvents(db, project.projectId, [appliedEvent]);
@@ -973,7 +975,7 @@ export function createApi(deps: ApiDeps) {
               }
               : {}),
             snapshots: revisionSnapshots,
-            restorable: (id) => wasDeletedFrom(db, project.projectId, id, resolved.relPath),
+            restorable: (id, run) => canRestoreRun(db, project.projectId, id, resolved.relPath, run),
             adopt: {
               projectRoot: project.root, projectId: project.projectId, allowedRoots: resolved.roots, relPath: resolved.relPath, homeDir,
               existingIds: getProjectKnownIds(db, project.projectId),
@@ -996,7 +998,7 @@ export function createApi(deps: ApiDeps) {
                 const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
                 return {
                   v: 1, eventId: crypto.randomUUID(), type: "applied", ts, storedEventId: info.kind === "todo.meta" ? undefined : storedEventId, source, changes: info.changes, relatedWishIds: info.relatedWishIds,
-                  itemId: info.itemId, kind: info.kind, file: resolved.relPath, text: info.text, ...(status !== undefined ? { status } : {}),
+                  itemId: info.itemId, kind: info.kind, file: resolved.relPath, text: info.text, ...(status !== undefined ? { status } : {}), ...(info.run ? { run: info.run } : {}),
                 };
               }));
             },

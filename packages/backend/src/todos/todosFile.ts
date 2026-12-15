@@ -1,4 +1,4 @@
-import { applySheetOperation, type SheetOperation } from "../core/sheetOperation";
+import { applySheetOperation, type Restorable, type SheetOperation } from "../core/sheetOperation";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { adoptTodosText, rollbackPreAdoptionSnapshot } from "./adopt";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
@@ -27,7 +27,7 @@ export function writeTodosFile(
     beforeWriteLog?: (planned: TodoEditAppliedInfo[]) => void;
     onWriteAborted?: (planned: TodoEditAppliedInfo[]) => void;
     onApplied?: (info: TodoEditAppliedInfo[]) => void;
-    restorable?: (id: string) => boolean;
+    restorable?: Restorable;
   },
 ): TodosFileResult {
   let file: ReturnType<typeof readTodos>;

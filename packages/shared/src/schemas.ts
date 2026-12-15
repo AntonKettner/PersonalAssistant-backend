@@ -896,7 +896,7 @@ export type TalkbackHookPayload = z.infer<typeof TalkbackHookSchema>;
 
 export const ApiErrorSchema = z.object({
   error: z.object({
-    code: z.enum(["VALIDATION_ERROR", "FORBIDDEN", "NOT_FOUND", "CONFLICT", "PAYLOAD_TOO_LARGE", "UNAVAILABLE", "INTERNAL_ERROR"]),
+    code: z.enum(["VALIDATION_ERROR", "FORBIDDEN", "SANDBOXED", "NOT_FOUND", "CONFLICT", "PAYLOAD_TOO_LARGE", "UNAVAILABLE", "INTERNAL_ERROR"]),
     message: z.string(),
     details: z.unknown().optional(),
   }),

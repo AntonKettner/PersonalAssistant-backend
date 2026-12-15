@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { validateAndConvertThreadExtraction, type ExtractedThreadItem } from "../src/core/extractThreads";
 import { applyItemsToTodoFile, applyItemsToWishFile } from "../src/core/writer";
-import { cleanItemTitle, cleanSubPoint, dueWords, itemTextIssues } from "../src/core/itemText";
+import { cleanItemTitle, cleanSubPoint, dueDay, dueOn, dueWords, itemTextIssues, restateDue } from "../src/core/itemText";
 import { sectionHeadings, splitLinesPreservingEndings } from "../src/todos/parser";
 
 // Exact cleanups of fixed cases; owner-text, phrase and source-suffix invariants live in listText.property.test.ts.
@@ -176,4 +176,17 @@ test("a deadline is written in the due grammar the app's to-do parser reads", ()
   expect(dueWords("2026-12-21")).toBe("by 2026-12-21");
   expect(dueWords("tomorrow")).toBe("by tomorrow");
   expect(dueWords("until 2027-01-05")).toBe("until 2027-01-05");
+});
+
+test("relative deadlines become the ISO day they mean on the meeting's date", () => {
+  const tuesday = "2026-12-01T10:00:00.000Z";
+  const cases: [string, string | null][] = [
+    ["2026-12-21", "2026-12-21"], ["today", "2026-12-01"], ["by tomorrow", "2026-12-02"], ["Friday", "2026-12-04"],
+    ["this Tuesday", "2026-12-01"], ["next Monday", "2026-12-07"], ["Monday", "2026-12-07"], ["end of week", "2026-12-06"],
+    ["next week", "2026-12-13"], ["in 3 days", "2026-12-04"], ["once approval arrives", null], ["end of Q1", null],
+  ];
+  for (const [phrase, day] of cases) expect([phrase, dueDay(phrase, tuesday)]).toEqual([phrase, day]);
+  expect(dueOn("until Friday", tuesday)).toBe("until 2026-12-04");
+  expect(dueOn("end of sprint", tuesday)).toBe("by end of sprint");
+  expect(restateDue("Ping Bob by Friday about it", "friday", tuesday)).toBe("Ping Bob by 2026-12-04 about it");
 });

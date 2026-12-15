@@ -23,7 +23,9 @@ function refuse(): never {
 }
 
 // Only reorder intact top-level siblings. The Markdown parser owns the range including child notes.
-export function applySheetOperation(existing: string, kind: "wishes" | "todos", op: SheetOperation, restorable?: (id: string) => boolean): string {
+export type Restorable = (id: string, run: readonly string[]) => boolean;
+
+export function applySheetOperation(existing: string, kind: "wishes" | "todos", op: SheetOperation, restorable?: Restorable): string {
   if ("lines" in op) return mergeItems(existing, kind, op);
   const text = existing.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const lines = text.split("\n");
@@ -82,7 +84,7 @@ function restoreRun(
   op: Extract<SheetOperation, { action: "restore" }>,
   original: { id?: string | null }[],
   items: (input: string) => { id?: string | null }[],
-  restorable?: (id: string) => boolean,
+  restorable?: Restorable,
 ): string {
   if (op.at > lines.length) refuse();
   const ids = op.run.flatMap(line => parseTrailingMarker(line).marker?.id ?? []);
@@ -91,5 +93,5 @@ function restoreRun(
   return prepareSheetText(existing, lines.join("\n"), next => {
     const parsed = items(next);
     if (ids.some(id => parsed.filter(row => row.id === id).length !== 1)) refuse();
-  }, restorable);
+  }, (id) => restorable?.(id, op.run) ?? false);
 }
