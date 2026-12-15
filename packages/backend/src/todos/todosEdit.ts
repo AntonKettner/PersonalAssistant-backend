@@ -87,7 +87,7 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
     const noteText = typeof edit.note === "string" ? oneLineNote(edit.note) : "";
     const insertedLines = noteText ? [line, `${indent}  - Note: ${noteText}`] : [line];
     const last = anchor
-      ? (anchor.outerEndLine ?? anchor.endLine) - 1
+      ? anchor.endLine - 1
       : tasks.reduce((max, task) => Math.max(max, (task.outerEndLine ?? task.endLine) - 1), -1);
     if (last < 0) {
       const gap = !source || /(?:^|\n)\r?\n$/.test(source) ? "" : source.endsWith("\n") ? newline : newline + newline;

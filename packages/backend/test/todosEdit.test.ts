@@ -90,6 +90,14 @@ describe("todo edits", () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
+  test("an add after a sub-point goes right after it, before its later siblings", () => {
+    const nested = ["- [ ] Pack bag", "  - [ ] socks", "  - [ ] shoes", "- [ ] Book train", ""].join("\n");
+    const edit = { type: "add", text: "Charger", after: { line: 2, current: "socks" } } as const;
+    const added = applyTodoEdit(nested, edit);
+    expect(added.split("\n").slice(0, 4)).toEqual(["- [ ] Pack bag", "  - [ ] socks", "  - [ ] Charger", "  - [ ] shoes"]);
+    expect(listsAsEdited(nested, added, edit)).toBe(true);
+  });
+
   test("adds after the last task outside fences, or starts a list", () => {
     expect(applyTodoEdit(file, { type: "add", text: "Call back" }).split("\n").slice(4, 7)).toEqual(["- [ ] Written by hand", "- [ ] Call back", "```"]);
     expect(applyTodoEdit("# Todos\n", { type: "add", text: "First" })).toBe("# Todos\n\n- [ ] First\n");
