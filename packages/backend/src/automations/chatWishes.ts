@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
-import { canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
+import { assertSandboxed, canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
 import { getProjectKnownIds, derivedWishFrom, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
 import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
@@ -175,6 +175,7 @@ function excludeFromGit(root: string, dirName = WISHES_DIR): void {
     if (!lstatSync(join(root, ".git"), { throwIfNoEntry: false })?.isDirectory()) return;
     if (!lstatSync(info, { throwIfNoEntry: false })?.isDirectory()) return;
     const exclude = ownFile(join(info, "exclude"));
+    assertSandboxed(exclude);
     const current = existsSync(exclude) ? readFileSync(exclude, "utf8") : "";
     if (current.split("\n").some((line) => line.trim() === `${dirName}/`)) return;
     appendFileSync(exclude, `${current && !current.endsWith("\n") ? "\n" : ""}${dirName}/\n`);

@@ -43,7 +43,7 @@ export function buildProviderEnv(options: BuildProviderEnvOptions): Record<strin
 }
 
 // Environment Electron passes to pa-backend: the provider allowlist plus named production PA variables.
-export const PA_PROCESS_ENV_ALLOWLIST = [...PROVIDER_ENV_ALLOWLIST, "PA_CONFIG_DIR", "PA_SUPERVISED", "PA_MACOS_HELPER"] as const;
+export const PA_PROCESS_ENV_ALLOWLIST = [...PROVIDER_ENV_ALLOWLIST, "PA_CONFIG_DIR", "PA_SUPERVISED", "PA_MACOS_HELPER", "PA_SANDBOX_ROOT"] as const;
 
 // Allowlisted environment for every non-provider child process PA spawns (t3, codex app-server, shells, osascript).
 export function buildChildEnv(baseEnv: Record<string, string | undefined> = process.env): Record<string, string> {
