@@ -7,7 +7,7 @@ import { type CatalogProject } from "../core/catalog";
 import { getKv, setKv } from "../core/state";
 import { type Settings } from "../core/settings";
 import { type Binding, bindRoots, defaultStateDb, threadRoots } from "./binding";
-import { T3Error, type T3Cli } from "./t3";
+import { SANDBOX_T3_MESSAGE, T3Error, type T3Cli } from "./t3";
 
 export const INDEX_TTL_MS = 30_000;
 // `thread list` carries no pending requests, so each refresh probes this many running threads in turn, in the background.
@@ -17,7 +17,7 @@ const LAST_KEY = "threads.last_target";
 const UNKNOWN_NOTICE = "May have been delivered — check Threads";
 
 export class ThreadsError extends Error {
-  constructor(readonly status: 404 | 409 | 503, message: string) {
+  constructor(readonly status: 403 | 404 | 409 | 503, message: string) {
     super(message);
   }
 }
@@ -303,6 +303,7 @@ export function createThreadService(options: {
   const t3Failure = (error: unknown) => {
     if (error instanceof ThreadsError) return error;
     const kind = error instanceof T3Error ? error.kind : "failed";
+    if (kind === "sandboxed") return new ThreadsError(403, SANDBOX_T3_MESSAGE);
     return new ThreadsError(kind === "not_running" || kind === "unavailable" || kind === "timeout" ? 503 : 409, error instanceof Error ? error.message : "T3 call failed");
   };
 

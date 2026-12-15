@@ -225,7 +225,7 @@ function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects
     },
     threads: { service, t3, available: () => cli },
   });
-  return { root, privat, alpha, gamma, dbPath, fake, service, dispatcher, events, scripts, posts, db, setCli: (value: boolean) => { cli = value; } };
+  return { root, privat, alpha, gamma, dbPath, fake, t3, service, dispatcher, events, scripts, posts, db, setCli: (value: boolean) => { cli = value; } };
 }
 
 describe("voice dispatch thread targets", () => {
@@ -413,6 +413,35 @@ test("thread API routes map service errors to HTTP codes", async () => {
   expect(await (await call("PUT", "/api/threads/voice-target", { threadId: "t-plan" })).json()).toMatchObject({ voiceTarget: { threadId: "t-plan" } });
   expect((await call("DELETE", `/api/thread-categories/${id}`)).status).toBe(200);
   expect((await call("POST", "/api/threads", { root: "/elsewhere", text: "x" })).status).toBe(404);
+});
+
+test("a sandboxed backend reads T3 but refuses every T3 write with a typed error", async () => {
+  const h = dispatchHarness({ webhook: true });
+  const saved = process.env.PA_SANDBOX_ROOT;
+  process.env.PA_SANDBOX_ROOT = join(h.root, "sandbox");
+  cleanups.push(() => {
+    if (saved === undefined) delete process.env.PA_SANDBOX_ROOT;
+    else process.env.PA_SANDBOX_ROOT = saved;
+  });
+  await h.service.refresh();
+  expect((await h.service.list()).projects.flatMap((p) => p.threads).length).toBeGreaterThan(0);
+  const handler = createApi({
+    db: h.db, settings: {} as SettingsStore, watcher: {} as OpenWhisprWatcher, dispatcher: h.dispatcher, secrets: createSecretsStore({}),
+    events: createEventHub(), homeDir: h.root, resolveCli: () => null, paBin: () => null, threads: h.service,
+  });
+  const post = (path: string, body: unknown) => handler(new Request(`http://localhost${path}`, {
+    method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
+  }), { timeout: () => {} });
+  for (const response of [await post("/api/threads/t-notes/messages", { text: "x" }), await post("/api/threads", { root: h.gamma, text: "x" })]) {
+    expect(response.status).toBe(403);
+    expect((await response.json()).error.code).toBe("SANDBOXED");
+  }
+  for (const text of ["thread login, x", "alpha: x", "anything"]) {
+    expect(await h.dispatcher.dispatch(text)).toMatchObject({ status: "rejected", message: expect.stringContaining("sandbox") });
+  }
+  await expect(h.t3.addProject(h.gamma)).rejects.toMatchObject({ kind: "sandboxed" });
+  expect(h.fake.calls().filter((call) => call.args[1] !== "list" && call.args[1] !== "show")).toEqual([]);
+  expect(h.posts).toEqual([]);
 });
 
 describe("t3 background slot", () => {

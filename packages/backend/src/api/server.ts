@@ -317,7 +317,8 @@ export function createApi(deps: ApiDeps) {
       return await work();
     } catch (error) {
       if (error instanceof ThreadsError) {
-        throw new HttpError(error.status, error.status === 404 ? "NOT_FOUND" : error.status === 409 ? "CONFLICT" : "UNAVAILABLE", error.message);
+        const code = ({ 403: "SANDBOXED", 404: "NOT_FOUND", 409: "CONFLICT", 503: "UNAVAILABLE" } as const)[error.status];
+        throw new HttpError(error.status, code, error.message);
       }
       throw error;
     }
