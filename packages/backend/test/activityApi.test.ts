@@ -554,3 +554,32 @@ test("several sub-points retain their own text without attributing the batch del
   expect(edits.map(e => e.text).sort()).toEqual(["Existing", "New"]);
   expect(edits.some(e => e.changes?.length)).toBe(false);
 });
+
+test("Undo of a delete revives the item with its original owner and clears its tombstone", () => {
+  const { db } = makeEnv();
+  const ts = "2026-12-10T00:00:00Z";
+  const thread = { kind: "thread", threadId: "th1", occurredAt: ts } as const;
+  const app = { kind: "app", session: "s", occurredAt: ts } as const;
+  const run = ["- [ ] Ship it <!-- pa id=todo0001 -->"];
+  const tombstoned = (id: string) => db.query("SELECT 1 FROM item_tombstones WHERE project_id = 'alpha' AND item_id = ?").get(id) !== null;
+  indexLogEvents(db, "alpha", [
+    { v: 1, eventId: "made", type: "stored", ts, source: thread, items: [
+      { id: "todo0001", kind: "todo.add", file: "tasks.md", text: "Ship it", quote: "ship it" },
+      { id: "wish0001", kind: "wish.add", file: "wishes.md", text: "Faster", quote: "faster" },
+    ] },
+    { v: 1, eventId: "del-t", type: "applied", ts, source: app, itemId: "todo0001", kind: "todo.delete", file: "tasks.md", text: "Ship it", run },
+    { v: 1, eventId: "del-w", type: "undone", ts, source: app, itemId: "wish0001", itemKind: "wish", file: "wishes.md", reason: "deleted_by_user", run },
+  ]);
+  for (const id of ["todo0001", "wish0001"]) {
+    expect(getIndexedItem(db, "alpha", id)?.deleted).toBe(true);
+    expect(tombstoned(id)).toBe(true);
+  }
+  indexLogEvents(db, "alpha", [
+    { v: 1, eventId: "back-t", type: "applied", ts, source: app, itemId: "todo0001", kind: "todo.restore", file: "tasks.md", text: "Ship it" },
+    { v: 1, eventId: "back-w", type: "applied", ts, source: app, itemId: "wish0001", kind: "wish.restore", file: "wishes.md", text: "Faster" },
+  ]);
+  for (const id of ["todo0001", "wish0001"]) {
+    expect(getIndexedItem(db, "alpha", id)).toMatchObject({ deleted: false, sourceKind: "thread", sourceId: "th1", ownerEventId: "made" });
+    expect(tombstoned(id)).toBe(false);
+  }
+});

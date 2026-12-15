@@ -1084,6 +1084,9 @@ describe("whole-file sheet writes", () => {
       h.send("POST", "/api/todos/file", { root, session, revision: await revision(), text: { action: "restore", at, run } });
     const forged = await restore(["- [ ] Forged <!-- pa id=fake0001 -->"]);
     expect([forged.status, await forged.json()]).toEqual([422, { error: "unsupported", reason: "new_marker" }]);
+    for (const run of [["- [x] Other words <!-- pa id=gone0001 -->", "  - Note: sub"], ["- [ ] Gone <!-- pa id=gone0001 -->"]]) {
+      expect((await restore(run)).status).toBe(422);
+    }
     expect((await restore(["- [ ] Gone <!-- pa id=gone0001 -->", "  - Note: sub"])).status).toBe(200);
     expect(readFileSync(file, "utf8")).toBe("- [ ] Keep <!-- pa id=keep0001 -->\n- [ ] Gone <!-- pa id=gone0001 -->\n  - Note: sub\n- [ ] Next <!-- pa id=next0001 -->\n");
     const twice = await restore(["- [ ] Gone <!-- pa id=gone0001 -->"], 0);
@@ -1098,9 +1101,14 @@ describe("whole-file sheet writes", () => {
     const deleted = await h.send("POST", "/api/chat-wishes/wishes", { root, session, revision: await wishRevision(), edit: { type: "delete", line: 6, textMd: "Gone" } });
     expect(deleted.status).toBe(200);
     expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).not.toContain("wgon0001");
+    const forgedWish = await h.send("POST", "/api/chat-wishes/file", { root, session, revision: await wishRevision(), text: { action: "restore", at: 5, run: ["- ✅ Done already <!-- pa id=wgon0001 -->"] } });
+    expect(forgedWish.status).toBe(422);
     const back = await h.send("POST", "/api/chat-wishes/file", { root, session, revision: await wishRevision(), text: { action: "restore", at: 5, run: ["- ⬜ Gone <!-- pa id=wgon0001 -->"] } });
     expect(back.status).toBe(200);
     expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).toBe(wishes);
+    const restores = h.db.query<{ item_id: string; item_kind: string }, []>(
+      "SELECT item_id, item_kind FROM activity_events WHERE type = 'applied' AND item_kind LIKE '%.restore' ORDER BY rowid").all();
+    expect(restores).toEqual([{ item_id: "gone0001", item_kind: "todo.restore" }, { item_id: "wgon0001", item_kind: "wish.restore" }]);
   });
 
   test("list tidy is a dry run: it proposes a diff, writes nothing, and the proposal saves through the guarded sheet write", async () => {

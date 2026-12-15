@@ -46,6 +46,23 @@ export function inFileStyle(existing: string | null, sent: string): string {
   return hadBom && out ? `${BOM}${out}` : out;
 }
 
+const plainLines = (text: string) => text.replace(/^\uFEFF/, "").split("\n").map((line) => line.replace(/\r$/, ""));
+
+// The one run of whole lines `after` lacks from `before` (BOM and CRs dropped), or null when anything else changed.
+export function deletedLines(before: string, after: string): { at: number; run: string[] } | null {
+  const a = plainLines(before);
+  const b = plainLines(after);
+  if (b.length >= a.length) return null;
+  let head = 0;
+  while (head < b.length && a[head] === b[head]) head++;
+  let tail = 0;
+  while (tail < b.length - head && a[a.length - 1 - tail] === b[b.length - 1 - tail]) tail++;
+  return head + tail === b.length ? { at: head, run: a.slice(head, a.length - tail) } : null;
+}
+
+export const sameRun = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((line, i) => line.replace(/\r$/, "") === b[i]!.replace(/\r$/, ""));
+
 const PA_COMMENT_START = /<!--[ \t]*pa(?![\w-])/gi;
 
 // Every PA comment in `text` (also malformed ones); an unclosed one runs to its line's end.

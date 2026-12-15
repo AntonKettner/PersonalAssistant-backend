@@ -1,5 +1,6 @@
 import { type Database } from "bun:sqlite";
 import {
+  ActivityEventSchema,
   AppliedEventSchema,
   normalizeQuote,
   readProjectLogIncremental,
@@ -13,6 +14,7 @@ import {
 } from "./activityLog";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { sanitizeWishIds } from "./markers";
+import { sameRun } from "./sheetFile";
 
 export const TIMELINE_CLEAR_SENTINEL = "__timeline_clear__";
 
@@ -208,6 +210,10 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
           [projectId, event.itemId, event.file, event.text, event.status ?? null, sourceKind, sourceId, event.eventId, event.status ? occurredAt : null, nowMs],
         );
       }
+    } else if (event.kind === "todo.restore" || event.kind === "wish.restore") {
+      // Undo of a delete revives the item as it was: its original owner stays and its tombstone goes.
+      db.run(`UPDATE item_index SET deleted = 0, updated_at = ? WHERE project_id = ? AND item_id = ?`, [nowMs, projectId, event.itemId]);
+      db.run(`DELETE FROM item_tombstones WHERE project_id = ? AND item_id = ?`, [projectId, event.itemId]);
     } else if (event.kind === "todo.delete" || event.kind === "wish.delete") {
       const existing = getIndexedItem(db, projectId, event.itemId);
       db.run(
@@ -900,15 +906,24 @@ export function listPendingStoredEvents(db: Database, projectId: string): Pendin
   return out;
 }
 
-// Whether the item's latest logged change is a user delete from `fileRel`, so Undo may put its marker back there.
-export function wasDeletedFrom(db: Database, projectId: string, itemId: string, fileRel: string): boolean {
+// Whether the item's latest logged change is a user delete from `fileRel` that took out exactly `run`; the restore it allows is logged, so it works once.
+export function canRestoreRun(db: Database, projectId: string, itemId: string, fileRel: string, run: readonly string[]): boolean {
   const row = db
-    .query<{ type: string; item_kind: string | null; reason: string | null; file_rel: string | null }, [string, string]>(
-      `SELECT type, item_kind, reason, file_rel FROM activity_events
+    .query<{ type: string; item_kind: string | null; reason: string | null; file_rel: string | null; payload_json: string }, [string, string]>(
+      `SELECT type, item_kind, reason, file_rel, payload_json FROM activity_events
        WHERE project_id = ? AND item_id = ? AND type IN ('applied', 'undone')
        ORDER BY ts DESC, rowid DESC LIMIT 1`,
     )
     .get(projectId, itemId);
   if (!row || row.file_rel !== fileRel) return false;
-  return row.type === "applied" ? row.item_kind === "todo.delete" : row.reason === "deleted_by_user";
+  if (row.type === "applied" ? row.item_kind !== "todo.delete" : row.reason !== "deleted_by_user") return false;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(row.payload_json);
+  } catch {
+    return false;
+  }
+  const event = ActivityEventSchema.safeParse(payload);
+  const deleted = event.success && "run" in event.data ? event.data.run : undefined;
+  return deleted !== undefined && sameRun(deleted, run);
 }

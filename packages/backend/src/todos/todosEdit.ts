@@ -441,8 +441,9 @@ export type TodoEditAdoptOptions = {
 
 export type TodoEditAppliedInfo = {
   itemId: string;
-  kind: "todo.add" | "todo.set" | "todo.delete" | "todo.meta";
+  kind: "todo.add" | "todo.set" | "todo.delete" | "todo.meta" | "todo.restore";
   changes?: WorkChange["changes"];
+  run?: string[];
   relatedWishIds?: string[];
   text: string;
   status?: TodoStatus;
@@ -456,7 +457,7 @@ export function todoChanges(before: string, after: string, adopt: TodoEditAdoptO
     ...options,
     isIndexedOwner: (id, text) => adopt?.otherFileIds?.has(id) ? "other_file" : adopt?.isIndexedOwner?.(id, text) ?? "unknown",
   }).map(row => ({
-    itemId: row.itemId, kind: `todo.${row.action}`, text: row.text, changes: row.changes, relatedWishIds: row.relatedWishIds,
+    itemId: row.itemId, kind: `todo.${row.action}`, text: row.text, changes: row.changes, relatedWishIds: row.relatedWishIds, ...(row.run ? { run: row.run } : {}),
     ...(row.noteId ? { noteId: row.noteId } : {}),
     ...(row.status === "done" || row.status === "open" || row.status === "parked" || row.status === "partly"
       ? { status: row.status, done: row.status === "done" } : {}),
