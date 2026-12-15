@@ -628,7 +628,7 @@ export function createApi(deps: ApiDeps) {
     ["POST", /^\/api\/meetings\/(\d+)\/retry$/, async (_request, [id]) => {
       const status = await watcher.retry(noteIdParam(id));
       if (status === undefined) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
-      return json({ status });
+      return json({ status, filingOff: !settings.get().config.openwhispr.enabled });
     }],
     ["POST", /^\/api\/meetings\/(\d+)\/reassign$/, async (request, [id], server) => {
       const noteId = noteIdParam(id);
