@@ -149,6 +149,9 @@ describe("pa.sock API", () => {
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
     expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Next" } })).json()).toEqual({ ok: true });
     expect(readFileSync(file, "utf8")).toMatch(/^- \[x\] Ship it <!-- pa id=[0-9a-f]{8} n=7 -->\n- \[ \] Next <!-- pa id=[0-9a-f]{8} -->\n$/);
+    expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Filed", category: "infra" } })).json()).toEqual({ ok: true });
+    expect(readFileSync(file, "utf8")).toMatch(/\n- \[ \] Filed <!-- pa id=[0-9a-f]{8} cat=infra -->\n$/);
+    expect((await send({ edit: { type: "add", text: "x", category: "nope" } })).status).toBe(400);
     expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(200);
     expect((await h.send("POST", "/api/todos/edit/end", { session })).status).toBe(200);
     expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(409);

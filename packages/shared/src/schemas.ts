@@ -1161,6 +1161,7 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
     noteId: z.int().positive().optional(),
     linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
     wishCoverage: z.enum(["full", "partial"]).optional(),
+    category: ItemCategorySchema.nullable().optional(),
   }),
 ]);
 export type TodoEdit = z.infer<typeof TodoEditSchema>;
@@ -1199,6 +1200,7 @@ export const WishEditSchema = z.discriminatedUnion("type", [
     status: wishEditStatusSchema,
     text: wishEditText,
     note: wishEditNote.optional(),
+    category: ItemCategorySchema.nullable().optional(),
   }),
   z.object({
     type: z.literal("set_sub"),

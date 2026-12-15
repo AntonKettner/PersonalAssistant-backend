@@ -1399,8 +1399,19 @@ export function createChatWishes(options: {
     }
     const keepsEnding = edit.type === "set_sub" || edit.type === "delete_sub" || (edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined));
     const content = keepsEnding || next.endsWith("\n") ? next : `${next}\n`;
-    const saved = edit.type === "add" ? stampWishes(target, content) : content;
     const ids = (text: string) => parseWishes(text).sections.flatMap(s => s.wishes).map(w => w.markerId);
+    let saved = edit.type === "add" ? stampWishes(target, content) : content;
+    if (edit.type === "add" && edit.category) {
+      const prior = ids(before);
+      const added = parseWishes(saved).sections.flatMap(s => s.wishes).find(w => w.markerId && !prior.includes(w.markerId));
+      if (!added) return "unsupported";
+      try {
+        saved = applyWishEdit(saved, { type: "set", line: added.line, textMd: added.textMd, category: edit.category });
+      } catch (error) {
+        if (error instanceof WishEditError) return error.code;
+        throw error;
+      }
+    }
     const targetId = edit.type === "set" ? parseWishes(before).sections.flatMap(s => s.wishes).find(w => w.line === edit.line)?.markerId : null;
     // Text that parses away (e.g. only a status glyph) must not delete or silently drop the item.
     if (edit.type === "add") {
