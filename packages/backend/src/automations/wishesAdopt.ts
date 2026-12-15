@@ -5,6 +5,7 @@ import { canonicalizePath } from "@pa/shared/paths";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { ensurePersonalAssistantDir, inspectPathSegments, writePreAdoptionSnapshot } from "../core/fileMap";
 import { formatPaMarker, generateItemId, parseTrailingMarker } from "../core/markers";
+import { markerOwners } from "../core/sheetFile";
 import {
   atomicTempName,
   atomicWrite,
@@ -65,10 +66,11 @@ function isAuthenticatedMarker(rawLineBody: string, markerRaw: string, spans: re
   return spans.some((s) => s.value === markerRaw && s.endCol === expectedEndCol);
 }
 
-// Silently stamps unmarked bullet wishes with PA IDs and rekeys duplicates; untouched lines stay byte-identical.
+// Stamp bullet and status-led wishes without changing their text.
 export function adoptWishesText(
   source: string,
   options?: {
+    before?: string;
     nextId?: (used: ReadonlySet<string>) => string;
     existingIds?: ReadonlySet<string>;
     otherFileIds?: ReadonlySet<string>;
@@ -103,7 +105,6 @@ export function adoptWishesText(
 
   const candidates: Candidate[] = [];
   const allIds = new Set<string>([...(options?.existingIds ?? []), ...(options?.otherFileIds ?? [])]);
-  const byId = new Map<string, Candidate[]>();
 
   for (const wish of allWishes) {
     const idx = wish.line - 1;
@@ -113,7 +114,7 @@ export function adoptWishesText(
     const withoutBom = bom ? rawLine.slice(1) : rawLine;
     const ending = endingOf(withoutBom);
     const rawBody = bodyOf(withoutBom);
-    if (!BULLET.test(rawBody)) continue;
+    if (!BULLET.test(rawBody) && wish.status === "none") continue;
 
     const parsed = parseTrailingMarker(rawBody);
     const authed = parsed.marker && isAuthenticatedMarker(rawBody, parsed.marker.raw, htmlByLine.get(wish.line));
@@ -142,33 +143,12 @@ export function adoptWishesText(
       trailingSpaces: authed ? parsed.trailingSpaces : "",
     };
     candidates.push(candidate);
-    if (markerId) {
-      allIds.add(markerId);
-      const group = byId.get(markerId) ?? [];
-      group.push(candidate);
-      byId.set(markerId, group);
-    }
+    if (markerId) allIds.add(markerId);
   }
-
-  const reservedIndexById = new Map<string, number>();
-  const rekeyAllIds = new Set<string>();
-  if (options?.isIndexedOwner) {
-    for (const [id, group] of byId) {
-      if (group.length < 2) {
-        const only = group[0]!;
-        if (options.isIndexedOwner(id, only.textMd) === "other_file") rekeyAllIds.add(id);
-        continue;
-      }
-      const statuses = group.map((c) => ({ c, match: options.isIndexedOwner!(id, c.textMd) }));
-      const owners = statuses.filter((s) => s.match === "owner");
-      const anyIndexed = statuses.some((s) => s.match !== "unknown");
-      if (owners.length === 1) {
-        reservedIndexById.set(id, owners[0]!.c.index);
-      } else if (anyIndexed) {
-        rekeyAllIds.add(id);
-      }
-    }
-  }
+  const marked = (items: typeof allWishes) => items.map(w => ({ id: w.markerId ?? null, line: w.line, status: w.status, note: w.note, text: w.textMd }));
+  const draft = marked(allWishes);
+  const old = options?.before === undefined ? draft : marked(parseWishes(options.before).sections.flatMap(s => s.wishes));
+  const owners = markerOwners(old, draft, options?.isIndexedOwner);
 
   const seenIds = new Set<string>(options?.otherFileIds);
   const alloc = options?.nextId ?? generateItemId;
@@ -193,8 +173,8 @@ export function adoptWishesText(
       continue;
     }
 
-    const reserved = reservedIndexById.get(c.markerId);
-    if (rekeyAllIds.has(c.markerId) || seenIds.has(c.markerId) || (reserved !== undefined && reserved !== c.index)) {
+    const reserved = owners.get(c.markerId);
+    if (seenIds.has(c.markerId) || (reserved !== undefined && reserved !== c.line)) {
       const id = alloc(allIds);
       const markerRaw = formatPaMarker(id, {
         noteId: c.markerNoteId,

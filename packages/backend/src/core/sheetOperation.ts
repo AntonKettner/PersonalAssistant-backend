@@ -37,8 +37,9 @@ export function applySheetOperation(existing: string, kind: "wishes" | "todos", 
     const line = matches[0]!.line;
     for (const list of blocks) {
       if (list.type !== "list") continue;
-      const pos = list.children.find(b => b.position?.start.line === line)?.position;
-      if (pos && pos.start.column === 1 && /^[-*+] /.test(lines[line - 1]!)) return { list, start: line - 1, end: pos.end.line };
+      const index = list.children.findIndex(b => b.position?.start.line === line);
+      const pos = list.children[index]?.position;
+      if (pos && pos.start.column === 1 && /^[-*+] /.test(lines[line - 1]!)) return { list, index, start: line - 1, end: pos.end.line };
     }
     return refuse();
   };
@@ -49,10 +50,17 @@ export function applySheetOperation(existing: string, kind: "wishes" | "todos", 
   } else {
     const anchor = resolve(op.anchor);
     if (op.id === op.anchor || row.list !== anchor.list) refuse();
-    const at = op.position === "before" ? anchor.start : anchor.end;
-    if (at === row.start || at === row.end) return existing;
-    const block = lines.splice(row.start, row.end - row.start);
-    lines.splice(at > row.end ? at - block.length : at, 0, ...block);
+    const at = anchor.index + (op.position === "before" ? 0 : 1);
+    const destination = at > row.index ? at - 1 : at;
+    if (destination === row.index) return existing;
+    const ranges = row.list.children.map(child => child.position ?? refuse());
+    const blocks = ranges.map(pos => lines.slice(pos.start.line - 1, pos.end.line));
+    blocks.splice(destination, 0, ...blocks.splice(row.index, 1));
+    // Keep the separators in place, including blank lines in loose lists.
+    for (let i = ranges.length - 1; i >= 0; i--) {
+      const { start, end } = ranges[i]!;
+      lines.splice(start.line - 1, end.line - start.line + 1, ...blocks[i]!);
+    }
   }
   return prepareSheetText(existing, lines.join("\n"), next => {
     const parsed = items(next);

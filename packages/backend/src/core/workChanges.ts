@@ -2,7 +2,7 @@ import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, sectionHeadings } from "../todos/parser";
 import type { FieldChange } from "./activityLog";
 import { generateItemId, markerCategory, markerSnooze } from "./markers";
-import { pairSheetItems } from "./sheetFile";
+import { originalOwners, type OwnerMatcher, pairSheetItems, SheetWriteError } from "./sheetFile";
 import type { SheetOperation } from "./sheetOperation";
 
 type Row = {
@@ -18,6 +18,7 @@ type Row = {
   links?: string | null;
   coverage?: string | null;
   parent?: string | null;
+  parentLine?: number;
   noteId?: number;
 };
 
@@ -46,7 +47,7 @@ function rows(kind: "wish" | "todo", text: string): Row[] {
     const details = detailLines.join("").trim();
     return {
       id: t.marker?.id ?? null, line: t.line, text: t.text, status: t.status, note: t.note,
-      details: details || null, heading: headings[h]?.title || null, parent,
+      details: details || null, heading: headings[h]?.title || null, parent, parentLine: parents.at(-2)?.line,
       category: markerCategory(t.marker), snooze: markerSnooze(t.marker),
       links, coverage: links ? t.marker?.wishCoverage : null, noteId: t.marker?.noteId ?? undefined,
     };
@@ -66,37 +67,60 @@ export type WorkChange = {
 // Match before stamping, then take identities and values from the actual saved file.
 export function workChanges(kind: "wish" | "todo", before: string, after: string, options: {
   submitted?: string;
+  isIndexedOwner?: OwnerMatcher;
   op?: SheetOperation;
   target?: { type: "add" } | { type: "delete" | "set"; line: number };
 } = {}): WorkChange[] {
   const old = rows(kind, before);
   const saved = rows(kind, after);
   const draft = options.submitted === undefined || options.submitted === after ? saved : rows(kind, options.submitted);
-  const { pairOf, taken } = pairSheetItems(old, draft);
+  // Stamping can rekey duplicates, but must never shift which line owns a history entry.
+  if (draft !== saved && (draft.length !== saved.length || draft.some((row, i) => row.line !== saved[i]!.line))) {
+    throw new SheetWriteError("unparseable");
+  }
+  const { pairOf, taken, beforeIds } = pairSheetItems(old, draft);
+  // Rekeying a parent does not move its children.
+  if (kind === "todo") {
+    const ids = new Map<number, string>();
+    saved.forEach((row, i) => {
+      const match = pairOf.get(i);
+      const oldLine = options.target ? row.line : match === undefined ? undefined : old[match]!.line;
+      if (oldLine && row.id) ids.set(oldLine, row.id);
+    });
+    for (const row of old) if (row.parentLine) row.parent = ids.get(row.parentLine) ?? row.parent;
+  }
+  const live = new Map<string, number>();
+  for (const row of saved) if (row.id) live.set(row.id, (live.get(row.id) ?? 0) + 1);
+  const owners = taken.size < old.length || options.target?.type === "delete"
+    ? originalOwners(old, beforeIds, options.isIndexedOwner) : undefined;
   const op = options.op;
   const selected = op && "lines" in op ? op.lines.map(line => old.find(r => r.line === line)?.id) : undefined;
   const moved = op && "action" in op && op.action === "move" ? op.id : undefined;
   const out: WorkChange[] = [];
   function record(a: Row | undefined, b: Row | undefined, moved = false) {
     const row = b ?? a!;
+    if (b && (!b.id || live.get(b.id) !== 1)) return;
+    const owner = row.id ? owners?.get(row.id) : undefined;
+    const itemId = row.id && (b || (!live.has(row.id) && (owner === undefined || old[owner] === row)))
+      ? row.id : "deleted-" + generateItemId();
     const changes: FieldChange[] = [];
     for (const field of ["text", "status", "note", "details", "category", "snooze", "links", "coverage", "heading", "parent"] as const) {
       const prev = a?.[field] ?? null;
       const next = b?.[field] ?? null;
       if (prev !== next) changes.push({ field, before: prev, after: next });
     }
-    if (moved) changes.push({ field: "order", before: String(a!.line), after: String(b!.line) });
+    if (moved && a!.line !== b!.line) changes.push({ field: "order", before: String(a!.line), after: String(b!.line) });
     if (selected?.[0] && row.id && selected.includes(row.id)) {
       changes.push({ field: "merge", before: selected.join(","), after: selected[0] });
     }
-    if (!changes.length) return;
+    if (!changes.length || (b?.id && options.isIndexedOwner?.(b.id, b.text) === "other_file")) return;
     const metadata = changes.every(c => ["snooze", "category", "order", "heading", "parent"].includes(c.field));
     const related = new Set([...(a?.links?.split(",") ?? []), ...(b?.links?.split(",") ?? [])]);
     const relatedWishIds = [...related].filter(id => a?.coverage !== b?.coverage ||
       Boolean(a?.links?.split(",").includes(id)) !== Boolean(b?.links?.split(",").includes(id)));
     out.push({
       ...(relatedWishIds.length ? { relatedWishIds } : {}),
-      itemId: row.id ?? generateItemId(), text: row.text,
+      itemId, text: row.text,
       action: !a ? "add" : !b ? "delete" : metadata ? "meta" : "set",
       ...(b && b.status !== a?.status ? { status: b.status } : {}),
       ...(b?.noteId ? { noteId: b.noteId } : {}), changes,
@@ -109,7 +133,10 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
     return out;
   }
   old.forEach((a, i) => { if (!taken.has(i)) record(a, undefined); });
-  const order = saved.flatMap((_, i) => pairOf.has(i) ? [pairOf.get(i)!] : []);
+  const order = saved.flatMap((row, i) => {
+    const index = pairOf.get(i);
+    return index === undefined ? [] : [{ index, fixed: old[index]!.line === row.line }];
+  });
   const kept = inPlace(order);
   let rank = 0;
   saved.forEach((b, i) => {
@@ -120,14 +147,25 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
   return out;
 }
 
-// Positions on a longest increasing run of old indices stayed put; only the others moved.
-function inPlace(order: number[]): Set<number> {
-  const len = order.map(() => 1);
-  const prev = order.map(() => -1);
-  order.forEach((v, i) => {
-    for (let j = 0; j < i; j++) if (order[j]! < v && len[j]! + 1 > len[i]!) [len[i], prev[i]] = [len[j]! + 1, j];
+// Keep a longest increasing subsequence anchored at rows still on their original lines.
+function inPlace(order: { index: number; fixed: boolean }[]): Set<number> {
+  if (order.every(({ index }, i) => !i || order[i - 1]!.index < index)) return new Set(order.keys());
+  const tails: number[] = [];
+  const prev: number[] = [];
+  let floor = 0;
+  order.forEach(({ index, fixed }, i) => {
+    if (floor && index < order[tails[floor - 1]!]!.index) return;
+    let lo = floor, hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (order[tails[mid]!]!.index < index) lo = mid + 1;
+      else hi = mid;
+    }
+    prev[i] = tails[lo - 1] ?? -1;
+    tails[lo] = i;
+    if (fixed) floor = tails.length = lo + 1;
   });
   const kept = new Set<number>();
-  for (let i = len.indexOf(Math.max(0, ...len)); i >= 0; i = prev[i]!) kept.add(i);
+  for (let i = tails.at(-1) ?? -1; i >= 0; i = prev[i]!) kept.add(i);
   return kept;
 }

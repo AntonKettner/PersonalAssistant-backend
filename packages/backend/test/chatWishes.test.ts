@@ -746,6 +746,23 @@ describe("chat wishes editing", () => {
     return t.wishes.editWish(root, session, revision, edit);
   };
 
+  test("a manual addition owns its ID and a foreign copy gets its own before a board edit", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "# Chat wishes\n");
+    expect(edit(t.root, { type: "add", sectionLine: null, text: "Original", status: "open" })).toBe("ok");
+    const id = t.project()!.list.sections[0]!.wishes[0]!.id;
+    const owner = t.db.query("SELECT text, status FROM item_index WHERE item_id = ?");
+    expect(owner.get(id)).toEqual({ text: "Original", status: "open" });
+    t.db.run("UPDATE item_index SET file_rel = 'other.md' WHERE item_id = ?", [id]);
+    write(t.root, `- ⬜ Copy <!-- pa id=${id} -->\n`);
+    expect(edit(t.root, { type: "set", line: 1, textMd: "Copy", status: "done" })).toBe("ok");
+    const copy = t.project()!.list.sections[0]!.wishes[0]!.id;
+    expect(copy).not.toBe(id);
+    expect(owner.get(copy)).toEqual({ text: "Copy", status: "done" });
+    expect(owner.get(id)).toEqual({ text: "Original", status: "open" });
+  });
+
   test("an edit whose text parses away is refused instead of dropping the wish", () => {
     const t = setup();
     const edit = editor(t);

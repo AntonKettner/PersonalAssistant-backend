@@ -450,6 +450,19 @@ export type TodoEditAppliedInfo = {
   noteId?: number;
 };
 
+export function todoChanges(before: string, after: string, adopt: TodoEditAdoptOptions | undefined,
+  options: Parameters<typeof workChanges>[3]): TodoEditAppliedInfo[] {
+  return workChanges("todo", before, after, {
+    ...options,
+    isIndexedOwner: (id, text) => adopt?.otherFileIds?.has(id) ? "other_file" : adopt?.isIndexedOwner?.(id, text) ?? "unknown",
+  }).map(row => ({
+    itemId: row.itemId, kind: `todo.${row.action}`, text: row.text, changes: row.changes, relatedWishIds: row.relatedWishIds,
+    ...(row.noteId ? { noteId: row.noteId } : {}),
+    ...(row.status === "done" || row.status === "open" || row.status === "parked" || row.status === "partly"
+      ? { status: row.status, done: row.status === "done" } : {}),
+  }));
+}
+
 // Writes one edit to the todos file at `path` (listed as `listed`) if it matches `revision`, per-item revision, or recorded snapshot.
 export function writeTodoEdit(
   path: string,
@@ -541,8 +554,6 @@ export function writeTodoEdit(
   let createdSnapshot: { absPath: string; canonicalRoot: string; allowedRoots: readonly string[]; homeDir?: string } | null = null;
   let loggedPlanned: TodoEditAppliedInfo | null = null;
   try {
-    const beforeTasks = parseTodoLines(file.text, "Todos file").tasks;
-    const targetBefore = effectiveEdit.type === "add" ? undefined : beforeTasks.find((t) => t.line === effectiveEdit.line);
     const needsReservedIds =
       (effectiveEdit.type === "add" && (effectiveEdit.noteId !== undefined || (effectiveEdit.linkedWishIds?.length ?? 0) > 0)) ||
       (effectiveEdit.type === "set" && ((effectiveEdit.linkedWishIds?.length ?? 0) > 0 || Boolean(effectiveEdit.snoozedUntil) || Boolean(effectiveEdit.category)));
@@ -558,6 +569,7 @@ export function writeTodoEdit(
     let needsSnapshot = Boolean(addedId && options?.adopt);
     if (options?.adopt && options.adopt.adoptOthers !== false) {
       const adopted = adoptTodosText(edited, {
+        before: file.text,
         existingIds: options.adopt.existingIds,
         otherFileIds: options.adopt.otherFileIds,
         isIndexedOwner: options.adopt.isIndexedOwner,
@@ -577,46 +589,8 @@ export function writeTodoEdit(
     ) {
       return "unsupported";
     }
-    const updatedTask = effectiveEdit.type === "set" ? afterTasks.find((t) => t.line === effectiveEdit.line) : undefined;
-    const prevSetStatus = targetBefore?.status ?? "open";
-    const nextSetStatus =
-      effectiveEdit.type === "set"
-        ? (updatedTask?.status ?? resolveNextStatus(effectiveEdit, prevSetStatus))
-        : prevSetStatus;
-    const setStatusChanged = effectiveEdit.type === "set" && nextSetStatus !== prevSetStatus;
-    const plannedInfo: TodoEditAppliedInfo =
-      effectiveEdit.type === "add"
-        ? {
-            itemId: addedMarker?.id ?? generateItemId(options?.adopt?.existingIds),
-            kind: "todo.add",
-            text: typed(effectiveEdit.text),
-            status: addedTask?.status ?? effectiveEdit.status ?? "open",
-            done: (addedTask?.status ?? effectiveEdit.status ?? "open") === "done",
-            ...(effectiveEdit.noteId === undefined ? {} : { noteId: effectiveEdit.noteId }),
-          }
-        : effectiveEdit.type === "delete"
-          ? {
-              itemId: targetBefore?.marker?.id ?? generateItemId(options?.adopt?.existingIds),
-              kind: "todo.delete",
-              text: targetBefore?.text ?? effectiveEdit.current,
-            }
-          : {
-              itemId:
-                updatedTask?.marker?.id ??
-                targetBefore?.marker?.id ??
-                generateItemId(options?.adopt?.existingIds),
-              kind: "todo.set",
-              text:
-                updatedTask?.text ??
-                (effectiveEdit.text !== undefined ? typed(effectiveEdit.text) : effectiveEdit.current),
-              ...(setStatusChanged ? { status: nextSetStatus, done: nextSetStatus === "done" } : {}),
-            };
-
-    const change = workChanges("todo", file.text, next, { target: effectiveEdit })[0];
-    if (change) {
-      plannedInfo.changes = change.changes;
-      plannedInfo.relatedWishIds = change.relatedWishIds;
-    }
+    const [plannedInfo] = todoChanges(file.text, next, options?.adopt, { target: effectiveEdit });
+    if (options?.adopt && !plannedInfo && (effectiveEdit.type === "add" || options.adopt.adoptOthers === false)) return "unsupported";
     options?.prepare?.();
     if (needsSnapshot && options?.adopt) {
       const canonicalRoot = canonicalizePath(options.adopt.projectRoot, options.adopt.homeDir);
@@ -638,13 +612,15 @@ export function writeTodoEdit(
       }
     }
     // Rule 3: write durable `stored` activity event BEFORE mutating the Markdown file.
-    options?.beforeWriteLog?.(plannedInfo);
-    loggedPlanned = plannedInfo;
+    if (plannedInfo && plannedInfo.kind !== "todo.meta") {
+      options?.beforeWriteLog?.(plannedInfo);
+      loggedPlanned = plannedInfo;
+    }
     atomicWrite(path, next, { expected: file.text, validate, beforeWrite: options?.beforeWrite });
     loggedPlanned = null;
     createdSnapshot = null;
     options?.snapshots?.record(listed, todosRevision(listed, next), next);
-    options?.onApplied?.(plannedInfo);
+    if (plannedInfo) options?.onApplied?.(plannedInfo);
     return "ok";
   } catch (error) {
     if (loggedPlanned) {

@@ -21,7 +21,7 @@ const tempDir = (prefix: string) => {
 };
 afterAll(() => dirs.forEach((dir) => rmSync(dir, { recursive: true, force: true })));
 
-function makeEnv(prefix = "pa-c6-") {
+function makeEnv(prefix = "pa-c6-", aliases = new Map<string, string>()) {
   const root = tempDir(prefix);
   const configDir = join(root, "config");
   const stateDir = join(root, "state");
@@ -78,6 +78,7 @@ function makeEnv(prefix = "pa-c6-") {
     homeDir: root,
   });
   const api = createActivityApi({
+    wishAliases: () => aliases,
     db,
     registry,
     locks,
@@ -465,7 +466,72 @@ test("a batch assigns the saved status to the status action only", async () => {
     ],
   });
   const history = api.itemHistory(alpha, "wish", id);
-  expect(history.find(c => c.kind === "wish.status")?.changes).toEqual([{ field: "status", before: null, after: "done" }]);
+  expect(history.find(c => c.kind === "wish.status")?.changes).toEqual([{ field: "status", before: "open", after: "done" }]);
   expect(history.find(c => c.kind === "wish.add")?.changes?.map(c => c.field)).not.toContain("status");
   db.close();
+});
+
+test("the feed and Undo use the saved partial to-do status", async () => {
+  const env = makeEnv("pa-undo-partly-");
+  const file = join(env.alpha, ".todos/README.md");
+  writeFileSync(file, "- [/] Halfway <!-- pa id=halfway1 -->\n");
+  const { storedEventId } = await env.writer.storeAndApply({
+    projectId: "alpha",
+    source: { kind: "meeting", noteId: 55, occurredAt: "2026-12-01T10:00:00.000Z" },
+    items: [{ id: "halfway1", kind: "todo.done", file: ".todos/README.md", text: "Halfway", from: false, quote: "Done" }],
+  });
+  const group = env.api.listActivity({ projectId: "alpha" }).groups.find(g => g.id === storedEventId);
+  expect(group?.items[0]?.fromStatus).toBe("partly");
+  expect((await env.api.undoActivity({ projectId: "alpha", storedEventId })).ok).toBe(true);
+  expect(readFileSync(file, "utf8")).toContain("- [/] Halfway");
+  expect(env.api.itemHistory(env.alpha, "todo", "halfway1")[0]?.status).toBe("partly");
+  expect(getIndexedItem(env.db, "alpha", "halfway1")?.status).toBe("partly");
+});
+
+test("merged wish history retains original wish IDs without treating them as linked to-dos", () => {
+  const { alpha, db, api } = makeEnv("pa-merged-history-", new Map([["old1", "kept"]]));
+  const ts = "2026-12-10T00:00:00Z";
+  const base = { v: 1, ts, source: { kind: "app", occurredAt: ts }, type: "applied", file: "tasks.md" } as const;
+  indexLogEvents(db, "alpha", [
+    { ...base, eventId: "prior", kind: "wish.set", itemId: "old1", changes: [{ field: "note", before: null, after: "context" }] },
+    { ...base, eventId: "linked", kind: "todo.set", itemId: "task", relatedWishIds: ["old1"] },
+  ]);
+  expect(api.itemHistory(alpha, "wish", "kept")).toMatchObject([
+    { kind: "wish.links", itemId: "kept", relatedTodoId: "task" },
+    { kind: "wish.set", itemId: "old1", changes: [{ field: "note", after: "context" }] },
+  ]);
+});
+
+test("a batch can undo completion and creation of a partly done to-do", async () => {
+  const { writer, api, alpha } = makeEnv();
+  const file = ".todos/README.md";
+  const id = "partbatch";
+  const { storedEventId } = await writer.storeAndApply({
+    projectId: "alpha",
+    source: { kind: "meeting", noteId: 55, occurredAt: "2026-12-01T10:00:00Z" },
+    items: [
+      { id, kind: "todo.add", file, text: "Halfway", status: "partly", wishIds: ["linkedwish"] },
+      { id, kind: "todo.done", file, text: "Halfway", from: false },
+    ],
+  });
+  expect(api.itemHistory(alpha, "wish", "linkedwish")).toHaveLength(1);
+  expect(api.itemHistory(alpha, "todo", id).find(e => e.kind === "todo.done")?.changes)
+    .toContainEqual({ field: "status", before: "partly", after: "done" });
+  expect(await api.undoActivity({ projectId: "alpha", storedEventId })).toMatchObject({ ok: true, refused: [] });
+  expect(readFileSync(join(alpha, file), "utf8")).not.toContain(id);
+});
+
+test("several sub-points retain their own text without attributing the batch delta to one", async () => {
+  const { writer, api, alpha } = makeEnv();
+  const file = ".chat-wishes/wishes.md";
+  const id = "detail01";
+  writeFileSync(join(alpha, file), "- ⬜ Example <!-- pa id=detail01 -->\n  - Existing\n");
+  await writer.storeAndApply({
+    projectId: "alpha",
+    source: { kind: "meeting", noteId: 55, occurredAt: "2026-12-01T10:00:00Z" },
+    items: ["New", "Existing"].map(text => ({ id, kind: "wish.detail" as const, file, text })),
+  });
+  const edits = api.itemHistory(alpha, "wish", id);
+  expect(edits.map(e => e.text).sort()).toEqual(["Existing", "New"]);
+  expect(edits.some(e => e.changes?.length)).toBe(false);
 });

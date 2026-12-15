@@ -1,8 +1,8 @@
 import { describe, expect, test } from "bun:test";
-import { wishFileChanges } from "../src/automations/wishesEdit";
-import { assertSheetText, diffSheetItems, inFileStyle, prepareSheetText, SheetWriteError } from "../src/core/sheetFile";
+import { workChanges } from "../src/core/workChanges";
+import { assertSheetText, inFileStyle, prepareSheetText, SheetWriteError } from "../src/core/sheetFile";
 import { MAX_BYTES } from "../src/todos/todos";
-import { todoFileChanges } from "../src/todos/todosFile";
+import { todoChanges } from "../src/todos/todosEdit";
 
 const refusal = (existing: string | null, text: string) => {
   try {
@@ -76,49 +76,12 @@ describe("assertSheetText", () => {
   });
 });
 
-describe("diffSheetItems", () => {
-  const row = (text: string, status = "open", id: string | null = null) => ({ id, text, status });
-
-  test("pairs by unique id first, then text, then order among unmarked rows", () => {
-    const before = [row("a", "open", "id-a"), row("b"), row("c")];
-    const after = [row("c"), row("A!", "done", "id-a"), row("b2")];
-    expect(diffSheetItems(before, after)).toEqual([
-      { type: "set", before: before[0]!, after: after[1]!, id: "id-a" },
-      { type: "set", before: before[1]!, after: after[2]!, id: null },
-    ]);
-  });
-
-  test("a marked row whose marker is gone is deleted, never paired with an unmarked row", () => {
-    const before = [row("a", "open", "id-a")];
-    for (const after of [[row("new")], [row("a")], [row("a", "done")]]) {
-      expect(diffSheetItems(before, after)).toEqual([{ type: "delete", before: before[0]!, id: "id-a" }, { type: "add", after: after[0]!, id: null }]);
-    }
-  });
-
-  test("dropping one copy of a duplicated id logs no delete under the surviving id", () => {
-    const before = [row("real", "open", "dup"), row("copy", "open", "dup")];
-    expect(diffSheetItems(before, [row("real", "open", "dup")])).toEqual([{ type: "delete", before: before[1]!, id: null }]);
-    expect(diffSheetItems(before, [row("real", "done", "dup"), row("copy", "open", "dup")])).toEqual([
-      { type: "set", before: before[0]!, after: row("real", "done", "dup"), id: null },
-    ]);
-  });
-
-  test("deleting every copy of a duplicated id logs it once; a re-added row keeps its id", () => {
-    const before = [row("a", "open", "dup"), row("b", "open", "dup")];
-    expect(diffSheetItems(before, []).map((change) => change.id)).toEqual(["dup", null]);
-    expect(diffSheetItems([], [row("back", "done", "kept")])).toEqual([{ type: "add", after: row("back", "done", "kept"), id: "kept" }]);
-  });
-
-  test("unchanged rows produce nothing", () => {
-    expect(diffSheetItems([row("a"), row("a")], [row("a"), row("a")])).toEqual([]);
-  });
-});
-
 describe("file change bookkeeping", () => {
   test("to-dos: adds, status/text changes and deletes keep marker ids", () => {
     const before = "- [ ] keep <!-- pa id=keep0001 -->\n- [ ] drop <!-- pa id=drop0001 -->\n- [ ] plain\n";
     const after = "- [x] keep renamed <!-- pa id=keep0001 -->\n- [ ] plain\n  - Note: more\n- [/] brand new\n";
-    const changes = todoFileChanges(before, after);
+    const saved = after.replace("plain", "plain <!-- pa id=plain001 -->").replace("brand new", "brand new <!-- pa id=new00001 -->");
+    const changes = todoChanges(before, saved, undefined, { submitted: after });
     expect(changes[2]?.changes).toEqual([{ field: "note", before: null, after: "more" }]);
     expect(changes).toMatchObject([
       { itemId: "drop0001", kind: "todo.delete", text: "drop" },
@@ -131,9 +94,9 @@ describe("file change bookkeeping", () => {
   test("wishes: only a line's own trailing marker counts as its id", () => {
     const before = "# Chat wishes\n\n## A\n\n- ⬜ first <!-- pa id=wish0001 -->\n- ⬜ second\n";
     const after = "# Chat wishes\n\n## A\n\n- ✅ first <!-- pa id=wish0001 -->\n";
-    expect(wishFileChanges(before, after)).toEqual([
-      { type: "delete", before: { id: null, text: "second", status: "open" }, id: null },
-      { type: "set", before: { id: "wish0001", text: "first", status: "open" }, after: { id: "wish0001", text: "first", status: "done" }, id: "wish0001" },
+    expect(workChanges("wish", before, after)).toMatchObject([
+      { action: "delete", text: "second", itemId: expect.stringMatching(/^deleted-/) },
+      { action: "set", text: "first", status: "done", itemId: "wish0001" },
     ]);
   });
 });
@@ -159,15 +122,8 @@ describe("wish rows use the parser's raw marker id", () => {
 
   test("a marker on a continuation line still names the wish", () => {
     const before = `${head}- ⬜ Support offline mode\n  when traveling <!-- pa id=wish0001 -->\n`;
-    expect(wishFileChanges(before, head)).toEqual([
-      { type: "delete", before: { id: "wish0001", text: "Support offline mode\nwhen traveling", status: "open" }, id: "wish0001" },
+    expect(workChanges("wish", before, head)).toMatchObject([
+      { action: "delete", text: "Support offline mode\nwhen traveling", itemId: "wish0001" },
     ]);
   });
-
-  test("a copied wish id is never logged as one wish", () => {
-    const before = `${head}- ⬜ copy <!-- pa id=wish0001 -->\n- ⬜ real <!-- pa id=wish0001 -->\n`;
-    expect(wishFileChanges(before, `${head}- ✅ copy <!-- pa id=wish0001 -->\n- ⬜ real <!-- pa id=wish0001 -->\n`).map((change) => change.id)).toEqual([null]);
-    expect(wishFileChanges(before, `${head}- ⬜ real <!-- pa id=wish0001 -->\n`).map((change) => change.id)).toEqual([null]);
-  });
 });
-

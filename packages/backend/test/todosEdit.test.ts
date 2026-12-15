@@ -2,6 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { writeTodosFile } from "../src/todos/todosFile";
 import { adoptTodosText } from "../src/todos/adopt";
 import { listTodos, parseTodos, readTodos, todosRevision } from "../src/todos/todos";
 import { applyTodoEdit, createRevisionSnapshots, createTodoSessions, listsAsEdited, TodoEditError, writeTodoEdit } from "../src/todos/todosEdit";
@@ -456,5 +457,52 @@ test("strict file revisions reject a moved target before logging while desktop s
     expect(readFileSync(path, "utf8")).toContain("[x] Call");
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("deleting a duplicate in the board never tombstones the surviving ID", () => {
+  const path = join(tempDir("pa-duplicate-"), "todos.md");
+  const owner = "- [ ] Keep <!-- pa id=kept0001 -->\n";
+  const before = owner + "- [ ] Copy <!-- pa id=kept0001 -->\n";
+  writeFileSync(path, before);
+  const ids: string[] = [];
+  expect(writeTodoEdit(path, path, todosRevision(path, before), { type: "delete", line: 2, current: "Copy" },
+    () => {}, { onApplied: info => ids.push(info.itemId) })).toBe("ok");
+  expect(readFileSync(path, "utf8")).toBe(owner);
+  expect(ids[0]).toStartWith("deleted-");
+});
+
+test("sheet and board edits use the same history eligibility and file ownership", () => {
+  for (const board of [false, true]) {
+    for (const [before, current, action] of [
+      ["- [ ] see [the\n  link](https://x.y) now\n", "see [the", "set"],
+      ["- [ ] Open `multiline\n  code span`\n", "Open `multiline", "set"],
+      ["- [ ] Copied <!-- pa id=copy1111 -->\n", "Copied", "delete"],
+      ["- [ ] Kept <!-- pa id=kept1111 -->\n", "Kept", "set"],
+    ] as const) {
+      const dir = tempDir("pa-edit-shapes-");
+      const path = join(dir, "todos.md");
+      writeFileSync(path, before);
+      const revision = todosRevision(path, before);
+      const ids: string[] = [];
+      const adopt = {
+        projectRoot: dir, projectId: "test", allowedRoots: [dir], relPath: "todos.md",
+        isIndexedOwner: (id: string) => id === "copy1111" ? "other_file" as const : "owner" as const,
+      };
+      const expected = action === "delete" ? "" : before.replace("[ ]", "[x]");
+      if (board) {
+        const edit = action === "delete" ? { type: action, line: 1, current } : { type: action, line: 1, current, done: true };
+        expect(writeTodoEdit(path, path, revision, edit, () => {}, {
+          adopt, onApplied: info => ids.push(info.itemId),
+        }), before).toBe("ok");
+      } else {
+        expect(writeTodosFile(path, path, revision, expected, () => {}, {
+          adopt, onApplied: infos => ids.push(...infos.map(info => info.itemId)),
+        }).ok).toBe(true);
+      }
+      expect(readFileSync(path, "utf8")).toBe(expected);
+      if (action === "delete") expect(ids[0]).toStartWith("deleted-");
+      else expect(ids).toEqual(current === "Kept" ? ["kept1111"] : []);
+    }
   }
 });
