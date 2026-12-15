@@ -1162,6 +1162,8 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
     linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
     wishCoverage: z.enum(["full", "partial"]).optional(),
     category: ItemCategorySchema.nullable().optional(),
+    /** The to-do it goes right after (with its sub-points); else after the file's last task. */
+    after: z.object({ line: z.int().positive(), current: z.string().min(1) }).optional(),
   }),
 ]);
 export type TodoEdit = z.infer<typeof TodoEditSchema>;

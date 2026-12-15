@@ -73,6 +73,23 @@ describe("todo edits", () => {
     expect(applyTodoEdit(file, { type: "delete", line: 5, current: "Written by hand" })).toBe(file.replace("- [ ] Written by hand\n", ""));
   });
 
+  test("an add after a to-do goes right after it (and its sub-points), in its section", () => {
+    const sections = ["### Travel", "- [ ] Pack bag", "  - [ ] socks", "- [ ] Book train", "", "### Hotel", "- [ ] Call hotel", ""].join("\n");
+    const added = applyTodoEdit(sections, { type: "add", text: "Buy adapter plug", after: { line: 2, current: "Pack bag" } });
+    expect(added.split("\n").slice(1, 5)).toEqual(["- [ ] Pack bag", "  - [ ] socks", "- [ ] Buy adapter plug", "- [ ] Book train"]);
+    expect(listsAsEdited(sections, added, { type: "add", text: "Buy adapter plug", after: { line: 2, current: "Pack bag" } })).toBe(true);
+    expect(listsAsEdited(sections, applyTodoEdit(sections, { type: "add", text: "Buy adapter plug" }), { type: "add", text: "Buy adapter plug", after: { line: 2, current: "Pack bag" } })).toBe(false);
+    expect(code(() => applyTodoEdit(sections, { type: "add", text: "X", after: { line: 2, current: "Book train" } }))).toBe("stale");
+    const dir = mkdtempSync(join(tmpdir(), "todo-after-"));
+    const path = join(dir, "TODOS.md");
+    writeFileSync(path, sections);
+    const applied: string[] = [];
+    expect(writeTodoEdit(path, path, todosRevision(path, sections), { type: "add", text: "Buy adapter plug", category: "app", after: { line: 2, current: "Pack bag" } }, () => {}, { onApplied: (info) => applied.push(info.text) })).toBe("ok");
+    expect(readFileSync(path, "utf8").split("\n")[3]).toMatch(/^- \[ \] Buy adapter plug <!-- pa id=\w+ cat=app -->$/);
+    expect(applied).toEqual(["Buy adapter plug"]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
   test("adds after the last task outside fences, or starts a list", () => {
     expect(applyTodoEdit(file, { type: "add", text: "Call back" }).split("\n").slice(4, 7)).toEqual(["- [ ] Written by hand", "- [ ] Call back", "```"]);
     expect(applyTodoEdit("# Todos\n", { type: "add", text: "First" })).toBe("# Todos\n\n- [ ] First\n");
