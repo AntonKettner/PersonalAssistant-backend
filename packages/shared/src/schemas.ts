@@ -1044,6 +1044,15 @@ export const DeferredTalkbackDtoSchema = z.object({
 });
 export type DeferredTalkbackDto = z.infer<typeof DeferredTalkbackDtoSchema>;
 
+export const MEETING_WAITING_REASONS = ["sorting", "recording", "too_short", "quiet_window", "retry_scheduled", "paused", "queued"] as const;
+export const MeetingWaitingSchema = z.object({
+  reason: z.enum(MEETING_WAITING_REASONS),
+  wordCount: z.number().int().nonnegative().nullable(),
+  minWords: z.number().int().nonnegative().nullable(),
+  readyAt: z.number().int().nullable(),
+});
+export type MeetingWaiting = z.infer<typeof MeetingWaitingSchema>;
+
 export const MeetingHistoryDtoSchema = z.object({
   noteId: z.number().int().positive(),
   title: z.string().nullable(),
@@ -1105,15 +1114,6 @@ export const InboxResponseSchema = z.object({
 });
 export type InboxResponse = z.infer<typeof InboxResponseSchema>;
 
-export const MEETING_WAITING_REASONS = ["sorting", "recording", "too_short", "quiet_window", "retry_scheduled", "paused", "queued"] as const;
-export const MeetingWaitingSchema = z.object({
-  reason: z.enum(MEETING_WAITING_REASONS),
-  wordCount: z.number().int().nonnegative().nullable(),
-  minWords: z.number().int().nonnegative().nullable(),
-  readyAt: z.number().int().nullable(),
-});
-export type MeetingWaiting = z.infer<typeof MeetingWaitingSchema>;
-
 export const MeetingDetailResponseSchema = z.object({
   meeting: MeetingHistoryDtoSchema,
   noteMarkdown: z.string().nullable(),
@@ -1161,6 +1161,7 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
     noteId: z.int().positive().optional(),
     linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
     wishCoverage: z.enum(["full", "partial"]).optional(),
+    category: ItemCategorySchema.nullable().optional(),
   }),
 ]);
 export type TodoEdit = z.infer<typeof TodoEditSchema>;
@@ -1199,6 +1200,7 @@ export const WishEditSchema = z.discriminatedUnion("type", [
     status: wishEditStatusSchema,
     text: wishEditText,
     note: wishEditNote.optional(),
+    category: ItemCategorySchema.nullable().optional(),
   }),
   z.object({
     type: z.literal("set_sub"),
@@ -1268,7 +1270,8 @@ export type DictationHistoryDto = z.infer<typeof DictationHistoryDtoSchema>;
 
 export const HistoryResponseSchema = z.object({
   dictations: z.array(DictationHistoryDtoSchema),
-  meetings: z.array(MeetingHistoryDtoSchema),
+  /** `waiting` as `GET /api/meetings/:noteId` gives it, so a list shows why a meeting isn't filed now. */
+  meetings: z.array(MeetingHistoryDtoSchema.extend({ waiting: MeetingWaitingSchema.nullable() })),
 });
 export type HistoryResponse = z.infer<typeof HistoryResponseSchema>;
 

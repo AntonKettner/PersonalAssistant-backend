@@ -76,9 +76,10 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
     if (edit.noteId !== undefined) {
       if (!Number.isSafeInteger(edit.noteId) || edit.noteId <= 0) throw new TodoEditError("unsupported");
     }
-    if (edit.noteId !== undefined || wishIds.length > 0) {
+    if (edit.noteId !== undefined || wishIds.length > 0 || edit.category) {
       addedId = allocateId();
-      line += ` ${formatPaMarker(addedId, { noteId: edit.noteId, wishIds, wishCoverage })}`;
+      const extraTokens = withMarkerTokens([], { category: edit.category ?? null });
+      line += ` ${formatPaMarker(addedId, { noteId: edit.noteId, wishIds, wishCoverage, extraTokens })}`;
     }
     const noteText = typeof edit.note === "string" ? oneLineNote(edit.note) : "";
     const insertedLines = noteText ? [line, `  - Note: ${noteText}`] : [line];
@@ -366,7 +367,7 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
   const expected = old.map(({ row }) => row);
   if (edit.type === "add") {
     const wishIds = dedupeIds(edit.linkedWishIds);
-    const needsMarker = edit.noteId !== undefined || wishIds.length > 0;
+    const needsMarker = edit.noteId !== undefined || wishIds.length > 0 || Boolean(edit.category);
     const itemId = !needsMarker ? null : addedId ?? next.at(-1)?.row.itemId;
     if (needsMarker && (!itemId || expected.some((row) => row.itemId === itemId))) return false;
     const status: TodoStatus = edit.status ?? "open";
@@ -381,7 +382,7 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
       wishIds,
       wishCoverage: wishIds.length > 0 ? (edit.wishCoverage ?? "full") : "full",
       snoozedUntil: null,
-      category: null,
+      category: edit.category ?? null,
       note,
       text: typed(edit.text),
     });
@@ -556,7 +557,7 @@ export function writeTodoEdit(
   let loggedPlanned: TodoEditAppliedInfo | null = null;
   try {
     const needsReservedIds =
-      (effectiveEdit.type === "add" && (effectiveEdit.noteId !== undefined || (effectiveEdit.linkedWishIds?.length ?? 0) > 0)) ||
+      (effectiveEdit.type === "add" && (effectiveEdit.noteId !== undefined || (effectiveEdit.linkedWishIds?.length ?? 0) > 0 || Boolean(effectiveEdit.category))) ||
       (effectiveEdit.type === "set" && ((effectiveEdit.linkedWishIds?.length ?? 0) > 0 || Boolean(effectiveEdit.snoozedUntil) || Boolean(effectiveEdit.category)));
     const reservedIds = needsReservedIds
       ? new Set([...(options?.adopt?.existingIds ?? []), ...(options?.adopt?.otherFileIds ?? [])])

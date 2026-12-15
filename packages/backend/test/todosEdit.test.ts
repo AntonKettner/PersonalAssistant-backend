@@ -386,6 +386,14 @@ describe("category marker token", () => {
     expect(listsAsEdited(marked, next, edit)).toBe(true);
   });
 
+  test("an add carries its category in a new marker", () => {
+    const edit = { type: "add", text: "New one", category: "people" } as const;
+    const next = applyTodoEdit(marked, edit);
+    expect(next).toMatch(/\n- \[ \] New one <!-- pa id=[0-9a-f]{8} cat=people -->\n$/);
+    expect(listsAsEdited(marked, next, edit)).toBe(true);
+    expect(applyTodoEdit(marked, { type: "add", text: "New one", category: null })).toBe(`${marked}- [ ] New one\n`);
+  });
+
   test("a heading keeps a trailing # and inner underscores, and drops closing #s and edge emphasis", () => {
     const text = "## C#\n- [ ] A\n## **snake_case cleanup** ##\n- [ ] B\n";
     expect(parseTodos(text, () => null).map((item) => item.heading)).toEqual(["C#", "snake_case cleanup"]);

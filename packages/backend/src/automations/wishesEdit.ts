@@ -16,7 +16,7 @@ export type InputEditStatus = EditStatus | "reopened";
 export type WishEdit =
   | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null; snoozedUntil?: string | null; category?: ItemCategory | null }
   | { type: "delete"; line: number; textMd: string }
-  | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null }
+  | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null; category?: ItemCategory | null }
   | { type: "set_sub"; line: number; textMd: string; subLine: number; current: string; text: string }
   | { type: "delete_sub"; line: number; textMd: string; subLine: number; current: string };
 

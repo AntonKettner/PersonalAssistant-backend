@@ -823,6 +823,16 @@ describe("chat wishes editing", () => {
     expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, category: "app" })).toBe("unsupported");
   });
 
+  test("an added wish carries its category in its marker", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "# Chat wishes\n\n## Wishes\n\n- ⬜ record meetings\n");
+    const wishes = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap((section) => section.wishes);
+    expect(edit(t.root, { type: "add", sectionLine: null, status: "open", text: "name speakers", category: "people" })).toBe("ok");
+    expect(read(t.root)).toMatch(/- ⬜ name speakers <!-- pa id=\S+ cat=people -->\n$/);
+    expect(wishes().find((wish) => wish.textMd === "name speakers")?.category).toBe("people");
+  });
+
   test("a wish line copied with its marker leaves neither copy marked", async () => {
     const t = setup({ reply: (prompt) => [wishAddItem(prompt, "Show a checkmark in the export")] });
     write(t.root, "# Chat wishes\n");

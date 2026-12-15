@@ -149,6 +149,9 @@ describe("pa.sock API", () => {
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
     expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Next" } })).json()).toEqual({ ok: true });
     expect(readFileSync(file, "utf8")).toMatch(/^- \[x\] Ship it <!-- pa id=[0-9a-f]{8} n=7 -->\n- \[ \] Next <!-- pa id=[0-9a-f]{8} -->\n$/);
+    expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Filed", category: "infra" } })).json()).toEqual({ ok: true });
+    expect(readFileSync(file, "utf8")).toMatch(/\n- \[ \] Filed <!-- pa id=[0-9a-f]{8} cat=infra -->\n$/);
+    expect((await send({ edit: { type: "add", text: "x", category: "nope" } })).status).toBe(400);
     expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(200);
     expect((await h.send("POST", "/api/todos/edit/end", { session })).status).toBe(200);
     expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(409);
@@ -525,6 +528,11 @@ describe("pa.sock API", () => {
     const history = HistoryResponseSchema.parse(await (await h.call("/api/history")).json());
     expect(history).toMatchObject({ dictations: [] });
     expect(history.meetings.map(({ noteId }) => noteId)).toEqual([4, 2, 3]);
+    expect(history.meetings.map(({ waiting }) => waiting)).toEqual([null, null, null]);
+    await h.settings.patchConfig((raw) => ({ ...raw, openwhispr: { ...(raw.openwhispr as object), enabled: false } }));
+    const paused = HistoryResponseSchema.parse(await (await h.call("/api/history")).json());
+    expect(paused.meetings.map(({ waiting }) => waiting?.reason ?? null)).toEqual([null, null, "paused"]);
+    await h.settings.patchConfig((raw) => ({ ...raw, openwhispr: { ...(raw.openwhispr as object), enabled: true } }));
     const filtered = HistoryResponseSchema.parse(await (await h.call("/api/history?q=plan&limit=5")).json());
     expect(filtered.meetings.map(({ noteId }) => noteId)).toEqual([2]);
     expect((await (await h.call("/api/history?type=dictation")).json())).toEqual({ dictations: [], meetings: [] });

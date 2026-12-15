@@ -550,7 +550,8 @@ export function createApi(deps: ApiDeps) {
       const names = projectNames();
       const meetings = query.type === "dictation" ? [] : db.query<MeetingRow, [string, number, number]>(`SELECT ${MEETING_COLUMNS}
         FROM note_sync_state WHERE (status != 'preexisting' OR ${DISMISSED}) AND (?1 = '' OR instr(lower(COALESCE(title, '')), lower(?1)) > 0)
-        ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset).map((row) => toMeeting(row, names));
+        ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset)
+        .map((row) => ({ ...toMeeting(row, names), waiting: watcher.waiting(row.note_id) }));
       return json(HistoryResponseSchema.parse({ dictations: [], meetings }));
     }],
     ["GET", /^\/api\/meetings\/projects$/, () => json(MeetingsProjectsResponseSchema.parse({
