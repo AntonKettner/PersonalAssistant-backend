@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeTodosFile } from "../src/todos/todosFile";
+import { applyItemsToTodoFile } from "../src/core/writer";
 import { adoptTodosText } from "../src/todos/adopt";
 import { listTodos, parseTodos, readTodos, todosRevision } from "../src/todos/todos";
 import { applyTodoEdit, createRevisionSnapshots, createTodoSessions, listsAsEdited, TodoEditError, writeTodoEdit } from "../src/todos/todosEdit";
@@ -505,4 +506,33 @@ test("sheet and board edits use the same history eligibility and file ownership"
       else expect(ids).toEqual(current === "Kept" ? ["kept1111"] : []);
     }
   }
+});
+
+test("user-made ###/#### headings survive a sheet save, the list read, a status edit and a new to-do for their section", () => {
+  const dir = tempDir("pa-todo-headings-");
+  const path = join(dir, "todos.md");
+  writeFileSync(path, "# Todos\n\n## Server\n\n- [ ] Rotate keys <!-- pa id=keys1111 -->\n- [ ] Patch kernel\n");
+  const sheet = [
+    "# Todos", "", "## Server", "", "- [ ] Rotate keys <!-- pa id=keys1111 -->", "",
+    "### Backups", "", "- [ ] Patch kernel", "- [ ] Test restore", "",
+    "#### Offsite", "", "- [/] Rent storage", "", "## Home", "", "- [ ] Fix sink", "",
+  ].join("\n");
+  const headings = (text: string) => text.split("\n").filter((line) => /^#{1,6} /.test(line));
+  const unstamped = (text: string) => text.replace(/ <!-- pa id=[a-f0-9]{8} -->/g, "");
+  expect(writeTodosFile(path, path, todosRevision(path, readFileSync(path, "utf8")), sheet, () => {}).ok).toBe(true);
+  const saved = readFileSync(path, "utf8");
+  expect(unstamped(saved)).toBe(sheet);
+  expect(parseTodos(saved, () => null).map(({ text, heading }) => [text, heading])).toEqual([
+    ["Rotate keys", "Server"], ["Patch kernel", "Backups"], ["Test restore", "Backups"], ["Rent storage", "Offsite"], ["Fix sink", "Home"],
+  ]);
+
+  const restore = parseTodos(saved, () => null).find((item) => item.text === "Test restore")!;
+  expect(writeTodoEdit(path, path, todosRevision(path, saved), { type: "set", line: restore.line, current: "Test restore", done: true }, () => {})).toBe("ok");
+  const edited = readFileSync(path, "utf8");
+  expect(headings(edited)).toEqual(headings(sheet));
+  expect(unstamped(edited)).toBe(sheet.replace("- [ ] Test restore", "- [x] Test restore"));
+
+  const added = applyItemsToTodoFile(edited, [{ id: "new11111", kind: "todo.add", file: "todos.md", text: "Check backup logs", heading: "Backups" }]);
+  expect(unstamped(added.content)).toBe(unstamped(edited).replace("- [x] Test restore\n", "- [x] Test restore\n- [ ] Check backup logs <!-- pa id=new11111 -->\n"));
+  expect(parseTodos(added.content, () => null).find((item) => item.text === "Check backup logs")?.heading).toBe("Backups");
 });

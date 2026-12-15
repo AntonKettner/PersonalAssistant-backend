@@ -1225,4 +1225,39 @@ describe("chat wishes whole-file write", () => {
     expect(t.prompts.length).toBe(0);
     expect(readFileSync(path(t.root), "utf8").replace(/ <!-- pa id=[a-f0-9]{8} -->/g, "")).toBe("# Chat wishes\n\n## Meetings\n\n- ✅ record meetings\n");
   });
+
+  test("user-made ##/###/#### headings survive the sheet save, the chat-wishes merge and the list read", async () => {
+    const t = setup({ reply: (prompt) => [wishAddItem(prompt, "export to PDF", "Sync"), wishAddItem(prompt, "dark mode", "Look")] });
+    seed(t.root, "# Chat wishes\n\n## App\n\n- ⬜ record meetings <!-- pa id=wish0001 -->\n- 🟡 sync notes <!-- pa id=wish0002 -->\n- ⬜ offline cache <!-- pa id=wish0003 -->\n");
+    const sheet = [
+      "# Chat wishes", "", "## App", "", "- ⬜ record meetings <!-- pa id=wish0001 -->", "",
+      "### Sync", "", "- 🟡 sync notes <!-- pa id=wish0002 -->", "- ⬜ sync calendars", "",
+      "#### Offline", "", "- ⬜ offline cache <!-- pa id=wish0003 -->", "- ⬜ offline search", "",
+      "## Later", "", "- ⬜ widgets", "",
+    ].join("\n");
+    const headings = (text: string) => text.split("\n").filter((line) => /^#{1,6} /.test(line));
+    const unstamped = (text: string) => text.replace(/ <!-- pa id=[a-f0-9]{8} -->/g, "");
+    expect(t.wishes.beginEdit(t.root, "session-1")).toBe("ok");
+    expect(t.wishes.writeWishesFile(t.root, "session-1", t.project()?.list.revision ?? null, sheet)).toMatchObject({ ok: true });
+    expect(unstamped(readFileSync(path(t.root), "utf8"))).toBe(sheet);
+    t.wishes.endEdit(t.root, "session-1");
+    await Bun.sleep(20);
+
+    await t.wishes.capture();
+    t.thread("new", "2026-11-30T10:10:00Z", "running", [{ role: "user", text: "export sync to PDF and add dark mode" }]);
+    await t.wishes.capture();
+    t.age(5 * 60_000);
+    await t.wishes.fold();
+    expect(t.project()?.merge).toMatchObject({ result: "folded" });
+    const merged = readFileSync(path(t.root), "utf8");
+    expect(headings(merged)).toEqual([...headings(sheet), "## Look"]);
+    expect(unstamped(merged)).toBe(sheet.replace("- ⬜ sync calendars\n", "- ⬜ sync calendars\n- ⬜ export to PDF\n") + "\n## Look\n\n- ⬜ dark mode\n");
+    expect(t.project()?.list.sections.map((section) => [section.title, section.wishes.map((wish) => wish.textMd)])).toEqual([
+      ["App", ["record meetings"]],
+      ["Sync", ["sync notes", "sync calendars", "export to PDF"]],
+      ["Offline", ["offline cache", "offline search"]],
+      ["Later", ["widgets"]],
+      ["Look", ["dark mode"]],
+    ]);
+  });
 });
