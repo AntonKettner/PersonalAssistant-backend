@@ -143,8 +143,11 @@ const HistoryQuerySchema = z.object({
 type MeetingRow = {
   note_id: number; title: string | null; note_created_at: string | null; status: NoteSyncStatus; routed_project_id: string | null;
   routed_root: string | null; note_output_path: string | null; route_source: RouteSource | null; attempts: number; last_error: string | null; updated_at: number;
+  dismissed: number;
 };
-const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, routed_root, note_output_path, route_source, attempts, last_error, updated_at`;
+// "Don't file" leaves a meeting untracked (`preexisting`); its dismissed triage item keeps it listed and fileable by hand.
+const DISMISSED = `(status = 'preexisting' AND EXISTS (SELECT 1 FROM triage_items t WHERE t.note_id = note_sync_state.note_id AND t.status = 'dismissed'))`;
+const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, routed_root, note_output_path, route_source, attempts, last_error, updated_at, ${DISMISSED} AS dismissed`;
 
 type ProjectNames = (id: string | null, root: string | null) => { name: string | null; root: string | null };
 
@@ -155,6 +158,7 @@ const toMeeting = (row: MeetingRow, project: ProjectNames): MeetingHistoryDto =>
     noteId: row.note_id, title: row.title, noteCreatedAt: row.note_created_at, status: row.status,
     routedProjectId: row.routed_project_id, projectName: name, projectRoot: root, noteOutputPath: row.note_output_path,
     routeSource: row.route_source ?? null, attempts: row.attempts, lastError: row.last_error, updatedAt: row.updated_at,
+    dismissed: row.dismissed === 1,
   };
 };
 
@@ -541,7 +545,7 @@ export function createApi(deps: ApiDeps) {
       const query = HistoryQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
       const names = projectNames();
       const meetings = query.type === "dictation" ? [] : db.query<MeetingRow, [string, number, number]>(`SELECT ${MEETING_COLUMNS}
-        FROM note_sync_state WHERE status != 'preexisting' AND (?1 = '' OR instr(lower(COALESCE(title, '')), lower(?1)) > 0)
+        FROM note_sync_state WHERE (status != 'preexisting' OR ${DISMISSED}) AND (?1 = '' OR instr(lower(COALESCE(title, '')), lower(?1)) > 0)
         ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset).map((row) => toMeeting(row, names));
       return json(HistoryResponseSchema.parse({ dictations: [], meetings }));
     }],

@@ -1057,6 +1057,8 @@ export const MeetingHistoryDtoSchema = z.object({
   attempts: z.number().int().nonnegative(),
   lastError: z.string().nullable(),
   updatedAt: z.number().int(),
+  /** Not filed because the user chose "Don't file"; it can still be filed by hand (reassign). */
+  dismissed: z.boolean().default(false),
 });
 export type MeetingHistoryDto = z.infer<typeof MeetingHistoryDtoSchema>;
 
