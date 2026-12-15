@@ -528,6 +528,11 @@ describe("pa.sock API", () => {
     const history = HistoryResponseSchema.parse(await (await h.call("/api/history")).json());
     expect(history).toMatchObject({ dictations: [] });
     expect(history.meetings.map(({ noteId }) => noteId)).toEqual([4, 2, 3]);
+    expect(history.meetings.map(({ waiting }) => waiting)).toEqual([null, null, null]);
+    await h.settings.patchConfig((raw) => ({ ...raw, openwhispr: { ...(raw.openwhispr as object), enabled: false } }));
+    const paused = HistoryResponseSchema.parse(await (await h.call("/api/history")).json());
+    expect(paused.meetings.map(({ waiting }) => waiting?.reason ?? null)).toEqual([null, null, "paused"]);
+    await h.settings.patchConfig((raw) => ({ ...raw, openwhispr: { ...(raw.openwhispr as object), enabled: true } }));
     const filtered = HistoryResponseSchema.parse(await (await h.call("/api/history?q=plan&limit=5")).json());
     expect(filtered.meetings.map(({ noteId }) => noteId)).toEqual([2]);
     expect((await (await h.call("/api/history?type=dictation")).json())).toEqual({ dictations: [], meetings: [] });
