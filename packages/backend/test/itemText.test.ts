@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { validateAndConvertThreadExtraction, type ExtractedThreadItem } from "../src/core/extractThreads";
 import { applyItemsToTodoFile, applyItemsToWishFile } from "../src/core/writer";
-import { cleanItemTitle, cleanSubPoint, itemTextIssues } from "../src/core/itemText";
+import { cleanItemTitle, cleanSubPoint, dueWords, itemTextIssues } from "../src/core/itemText";
 import { sectionHeadings, splitLinesPreservingEndings } from "../src/todos/parser";
 
 // Exact cleanups of fixed cases; owner-text, phrase and source-suffix invariants live in listText.property.test.ts.
@@ -170,4 +170,10 @@ describe("thread extraction post-check", () => {
     expect(rejected.map((item) => item.reason)).toEqual(["technical_detail"]);
     expect(batches[0]?.items.map((item) => ("text" in item ? item.text : null))).toEqual(["CSV export", "Installed Dec 8"]);
   });
+});
+
+test("a deadline is written in the due grammar the app's to-do parser reads", () => {
+  expect(dueWords("2026-12-21")).toBe("by 2026-12-21");
+  expect(dueWords("tomorrow")).toBe("by tomorrow");
+  expect(dueWords("until 2027-01-05")).toBe("until 2027-01-05");
 });

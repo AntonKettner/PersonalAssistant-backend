@@ -551,6 +551,15 @@ describe("pa.sock API", () => {
     expect(detail.noteMarkdown).toBe("# Discovered\n");
   });
 
+  test("a meeting retry says when filing is off, so the app can explain why nothing happened", async () => {
+    const h = harness();
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, last_error, updated_at)
+      VALUES (8, 'failed', 'sha', 1, 'unavailable', 1)`);
+    expect(await (await h.call("/api/meetings/8/retry", { method: "POST" })).json()).toEqual({ status: "failed", filingOff: false });
+    await h.settings.patchConfig((raw) => ({ ...raw, openwhispr: { ...(raw.openwhispr as object), enabled: false } }));
+    expect(await (await h.call("/api/meetings/8/retry", { method: "POST" })).json()).toEqual({ status: "failed", filingOff: true });
+  });
+
   test("meetings and triage routes validate input and map unknown ids to 404", async () => {
     const h = harness();
     expect(await (await h.send("POST", "/api/meetings/sync", {})).json()).toEqual({ scanned: 0, processed: [], triage: [], skipped: [] });

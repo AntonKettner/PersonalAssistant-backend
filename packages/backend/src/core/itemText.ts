@@ -30,8 +30,15 @@ const INLINE_TOKENS = [
   /\s+(?:in|at|on|via|from|see|to)\s+`?(?:~|\.{1,2})?\/?(?:[\w.-]+\/)+[\w.-]+\.(?:tsx?|jsx?|mjs|cjs|md|json|ya?ml|swift|py|sh|css|html|sql)`?/gi,
 ];
 
-// Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the extractors' `[due: …]` tag.
+// Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the legacy `[due: …]` tag.
 const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
+
+const DUE_LEAD = /^(?:by|on|until|before|due)\s/i;
+
+/** A deadline in the list's due grammar ("by 2026-12-21", "by tomorrow"), which the app's to-do parser reads. */
+export function dueWords(due: string): string {
+  return DUE_LEAD.test(due) ? due : `by ${due}`;
+}
 
 type Span = { start: number; end: number };
 
