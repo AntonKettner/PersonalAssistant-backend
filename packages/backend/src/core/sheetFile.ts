@@ -1,4 +1,5 @@
 import type { IndexedOwnerMatch } from "../todos/adopt";
+import { parseTrailingMarker } from "./markers";
 import { editableText, MAX_BYTES } from "../todos/todos";
 
 export type SheetRefusal = "too_large" | "malformed_text" | "new_marker" | "duplicate_marker" | "unparseable";
@@ -61,23 +62,25 @@ function paComments(text: string): Map<string, number> {
   return counts;
 }
 
-// Refuses a whole-file write that is too big, not plain text, or adds, edits or copies a PA marker.
-export function assertSheetText(existing: string | null, text: string): void {
+// Refuses a whole-file write that is too big, not plain text, or adds, edits or copies a PA marker other than a restorable one.
+export function assertSheetText(existing: string | null, text: string, restorable?: (id: string) => boolean): void {
   if (Buffer.byteLength(text) > MAX_BYTES) throw new SheetWriteError("too_large");
   if (!editableText(text)) throw new SheetWriteError("malformed_text");
   const before = paComments(existing ?? "");
   for (const [comment, count] of paComments(text)) {
     const had = before.get(comment) ?? 0;
+    const id = parseTrailingMarker(` ${comment}`).marker?.id;
+    if (had === 0 && count === 1 && id && restorable?.(id)) continue;
     if (had === 0) throw new SheetWriteError("new_marker");
     if (count > had) throw new SheetWriteError("duplicate_marker");
   }
 }
 
 // The one way both sheet writes turn the app's text into file content: validate, restyle, re-check, parse.
-export function prepareSheetText(existing: string | null, sent: string, parse: (text: string) => void): string {
+export function prepareSheetText(existing: string | null, sent: string, parse: (text: string) => void, restorable?: (id: string) => boolean): string {
   if (!editableText(sent)) throw new SheetWriteError("malformed_text");
   const next = inFileStyle(existing, sent);
-  assertSheetText(existing, next);
+  assertSheetText(existing, next, restorable);
   try {
     parse(next);
   } catch {

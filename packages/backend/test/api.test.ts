@@ -1059,6 +1059,41 @@ describe("whole-file sheet writes", () => {
     expect(h.changed).toEqual([["wishes", "todos"]]);
   });
 
+  test("Undo of a delete puts back only the deleted run with its marker, once, and never a marker that was not deleted", async () => {
+    const h = harness({ complete: async () => { throw new Error("no merge"); }, discoveryFails: () => false });
+    const root = realpathSync(h.alpha);
+    mkdirSync(join(h.alpha, ".todos"));
+    const file = join(h.alpha, ".todos", "README.md");
+    writeFileSync(file, "- [ ] Keep <!-- pa id=keep0001 -->\n- [ ] Gone <!-- pa id=gone0001 -->\n  - Note: sub\n- [ ] Next <!-- pa id=next0001 -->\n");
+    const revision = async () => ((await (await h.call("/api/todos")).json()) as { projects: { revision: string }[] }).projects[0]!.revision;
+    const session = "restore-todos-1";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    const gone = await h.send("POST", "/api/todos/items", { root, session, revision: await revision(), edit: { type: "delete", line: 2, current: "Gone" } });
+    expect([gone.status, await gone.json()]).toEqual([200, { ok: true }]);
+    expect(readFileSync(file, "utf8")).toBe("- [ ] Keep <!-- pa id=keep0001 -->\n- [ ] Next <!-- pa id=next0001 -->\n");
+    const restore = async (run: string[], at = 1) =>
+      h.send("POST", "/api/todos/file", { root, session, revision: await revision(), text: { action: "restore", at, run } });
+    const forged = await restore(["- [ ] Forged <!-- pa id=fake0001 -->"]);
+    expect([forged.status, await forged.json()]).toEqual([422, { error: "unsupported", reason: "new_marker" }]);
+    expect((await restore(["- [ ] Gone <!-- pa id=gone0001 -->", "  - Note: sub"])).status).toBe(200);
+    expect(readFileSync(file, "utf8")).toBe("- [ ] Keep <!-- pa id=keep0001 -->\n- [ ] Gone <!-- pa id=gone0001 -->\n  - Note: sub\n- [ ] Next <!-- pa id=next0001 -->\n");
+    const twice = await restore(["- [ ] Gone <!-- pa id=gone0001 -->"], 0);
+    expect(twice.status).toBe(422);
+
+    const wishes = "# Chat wishes\n\n## Wishes\n\n- ⬜ Keep <!-- pa id=wkep0001 -->\n- ⬜ Gone <!-- pa id=wgon0001 -->\n";
+    mkdirSync(join(h.alpha, WISHES_DIR));
+    writeFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), wishes);
+    const wishRevision = async () => ((await (await h.call("/api/chat-wishes")).json()) as { projects: { root: string; list: { revision: string } }[] })
+      .projects.find((project) => project.root === root)!.list.revision;
+    expect((await h.send("POST", "/api/chat-wishes/edit/begin", { root, session })).status).toBe(200);
+    const deleted = await h.send("POST", "/api/chat-wishes/wishes", { root, session, revision: await wishRevision(), edit: { type: "delete", line: 6, textMd: "Gone" } });
+    expect(deleted.status).toBe(200);
+    expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).not.toContain("wgon0001");
+    const back = await h.send("POST", "/api/chat-wishes/file", { root, session, revision: await wishRevision(), text: { action: "restore", at: 5, run: ["- ⬜ Gone <!-- pa id=wgon0001 -->"] } });
+    expect(back.status).toBe(200);
+    expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).toBe(wishes);
+  });
+
   test("list tidy is a dry run: it proposes a diff, writes nothing, and the proposal saves through the guarded sheet write", async () => {
     const tidyComplete: Complete = async (_task, prompt, schema) => {
       const items = JSON.parse(/<list_items>\n(.*)\n<\/list_items>/s.exec(prompt)![1]!) as { key: string; title: string; subPoints: string[] }[];

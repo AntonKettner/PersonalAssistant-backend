@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { assertSandboxed, canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
-import { getProjectKnownIds, derivedWishFrom, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
+import { getProjectKnownIds, derivedWishFrom, wasDeletedFrom, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
 import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
@@ -1441,7 +1441,7 @@ export function createChatWishes(options: {
     if (file && !file.editable) return { ok: false, error: "unsupported", reason: "not_editable" };
     try {
       const before = typeof text === "string" ? existing ?? "" : stampWishes(target, existing ?? "");
-      const submitted = typeof text !== "string" ? applySheetOperation(before, "wishes", text) : prepareSheetText(existing, text, (next) => {
+      const submitted = typeof text !== "string" ? applySheetOperation(before, "wishes", text, (id) => wasDeletedFrom(db, target.ctx.projectId, id, target.relPath)) : prepareSheetText(existing, text, (next) => {
         fencedLines(splitLinesPreservingEndings(next), "Wishes file");
         parseWishes(next);
       });

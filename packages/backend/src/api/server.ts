@@ -19,7 +19,7 @@ import {
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical, withCanonicalMemo } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts } from "../core/activityIndex";
+import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts, wasDeletedFrom } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityCursorError,
@@ -973,6 +973,7 @@ export function createApi(deps: ApiDeps) {
               }
               : {}),
             snapshots: revisionSnapshots,
+            restorable: (id) => wasDeletedFrom(db, project.projectId, id, resolved.relPath),
             adopt: {
               projectRoot: project.root, projectId: project.projectId, allowedRoots: resolved.roots, relPath: resolved.relPath, homeDir,
               existingIds: getProjectKnownIds(db, project.projectId),

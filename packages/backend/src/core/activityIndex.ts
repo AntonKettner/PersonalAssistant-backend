@@ -899,3 +899,16 @@ export function listPendingStoredEvents(db: Database, projectId: string): Pendin
   }
   return out;
 }
+
+// Whether the item's latest logged change is a user delete from `fileRel`, so Undo may put its marker back there.
+export function wasDeletedFrom(db: Database, projectId: string, itemId: string, fileRel: string): boolean {
+  const row = db
+    .query<{ type: string; item_kind: string | null; reason: string | null; file_rel: string | null }, [string, string]>(
+      `SELECT type, item_kind, reason, file_rel FROM activity_events
+       WHERE project_id = ? AND item_id = ? AND type IN ('applied', 'undone')
+       ORDER BY ts DESC, rowid DESC LIMIT 1`,
+    )
+    .get(projectId, itemId);
+  if (!row || row.file_rel !== fileRel) return false;
+  return row.type === "applied" ? row.item_kind === "todo.delete" : row.reason === "deleted_by_user";
+}
