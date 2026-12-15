@@ -4,6 +4,7 @@ import { validateRelativeSubpath } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { ensurePersonalAssistantDir, inspectPathSegments, writePreAdoptionSnapshot } from "../core/fileMap";
 import { formatPaMarker, generateItemId } from "../core/markers";
+import { markerOwners } from "../core/sheetFile";
 import {
   atomicTempName,
   atomicWrite,
@@ -79,6 +80,7 @@ function dedentColumns(line: string, indentCols: number): string {
 export function adoptTodosText(
   source: string,
   options?: {
+    before?: string;
     nextId?: (used: ReadonlySet<string>) => string;
     existingIds?: ReadonlySet<string>;
     otherFileIds?: ReadonlySet<string>;
@@ -90,37 +92,11 @@ export function adoptTodosText(
   }
   const { lines, tasks } = parseTodoLines(source);
   const allIds = new Set<string>([...(options?.existingIds ?? []), ...(options?.otherFileIds ?? [])]);
-  const byId = new Map<string, typeof tasks>();
-  for (const task of tasks) {
-    if (task.marker?.id) {
-      allIds.add(task.marker.id);
-      const group = byId.get(task.marker.id) ?? [];
-      group.push(task);
-      byId.set(task.marker.id, group);
-    }
-  }
-  // Rule 5: duplicate IDs keep the owner only where the index's file and text match; every other copy is rekeyed.
-  const reservedIndexById = new Map<string, number>();
-  const rekeyAllIds = new Set<string>();
-  if (options?.isIndexedOwner) {
-    for (const [id, group] of byId) {
-      if (group.length < 2) {
-        const only = group[0]!;
-        // Only rekey a unique ID in this file when the index proves it belongs to a different file; never rekey in-place text edits.
-        if (options.isIndexedOwner(id, only.text) === "other_file") rekeyAllIds.add(id);
-        continue;
-      }
-      const statuses = group.map((task) => ({ task, match: options.isIndexedOwner!(id, task.text) }));
-      const owners = statuses.filter((s) => s.match === "owner");
-      const anyIndexed = statuses.some((s) => s.match !== "unknown");
-      if (owners.length === 1) {
-        reservedIndexById.set(id, owners[0]!.task.index);
-      } else if (anyIndexed) {
-        rekeyAllIds.add(id);
-      }
-    }
-  }
-
+  const marked = (items: typeof tasks) => items.map(t => ({ id: t.marker?.id ?? null, line: t.line, status: t.status, note: t.note, text: t.text }));
+  const draft = marked(tasks);
+  for (const row of draft) if (row.id) allIds.add(row.id);
+  const old = options?.before === undefined ? draft : marked(parseTodoLines(options.before).tasks);
+  const owners = markerOwners(old, draft, options?.isIndexedOwner);
   const seenIds = new Set<string>(options?.otherFileIds);
   const alloc = options?.nextId ?? generateItemId;
   let stamped = 0;
@@ -153,8 +129,8 @@ export function adoptTodosText(
       upgraded++;
       continue;
     }
-    const reserved = reservedIndexById.get(task.marker.id);
-    if (rekeyAllIds.has(task.marker.id) || seenIds.has(task.marker.id) || (reserved !== undefined && reserved !== task.index)) {
+    const reserved = owners.get(task.marker.id);
+    if (seenIds.has(task.marker.id) || (reserved !== undefined && reserved !== task.line)) {
       const id = alloc(allIds);
       allIds.add(id);
       seenIds.add(id);

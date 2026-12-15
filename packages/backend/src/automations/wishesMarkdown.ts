@@ -40,6 +40,7 @@ export type Wish = {
   markerId?: string;
   // Whether that marker ends the headline line, the only place a snooze edit can rewrite.
   markerOnHeadline?: boolean;
+  sheetOnly?: boolean;
   // The snooze time in that marker, while the wish is set aside until then.
   snoozedUntil?: string;
   // The category in that marker.
@@ -466,6 +467,7 @@ export function parseWishes(markdown: string): WishesModel {
       detailMd,
       subItems,
       ...(mergedIds.length ? { mergedIds } : {}),
+      ...(!/^\s*[-*+] /.test(rawLines[line - 1] ?? "") ? { sheetOnly: true } : {}),
       ...(markerId ? { markerId, markerOnHeadline } : {}),
       ...(snoozedUntil ? { snoozedUntil } : {}),
       ...(category ? { category } : {}),

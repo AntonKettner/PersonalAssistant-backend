@@ -1,3 +1,4 @@
+import type { IndexedOwnerMatch } from "../todos/adopt";
 import { editableText, MAX_BYTES } from "../todos/todos";
 
 export type SheetRefusal = "too_large" | "malformed_text" | "new_marker" | "duplicate_marker" | "unparseable";
@@ -85,65 +86,68 @@ export function prepareSheetText(existing: string | null, sent: string, parse: (
   return next;
 }
 
-export type SheetItem = { id: string | null; text: string; status: string; note?: string | null };
-// `id` is the PA id to log the change under: null when unmarked, already logged, or still on another line.
-export type SheetChange<T> =
-  | { type: "add"; after: T; id: string | null }
-  | { type: "delete"; before: T; id: string | null }
-  | { type: "set"; before: T; after: T; id: string | null };
+type MarkedRow = { id: string | null; text: string; line: number; status: string; note: string | null };
 
-// Pairs items only with the same PA id (or both unmarked): by unique id, then id and text, then order; a wrong pair only mislabels a log entry.
-export function pairSheetItems<T extends SheetItem>(before: readonly T[], after: readonly T[]) {
-  const count = (items: readonly T[]) => {
-    const counts = new Map<string, number>();
-    for (const { id } of items) if (id) counts.set(id, (counts.get(id) ?? 0) + 1);
-    return counts;
-  };
-  const [beforeIds, afterIds] = [count(before), count(after)];
-  const key = (item: T) => `${item.id ?? ""}\0${item.text}`;
+export function pairSheetItems(before: readonly MarkedRow[], after: readonly MarkedRow[]) {
   const pairOf = new Map<number, number>();
   const taken = new Set<number>();
-  const pair = (index: number, match: number | undefined) => {
-    if (match === undefined) return;
-    pairOf.set(index, match);
-    taken.add(match);
-  };
-  const unique = (id: string | null): id is string => id !== null && beforeIds.get(id) === 1 && afterIds.get(id) === 1;
-  const byId = new Map(before.flatMap((item, at) => (unique(item.id) ? [[item.id, at] as const] : [])));
-  after.forEach((item, index) => pair(index, unique(item.id) ? byId.get(item.id) : undefined));
-  const byKey = new Map<string, number[]>();
-  before.forEach((item, at) => {
-    if (!taken.has(at)) byKey.set(key(item), [...(byKey.get(key(item)) ?? []), at]);
-  });
-  after.forEach((item, index) => {
-    if (!pairOf.has(index)) pair(index, byKey.get(key(item))?.shift());
-  });
-  const unmarked = before.flatMap((item, at) => (taken.has(at) || item.id !== null ? [] : [at]));
-  after.forEach((item, index) => {
-    if (!pairOf.has(index) && item.id === null) pair(index, unmarked.shift());
-  });
-  return { pairOf, taken, unique, beforeIds, afterIds };
+  const beforeIds = new Map<string, number>();
+  for (const { id } of before) if (id) beforeIds.set(id, (beforeIds.get(id) ?? 0) + 1);
+
+  function match(key: (row: MarkedRow) => string | null, inOrder = false) {
+    const groups = new Map<string, { old: number[]; next: number[] }>();
+    function add(row: MarkedRow, i: number, side: "old" | "next") {
+      const k = key(row);
+      if (k === null) return;
+      if (!groups.has(k)) groups.set(k, { old: [], next: [] });
+      groups.get(k)![side].push(i);
+    }
+    before.forEach((row, i) => { if (!taken.has(i)) add(row, i, "old"); });
+    after.forEach((row, i) => { if (!pairOf.has(i)) add(row, i, "next"); });
+    for (const { old, next } of groups.values()) {
+      if (old.length !== next.length || (old.length > 1 && !inOrder)) continue;
+      old.forEach((from, i) => {
+        pairOf.set(next[i]!, from);
+        taken.add(from);
+      });
+    }
+  }
+
+  match(row => row.id);
+  if (taken.size < before.length && pairOf.size < after.length) {
+    match(r => JSON.stringify([r.id, r.text, r.status, r.note]), true);
+    match(r => JSON.stringify([r.id, r.text]));
+    match(row => row.id);
+    match(row => row.id ? null : "", true);
+  }
+  return { pairOf, taken, beforeIds };
 }
 
-export function diffSheetItems<T extends SheetItem>(before: readonly T[], after: readonly T[]): SheetChange<T>[] {
-  const { pairOf, taken, unique, beforeIds, afterIds } = pairSheetItems(before, after);
-  const deleted = new Set<string>();
-  const changes: SheetChange<T>[] = before.flatMap((item, at) => {
-    if (taken.has(at)) return [];
-    const id = item.id && !afterIds.has(item.id) && !deleted.has(item.id) ? item.id : null;
-    if (id) deleted.add(id);
-    return [{ type: "delete" as const, before: item, id }];
-  });
-  after.forEach((item, index) => {
-    const at = pairOf.get(index);
-    if (at === undefined) {
-      changes.push({ type: "add", after: item, id: item.id && !beforeIds.has(item.id) && afterIds.get(item.id) === 1 ? item.id : null });
-      return;
-    }
-    const prev = before[at]!;
-    if (prev.text !== item.text || prev.status !== item.status || (prev.note ?? null) !== (item.note ?? null)) {
-      changes.push({ type: "set", before: prev, after: item, id: unique(item.id) ? item.id : null });
+export type OwnerMatcher = (id: string, text: string) => IndexedOwnerMatch;
+
+// A missing or ambiguous indexed owner cannot pass its ID to a copy.
+export function originalOwners(before: readonly MarkedRow[], counts: Map<string, number>, match?: OwnerMatcher) {
+  const owners = new Map<string, number>();
+  const indexed = new Set<string>();
+  before.forEach(({ id, text }, i) => {
+    if (!id) return;
+    const result = match?.(id, text) ?? "unknown";
+    if (result === "other_file") owners.set(id, -1);
+    else if (counts.get(id)! > 1) {
+      if (result === "owner") {
+        owners.set(id, indexed.has(id) ? -1 : i);
+        indexed.add(id);
+      } else if (!owners.has(id)) owners.set(id, result === "unknown" ? i : -1);
     }
   });
-  return changes;
+  return owners;
+}
+
+export function markerOwners(before: MarkedRow[], draft: MarkedRow[], match?: OwnerMatcher) {
+  const { pairOf, beforeIds } = pairSheetItems(before, draft);
+  const owners = originalOwners(before, beforeIds, match);
+  if (!owners.size) return owners;
+  const destinations = new Map(Array.from(pairOf, ([to, from]) => [from, draft[to]!.line]));
+  for (const [id, from] of owners) owners.set(id, destinations.get(from) ?? -1);
+  return owners;
 }

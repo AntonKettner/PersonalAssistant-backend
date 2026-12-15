@@ -341,6 +341,20 @@ function resolveMappedEntry(
   return null;
 }
 
+function savedChanges(row?: SettlementRow) {
+  if (!row?.payload_json) return;
+  try {
+    return FieldChangeSchema.array().safeParse(JSON.parse(row.payload_json).changes).data;
+  } catch {
+    return undefined;
+  }
+}
+
+function previousTodoStatus(row: SettlementRow | undefined, from?: boolean) {
+  const prior = savedChanges(row)?.find(change => change.field === "status")?.before;
+  return prior === "partly" || prior === "parked" || prior === "open" ? prior : from ? "done" : "open";
+}
+
 function itemDisplayText(
   db: Database,
   projectId: string,
@@ -795,9 +809,9 @@ export function createActivityApi(options: ActivityApiOptions) {
     const rows = db.query<{ payload_json: string; project_id: string }, string[]>(`
       SELECT project_id, payload_json FROM activity_events
       WHERE migrated = 0 AND type IN ('applied', 'undone')
-        AND ((project_id = ? AND item_id = ? AND (item_kind GLOB ? OR item_kind = ?)) ${related})
+        AND ((project_id = ? AND item_id IN (SELECT value FROM json_each(?)) AND (item_kind GLOB ? OR item_kind = ?)) ${related})
       ORDER BY ts DESC, rowid DESC
-    `).all(project.id, itemId, kind + ".*", kind, ...(related ? [...projects.map(p => p.id), JSON.stringify(linkedIds)] : []));
+    `).all(project.id, JSON.stringify(linkedIds), kind + ".*", kind, ...(related ? [...projects.map(p => p.id), JSON.stringify(linkedIds)] : []));
     return rows.flatMap(row => {
       const parsed = ActivityEventSchema.safeParse(JSON.parse(row.payload_json));
       if (!parsed.success) return [];
@@ -805,10 +819,10 @@ export function createActivityApi(options: ActivityApiOptions) {
       if (event.type !== "applied" && event.type !== "undone") return [];
       const src = event.source;
       const undo = event.type === "undone" && event.reason === "user_undo";
-      const linked = row.project_id !== project.id || event.itemId !== itemId || (kind === "wish" &&
+      const linked = row.project_id !== project.id || (kind === "wish" &&
         (event.type === "applied" ? event.kind : event.itemKind)?.startsWith("todo"));
       return [{
-        id: event.eventId, itemId, ts: event.ts,
+        id: event.eventId, itemId: linked ? itemId : event.itemId, ts: event.ts,
         kind: linked ? "wish.links" : event.type === "applied" ? event.kind : undo || !event.reason ? "undo" : kind + ".delete",
         text: event.text ?? null, status: event.type === "applied" ? event.status ?? null : event.restoredStatus ?? null,
         source: src.kind, actor: undo ? "manual" : src.kind === "app" ? appActor(src.session) : src.kind,
@@ -864,7 +878,6 @@ export function createActivityApi(options: ActivityApiOptions) {
     let sqlCursor: ActivityCursor | null = initialCursor;
     const batchSize = limit + 1;
 
-    // Fetch keyset-paginated stored rows using partial feed indexes until limit + 1 valid groups are collected or SQL is exhausted.
     while (validCandidates.length < limit + 1) {
       const clauses: string[] = ["migrated = 0", `((type = 'stored' AND source_kind IN ('meeting', 'thread'))
         OR (source_kind = 'app' AND type IN ('applied', 'undone')))`];
@@ -1085,7 +1098,7 @@ export function createActivityApi(options: ActivityApiOptions) {
         return {
           storedEventId: stored.eventId,
           savedAt: appliedRow?.ts,
-          changes: appliedRow?.payload_json ? JSON.parse(appliedRow.payload_json).changes : undefined,
+          changes: savedChanges(appliedRow),
           itemId: item.id,
           kind: item.kind,
           file: item.file,
@@ -1102,7 +1115,7 @@ export function createActivityApi(options: ActivityApiOptions) {
             item.kind === "wish.status"
               ? normalizeWishStatus(item.from)
               : item.kind === "todo.done"
-                ? (item.from === true ? "done" : "open")
+                ? previousTodoStatus(appliedRow, item.from)
                 : null,
           quote: item.quote ?? null,
           outcome,
@@ -1191,7 +1204,7 @@ export function createActivityApi(options: ActivityApiOptions) {
 
       const settlements = db
         .query<SettlementRow, [string, string]>(
-          `SELECT rowid, event_id, ts, type, item_id, item_kind, text, reason
+          `SELECT rowid, event_id, ts, type, item_id, item_kind, text, reason, payload_json
            FROM activity_events
            WHERE project_id = ? AND stored_event_id = ? AND type IN ('applied', 'skipped', 'undone')
            ORDER BY rowid ASC`,
@@ -1249,11 +1262,13 @@ export function createActivityApi(options: ActivityApiOptions) {
               refused.push({ itemId: item.id, kind: item.kind, reason: "changed_by_user" });
               continue;
             }
+            const status = previousTodoStatus(lookupSettlement(appliedByKey, item), item.from);
+            restoredStatus = status;
             nextContent = applyTodoEdit(fileContent, {
               type: "set",
               line: task.line,
               current: task.text,
-              done: false,
+              status,
             });
           } else if (item.kind === "wish.add") {
             const model = parseWishes(fileContent);

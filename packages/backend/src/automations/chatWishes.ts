@@ -856,7 +856,7 @@ export function createChatWishes(options: {
         const { markerId, markerOnHeadline, ...rest } = wish;
         const from = markerId && copied.has(markerId) ? null : derivedWishFrom(derived, wish.id, wish);
         // Only a wish whose own marker names it alone can carry a snooze.
-        const own = markerId && markerOnHeadline && !copied.has(markerId) ? { snoozable: true } : {};
+        const own = markerId && markerOnHeadline && !wish.sheetOnly && !copied.has(markerId) ? { snoozable: true } : {};
         return from ? { ...rest, ...own, derivedFrom: from } : { ...rest, ...own };
       }),
     }));
@@ -1252,10 +1252,15 @@ export function createChatWishes(options: {
 
   type WishTarget = NonNullable<ReturnType<typeof wishesTarget>>;
 
-  function stampWishes(target: WishTarget, text: string) {
+  function wishOwner(target: WishTarget) {
+    return getWriter(target.canonicalRoot, target.ctx).ownerMatcherFor(target.ctx.projectId, target.relPath);
+  }
+
+  function stampWishes(target: WishTarget, text: string, before?: string) {
     return adoptWishesText(text, {
+      before,
       existingIds: getProjectKnownIds(db, target.ctx.projectId),
-      isIndexedOwner: options.writer?.ownerMatcherFor(target.ctx.projectId, target.relPath),
+      isIndexedOwner: wishOwner(target),
     }).content;
   }
 
@@ -1265,7 +1270,7 @@ export function createChatWishes(options: {
     if (Buffer.byteLength(content) > MAX_BYTES) return "unsupported";
     const ts = new Date(now()).toISOString();
     const source = { kind: "app" as const, session, occurredAt: ts };
-    const changes = workChanges("wish", before, content, { submitted, op });
+    const changes = workChanges("wish", before, content, { submitted, op, isIndexedOwner: wishOwner(target) });
     if (override) {
       let row = changes.find(r => r.itemId === override.itemId);
       if (!row) {
@@ -1376,8 +1381,12 @@ export function createChatWishes(options: {
 
     const metadata = edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined);
     const raw = existing ?? TEMPLATE;
-    const current = edit.type === "add" ? undefined : parseWishes(raw).sections.flatMap(s => s.wishes).find(w => w.line === edit.line);
-    const before = metadata || current?.markerId ? raw : stampWishes(target, raw);
+    const wishes = parseWishes(raw).sections.flatMap(s => s.wishes);
+    const current = edit.type === "add" ? undefined : wishes.find(w => w.line === edit.line);
+    const owned = current?.markerId && wishOwner(target)(current.markerId, current.textMd) !== "other_file"
+      && wishes.filter(w => w.markerId === current.markerId).length === 1;
+    if (metadata && !owned) return "unsupported";
+    const before = owned ? raw : stampWishes(target, raw);
     let next: string;
     try {
       next = applyWishEdit(before, edit);
@@ -1391,14 +1400,23 @@ export function createChatWishes(options: {
     const ids = (text: string) => parseWishes(text).sections.flatMap(s => s.wishes).map(w => w.markerId);
     const targetId = edit.type === "set" ? parseWishes(before).sections.flatMap(s => s.wishes).find(w => w.line === edit.line)?.markerId : null;
     // Text that parses away (e.g. only a status glyph) must not delete or silently drop the item.
-    if (edit.type === "add" ? ids(saved).length !== ids(before).length + 1 : targetId && !ids(saved).includes(targetId)) return "unsupported";
+    if (edit.type === "add") {
+      const prior = ids(before);
+      const added = ids(saved);
+      if (added.length !== prior.length + 1 || !added.some(id => id && !prior.includes(id))) return "unsupported";
+    } else if (targetId && !ids(saved).includes(targetId)) return "unsupported";
     // The chosen status can override a linked rollup even when the Markdown already has that box.
     const status = edit.type === "set" ? edit.status === "reopened" ? "open" : edit.status : undefined;
-    const effective = status && status === current?.status && current.markerId
+    const effective = status && status === current?.status && current.markerId && targetId === current.markerId
       ? snapshot().projects.find(p => p.root === root)?.list.sections.flatMap(s => s.wishes).find(w => w.id === current.id)?.effectiveStatus
       : undefined;
     const override = current && status && effective && effective !== status ? { itemId: current.id, from: effective, status } : undefined;
-    return commitWishes(root, target, lease, session, existing, before, content, saved, undefined, override);
+    try {
+      return commitWishes(root, target, lease, session, existing, before, content, saved, undefined, override);
+    } catch (error) {
+      if (error instanceof SheetWriteError) return "unsupported";
+      throw error;
+    }
   }
 
   // Replaces the whole wishes file with the app's text under the same lease and revision guard as item edits.
@@ -1426,8 +1444,8 @@ export function createChatWishes(options: {
         fencedLines(splitLinesPreservingEndings(next), "Wishes file");
         parseWishes(next);
       });
-      if (submitted === existing) return { ok: true, revision: hash(submitted) };
-      const content = stampWishes(target, submitted);
+      if (submitted === existing || (typeof text !== "string" && submitted === before)) return { ok: true, revision: hash(existing ?? "") };
+      const content = stampWishes(target, submitted, before);
       const result = commitWishes(root, target, lease, session, existing, before, submitted, content, typeof text === "string" ? undefined : text);
       if (result === "unsupported") return { ok: false, error: "unsupported", reason: "not_editable" };
       return result === "ok" ? { ok: true, revision: hash(content), ...(content !== submitted ? { text: content } : {}) } : { ok: false, error: result };

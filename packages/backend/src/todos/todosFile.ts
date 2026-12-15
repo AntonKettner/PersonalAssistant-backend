@@ -1,26 +1,16 @@
 import { applySheetOperation, type SheetOperation } from "../core/sheetOperation";
-import { workChanges } from "../core/workChanges";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { adoptTodosText, rollbackPreAdoptionSnapshot } from "./adopt";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { prepareSheetText, type SheetRefusal, SheetWriteError } from "../core/sheetFile";
 import { parseTodoLines } from "./parser";
 import { MAX_BYTES, readTodos, todosRevision } from "./todos";
-import { type TodoEditAdoptOptions, type RevisionSnapshots, type TodoEditAppliedInfo } from "./todosEdit";
+import { todoChanges, type TodoEditAdoptOptions, type RevisionSnapshots, type TodoEditAppliedInfo } from "./todosEdit";
 
 export type TodosFileResult =
   | { ok: true; revision: string; text?: string }
   | { ok: false; error: "stale" }
   | { ok: false; error: "unsupported"; reason: SheetRefusal | "not_editable" | "unreadable" };
-
-export function todoFileChanges(before: string, after: string, submitted = after, op?: SheetOperation): TodoEditAppliedInfo[] {
-  return workChanges("todo", before, after, { submitted, op }).map(row => ({
-    itemId: row.itemId, kind: `todo.${row.action}`, text: row.text, changes: row.changes, relatedWishIds: row.relatedWishIds,
-    ...(row.noteId ? { noteId: row.noteId } : {}),
-    ...(row.status === "done" || row.status === "open" || row.status === "parked" || row.status === "partly"
-      ? { status: row.status, done: row.status === "done" } : {}),
-  }));
-}
 
 // Replaces the todos file at `path` (listed as `listed`) with the app's text if the file is still at `revision`.
 export function writeTodosFile(
@@ -53,10 +43,10 @@ export function writeTodosFile(
     const adopt = options?.adopt;
     const before = typeof sent === "string" ? file.text : adoptTodosText(file.text, adopt).content;
     const submitted = typeof sent !== "string" ? applySheetOperation(before, "todos", sent) : prepareSheetText(file.text, sent, (text) => parseTodoLines(text, "Todos file"));
-    if (submitted === file.text) return { ok: true, revision };
-    const next = adoptTodosText(submitted, adopt).content;
+    if (submitted === file.text || submitted === before) return { ok: true, revision };
+    const next = adoptTodosText(submitted, { ...adopt, before }).content;
     if (Buffer.byteLength(next) > MAX_BYTES) throw new SheetWriteError("too_large");
-    const changes = todoFileChanges(before, next, submitted, typeof sent === "string" ? undefined : sent);
+    const changes = todoChanges(before, next, adopt, { submitted, op: typeof sent === "string" ? undefined : sent });
     options?.prepare?.();
     if (adopt && (before !== file.text || submitted !== next)) {
       const backup = writePreAdoptionSnapshot(adopt.projectRoot, adopt.projectId, adopt.allowedRoots, adopt.relPath, file.text, adopt.homeDir);

@@ -881,7 +881,6 @@ export function createApi(deps: ApiDeps) {
             strictRevision,
             snapshots: revisionSnapshots,
             beforeWriteLog: (info) => {
-              if (snoozeOnly) return;
               const storedEventId = crypto.randomUUID();
               const storedEvent: ActivityEvent = { v: 1, eventId: storedEventId, type: "stored", ts, source, items: [todoLogItem(info, resolved.relPath)] };
               appendLogEvents(project.root, project.projectId, resolved.roots, [storedEvent], homeDir);
@@ -889,7 +888,6 @@ export function createApi(deps: ApiDeps) {
               pendingStoredEventId = storedEventId;
             },
             onWriteAborted: (info) => {
-              if (snoozeOnly) return;
               if (!pendingStoredEventId) return;
               const skippedEvent: ActivityEvent = {
                 v: 1,
@@ -916,7 +914,7 @@ export function createApi(deps: ApiDeps) {
                 storedEventId: pendingStoredEventId,
                 source,
                 itemId: info.itemId,
-                kind: snoozeOnly ? "todo.meta" : info.kind,
+                kind: info.kind,
                 changes: info.changes, relatedWishIds: info.relatedWishIds,
                 file: resolved.relPath,
                 text: info.text,

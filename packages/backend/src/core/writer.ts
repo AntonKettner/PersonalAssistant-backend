@@ -65,6 +65,7 @@ export type WriteItemResult = {
   reason?: string;
   text?: string;
   itemStatus?: string;
+  previousStatus?: string;
 };
 
 export type PureWriteResult = {
@@ -404,7 +405,7 @@ export function applyItemsToTodoFile(
       }
       try {
         content = applyTodoEdit(content, { type: "set", line: target.line, current: target.text, done: true });
-        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.text, itemStatus: "done" });
+        results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "applied", text: target.text, itemStatus: "done", previousStatus: target.status });
       } catch {
         results.push({ itemId: item.id, kind: item.kind, file: item.file, status: "skipped", reason: "edit_failed" });
       }
@@ -671,6 +672,7 @@ export function applyItemsToWishFile(
           status: "applied",
           text: item.kind === "wish.set" && item.text !== undefined ? item.text.replace(/\s+/g, " ").trim() : target.textMd,
           itemStatus: normalizedStatus ?? target.status,
+          previousStatus: target.status,
         });
       } catch (error) {
         const reason = error instanceof WishEditError ? error.code : "edit_failed";
@@ -1368,12 +1370,13 @@ export function createProjectWriter(options: ProjectWriterOptions) {
       const changesById = new Map((pureResult.changed && (kind === "todo" || kind === "wish")
         ? workChanges(kind, currentText ?? "", pureResult.content) : []).map(row => [row.itemId, row]));
       // Prefer the explicit operation for each saved field, even when an add precedes it.
-      const owner = new Map<string, (typeof pureResult.results)[number]>();
+      const owner = new Map<string, WriteItemResult | false>();
       for (const res of pureResult.results) {
         if (res.status !== "applied") continue;
         const field = res.kind === "wish.detail" ? "details"
           : res.kind === "wish.status" || res.kind === "todo.done" ? "status" : "*";
-        owner.set(res.itemId + "\0" + field, res);
+        const key = res.itemId + "\0" + field;
+        owner.set(key, owner.has(key) ? false : res);
       }
       for (const res of pureResult.results) {
         const resFile = res.file || relPath;
@@ -1382,8 +1385,11 @@ export function createProjectWriter(options: ProjectWriterOptions) {
           const row = changesById.get(res.itemId);
           const changes = row?.changes.filter(c =>
             (owner.get(res.itemId + "\0" + c.field) ?? owner.get(res.itemId + "\0*")) === res);
+          const status = changes?.find(c => c.field === "status");
+          if (status && res.previousStatus) status.before = res.previousStatus;
           logEvents.push({
-            changes: changes?.length ? changes : undefined, relatedWishIds: row?.relatedWishIds,
+            changes: changes?.length ? changes : undefined,
+            relatedWishIds: changes?.some(c => c.field === "links" || c.field === "coverage") ? row?.relatedWishIds : undefined,
             v: 1,
             eventId: randomUUID(),
             type: "applied",

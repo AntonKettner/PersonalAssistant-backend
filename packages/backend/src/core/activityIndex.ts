@@ -236,8 +236,9 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
           );
         }
       }
-    } else if (event.kind === "wish.status" || event.kind === "wish.set") {
+    } else if (event.kind === "wish.status" || event.kind === "wish.set" || (event.kind === "wish.add" && sourceKind === "app")) {
       const existing = getIndexedItem(db, projectId, event.itemId);
+      if (existing && event.kind === "wish.add") return;
       const nextWishStatus = normalizeWishStatus(event.status);
       if (existing) {
         const nextSourceKind = sourceKind === "app" ? "app" : (existing.sourceKind ?? sourceKind);
@@ -288,13 +289,7 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
         `UPDATE item_index SET deleted = 1, updated_at = ? WHERE project_id = ? AND item_id = ?`,
         [nowMs, projectId, event.itemId],
       );
-    } else if (kind === "todo.done") {
-      const prevStatusTs = latestActiveStatusTs(db, projectId, event.itemId);
-      db.run(
-        `UPDATE item_index SET status = 'open', last_status_ts = ?, updated_at = ? WHERE project_id = ? AND item_id = ?`,
-        [prevStatusTs, nowMs, projectId, event.itemId],
-      );
-    } else if (kind === "wish.status" && event.restoredStatus) {
+    } else if (kind === "todo.done" || (kind === "wish.status" && event.restoredStatus)) {
       const prevStatusTs = latestActiveStatusTs(db, projectId, event.itemId);
       const restored = normalizeWishStatus(event.restoredStatus) ?? "open";
       db.run(
