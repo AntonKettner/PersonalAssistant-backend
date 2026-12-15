@@ -12,7 +12,7 @@ import {
   type LogItem,
 } from "./activityLog";
 import { type DigestLookup } from "./digest";
-import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
+import { cleanItemTitle, cleanSubPoint, dueWords, ITEM_TEXT_RULES } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
 import { generateItemId, markerSnooze, parseTrailingMarker } from "./markers";
 import { isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
@@ -345,8 +345,9 @@ export function validateAndConvertMeetingExtraction(params: {
       if (appendWaitingTag) parts.push(ownerMissing ? `[waiting on ${owner}]` : "[waiting on]");
       parts.push(cleanText);
       if (!appendWaitingTag && ownerMissing) parts.push(`(${owner})`);
-      if (due && !includesPhrase(parts.join(" "), due)) parts.push(`[due: ${due}]`);
-      if (timing && !includesPhrase(parts.join(" "), timing)) parts.push(`[when: ${timing}]`);
+      if (due && !includesPhrase(parts.join(" "), due)) parts.push(dueWords(due));
+      // A stated deadline wins, so timing words like "today" never become the to-do's due day.
+      if (!due && timing && !includesPhrase(parts.join(" "), timing)) parts.push(`${parts.pop()},`, timing);
       if (lookup.setAsideTitles.has(titleKey(cleanText)) || lookup.setAsideTitles.has(titleKey(parts.join(" ")))) {
         reject(item, "set_aside", undefined, lookup.todoTargetRelPath);
         continue;

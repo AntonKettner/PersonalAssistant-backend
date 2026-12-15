@@ -80,7 +80,8 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
   const alreadyTagged = "Waiting on the reviewer by Friday";
   const unassigned = "Wait for the acknowledgment";
   const unnamed = "Waiting on the final sign-off";
-  h.addNote(41, { title: "Release planning", transcript: [mine, waiting, alreadyTagged, unassigned, unnamed].join("\n") });
+  const dated = "Send a new invite for the weekly on Monday at 13:30";
+  h.addNote(41, { title: "Release planning", transcript: [mine, waiting, alreadyTagged, unassigned, unnamed, dated].join("\n") });
   let prompt = "";
   h.setHandler((_task, text): MeetingExtraction => {
     prompt = text;
@@ -91,6 +92,7 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
       mItem({ kind: "todo.add", quote: unassigned, text: unassigned, responsibility: "waiting_on", timing: "today 13:30" }),
       mItem({ kind: "todo.add", quote: unnamed, text: unnamed, owner: "release team", responsibility: "waiting_on",
         timing: "after [stage 2] <!-- next build" }),
+      mItem({ kind: "todo.add", quote: dated, text: dated, responsibility: "mine", due: "2026-12-21", timing: "today" }),
     ] };
   });
   expect((await h.watcher.sync({ dryRun: false, noteId: 41, forceResync: false })).processed).toEqual([41]);
@@ -99,11 +101,12 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
   }
   const tasks = parseTodoLines(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).tasks;
   expect(tasks.map(({ text, marker }) => [text, marker?.noteId])).toEqual([
-    ["Run the smoke test [when: once the build finishes]", 41],
-    ["[waiting on release team] Send the sign-off [due: tomorrow]", 41],
+    ["Run the smoke test, once the build finishes", 41],
+    ["[waiting on release team] Send the sign-off by tomorrow", 41],
     [alreadyTagged, 41],
-    ["[waiting on] Wait for the acknowledgment [when: today 13:30]", 41],
-    ["Waiting on the final sign-off (release team) [when: after (stage 2) next build]", 41],
+    ["[waiting on] Wait for the acknowledgment, today 13:30", 41],
+    ["Waiting on the final sign-off (release team), after (stage 2) next build", 41],
+    [`${dated} by 2026-12-21`, 41],
   ]);
   const stored = readProjectLog(h.alphaRoot, [h.root]).find(({ event }) => event.type === "stored")?.event;
   expect(stored?.type === "stored" ? stored.items : []).toMatchObject([
@@ -112,6 +115,7 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
     { kind: "todo.add", responsibility: "waiting_on", timing: "Friday" },
     { kind: "todo.add", responsibility: "waiting_on", timing: "today 13:30" },
     { kind: "todo.add", responsibility: "waiting_on", timing: "after (stage 2) next build" },
+    { kind: "todo.add", responsibility: "mine", due: "2026-12-21", timing: "today" },
   ]);
 });
 
@@ -300,7 +304,7 @@ describe("C5: Meetings through the new extraction (meeting wishes)", () => {
     const todosAfter1 = readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8");
     const parsedTodos1 = parseTodoLines(todosAfter1).tasks;
     expect(parsedTodos1).toHaveLength(1);
-    expect(parsedTodos1[0]!.text).toBe("Migrate the billing table (Bob) [due: Friday]");
+    expect(parsedTodos1[0]!.text).toBe("Migrate the billing table (Bob) by Friday");
     expect(parsedTodos1[0]!.done).toBe(false);
     expect(parsedTodos1[0]!.marker?.noteId).toBe(1);
     const todoId = parsedTodos1[0]!.marker!.id!;
@@ -317,7 +321,7 @@ describe("C5: Meetings through the new extraction (meeting wishes)", () => {
 
     const note1 = readFileSync(join(h.alphaRoot, ".meetings", "openwhispr-1.md"), "utf8");
     expect(note1).toContain("## Overview");
-    expect(note1).toContain("| Add | Migrate the billing table (Bob) [due: Friday] | applied |");
+    expect(note1).toContain("| Add | Migrate the billing table (Bob) by Friday | applied |");
     expect(note1).toContain("| Wish | Dark mode toggle in settings page | applied |");
     expect(note1).toContain("| Timeline | 2026-12-01 — Decided to stay on SQLite for v1 | applied |");
 
