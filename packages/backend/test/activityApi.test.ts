@@ -395,6 +395,23 @@ test("item history scopes actual writes to one project and kind, newest first", 
   expect(api.itemHistory(join(alpha, "child"), "todo", "x")).toEqual([]);
 });
 
+test("the first page's total counts exactly the groups the list returns", () => {
+  const { db, api } = makeEnv();
+  const ts = "2026-12-10T00:00:00Z";
+  const base = { v: 1, ts, source: { kind: "app", occurredAt: ts }, itemId: "x", file: "tasks.md" } as const;
+  indexLogEvents(db, "alpha", [
+    { ...base, eventId: "first", type: "applied", kind: "todo.add", text: "First" },
+    { ...base, eventId: "other", type: "applied", kind: "wish.set" },
+    { ...base, eventId: "skip", type: "skipped", kind: "todo.set", reason: "write_aborted" },
+    { ...base, eventId: "undo", type: "undone", itemKind: "todo.done", restoredStatus: "open" },
+  ]);
+  const all = api.listActivity({ limit: 200 });
+  // The undone row names no list kind, so neither the list nor the total has it.
+  expect(all.groups.map((g) => g.id)).toEqual(["other", "first"]);
+  expect(all).toMatchObject({ total: 2, byProject: { alpha: { count: 2, latest: ts } } });
+  expect(api.listActivity({ projectIds: ["nobody"] })).toMatchObject({ total: 0, byProject: {} });
+});
+
 test("metadata paginates beside its creator without taking ownership or blocking either Undo check", async () => {
   const { writer, api, alpha, db } = makeEnv();
   const file = ".todos/README.md";
@@ -415,7 +432,9 @@ test("metadata paginates beside its creator without taking ownership or blocking
   const first = api.listActivity({ limit: 1 });
   expect(first.groups[0]).toMatchObject({ source: { kind: "agent" }, items: [{ canUndo: false, itemId: "kept" }] });
   expect(first.hasMore).toBe(true);
+  expect(first).toMatchObject({ total: 2, byProject: { alpha: { count: 2, latest: ts } } });
   const second = api.listActivity({ limit: 1, cursor: first.nextCursor! });
+  expect(second.total).toBeUndefined();
   expect(second.groups[0]?.items[0]).toMatchObject({ canUndo: true, itemId: "kept" });
   expect(second.hasMore).toBe(false);
   expect(getIndexedItem(db, "alpha", "kept")).toEqual(original);
