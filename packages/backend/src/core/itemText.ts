@@ -40,6 +40,44 @@ export function dueWords(due: string): string {
   return DUE_LEAD.test(due) ? due : `by ${due}`;
 }
 
+const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+const DAY_MS = 86_400_000;
+
+/** The ISO day a relative deadline ("Friday", "tomorrow", "next week", "in 3 days") means when said on `said`, or null. */
+export function dueDay(phrase: string, said: string): string | null {
+  const base = Date.parse(`${said.slice(0, 10)}T00:00:00Z`);
+  if (!Number.isFinite(base)) return null;
+  const p = phrase.trim().toLowerCase().replace(DUE_LEAD, "").replace(/[.!]$/, "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(p)) return p;
+  const day = new Date(base).getUTCDay();
+  const monday = -((day + 6) % 7);
+  const inN = /^in (\d{1,3}) (day|week)s?$/.exec(p);
+  const named = /^(this |next )?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)$/.exec(p);
+  const offset = /^(?:today|tonight|eod|end of (?:the )?day)$/.test(p) ? 0
+    : p === "tomorrow" ? 1
+    : /^(?:this week|end of (?:the |this )?week)$/.test(p) ? monday + 6
+    : p === "next week" ? monday + 13
+    : inN ? Number(inN[1]) * (inN[2] === "week" ? 7 : 1)
+    : named?.[1] === "next " ? monday + 7 + ((WEEKDAYS.indexOf(named[2]!) + 6) % 7)
+    : named ? (WEEKDAYS.indexOf(named[2]!) - day + 7) % 7
+    : null;
+  return offset === null ? null : new Date(base + offset * DAY_MS).toISOString().slice(0, 10);
+}
+
+/** `dueWords` with a relative deadline turned into the ISO day it means when said on `said`. */
+export function dueOn(due: string, said: string): string {
+  const day = dueDay(due, said);
+  if (!day) return dueWords(due);
+  return `${/^(on|until|before|due)\s/i.exec(due.trim())?.[1]?.toLowerCase() ?? "by"} ${day}`;
+}
+
+/** `text` with its spoken `due` phrase (and the by/on before it) stated as the ISO day it means. */
+export function restateDue(text: string, due: string, said: string): string {
+  if (!dueDay(due, said)) return text;
+  const words = due.trim().replace(DUE_LEAD, "").split(/\s+/).map(escapeRegExp).join("\\s+");
+  return text.replace(new RegExp(`\\b(?:(?:by|on|until|before|due)\\s+)?${words}\\b`, "i"), dueOn(due, said));
+}
+
 type Span = { start: number; end: number };
 
 // End of the bare URL starting at `start`: balanced parentheses and closed brackets (IPv6 hosts, `a[]=` queries) stay in it, trailing punctuation does not.
