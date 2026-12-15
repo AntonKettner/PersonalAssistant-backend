@@ -393,7 +393,7 @@ export function createApi(deps: ApiDeps) {
       if (!entry) return "unknown_file" as const;
       const decision = classifyListWrite(entry, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
       if (!decision.writable) return null;
-      return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, entry.path), policy: decision.policy, roots, freshMap };
+      return { path: decision.absPath, relPath: decision.relPath, file: entry.path, listed: join(project.root, entry.path), policy: decision.policy, roots, freshMap };
     } catch {
       return null;
     }
@@ -867,7 +867,7 @@ export function createApi(deps: ApiDeps) {
         let pendingStoredEventId: string | undefined;
         const ts = new Date().toISOString();
         const source = { kind: "app" as const, session, occurredAt: ts };
-        addedFile = resolved.relPath;
+        addedFile = resolved.file;
         return writeTodoEdit(
           resolved.path,
           resolved.listed,
