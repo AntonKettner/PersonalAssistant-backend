@@ -1,4 +1,4 @@
-import { type ItemCategory, type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
+import { type ItemCategory, type ItemOrigin, type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { isPaMarkerComment, markerCategory, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
 
@@ -52,6 +52,8 @@ export type Wish = {
   source: Source | null;
   sources: Source[];
   derivedFrom?: { kind: "meeting" | "thread"; title: string | null };
+  /** Who created the wish, kept through edits. */
+  origin?: ItemOrigin;
   line: number;
 };
 type Section = { id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };

@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, normalize } from "node:path";
 import { type T3ThreadRow, type T3ThreadShow, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { assertSandboxed, canonicalizePath, hasGitPathSegment, isPlainPath } from "@pa/shared/paths";
 import { z } from "zod";
-import { getProjectKnownIds, derivedWishFrom, canRestoreRun, indexLogEvents, listDerivedItems, syncProjectLogToIndex } from "../core/activityIndex";
+import { getProjectKnownIds, derivedWishFrom, canRestoreRun, indexLogEvents, listDerivedItems, syncProjectLogToIndex, itemOrigin, listUserAddedItems } from "../core/activityIndex";
 import { appendLogEvents, AppliedEventSchema, type ActivityEvent } from "../core/activityLog";
 import { sameRoot } from "../core/catalog";
 import { buildProjectDigest } from "../core/digest";
@@ -848,6 +848,7 @@ export function createChatWishes(options: {
 
   function markDerivedWishes(projectId: string, list: WishList): WishList {
     const derived = listDerivedItems(db, projectId);
+    const userAdded = listUserAddedItems(db, projectId);
     // A marker id pasted onto a second line is the user's copy, so neither line is marked.
     const markerIds = list.sections.flatMap((section) => section.wishes.flatMap((wish) => (wish.markerId ? [wish.markerId] : [])));
     const copied = new Set(markerIds.filter((id, index) => markerIds.indexOf(id) !== index));
@@ -858,7 +859,8 @@ export function createChatWishes(options: {
         const from = markerId && copied.has(markerId) ? null : derivedWishFrom(derived, wish.id, wish);
         // Only a wish whose own marker names it alone can carry a snooze.
         const own = markerId && markerOnHeadline && !wish.sheetOnly && !copied.has(markerId) ? { snoozable: true } : {};
-        return from ? { ...rest, ...own, derivedFrom: from } : { ...rest, ...own };
+        const origin = markerId && copied.has(markerId) ? null : itemOrigin(derived, userAdded, wish.id);
+        return { ...rest, ...own, ...(from ? { derivedFrom: from } : {}), ...(origin ? { origin } : {}) };
       }),
     }));
     return { ...list, sections };

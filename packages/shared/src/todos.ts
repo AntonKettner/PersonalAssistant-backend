@@ -17,6 +17,13 @@ export const TodoSourceSchema = z.object({
   createdAt: z.string().nullable(),
 });
 
+export const ItemOriginSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("thread"), threadId: z.string(), title: z.string().nullable(), link: z.string().nullable() }),
+  z.object({ kind: z.literal("meeting"), noteId: z.number().int(), title: z.string().nullable() }),
+  z.object({ kind: z.literal("user") }),
+]);
+export type ItemOrigin = z.infer<typeof ItemOriginSchema>;
+
 export const TodoItemSchema = z.object({
   id: z.string(),
   line: z.number().int(),
@@ -30,6 +37,8 @@ export const TodoItemSchema = z.object({
   otherSources: z.array(TodoSourceSchema).optional(),
   // Set while wording, note and wish links are still what a meeting or thread extraction wrote; a status change keeps it.
   derivedFrom: z.object({ kind: z.enum(["meeting", "thread"]), title: z.string().nullable() }).optional(),
+  // Who created it, kept through edits: a thread or meeting extraction, or the owner in the app.
+  origin: ItemOriginSchema.optional(),
   file: z.string().optional(),
   editable: z.boolean().optional(),
   itemRevision: z.string().optional(),
