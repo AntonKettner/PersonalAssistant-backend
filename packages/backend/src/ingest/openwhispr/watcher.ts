@@ -755,14 +755,15 @@ export function createOpenWhisprWatcher(options: WatcherOptions) {
     return keep ? queryState.get(current.note_id)?.status : "preexisting";
   }
 
-  // Why an active meeting isn't filed yet, in the order eligible() and schedule() check it.
+  // Why an active meeting isn't filed yet, in the order eligible() and schedule() check it; a failed one only says filing is off.
   function waiting(noteId: number): MeetingWaiting | null {
     const state = queryState.get(noteId);
-    if (state?.status !== "active") return null;
+    if (state?.status !== "active" && state?.status !== "failed") return null;
     const none = { wordCount: null, minWords: null, readyAt: null };
     if (working.has(noteId)) return { reason: "sorting", ...none };
     const { config } = settings();
     if (!config.openwhispr.enabled) return { reason: "paused", ...none };
+    if (state.status === "failed") return null;
     const note = readNote(noteId);
     if (!note) return null;
     const beat = heartbeat();
