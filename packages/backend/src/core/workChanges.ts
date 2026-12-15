@@ -71,7 +71,7 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
   submitted?: string;
   isIndexedOwner?: OwnerMatcher;
   op?: SheetOperation;
-  target?: { type: "add" } | { type: "delete" | "set"; line: number };
+  target?: { type: "add"; line?: number } | { type: "delete" | "set"; line: number };
 } = {}): WorkChange[] {
   const old = rows(kind, before);
   const saved = rows(kind, after);
@@ -134,7 +134,7 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
   }
   const target = options.target;
   if (target) {
-    if (target.type === "add") record(undefined, saved.at(-1));
+    if (target.type === "add") record(undefined, target.line ? saved.find(r => r.line === target.line) : saved.at(-1));
     else record(old.find(r => r.line === target.line), target.type === "delete" ? undefined : saved.find(r => r.line === target.line));
     return out;
   }
