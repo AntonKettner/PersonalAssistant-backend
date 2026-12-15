@@ -147,9 +147,11 @@ describe("pa.sock API", () => {
     expect(afterTick).toMatch(/^- \[x\] Ship it <!-- pa id=[0-9a-f]{8} n=7 -->\n$/);
     const stale = await send({ edit: { type: "add", text: "Next" } });
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
-    expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Next" } })).json()).toEqual({ ok: true });
+    const next = await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Next" } })).json();
+    expect(next).toEqual({ ok: true, itemId: expect.stringMatching(/^[0-9a-f]{8}$/), file: ".todos/README.md" });
+    expect(readFileSync(file, "utf8")).toContain(`- [ ] Next <!-- pa id=${next.itemId} -->`);
     expect(readFileSync(file, "utf8")).toMatch(/^- \[x\] Ship it <!-- pa id=[0-9a-f]{8} n=7 -->\n- \[ \] Next <!-- pa id=[0-9a-f]{8} -->\n$/);
-    expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Filed", category: "infra" } })).json()).toEqual({ ok: true });
+    expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Filed", category: "infra" } })).json()).toMatchObject({ ok: true, file: ".todos/README.md" });
     expect(readFileSync(file, "utf8")).toMatch(/\n- \[ \] Filed <!-- pa id=[0-9a-f]{8} cat=infra -->\n$/);
     expect((await send({ edit: { type: "add", text: "x", category: "nope" } })).status).toBe(400);
     expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(200);
@@ -279,7 +281,8 @@ describe("pa.sock API", () => {
     expect(await stale.json()).toEqual({ error: "stale" });
     const added = await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision, edit: { type: "add", sectionLine: null, status: "partly", text: "by hand" } });
     expect(added.status).toBe(200);
-    expect(readFileSync(join(dir, WISHES_FILE), "utf8")).toMatch(/- 🟡 by hand <!-- pa id=[0-9a-f]{8} -->\n/);
+    const { itemId } = await added.json();
+    expect(readFileSync(join(dir, WISHES_FILE), "utf8")).toContain(`- 🟡 by hand <!-- pa id=${itemId} -->\n`);
     expect((await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "set", line: 1, textMd: "nope", status: "done" } })).status).toBe(409);
     expect((await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "add", sectionLine: null, status: "bad", text: "x" } })).status).toBe(400);
     expect(await (await h.call(path)).json()).toMatchObject({ projects: [{ editing: true, manual: false }] });
@@ -625,8 +628,10 @@ describe("pa.sock API", () => {
       root: h.alpha, revision, session, edit: { type: "add", text: "Document the release checks", noteId },
     });
     await expectError(await add(0), 400, "VALIDATION_ERROR");
-    expect((await add(42)).status).toBe(200);
+    const created = await add(42);
+    expect(created.status).toBe(200);
     const added = (await readProject()).items.find((item) => item.text === "Document the release checks");
+    expect(await created.json()).toEqual({ ok: true, itemId: added!.id, file: ".todos/release.md" });
     expect(added).toMatchObject({ done: false, source: { noteId: 42, title: "Release planning", createdAt: "2026-12-01T10:00:00Z" } });
     addedId = added!.id;
     expect(readFileSync(todoFile, "utf8")).toContain(`- [ ] Document the release checks <!-- pa id=${addedId} n=42 -->`);

@@ -69,6 +69,13 @@ export const TodosResponseSchema = z.object({
   projects: z.array(TodosProjectSchema),
 });
 
+// A saved per-item edit; an add names the item it created (its marker id, and for a to-do the file it went into).
+export const ItemEditResponseSchema = z.object({
+  ok: z.literal(true),
+  itemId: z.string().optional(),
+  file: z.string().optional(),
+});
+
 export const ProjectParentRequestSchema = z.object({
   projectId: z.string().min(1),
   parentId: z.string().min(1).nullable(),
