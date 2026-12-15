@@ -12,7 +12,7 @@ import { type SettingsStore } from "../src/core/settings";
 import { openState } from "../src/core/state";
 import { type OpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
 import { bindRoots, readT3Projects } from "../src/threads/binding";
-import { createThreadService } from "../src/threads/service";
+import { createThreadService, THREADS_MAIN_APP_ONLY } from "../src/threads/service";
 import { createT3Cli, T3Error } from "../src/threads/t3";
 import { createVoiceDispatcher, UNKNOWN_DELIVERY_NOTICE } from "../src/voice/dispatch";
 
@@ -187,7 +187,7 @@ describe("project binding", () => {
   });
 });
 
-function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects?: boolean; onStarted?: () => void } = {}) {
+function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects?: boolean; onStarted?: () => void; startsBlocked?: boolean } = {}) {
   const root = temp();
   const privat = join(root, "privat");
   const alpha = join(privat, "alpha");
@@ -207,7 +207,7 @@ function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects
   cleanups.push(() => db.close());
   let cli = options.cli ?? true;
   const t3 = createT3Cli({ cli: () => cli ? fake.cli : null, env: () => buildChildEnv() });
-  const service = createThreadService({ db, settings: () => settings, t3, homeDir: root, available: () => cli, onStarted: options.onStarted });
+  const service = createThreadService({ db, settings: () => settings, t3, homeDir: root, available: () => cli, onStarted: options.onStarted, startsBlocked: options.startsBlocked });
   const events: SseEvent[] = [];
   const scripts: string[][] = [];
   const posts: string[] = [];
@@ -449,5 +449,15 @@ describe("thread start notice", () => {
     const calls = h.fake.calls();
     const start = calls.find((call) => call.args[1] === "start")!;
     expect(calls.some((call) => call.args[1] === "list" && call.started >= start.ended)).toBe(true);
+  });
+});
+
+describe("sandboxed backend", () => {
+  test("never starts a thread or registers a folder with T3, and says threads start from the main app", async () => {
+    const h = dispatchHarness({ startsBlocked: true });
+    await expect(h.service.startThread(h.alpha, "build it")).rejects.toThrow(THREADS_MAIN_APP_ONLY);
+    await expect(h.service.ensureBound(h.gamma)).rejects.toThrow(THREADS_MAIN_APP_ONLY);
+    expect(await h.dispatcher.dispatch("gamma: set up")).toMatchObject({ message: expect.stringContaining(THREADS_MAIN_APP_ONLY) });
+    expect(h.fake.calls().filter((call) => call.args[1] === "start" || call.args[1] === "add")).toEqual([]);
   });
 });

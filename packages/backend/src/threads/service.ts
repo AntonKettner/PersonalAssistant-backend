@@ -35,6 +35,8 @@ export type TitleMatch = { kind: "match"; thread: IndexedThread } | { kind: "non
 
 const CLI_MISSING = "t3 CLI not found";
 
+export const THREADS_MAIN_APP_ONLY = "Threads start from the main app";
+
 export function createThreadService(options: {
   db: Database;
   settings: () => Settings;
@@ -44,6 +46,8 @@ export function createThreadService(options: {
   projects?: () => readonly CatalogProject[];
   /** Runs once the index a started thread lands in has been re-read, so listeners see it. */
   onStarted?: () => void;
+  /** A sandboxed backend never starts threads: T3 would register its sandbox folders as projects. */
+  startsBlocked?: boolean;
   now?: () => number;
   ttlMs?: number;
 }) {
@@ -213,6 +217,7 @@ export function createThreadService(options: {
 
   // Missing roots are added to T3 on first use, then the binding is re-read.
   async function ensureBound(root: string, signal?: AbortSignal): Promise<string> {
+    if (options.startsBlocked) throw new ThreadsError(409, THREADS_MAIN_APP_ONLY);
     let binding = (bindings.size ? bindings : rebind()).get(root) ?? rebind().get(root);
     if (!binding) throw new ThreadsError(404, "Unknown PA root");
     if (binding.status === "missing") {

@@ -1,7 +1,7 @@
 import { existsSync, fchmodSync, ftruncateSync, lstatSync, readFileSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { buildChildEnv, HealthResponseSchema } from "@pa/shared";
-import { expandHome, getConfiguredRoots, isPlainPath } from "@pa/shared/paths";
+import { expandHome, getConfiguredRoots, isPlainPath, sandboxRoots } from "@pa/shared/paths";
 import { releaseLock, tryAcquireLock } from "@pa/shared/lock";
 import { createEventHub } from "./api/events";
 import { onLogAppended } from "./core/activityLog";
@@ -211,6 +211,7 @@ async function main() {
     const threads = createThreadService({
       db: state, settings: settings.get, t3, homeDir: dirs.homeDir, available: () => t3Path() !== null, projects,
       onStarted: () => events.workChanged(["threads"]),
+      startsBlocked: sandboxRoots() !== null,
     });
     threads.start(shutdown.signal);
     // Registry projects bound to a T3 project, named by their T3 title.
