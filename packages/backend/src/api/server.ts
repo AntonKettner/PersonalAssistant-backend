@@ -19,7 +19,7 @@ import {
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical, withCanonicalMemo } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts, wasDeletedFrom } from "../core/activityIndex";
+import { derivedTodoFrom, getLatestStoredEventForSource, itemOrigin, listUserAddedItems, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts, wasDeletedFrom } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityCursorError,
@@ -415,15 +415,18 @@ export function createApi(deps: ApiDeps) {
 
   function markDerivedTodos(project: TodosProject, rawMarkers: ReadonlyMap<string, ReadonlyMap<string, number>>): TodosProject {
     const derived = listDerivedItems(db, project.projectId);
-    if (derived.size === 0) return project;
+    const userAdded = listUserAddedItems(db, project.projectId);
+    if (derived.size === 0 && userAdded.size === 0) return project;
     // A marker copied onto a second row, in any of the project's files, is the user's doing, so no copy is marked.
     const files = new Set([project.path, ...project.items.map((item) => (item.file ? join(project.root, item.file) : project.path))]);
     const copies = (id: string) => [...files].reduce((sum, path) => sum + (rawMarkers.get(path)?.get(id) ?? 0), 0);
     return {
       ...project,
       items: project.items.map((item) => {
-        const from = copies(item.id) !== 1 ? null : derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
-        return from ? { ...item, derivedFrom: from } : item;
+        if (copies(item.id) !== 1) return item;
+        const from = derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
+        const origin = itemOrigin(derived, userAdded, item.id);
+        return { ...item, ...(from ? { derivedFrom: from } : {}), ...(origin ? { origin } : {}) };
       }),
     };
   }
