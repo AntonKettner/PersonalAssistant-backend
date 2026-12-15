@@ -14,7 +14,7 @@ import {
 import { type ItemCategory, ListCategorizeRequestSchema, type ListCategorizeResponse, ListTidyRequestSchema, type ListTidyResponse } from "@pa/shared";
 import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
-  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
+  ItemEditResponseSchema, ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical, withCanonicalMemo } from "@pa/shared/paths";
 import { z } from "zod";
@@ -806,6 +806,8 @@ export function createApi(deps: ApiDeps) {
       const snoozeOnly = edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined) && edit.done === undefined
         && edit.status === undefined && edit.text === undefined && edit.note === undefined
         && edit.linkedWishIds === undefined && edit.wishCoverage === undefined;
+      let addedId: string | undefined;
+      let addedFile: string | undefined;
       const result = await watcher.locks.withProject(project.projectId, () => {
         const checkWritable = () => {
           const target = todoWriteTarget(project, requestedFile);
@@ -865,6 +867,7 @@ export function createApi(deps: ApiDeps) {
         let pendingStoredEventId: string | undefined;
         const ts = new Date().toISOString();
         const source = { kind: "app" as const, session, occurredAt: ts };
+        addedFile = resolved.relPath;
         return writeTodoEdit(
           resolved.path,
           resolved.listed,
@@ -914,6 +917,7 @@ export function createApi(deps: ApiDeps) {
               indexLogEvents(db, project.projectId, [skippedEvent]);
             },
             onApplied: (info) => {
+              if (info.kind === "todo.add") addedId = info.itemId;
               const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
               const appliedEvent: ActivityEvent = {
                 v: 1,
@@ -937,7 +941,7 @@ export function createApi(deps: ApiDeps) {
         );
       });
       if (result === "ok" && snoozeOnly) events.workChanged(["todos"]);
-      if (result === "ok") return json({ ok: true });
+      if (result === "ok") return json(ItemEditResponseSchema.parse(addedId ? { ok: true, itemId: addedId, file: addedFile } : { ok: true }));
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],
     ["POST", /^\/api\/todos\/file$/, async (request) => {
@@ -1084,10 +1088,11 @@ export function createApi(deps: ApiDeps) {
       const { root, session, revision, edit } = ChatWishEditSchema.parse(await readJson(request));
       const registryEntry = watcher.registry.list(true).find((entry) => sameRoot(entry.root, root));
       const lockKey = registryEntry ? registryEntry.id : `root:${root}`;
-      const result = await watcher.locks.withProject(lockKey, () => automation.editWish(root, session, revision, edit));
+      let itemId: string | undefined;
+      const result = await watcher.locks.withProject(lockKey, () => automation.editWish(root, session, revision, edit, (id) => { itemId = id; }));
       if (result === "ok") {
         events.workChanged(["wishes", "todos"]);
-        return json({ ok: true });
+        return json(ItemEditResponseSchema.parse({ ok: true, itemId }));
       }
       return json({ error: result }, result === "unknown_root" ? 404 : result === "unsupported" ? 422 : 409);
     }],

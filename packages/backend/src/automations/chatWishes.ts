@@ -1373,7 +1373,7 @@ export function createChatWishes(options: {
   }
 
   // Edits need a live lease of their own, so an edit that arrives after its editor ended can't pause extraction again.
-  function editWish(root: string, session: string, revision: string | null, edit: WishEdit): "ok" | "unknown_root" | "not_editing" | "stale" | "unsupported" {
+  function editWish(root: string, session: string, revision: string | null, edit: WishEdit, onAdded?: (itemId: string) => void): "ok" | "unknown_root" | "not_editing" | "stale" | "unsupported" {
     if (!known(root)) return "unknown_root";
     const lease = liveLease(root, session);
     if (!lease) return "not_editing";
@@ -1414,10 +1414,12 @@ export function createChatWishes(options: {
     }
     const targetId = edit.type === "set" ? parseWishes(before).sections.flatMap(s => s.wishes).find(w => w.line === edit.line)?.markerId : null;
     // Text that parses away (e.g. only a status glyph) must not delete or silently drop the item.
+    let addedId: string | undefined;
     if (edit.type === "add") {
       const prior = ids(before);
       const added = ids(saved);
-      if (added.length !== prior.length + 1 || !added.some(id => id && !prior.includes(id))) return "unsupported";
+      addedId = added.find(id => id && !prior.includes(id)) ?? undefined;
+      if (added.length !== prior.length + 1 || !addedId) return "unsupported";
     } else if (targetId && !ids(saved).includes(targetId)) return "unsupported";
     // The chosen status can override a linked rollup even when the Markdown already has that box.
     const status = edit.type === "set" ? edit.status === "reopened" ? "open" : edit.status : undefined;
@@ -1426,7 +1428,9 @@ export function createChatWishes(options: {
       : undefined;
     const override = current && status && effective && effective !== status ? { itemId: current.id, from: effective, status } : undefined;
     try {
-      return commitWishes(root, target, lease, session, existing, before, content, saved, undefined, override);
+      const result = commitWishes(root, target, lease, session, existing, before, content, saved, undefined, override);
+      if (result === "ok" && addedId) onAdded?.(addedId);
+      return result;
     } catch (error) {
       if (error instanceof SheetWriteError) return "unsupported";
       throw error;
