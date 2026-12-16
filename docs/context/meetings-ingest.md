@@ -23,11 +23,11 @@
    - Supports crash-resume via `StoredReplayRef` and resumable editor-aware merge/reroute cleanup (covering wishes, to-dos, timeline, raw transcript, and meeting note).
    - Enforces Git safety (`packages/backend/src/core/safety.ts`, `packages/shared/src/paths.ts`): checks exact temp paths (`.pa-*.tmp`) against Git ignore before writing raw transcripts; tracked notes/raw transcripts are always refused.
 
-## Triage (Attach, New Project, Dismiss)
-- **Core logic (`packages/backend/src/core/triage.ts`):** Plain function handling `attach`, `new_project`, and `dismiss`.
+## Triage (Attach, Merge, New Project, Dismiss)
+- **Core logic (`packages/backend/src/core/triage.ts`):** Plain function handling `attach`, `merge` (review-new-project items only), `new_project`, and `dismiss`.
   - Validates the source OpenWhispr note exists before scaffolding.
   - Preserves exact-byte `.personal-assistant/config.yaml`, hash-verified backups, and `.personal-assistant/log/*.jsonl` on auto-project cleanup.
-  - Serializes route/registry changes through `settings.updateRoutes` with crash-recovery journal (`pending_routes` in `kv_state`).
+  - Serializes route/registry changes through `settings.updateRoutes`; the crash-recovery journal (`project_registry.pending_routes` in `kv_state`, `stageRoutes`/`clearPendingRoutes` in `packages/backend/src/core/registry.ts`) is wired only on `PUT /api/routes`.
 
 ## Cross-Repo Connection (`app/` <-> `backend/`)
 - App writes `meeting_sessions` (`published_rev`, `state='finalized'`) and heartbeat via `app/src/helpers/meetingEngine/repository.js` and `app/src/helpers/meetingEngine/heartbeat.js`.
