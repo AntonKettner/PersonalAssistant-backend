@@ -197,8 +197,9 @@ const sectionFor = (lines: readonly string[], requested: string | null | undefin
 function sectionEnd(lines: readonly string[], headings: ReturnType<typeof sectionHeadings>, title: string): number {
   const at = headings.findIndex((h) => h.title && headingKey(h.title) === headingKey(title));
   if (at < 0) return -1;
-  const { index, level } = headings[at]!;
-  let end = headings.slice(at + 1).find((h) => h.level <= level)?.index ?? lines.length;
+  const { index } = headings[at]!;
+  // Any next heading ends the section, so an item never lands under a deeper subheading the lists file it under.
+  let end = headings[at + 1]?.index ?? lines.length;
   while (end > index + 1 && (lines[end - 1] ?? "").trim() === "") end--;
   return end;
 }

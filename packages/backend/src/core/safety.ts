@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import { dlopen, FFIType } from "bun:ffi";
-import { assertConfinedPath } from "@pa/shared/paths";
+import { assertConfinedPath, assertSandboxed } from "@pa/shared/paths";
 import { buildChildEnv, validateRelativeSubpath } from "@pa/shared";
 
 export const resolveSafePath = assertConfinedPath;
@@ -73,6 +73,7 @@ function publish(temp: string, path: string, expected: string | null | undefined
 }
 
 export function atomicWrite(path: string, content: string | Uint8Array, options: WriteOptions = {}): void {
+  assertSandboxed(path);
   const dir = dirname(path);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const existing = fs.lstatSync(path, { throwIfNoEntry: false });
@@ -285,6 +286,7 @@ function appendRawGitExcludeRule(gitRoot: string, rule: string): void {
   const common = git(gitRoot, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
   if (!common.success) throw new PathSafetyError("Cannot locate common Git directory");
   const path = join(common.stdout.toString().replace(/\r?\n$/, ""), "info", "exclude");
+  assertSandboxed(path);
   const parent = dirname(path);
   // The absolute --git-path result may already have followed a symlink.
   if (result.stdout.toString().replace(/\r?\n$/, "") !== path ||

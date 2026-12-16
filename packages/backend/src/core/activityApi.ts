@@ -117,6 +117,9 @@ export const ActivityResponseSchema = z.object({
   groups: z.array(ActivityGroupSchema),
   hasMore: z.boolean(),
   nextCursor: z.string().nullable(),
+  /** First page only: every group the list holds, and per project their count and newest `occurredAt`. */
+  total: z.number().int().nonnegative().optional(),
+  byProject: z.record(z.string(), z.object({ count: z.number().int().positive(), latest: z.string() })).optional(),
 });
 export type ActivityResponse = z.infer<typeof ActivityResponseSchema>;
 
@@ -849,7 +852,7 @@ export function createActivityApi(options: ActivityApiOptions) {
     const observedAt = new Date(now()).toISOString();
     const { entries, filtered } = resolveFilteredProjects(params);
     if (entries.length === 0) {
-      return { version: 1, observedAt, groups: [], hasMore: false, nextCursor: null };
+      return { version: 1, observedAt, groups: [], hasMore: false, nextCursor: null, ...(initialCursor ? {} : { total: 0, byProject: {} }) };
     }
 
     const allowedRoots = options.allowedRoots();
@@ -863,7 +866,6 @@ export function createActivityApi(options: ActivityApiOptions) {
         // Ignore unreadable log directories during list.
       }
     }
-
     const filterProjectIds = filtered ? entries.map((entry) => entry.id) : null;
     type StoredCandidate = {
       projectId: string;
@@ -874,23 +876,62 @@ export function createActivityApi(options: ActivityApiOptions) {
       manual?: ActivityGroup;
       pipelineItems: PipelineItem[];
     };
+    type ActivityRow = { project_id: string; event_id: string; ts: string; occurred_at: string | null; payload_json: string };
+    // The list group a row makes, if any; the total counts rows the same way.
+    const candidateOf = (row: ActivityRow): StoredCandidate | null => {
+      const project = projectById.get(row.project_id);
+      if (!project) return null;
+      const occurredAt = row.occurred_at || row.ts;
+      let event: z.infer<typeof ActivityEventSchema>;
+      try {
+        const parsed = ActivityEventSchema.safeParse(JSON.parse(row.payload_json));
+        if (!parsed.success) return null;
+        event = parsed.data;
+      } catch {
+        return null;
+      }
+      if ((event.type === "applied" || event.type === "undone") && event.source.kind === "app") {
+        const kind = ActivityEntrySchema.shape.kind.safeParse(event.type === "applied" ? event.kind :
+          event.itemKind === "wish" ? "wish.delete" : event.itemKind === "todo" ? "todo.delete" : undefined);
+        if (!kind.success) return null;
+        const actor = appActor(event.source.session);
+        const manual: ActivityGroup = {
+          id: event.eventId, projectId: project.id, projectRoot: project.root, projectName: project.name, ts: event.ts,
+          source: { kind: actor, id: actor, occurredAt: event.ts, title: null, link: null },
+          items: [{
+            storedEventId: event.eventId, itemId: event.itemId, file: event.file ?? "", kind: kind.data,
+            text: event.text ?? event.itemId, changes: event.changes, savedAt: event.ts,
+            status: event.type === "applied" ? event.status ?? null : null,
+            fromStatus: event.changes?.find(c => c.field === "status")?.before ?? null,
+            outcome: "applied", quote: null, reason: null, canUndo: false, undoRefusalReason: null,
+          }],
+        };
+        return { projectId: project.id, occurredAt, ts: event.ts, eventId: event.eventId, stored: null, pipelineItems: [], manual };
+      }
+      if (event.type !== "stored") return null;
+      if (event.source.kind !== "meeting" && event.source.kind !== "thread") return null;
+      const pipelineItems = event.items.filter(isPipelineItem);
+      if (pipelineItems.length === 0) return null;
+      return { projectId: row.project_id, occurredAt, ts: row.ts, eventId: row.event_id, stored: event, pipelineItems };
+    };
+
+    const scope: string[] = ["migrated = 0", `((type = 'stored' AND source_kind IN ('meeting', 'thread'))
+      OR (source_kind = 'app' AND type IN ('applied', 'undone')))`];
+    const scopeBindings: string[] = [];
+    if (filterProjectIds) {
+      scope.push(`project_id IN (${filterProjectIds.map(() => "?").join(", ")})`);
+      scopeBindings.push(...filterProjectIds);
+    }
+    const ORDER = "ORDER BY occurred_at DESC, ts DESC, event_id DESC, project_id DESC";
+    const COLUMNS = "project_id, event_id, ts, occurred_at, payload_json";
+
     const validCandidates: StoredCandidate[] = [];
     let sqlCursor: ActivityCursor | null = initialCursor;
     const batchSize = limit + 1;
 
     while (validCandidates.length < limit + 1) {
-      const clauses: string[] = ["migrated = 0", `((type = 'stored' AND source_kind IN ('meeting', 'thread'))
-        OR (source_kind = 'app' AND type IN ('applied', 'undone')))`];
-      const bindings: (string | number)[] = [];
-      if (filterProjectIds) {
-        if (filterProjectIds.length === 1) {
-          clauses.push("project_id = ?");
-          bindings.push(filterProjectIds[0]!);
-        } else {
-          clauses.push(`project_id IN (${filterProjectIds.map(() => "?").join(", ")})`);
-          bindings.push(...filterProjectIds);
-        }
-      }
+      const clauses = [...scope];
+      const bindings: (string | number)[] = [...scopeBindings];
       if (sqlCursor) {
         if (sqlCursor.projectId) {
           clauses.push("(occurred_at, ts, event_id, project_id) < (?, ?, ?, ?)");
@@ -903,74 +944,37 @@ export function createActivityApi(options: ActivityApiOptions) {
       bindings.push(batchSize);
 
       const storedRows = db
-        .query<
-          { project_id: string; event_id: string; ts: string; occurred_at: string | null; payload_json: string },
-          (string | number)[]
-        >(
-          `SELECT project_id, event_id, ts, occurred_at, payload_json
-           FROM activity_events
-           WHERE ${clauses.join(" AND ")}
-           ORDER BY occurred_at DESC, ts DESC, event_id DESC, project_id DESC
-           LIMIT ?`,
-        )
+        .query<ActivityRow, (string | number)[]>(`SELECT ${COLUMNS} FROM activity_events WHERE ${clauses.join(" AND ")} ${ORDER} LIMIT ?`)
         .all(...bindings);
 
       if (storedRows.length === 0) break;
       for (const row of storedRows) {
-        const occurredAt = row.occurred_at || row.ts;
-        sqlCursor = { occurredAt, ts: row.ts, eventId: row.event_id, projectId: row.project_id };
-        if (!projectById.has(row.project_id)) continue;
-        let stored: StoredEvent;
-        try {
-          const parsed = ActivityEventSchema.safeParse(JSON.parse(row.payload_json));
-          if (!parsed.success) continue;
-          const event = parsed.data;
-          if ((event.type === "applied" || event.type === "undone") && event.source.kind === "app") {
-            const project = projectById.get(row.project_id)!;
-            const kind = ActivityEntrySchema.shape.kind.safeParse(event.type === "applied" ? event.kind :
-              event.itemKind === "wish" ? "wish.delete" : event.itemKind === "todo" ? "todo.delete" : undefined);
-            if (!kind.success) continue;
-            const actor = appActor(event.source.session);
-            const manual: ActivityGroup = {
-              id: event.eventId, projectId: project.id, projectRoot: project.root, projectName: project.name, ts: event.ts,
-              source: { kind: actor, id: actor, occurredAt: event.ts, title: null, link: null },
-              items: [{
-                storedEventId: event.eventId, itemId: event.itemId, file: event.file ?? "", kind: kind.data,
-                text: event.text ?? event.itemId, changes: event.changes, savedAt: event.ts,
-                status: event.type === "applied" ? event.status ?? null : null,
-                fromStatus: event.changes?.find(c => c.field === "status")?.before ?? null,
-                outcome: "applied", quote: null, reason: null, canUndo: false, undoRefusalReason: null,
-              }],
-            };
-            validCandidates.push({ projectId: project.id, occurredAt, ts: event.ts, eventId: event.eventId, stored: null, pipelineItems: [], manual });
-            if (validCandidates.length >= limit + 1) break;
-            continue;
-          }
-          if (event.type !== "stored") continue;
-          stored = event;
-        } catch {
-          continue;
-        }
-        if (stored.source.kind !== "meeting" && stored.source.kind !== "thread") continue;
-        const pipelineItems = stored.items.filter(isPipelineItem);
-        if (pipelineItems.length === 0) continue;
-        validCandidates.push({
-          projectId: row.project_id,
-          occurredAt,
-          ts: row.ts,
-          eventId: row.event_id,
-          stored,
-          pipelineItems,
-        });
+        sqlCursor = { occurredAt: row.occurred_at || row.ts, ts: row.ts, eventId: row.event_id, projectId: row.project_id };
+        const candidate = candidateOf(row);
+        if (candidate) validCandidates.push(candidate);
         if (validCandidates.length >= limit + 1) break;
       }
       if (storedRows.length < batchSize) break;
     }
 
+    // The first page also says how many groups there are in all, and each project's count and newest.
+    const counts = initialCursor ? {} : (() => {
+      let total = 0;
+      const byProject: Record<string, { count: number; latest: string }> = {};
+      const rows = db.query<ActivityRow, string[]>(`SELECT ${COLUMNS} FROM activity_events WHERE ${scope.join(" AND ")} ${ORDER}`);
+      for (const row of rows.iterate(...scopeBindings)) {
+        const candidate = candidateOf(row);
+        if (!candidate) continue;
+        total++;
+        (byProject[candidate.projectId] ??= { count: 0, latest: candidate.occurredAt }).count++;
+      }
+      return { total, byProject };
+    })();
+
     const hasMore = validCandidates.length > limit;
     const pageCandidates = validCandidates.slice(0, limit);
     if (pageCandidates.length === 0) {
-      return { version: 1, observedAt, groups: [], hasMore: false, nextCursor: null };
+      return { version: 1, observedAt, groups: [], hasMore: false, nextCursor: null, ...counts };
     }
 
     // Batch-load effective maps, settlements, item display texts, and later applied events ONLY for projects on this page.
@@ -1156,7 +1160,7 @@ export function createActivityApi(options: ActivityApiOptions) {
       ? encodeActivityCursor({ occurredAt: last.occurredAt, ts: last.ts, eventId: last.eventId, projectId: last.projectId })
       : null;
 
-    return { version: 1, observedAt, groups, hasMore, nextCursor };
+    return { version: 1, observedAt, groups, hasMore, nextCursor, ...counts };
   }
 
   async function undoActivity(request: ActivityUndoRequest): Promise<ActivityUndoResponse> {

@@ -12,7 +12,7 @@ import {
 import { CATEGORY_RULES } from "./categorize";
 import { type DigestLookup } from "./digest";
 import { sortEntriesChronologically, type InboxEntry } from "./inbox";
-import { cleanItemTitle, cleanSubPoint, ITEM_TEXT_RULES } from "./itemText";
+import { cleanItemTitle, cleanSubPoint, dueWords, ITEM_TEXT_RULES } from "./itemText";
 import { generateItemId } from "./markers";
 import { titleKey } from "./setAside";
 
@@ -234,7 +234,7 @@ export function validateAndConvertThreadExtraction(params: {
         parts.push(`(${item.owner.trim()})`);
       }
       if (item.due?.trim() && !text.includes(item.due.trim())) {
-        parts.push(`[due: ${item.due.trim()}]`);
+        parts.push(dueWords(item.due.trim()));
       }
       if (lookup.setAsideTitles.has(titleKey(text)) || lookup.setAsideTitles.has(titleKey(parts.join(" ")))) {
         reject(entry, item, "set_aside", undefined, lookup.todoTargetRelPath);

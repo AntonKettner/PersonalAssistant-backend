@@ -25,6 +25,7 @@
 
 ## Triage (Attach, Merge, New Project, Dismiss)
 - **Core logic (`packages/backend/src/core/triage.ts`):** Plain function handling `attach`, `merge` (review-new-project items only), `new_project`, and `dismiss`.
+  - `dismiss` of a `choose_project` item sets the note back to `preexisting` (untracked); the meeting DTO's `dismissed` (a `preexisting` note with a dismissed triage item, `DISMISSED` in `packages/backend/src/api/server.ts`) keeps it in `GET /api/history`, and `POST /api/meetings/:id/reassign` `assign`/`create_project` still files it.
   - Validates the source OpenWhispr note exists before scaffolding.
   - Auto-project cleanup (`removeScaffold`) deletes only unchanged scaffold files (`isAllowedScaffoldFile`: default README, `.gitignore` and stub headers, empty PA lists, unmodified `.personal-assistant/config.yaml`, and monthly logs by name, whatever they hold) and hash-verified owned backups, and keeps the folder when anything else is there.
   - Serializes route/registry changes through `settings.updateRoutes`; the crash-recovery journal (`project_registry.pending_routes` in `kv_state`, `stageRoutes`/`clearPendingRoutes` in `packages/backend/src/core/registry.ts`) is wired only on `PUT /api/routes`.

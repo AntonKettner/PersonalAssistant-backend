@@ -12,7 +12,7 @@ import { type SettingsStore } from "../src/core/settings";
 import { openState } from "../src/core/state";
 import { type OpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
 import { bindRoots, readT3Projects } from "../src/threads/binding";
-import { createThreadService } from "../src/threads/service";
+import { createThreadService, THREADS_MAIN_APP_ONLY } from "../src/threads/service";
 import { createT3Cli, T3Error } from "../src/threads/t3";
 import { createVoiceDispatcher, UNKNOWN_DELIVERY_NOTICE } from "../src/voice/dispatch";
 
@@ -187,7 +187,7 @@ describe("project binding", () => {
   });
 });
 
-function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects?: boolean; onStarted?: () => void } = {}) {
+function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects?: boolean; onStarted?: () => void; startsBlocked?: boolean } = {}) {
   const root = temp();
   const privat = join(root, "privat");
   const alpha = join(privat, "alpha");
@@ -207,7 +207,7 @@ function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects
   cleanups.push(() => db.close());
   let cli = options.cli ?? true;
   const t3 = createT3Cli({ cli: () => cli ? fake.cli : null, env: () => buildChildEnv() });
-  const service = createThreadService({ db, settings: () => settings, t3, homeDir: root, available: () => cli, onStarted: options.onStarted });
+  const service = createThreadService({ db, settings: () => settings, t3, homeDir: root, available: () => cli, onStarted: options.onStarted, startsBlocked: options.startsBlocked });
   const events: SseEvent[] = [];
   const scripts: string[][] = [];
   const posts: string[] = [];
@@ -225,7 +225,7 @@ function dispatchHarness(options: { webhook?: boolean; cli?: boolean; noProjects
     },
     threads: { service, t3, available: () => cli },
   });
-  return { root, privat, alpha, gamma, dbPath, fake, service, dispatcher, events, scripts, posts, db, setCli: (value: boolean) => { cli = value; } };
+  return { root, privat, alpha, gamma, dbPath, fake, t3, service, dispatcher, events, scripts, posts, db, setCli: (value: boolean) => { cli = value; } };
 }
 
 describe("voice dispatch thread targets", () => {
@@ -415,6 +415,35 @@ test("thread API routes map service errors to HTTP codes", async () => {
   expect((await call("POST", "/api/threads", { root: "/elsewhere", text: "x" })).status).toBe(404);
 });
 
+test("a sandboxed backend reads T3 but refuses every T3 write with a typed error", async () => {
+  const h = dispatchHarness({ webhook: true });
+  const saved = process.env.PA_SANDBOX_ROOT;
+  process.env.PA_SANDBOX_ROOT = join(h.root, "sandbox");
+  cleanups.push(() => {
+    if (saved === undefined) delete process.env.PA_SANDBOX_ROOT;
+    else process.env.PA_SANDBOX_ROOT = saved;
+  });
+  await h.service.refresh();
+  expect((await h.service.list()).projects.flatMap((p) => p.threads).length).toBeGreaterThan(0);
+  const handler = createApi({
+    db: h.db, settings: {} as SettingsStore, watcher: {} as OpenWhisprWatcher, dispatcher: h.dispatcher, secrets: createSecretsStore({}),
+    events: createEventHub(), homeDir: h.root, resolveCli: () => null, paBin: () => null, threads: h.service,
+  });
+  const post = (path: string, body: unknown) => handler(new Request(`http://localhost${path}`, {
+    method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json" },
+  }), { timeout: () => {} });
+  for (const response of [await post("/api/threads/t-notes/messages", { text: "x" }), await post("/api/threads", { root: h.gamma, text: "x" })]) {
+    expect(response.status).toBe(403);
+    expect((await response.json()).error.code).toBe("SANDBOXED");
+  }
+  for (const text of ["thread login, x", "alpha: x", "anything"]) {
+    expect(await h.dispatcher.dispatch(text)).toMatchObject({ status: "rejected", message: expect.stringContaining("sandbox") });
+  }
+  await expect(h.t3.addProject(h.gamma)).rejects.toMatchObject({ kind: "sandboxed" });
+  expect(h.fake.calls().filter((call) => call.args[1] !== "list" && call.args[1] !== "show")).toEqual([]);
+  expect(h.posts).toEqual([]);
+});
+
 describe("t3 background slot", () => {
   test("a finished reader hands its slot to the next waiter, never to a newcomer", async () => {
     const t3 = createT3Cli({ cli: () => null, env: () => ({}) });
@@ -449,5 +478,15 @@ describe("thread start notice", () => {
     const calls = h.fake.calls();
     const start = calls.find((call) => call.args[1] === "start")!;
     expect(calls.some((call) => call.args[1] === "list" && call.started >= start.ended)).toBe(true);
+  });
+});
+
+describe("sandboxed backend", () => {
+  test("never starts a thread or registers a folder with T3, and says threads start from the main app", async () => {
+    const h = dispatchHarness({ startsBlocked: true });
+    await expect(h.service.startThread(h.alpha, "build it")).rejects.toThrow(THREADS_MAIN_APP_ONLY);
+    await expect(h.service.ensureBound(h.gamma)).rejects.toThrow(THREADS_MAIN_APP_ONLY);
+    expect(await h.dispatcher.dispatch("gamma: set up")).toMatchObject({ message: expect.stringContaining(THREADS_MAIN_APP_ONLY) });
+    expect(h.fake.calls().filter((call) => call.args[1] === "start" || call.args[1] === "add")).toEqual([]);
   });
 });

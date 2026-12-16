@@ -3,6 +3,7 @@ import { z } from "zod";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines } from "../todos/parser";
 import { mergeItems, validMergeTitle } from "./mergeItems";
+import { parseTrailingMarker } from "./markers";
 import { prepareSheetText, SheetWriteError } from "./sheetFile";
 
 const id = z.string().regex(/^[A-Za-z0-9_-]{4,32}$/);
@@ -13,6 +14,7 @@ export const SheetOperationSchema = z.union([
   }),
   z.strictObject({ action: z.literal("move"), id, anchor: id, position: z.enum(["before", "after"]) }),
   z.strictObject({ action: z.literal("add_sub"), id, text: z.string().trim().min(1).max(2000).regex(/^(?!.*<!--)[^\x00-\x1f\x7f]+$/) }),
+  z.strictObject({ action: z.literal("restore"), at: z.number().int().min(0), run: z.array(z.string().max(4000).regex(/^[^\r\n\x00]*$/)).min(1).max(500) }),
 ]);
 export type SheetOperation = z.infer<typeof SheetOperationSchema>;
 
@@ -21,7 +23,9 @@ function refuse(): never {
 }
 
 // Only reorder intact top-level siblings. The Markdown parser owns the range including child notes.
-export function applySheetOperation(existing: string, kind: "wishes" | "todos", op: SheetOperation): string {
+export type Restorable = (id: string, run: readonly string[]) => boolean;
+
+export function applySheetOperation(existing: string, kind: "wishes" | "todos", op: SheetOperation, restorable?: Restorable): string {
   if ("lines" in op) return mergeItems(existing, kind, op);
   const text = existing.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
   const lines = text.split("\n");
@@ -30,6 +34,7 @@ export function applySheetOperation(existing: string, kind: "wishes" | "todos", 
     ? wishes(input).map(w => ({ id: w.markerId, line: w.line }))
     : parseTodoLines(input).tasks.map(t => ({ id: t.marker?.id, line: t.line }));
   const original = items(text);
+  if (op.action === "restore") return restoreRun(existing, lines, op, original, items, restorable);
   const blocks = fromMarkdown(text).children.filter(b => b.type === "list" && !b.ordered);
   const resolve = (key: string) => {
     const matches = original.filter(r => r.id === key);
@@ -70,4 +75,23 @@ export function applySheetOperation(existing: string, kind: "wishes" | "todos", 
       if (!wish?.subItems?.some(sub => sub.line === row.end + 1 && sub.text === op.text)) refuse();
     }
   });
+}
+
+// Puts back the lines one delete removed; only markers that delete took out of this file may return.
+function restoreRun(
+  existing: string,
+  lines: string[],
+  op: Extract<SheetOperation, { action: "restore" }>,
+  original: { id?: string | null }[],
+  items: (input: string) => { id?: string | null }[],
+  restorable?: Restorable,
+): string {
+  if (op.at > lines.length) refuse();
+  const ids = op.run.flatMap(line => parseTrailingMarker(line).marker?.id ?? []);
+  if (ids.some(id => original.some(row => row.id === id))) refuse();
+  lines.splice(op.at, 0, ...op.run);
+  return prepareSheetText(existing, lines.join("\n"), next => {
+    const parsed = items(next);
+    if (ids.some(id => parsed.filter(row => row.id === id).length !== 1)) refuse();
+  }, (id) => restorable?.(id, op.run) ?? false);
 }

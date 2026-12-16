@@ -795,6 +795,10 @@ describe("OpenWhispr", () => {
     h.source.change(1, "yet another transcript");
     await h.poll();
     expect(h.state(1)).toMatchObject({ status: "failed", attempts: 3 });
+    expect(h.watcher.waiting(1)).toBeNull();
+    h.config.openwhispr.enabled = false;
+    expect(h.watcher.waiting(1)?.reason).toBe("paused");
+    h.config.openwhispr.enabled = true;
     expect(h.events.some((event) => event.type === "inbox.updated" && event.pendingCount === 1)).toBe(true);
     h.fake.reply({ stdout: { structured_output: synthesis } });
     await expect(h.watcher.retry(1)).resolves.toBe("done");

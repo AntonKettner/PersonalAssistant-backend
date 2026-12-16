@@ -1,8 +1,8 @@
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, sectionHeadings } from "../todos/parser";
 import type { FieldChange } from "./activityLog";
-import { generateItemId, markerCategory, markerSnooze } from "./markers";
-import { originalOwners, type OwnerMatcher, pairSheetItems, SheetWriteError } from "./sheetFile";
+import { generateItemId, markerCategory, markerSnooze, parseTrailingMarker } from "./markers";
+import { deletedLines, originalOwners, type OwnerMatcher, pairSheetItems, SheetWriteError } from "./sheetFile";
 import type { SheetOperation } from "./sheetOperation";
 
 type Row = {
@@ -56,12 +56,14 @@ function rows(kind: "wish" | "todo", text: string): Row[] {
 
 export type WorkChange = {
   itemId: string;
-  action: "add" | "delete" | "set" | "meta";
+  action: "add" | "delete" | "set" | "meta" | "restore";
   text: string;
   status?: string;
   noteId?: number;
   changes: FieldChange[];
   relatedWishIds?: string[];
+  /** On a delete: the whole lines it took out, which only an exact restore may put back. */
+  run?: string[];
 };
 
 // Match before stamping, then take identities and values from the actual saved file.
@@ -69,7 +71,7 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
   submitted?: string;
   isIndexedOwner?: OwnerMatcher;
   op?: SheetOperation;
-  target?: { type: "add" } | { type: "delete" | "set"; line: number };
+  target?: { type: "add"; line?: number } | { type: "delete" | "set"; line: number };
 } = {}): WorkChange[] {
   const old = rows(kind, before);
   const saved = rows(kind, after);
@@ -96,6 +98,9 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
   const op = options.op;
   const selected = op && "lines" in op ? op.lines.map(line => old.find(r => r.line === line)?.id) : undefined;
   const moved = op && "action" in op && op.action === "move" ? op.id : undefined;
+  const restored = op && "action" in op && op.action === "restore" ? new Set(op.run.flatMap(line => parseTrailingMarker(line).marker?.id ?? [])) : undefined;
+  const removed = deletedLines(before, after);
+  const runOf = (line: number) => removed && line > removed.at && line <= removed.at + removed.run.length ? removed.run : undefined;
   const out: WorkChange[] = [];
   function record(a: Row | undefined, b: Row | undefined, moved = false) {
     const row = b ?? a!;
@@ -121,14 +126,15 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
     out.push({
       ...(relatedWishIds.length ? { relatedWishIds } : {}),
       itemId, text: row.text,
-      action: !a ? "add" : !b ? "delete" : metadata ? "meta" : "set",
+      action: !a ? (b?.id && restored?.has(b.id) ? "restore" : "add") : !b ? "delete" : metadata ? "meta" : "set",
+      ...(!b && runOf(a!.line) ? { run: runOf(a!.line) } : {}),
       ...(b && b.status !== a?.status ? { status: b.status } : {}),
       ...(b?.noteId ? { noteId: b.noteId } : {}), changes,
     });
   }
   const target = options.target;
   if (target) {
-    if (target.type === "add") record(undefined, saved.at(-1));
+    if (target.type === "add") record(undefined, target.line ? saved.find(r => r.line === target.line) : saved.at(-1));
     else record(old.find(r => r.line === target.line), target.type === "delete" ? undefined : saved.find(r => r.line === target.line));
     return out;
   }

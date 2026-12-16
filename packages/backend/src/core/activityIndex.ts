@@ -1,5 +1,7 @@
 import { type Database } from "bun:sqlite";
+import { type ItemOrigin } from "@pa/shared";
 import {
+  ActivityEventSchema,
   AppliedEventSchema,
   normalizeQuote,
   readProjectLogIncremental,
@@ -13,6 +15,7 @@ import {
 } from "./activityLog";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { sanitizeWishIds } from "./markers";
+import { sameRun } from "./sheetFile";
 
 export const TIMELINE_CLEAR_SENTINEL = "__timeline_clear__";
 
@@ -208,6 +211,10 @@ function applyEventToIndex(db: Database, projectId: string, event: ActivityEvent
           [projectId, event.itemId, event.file, event.text, event.status ?? null, sourceKind, sourceId, event.eventId, event.status ? occurredAt : null, nowMs],
         );
       }
+    } else if (event.kind === "todo.restore" || event.kind === "wish.restore") {
+      // Undo of a delete revives the item as it was: its original owner stays and its tombstone goes.
+      db.run(`UPDATE item_index SET deleted = 0, updated_at = ? WHERE project_id = ? AND item_id = ?`, [nowMs, projectId, event.itemId]);
+      db.run(`DELETE FROM item_tombstones WHERE project_id = ? AND item_id = ?`, [projectId, event.itemId]);
     } else if (event.kind === "todo.delete" || event.kind === "wish.delete") {
       const existing = getIndexedItem(db, projectId, event.itemId);
       db.run(
@@ -404,10 +411,10 @@ export function getIndexedItem(db: Database, projectId: string, itemId: string):
 }
 
 export type DerivedFrom = { kind: "meeting" | "thread"; title: string | null };
-type Creator = DerivedFrom & { noteId: number | null };
+type Creator = DerivedFrom & { noteId: number | null; threadId: string | null; link: string | null };
 type WrittenTodo = { kind: "todo"; text: string; wishIds: readonly string[]; coverage: string; from: DerivedFrom };
 type WrittenWish = { kind: "wish"; headlines: readonly string[]; from: DerivedFrom };
-export type DerivedItem = WrittenTodo | WrittenWish;
+export type DerivedItem = (WrittenTodo | WrittenWish) & { origin: ItemOrigin };
 export type DerivedItems = ReadonlyMap<string, DerivedItem>;
 export type DerivedTodoCheck = { text: string; note: string | null; wishIds: readonly string[]; coverage: string };
 type WrittenRecord = Omit<WrittenTodo, "from"> | Omit<WrittenWish, "from">;
@@ -442,7 +449,8 @@ function writtenItems(db: Database, eventKey: string, payloadJson: string): Writ
           items.set(item.id, { kind: "wish", headlines: writtenHeadlines(item.text, source) });
         }
       }
-      written = { creator: { kind: source.kind, title: source.title ?? null, noteId: source.kind === "meeting" ? source.noteId : null }, items };
+      const thread = source.kind === "thread" ? source : null;
+      written = { creator: { kind: source.kind, title: source.title ?? null, noteId: source.kind === "meeting" ? source.noteId : null, threadId: thread?.threadId ?? null, link: thread?.link ?? null }, items };
     }
   } catch {
     // A malformed payload marks nothing.
@@ -463,22 +471,44 @@ export function listDerivedItems(db: Database, projectId: string): DerivedItems 
     )
     .all(projectId);
   const meetingTitle = db.query<{ title: string | null }, [number]>("SELECT title FROM note_sync_state WHERE note_id = ?");
-  const froms = new Map<string, DerivedFrom>();
+  const creators = new Map<string, { from: DerivedFrom; origin: ItemOrigin }>();
   const derived = new Map<string, DerivedItem>();
   for (const row of rows) {
     const written = writtenItems(db, `${projectId}\0${row.event_id}`, row.payload_json);
     const item = written?.items.get(row.item_id);
     if (!written || !item) continue;
-    let from = froms.get(row.event_id);
-    if (!from) {
-      const { noteId, ...logged } = written.creator;
+    let creator = creators.get(row.event_id);
+    if (!creator) {
+      const { noteId, threadId, link, ...logged } = written.creator;
       const current = noteId === null ? null : meetingTitle.get(noteId)?.title?.trim();
-      from = current ? { ...logged, title: current } : logged;
-      froms.set(row.event_id, from);
+      const from = current ? { ...logged, title: current } : logged;
+      const origin: ItemOrigin = noteId !== null
+        ? { kind: "meeting", noteId, title: from.title }
+        : { kind: "thread", threadId: threadId ?? "", title: from.title, link };
+      creator = { from, origin };
+      creators.set(row.event_id, creator);
     }
-    derived.set(row.item_id, { ...item, from });
+    derived.set(row.item_id, { ...item, ...creator });
   }
   return derived;
+}
+
+// Live items the owner added in the app (a to-do or wish whose first logged event is the app's own add).
+export function listUserAddedItems(db: Database, projectId: string): Set<string> {
+  const rows = db
+    .query<{ item_id: string }, [string]>(
+      `SELECT i.item_id FROM item_index i
+       JOIN activity_events e ON e.project_id = i.project_id AND e.event_id = i.owner_event_id
+       WHERE i.project_id = ? AND i.deleted = 0 AND i.kind IN ('todo', 'wish') AND e.source_kind = 'app'
+         AND (e.type = 'stored' OR e.item_kind IN ('todo.add', 'wish.add'))`,
+    )
+    .all(projectId);
+  return new Set(rows.map((row) => row.item_id));
+}
+
+// The item's creator: its derived origin, else the owner when they added it in the app.
+export function itemOrigin(derived: DerivedItems, userAdded: ReadonlySet<string>, itemId: string): ItemOrigin | null {
+  return derived.get(itemId)?.origin ?? (userAdded.has(itemId) ? { kind: "user" } : null);
 }
 
 const sameIds = (a: readonly string[], b: readonly string[]) => [...new Set(a)].sort().join("\0") === [...new Set(b)].sort().join("\0");
@@ -898,4 +928,26 @@ export function listPendingStoredEvents(db: Database, projectId: string): Pendin
     }
   }
   return out;
+}
+
+// Whether the item's latest logged change is a user delete from `fileRel` that took out exactly `run`; the restore it allows is logged, so it works once.
+export function canRestoreRun(db: Database, projectId: string, itemId: string, fileRel: string, run: readonly string[]): boolean {
+  const row = db
+    .query<{ type: string; item_kind: string | null; reason: string | null; file_rel: string | null; payload_json: string }, [string, string]>(
+      `SELECT type, item_kind, reason, file_rel, payload_json FROM activity_events
+       WHERE project_id = ? AND item_id = ? AND type IN ('applied', 'undone')
+       ORDER BY ts DESC, rowid DESC LIMIT 1`,
+    )
+    .get(projectId, itemId);
+  if (!row || row.file_rel !== fileRel) return false;
+  if (row.type === "applied" ? row.item_kind !== "todo.delete" : row.reason !== "deleted_by_user") return false;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(row.payload_json);
+  } catch {
+    return false;
+  }
+  const event = ActivityEventSchema.safeParse(payload);
+  const deleted = event.success && "run" in event.data ? event.data.run : undefined;
+  return deleted !== undefined && sameRun(deleted, run);
 }
