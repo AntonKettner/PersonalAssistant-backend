@@ -802,8 +802,8 @@ export function createApi(deps: ApiDeps) {
       const project = todoProjects(true).find((item) => item.root === root);
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
-      // A snooze or category only changes how the to-do is shown: record its history without taking ownership.
-      const snoozeOnly = edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined) && edit.done === undefined
+      // A metadata edit only changes how the to-do is shown: record its history without taking ownership.
+      const metadataOnly = edit.type === "set" && (edit.waitingOnUser !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined) && edit.done === undefined
         && edit.status === undefined && edit.text === undefined && edit.note === undefined
         && edit.linkedWishIds === undefined && edit.wishCoverage === undefined;
       let addedId: string | undefined;
@@ -839,7 +839,7 @@ export function createApi(deps: ApiDeps) {
         const existingIds = getProjectKnownIds(db, project.projectId);
         const mayStampNewId =
           (edit.type === "add" && (edit.noteId !== undefined || (edit.linkedWishIds?.length ?? 0) > 0)) ||
-          (edit.type === "set" && ((edit.linkedWishIds?.length ?? 0) > 0 || Boolean(edit.snoozedUntil) || Boolean(edit.category)));
+          (edit.type === "set" && ((edit.linkedWishIds?.length ?? 0) > 0 || edit.waitingOnUser !== undefined || Boolean(edit.snoozedUntil) || Boolean(edit.category)));
         if (mayStampNewId) {
           const seen = new Set([resolved.path]);
           for (const sibling of [resolved.freshMap.todo_target, ...resolved.freshMap.todos]) {
@@ -862,7 +862,7 @@ export function createApi(deps: ApiDeps) {
           homeDir,
           existingIds,
           isIndexedOwner: watcher.writer.ownerMatcherFor(project.projectId, resolved.relPath),
-          adoptOthers: !snoozeOnly,
+          adoptOthers: !metadataOnly,
         };
         let pendingStoredEventId: string | undefined;
         const ts = new Date().toISOString();
@@ -940,7 +940,7 @@ export function createApi(deps: ApiDeps) {
           },
         );
       });
-      if (result === "ok" && snoozeOnly) events.workChanged(["todos"]);
+      if (result === "ok" && metadataOnly) events.workChanged(["todos"]);
       if (result === "ok") return json(ItemEditResponseSchema.parse(addedId ? { ok: true, itemId: addedId, file: addedFile } : { ok: true }));
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],

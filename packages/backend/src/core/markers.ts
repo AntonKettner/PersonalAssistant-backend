@@ -202,21 +202,35 @@ export function markerCategory(marker: PaMarker | null | undefined): ItemCategor
   return ITEM_CATEGORIES.find((category) => category === value) ?? null;
 }
 
+// An explicit off overrides a legacy waiting heading.
+export function markerWaiting(marker: PaMarker | null | undefined): boolean | undefined {
+  const value = tokenValue(marker, "waiting=");
+  return value === "1" || value === "auto" ? true : value === "0" ? false : undefined;
+}
+
+// Only explicit user decisions protect a row when its source meeting is regenerated.
+export function manualFields(marker: PaMarker | null | undefined): boolean {
+  const waiting = tokenValue(marker, "waiting=");
+  return waiting === "1" || waiting === "0" || tokenValue(marker, "catEdit=") === "1";
+}
+
 // The marker-token values an edit sets: undefined keeps a token, null removes it.
-export type MarkerTokenEdit = { snoozedUntil?: string | null; category?: ItemCategory | null };
+export type MarkerTokenEdit = { waitingOnUser?: boolean; snoozedUntil?: string | null; category?: ItemCategory | null };
 
 const tokenChanges = (edit: MarkerTokenEdit): [string, string | null][] => [
   ...(edit.snoozedUntil !== undefined ? [[SNOOZE_TOKEN, snoozeTokenValue(edit.snoozedUntil)] as [string, string | null]] : []),
+  ...(edit.waitingOnUser !== undefined ? [["waiting=", edit.waitingOnUser ? "1" : "0"] as [string, string]] : []),
   ...(edit.category !== undefined ? [[CATEGORY_TOKEN, edit.category] as [string, string | null]] : []),
 ];
 
 // Extra tokens with each token the edit names replaced, or removed when its value is null.
-export function withMarkerTokens(tokens: readonly string[], edit: MarkerTokenEdit): string[] {
+export function withMarkerTokens(tokens: readonly string[], edit: MarkerTokenEdit, meeting = false): string[] {
   let next = [...tokens];
   for (const [prefix, value] of tokenChanges(edit)) {
     next = next.filter((token) => !token.startsWith(prefix));
     if (value) next.push(`${prefix}${value}`);
   }
+  if (meeting && edit.category !== undefined && !next.includes("catEdit=1")) next.push("catEdit=1");
   return next;
 }
 
@@ -226,7 +240,7 @@ export const snoozeTokenValue = (until: string | null): string | null =>
 
 // Replaces only the tokens the edit names, so every other byte of the marker stays as written.
 export function spliceMarkerTokens(raw: string, edit: MarkerTokenEdit): string {
-  const tokens = withMarkerTokens(raw.slice("<!-- pa ".length, -" -->".length).split(" "), edit);
+  const tokens = withMarkerTokens(raw.slice("<!-- pa ".length, -" -->".length).split(" "), edit, / n=\d+ /.test(raw));
   return `<!-- pa ${tokens.join(" ")} -->`;
 }
 

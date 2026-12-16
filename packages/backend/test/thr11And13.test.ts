@@ -302,12 +302,12 @@ describe("THR-11: markers, 3-status to-dos & wishes, notes, rollup, and extracti
     // Reopened is rejected by both extraction schemas.
     expect(ExtractedThreadItemSchema.safeParse({
       kind: "wish.status", entryId: "e1", quote: "reopen it", ref: null, id: "w1111111", file: null,
-      heading: null, text: null, status: "reopened", requester: null, owner: null, due: null, wish_ids: null, coverage: null,
+      heading: null, text: null, status: "reopened", requester: null, owner: null, due: null, waiting_for_user: null, wish_ids: null, coverage: null,
     }).success).toBe(false);
     expect(ExtractedMeetingItemSchema.safeParse({
       kind: "wish.status", quote: "reopen it", ref: null, id: "w1111111", file: null, heading: null, text: null,
       status: "reopened", requester: null, owner: null, due: null, responsibility: null, timing: null,
-      wish_ids: null, coverage: null, date: null, event: null,
+      waiting_for_user: null, category: null, wish_ids: null, coverage: null, date: null, event: null,
     }).success).toBe(false);
 
     const lookup = {
@@ -343,12 +343,12 @@ describe("THR-11: markers, 3-status to-dos & wishes, notes, rollup, and extracti
           {
             kind: "wish.add", entryId: "e1", quote: "add dark theme", ref: "n1", id: null, file: null,
             heading: "Core", text: "Add dark theme", status: "open", requester: "user", owner: null, due: null,
-            wish_ids: null, coverage: null, category: null,
+            waiting_for_user: null, wish_ids: null, coverage: null, category: null,
           },
           {
             kind: "todo.add", entryId: "e1", quote: "wire arrow keys", ref: null, id: null, file: null,
             heading: null, text: "Wire arrow keys", status: null, requester: null, owner: null, due: null,
-            wish_ids: ["w1111111", "n1", "hallucinated"], coverage: "partial", category: null,
+            waiting_for_user: null, wish_ids: ["w1111111", "n1", "hallucinated"], coverage: "partial", category: null,
           },
         ],
       },
@@ -387,7 +387,7 @@ describe("THR-11: markers, 3-status to-dos & wishes, notes, rollup, and extracti
         items: [{
           kind: "todo.add", quote: "implement keyboard nav", ref: null, id: null, file: null, heading: null,
           text: "Implement keyboard nav", status: null, requester: null, owner: null, due: null,
-          responsibility: "mine", timing: null, wish_ids: ["w1111111", "missing"], coverage: "full", date: null, event: null,
+          responsibility: "mine", timing: null, waiting_for_user: null, category: null, wish_ids: ["w1111111", "missing"], coverage: "full", date: null, event: null,
         }],
       },
       lookup,

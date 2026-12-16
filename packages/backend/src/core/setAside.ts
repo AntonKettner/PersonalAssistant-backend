@@ -5,8 +5,8 @@ export const isSetAside = (item: { status: string; snoozedUntil?: string | null 
   item.status === "parked" || (item.status !== "done" && isSnoozed(item.snoozedUntil, now));
 
 // A user mark that makes a meeting's item an edited survivor on re-extraction, even once a snooze has passed.
-export const isUserMarked = (item: { status: string; snoozedUntil?: string | null }): boolean =>
-  item.status === "parked" || Boolean(item.snoozedUntil);
+export const isUserMarked = (item: { status: string; manualFields?: boolean; snoozedUntil?: string | null }): boolean =>
+  !!item.manualFields || item.status === "parked" || Boolean(item.snoozedUntil);
 
 // Lines of the to-dos set aside: parked ones and every task nested under them.
 export const setAsideTodoLines = (tasks: readonly { line: number; endLine: number; status: string }[]): Set<number> => {

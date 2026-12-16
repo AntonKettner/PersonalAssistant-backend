@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { type TodoItem, type TodosProject, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { readRegularFile } from "../core/safety";
-import { markerCategory, markerSnooze } from "../core/markers";
+import { markerCategory, markerWaiting, markerSnooze } from "../core/markers";
 import { fencedLines, parseTaskLine, parseTodoLines } from "./parser";
 
 export const MAX_BYTES = 1024 * 1024;
@@ -25,13 +25,14 @@ export const todoItemRevision = (
   wishCoverage: WishCoverage = "full",
   snoozedUntil: string | null = null,
   category: string | null = null,
+  waitingOnUser = false,
 ) => {
   const status: TodoStatus = typeof statusOrDone === "boolean" ? (statusOrDone ? "done" : "open") : statusOrDone;
   const snooze = snoozedUntil ? `\0${snoozedUntil}` : "";
   const cat = category ? `\0cat=${category}` : "";
   return Bun.CryptoHasher.hash(
     "sha256",
-    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}${snooze}${cat}`,
+    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}${snooze}${cat}${waitingOnUser ? "\0waiting=1" : ""}`,
     "hex",
   ).slice(0, 16);
 };
@@ -101,6 +102,7 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
     return {
       ...(snoozedUntil ? { snoozedUntil } : {}),
       ...(category ? { category } : {}),
+      ...(markerWaiting(task.marker) ? { waitingOnUser: true } : {}),
       ...(heading ? { heading } : {}),
       id,
       line: task.line,
@@ -204,7 +206,7 @@ export function listTodos<T extends Project>(projects: readonly T[], deps: {
             editable: fileEditable,
             // Only a marker id resolves a per-item revision; an unmarked row edits against its file revision.
             ...(isMarkerId(item.id)
-              ? { itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage, item.snoozedUntil ?? null, item.category ?? null) }
+              ? { itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage, item.snoozedUntil ?? null, item.category ?? null, item.waitingOnUser) }
               : {}),
             fileRevision: fileRev,
           });

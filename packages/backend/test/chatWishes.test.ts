@@ -60,6 +60,7 @@ function wishAddItem(prompt: string, text: string, heading: string | null = null
     requester: "user",
     owner: null,
     due: null,
+    waiting_for_user: null,
     wish_ids: null,
     coverage: null,
     category: null,
@@ -806,6 +807,21 @@ describe("chat wishes editing", () => {
     expect(wishes()[0]!.snoozedUntil).toBe("2026-12-20T09:00:00Z");
     expect(edit(t.root, { type: "set", line: 3, textMd: wishes()[0]!.textMd, snoozedUntil: null })).toBe("ok");
     expect(read(t.root)).toBe("# Chat wishes\n\n- ⬜ record meetings <!-- pa id=wish0001 -->\n- ⬜ name speakers");
+  });
+
+  test("waiting overrides a heading per wish, including legacy rows, without changing siblings", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "# Chat wishes\n## Waiting on you\n- ⬜ Decide <!-- pa id=wish0001 cat=app -->\n- ⬜ Confirm\n");
+    const flags = () => t.wishes.snapshot().projects[0]!.list.sections.flatMap(s => s.wishes.map(w => w.waitingOnUser));
+    expect(flags()).toEqual([true, true]);
+    expect(edit(t.root, { type: "set", line: 3, textMd: "Decide", waitingOnUser: false })).toBe("ok");
+    expect(read(t.root)).toContain("cat=app waiting=0");
+    expect(flags()).toEqual([false, true]);
+    expect(edit(t.root, { type: "set", line: 4, textMd: "Confirm", waitingOnUser: false })).toBe("ok");
+    expect(flags()).toEqual([false, false]);
+    expect(edit(t.root, { type: "set", line: 3, textMd: "Decide", waitingOnUser: true })).toBe("ok");
+    expect(flags()).toEqual([true, false]);
   });
 
   test("a category edit sets only its marker token, stands alone, and shows on the list", () => {

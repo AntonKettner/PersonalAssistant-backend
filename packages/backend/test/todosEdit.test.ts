@@ -365,6 +365,20 @@ describe("todo edits", () => {
 describe("snooze marker token", () => {
   const marked = "- [ ] Call Ana  <!-- pa id=abcd1234 n=7 future=x -->\r\n- [ ] Plain one\n";
 
+  test("waiting is independent of status, adopts unmarked tasks and survives a rename", () => {
+    const set = { type: "set", line: 2, current: "Plain one", waitingOnUser: true } as const;
+    const next = applyTodoEdit(marked, set);
+    expect(listsAsEdited(marked, next, set)).toBe(true);
+    expect(parseTodos(next, () => null)[1]?.waitingOnUser).toBe(true);
+    const changed = applyTodoEdit(next, { type: "set", line: 2, current: "Plain one", text: "Renamed", status: "partly" });
+    const clear = { type: "set", line: 2, current: "Renamed", waitingOnUser: false } as const;
+    expect(parseTodos(changed, () => null)[1]?.waitingOnUser).toBe(true);
+    const cleared = applyTodoEdit(changed, clear);
+    expect(listsAsEdited(changed, cleared, clear)).toBe(true);
+    expect(parseTodos(cleared, () => null)[1]?.waitingOnUser).toBeFalsy();
+    expect(cleared).toContain("waiting=0");
+  });
+
   test("sets, replaces and clears snooze= while every other byte stays", () => {
     const set = applyTodoEdit(marked, { type: "set", line: 1, current: "Call Ana", snoozedUntil: "2026-12-10T09:00:00.000Z" });
     expect(set).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 future=x snooze=2026-12-10T09:00:00Z -->\r\n- [ ] Plain one\n");
@@ -396,11 +410,11 @@ describe("category marker token", () => {
 
   test("sets, replaces and clears cat= beside the snooze, and lists category and heading", () => {
     const set = applyTodoEdit(marked, { type: "set", line: 3, current: "Call Ana", category: "infra" });
-    expect(set.split("\n")[2]).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 snooze=2026-12-10T09:00:00Z cat=infra -->");
+    expect(set.split("\n")[2]).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 snooze=2026-12-10T09:00:00Z cat=infra catEdit=1 -->");
     expect(listsAsEdited(marked, set, { type: "set", line: 3, current: "Call Ana", category: "infra" })).toBe(true);
     const moved = applyTodoEdit(set, { type: "set", line: 3, current: "Call Ana", category: "people" });
-    expect(moved).toContain("snooze=2026-12-10T09:00:00Z cat=people -->");
-    expect(applyTodoEdit(moved, { type: "set", line: 3, current: "Call Ana", category: null })).toBe(marked);
+    expect(moved).toContain("snooze=2026-12-10T09:00:00Z catEdit=1 cat=people -->");
+    expect(applyTodoEdit(moved, { type: "set", line: 3, current: "Call Ana", category: null })).toBe(marked.replace(" -->", " catEdit=1 -->"));
     expect(parseTodos(set, () => null).map(({ category, heading }) => [category ?? null, heading ?? null])).toEqual([["infra", "Server"], [null, "Server"]]);
   });
 

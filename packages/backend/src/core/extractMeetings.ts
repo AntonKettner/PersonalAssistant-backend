@@ -1,5 +1,5 @@
 import { type Database } from "bun:sqlite";
-import { TodoResponsibilitySchema, toSingleLine } from "@pa/shared";
+import { ItemCategorySchema, TodoResponsibilitySchema, toSingleLine } from "@pa/shared";
 import { z } from "zod";
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, splitLinesPreservingEndings } from "../todos/parser";
@@ -11,10 +11,11 @@ import {
   type ActiveWishStatus,
   type LogItem,
 } from "./activityLog";
+import { CATEGORY_RULES } from "./categorize";
 import { type DigestLookup } from "./digest";
-import { cleanItemTitle, cleanSubPoint, dueDay, dueOn, ITEM_TEXT_RULES, restateDue } from "./itemText";
+import { cleanItemTitle, cleanSubPoint, EXTRACTION_FIELDS, withDeadline, dueDay, dueOn, ITEM_TEXT_RULES, restateDue } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
-import { generateItemId, markerSnooze, parseTrailingMarker } from "./markers";
+import { generateItemId, markerSnooze, manualFields, parseTrailingMarker } from "./markers";
 import { isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { untrustedBlock } from "./router";
@@ -33,6 +34,8 @@ export const ExtractedMeetingItemSchema = z.object({
   requester: z.string().nullable(),
   owner: z.string().nullable(),
   due: z.string().nullable(),
+  waiting_for_user: z.enum(["decision", "approval", "input"]).nullable(),
+  category: ItemCategorySchema.nullable(),
   responsibility: TodoResponsibilitySchema.nullable(),
   timing: z.string().nullable(),
   wish_ids: z.array(z.string().min(1)).nullable(),
@@ -122,6 +125,7 @@ export function classifyMeetingOwnedItems(params: {
           uniqueInFile &&
           !hasChildLines &&
           !aside.has(task.line) &&
+          !manualFields(task.marker) &&
           !isUserMarked({ status: task.status, snoozedUntil: markerSnooze(task.marker) }) &&
           task.text === indexed.text &&
           (indexed.status === null || task.status === indexed.status);
@@ -140,7 +144,7 @@ export function classifyMeetingOwnedItems(params: {
       const rawLines = splitLinesPreservingEndings(md);
       const model = parseWishes(md);
       const idCounts = new Map<string, number>();
-      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null; snoozedUntil?: string }[] = [];
+      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null; manualFields?: boolean; snoozedUntil?: string }[] = [];
       for (const section of model.sections) {
         for (const wish of section.wishes) {
           const rawLine = (rawLines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
@@ -154,6 +158,7 @@ export function classifyMeetingOwnedItems(params: {
               status: wish.status,
               detailMd: wish.detailMd,
               note: wish.note,
+              manualFields: manualFields(trailing.marker),
               snoozedUntil: wish.snoozedUntil,
             });
           }
@@ -229,6 +234,8 @@ export function buildMeetingExtractionPrompt(params: {
     "8. **Language**: match the existing list's language and concise style.",
     "9. **Parked or snoozed items**: items under `## Parked or snoozed items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
     "",
+    `For every wish.add and todo.add set category: ${CATEGORY_RULES}. Use null if none fits or for other kinds.`,
+    EXTRACTION_FIELDS,
     ITEM_TEXT_RULES,
     "",
     "## Examples",
@@ -382,6 +389,8 @@ export function validateAndConvertMeetingExtraction(params: {
         text: parts.join(" "),
         owner: owner || null,
         due: due || null,
+        ...(item.category ? { category: item.category } : {}),
+        ...(item.waiting_for_user && item.responsibility === "mine" ? { waitingOnUser: true } : {}),
         responsibility: item.responsibility,
         timing: timing || null,
         ...(linkedWishIds.length > 0
@@ -451,7 +460,9 @@ export function validateAndConvertMeetingExtraction(params: {
         kind: "wish.add",
         file: lookup.wishesRelPath,
         heading: item.heading?.trim() || null,
-        text: cleanText,
+        text: withDeadline(cleanText, item.due, occurredAt),
+        ...(item.category ? { category: item.category } : {}),
+        ...(item.waiting_for_user && initialStatus !== "done" ? { waitingOnUser: true } : {}),
         status: initialStatus,
         requester: requester || "user",
         quote: item.quote.trim(),
