@@ -3,7 +3,7 @@
 ## Provider Runner & CLI Resolution (`packages/backend/src/core/providers.ts`)
 - Resolves provider CLIs (defaults `agy`, `claude`, `codex`; each provider's `cli_path`) at **spawn time** using login shell `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and `<t3_base_dir>/bin` (wired in `packages/backend/src/main.ts`).
 - Missing binaries record `cli_missing` using short `providers.cooldown_sec` (default `60`, surfaced in `GET /api/health`) instead of generic `unavailable` (`transient` uses it too); `quota` and `unavailable` use `providers.quota_cooldown_sec` (default `900`), `invalid_output` sets no cooldown.
-- Provider invocations log token/duration telemetry to `provider_runs` (pruned by `scheduleProviderRunPruning`; read-only `previewComplete` for meeting dry-runs records nothing) and honor per-task timeouts; daily caps are enforced by callers (`watcher.ts`, `chatWishes.ts`).
+- Provider invocations log token/duration telemetry to `provider_runs` (pruned by `scheduleProviderRunPruning`; read-only `previewComplete` for meeting dry-runs records nothing) and honor per-task timeouts; the daily cap is enforced by callers on scheduled work only (`watcher.ts`; `chatWishes.ts`, where manual folds skip it).
 
 ## T3 Threads & Voice Dispatch
 - **T3 CLI wrapper (`packages/backend/src/threads/t3.ts`):** Argv-only `t3` execution, stdin text delivery, Zod JSON output, max 2 concurrent calls.

@@ -9,7 +9,7 @@
    - Polls on the live configured interval; persists `forceResync` / `reextract` run modes across open-editor or mic-in-use deferrals.
    - Reads the app's heartbeat file (`readHeartbeat` / `heartbeatFresh`, replacing `macos-helper` mic-in-use for the app's own bundle while fresh) to defer LLM synthesis during active recordings.
    - Requeues on `RouteChangedError` while preserving replay state; runs backoff (`10m -> 30m -> 2h -> 6h`).
-   - Enforces the global daily cap (200), while `packages/backend/src/automations/chatWishes.ts` stops thread extraction at 80% to preserve 20% meeting headroom.
+   - Enforces the global daily cap (200) on scheduled work (explicit runs and triage skip it), while `packages/backend/src/automations/chatWishes.ts` stops thread extraction at 80% to preserve 20% meeting headroom.
    - Owns `watcher.writer` (`packages/backend/src/core/writer.ts`); `registry` (`packages/backend/src/core/registry.ts`) is instantiated in `packages/backend/src/main.ts` and passed to `watcher` and `chatWishes`; `packages/backend/src/api/server.ts` reaches it as `watcher.registry`.
 3. **Routing (`packages/backend/src/core/router.ts`, `packages/backend/src/core/catalog.ts`):**
    - Matches notes against registered projects/routes (folder, title, participants, LLM classification); unresolved notes go to Inbox for triage.
@@ -26,7 +26,7 @@
 ## Triage (Attach, Merge, New Project, Dismiss)
 - **Core logic (`packages/backend/src/core/triage.ts`):** Plain function handling `attach`, `merge` (review-new-project items only), `new_project`, and `dismiss`.
   - Validates the source OpenWhispr note exists before scaffolding.
-  - Auto-project cleanup (`removeScaffold`) deletes only an unmodified `.personal-assistant/config.yaml`, hash-verified owned backups and `.personal-assistant/log/*.jsonl`, and keeps the folder when anything else is there.
+  - Auto-project cleanup (`removeScaffold`) deletes only unchanged scaffold files (`isAllowedScaffoldFile`: README, `.gitignore`, empty PA lists, unmodified `.personal-assistant/config.yaml`, logs) and hash-verified owned backups, and keeps the folder when anything else is there.
   - Serializes route/registry changes through `settings.updateRoutes`; the crash-recovery journal (`project_registry.pending_routes` in `kv_state`, `stageRoutes`/`clearPendingRoutes` in `packages/backend/src/core/registry.ts`) is wired only on `PUT /api/routes`.
 
 ## Cross-Repo Connection (`app/` <-> `backend/`)

@@ -33,13 +33,13 @@ for (const [label, abs, own] of docs) {
   if (lines.length > maxL || statSync(abs).size > maxB) errs.push(`${label} over budget`);
   let [fence, comment]: [string | null, boolean] = [null, false];
   for (const [i, line] of lines.entries()) {
+    const open: boolean = !fence && (comment || (/^ {0,3}<!--/.test(line) && !line.includes("-->")));
+    comment = open && !line.includes("-->");
+    if (open) continue;
     const fm = line.match(/^ {0,3}(`{3,}(?!.*`)|~{3,})(.*)$/);
     if (fm) fence = !fence ? fm[1]! : !fm[2]!.trim() && fm[1]!.startsWith(fence) ? null : fence;
     if (fence || fm) continue;
-    const open: boolean = comment || /^ {0,3}<!--/.test(line);
-    comment = open && !line.includes("-->");
-    if (open) continue;
-    for (const m of line.matchAll(/``([^`\n]+)``|`([^`\n]+)`/g))
+    for (const m of line.replace(/<!--.*?-->/g, "-").matchAll(/``([^`\n]+)``|`([^`\n]+)`/g))
       for (const raw of (m[1] ?? m[2] ?? "").trim().split(/\s+/)) {
         const tok = raw.replace(/^['"]|['",;:]+$/g, "");
         if (!tok || /[<>|{}()[\]$]/.test(tok) || /^(https?:|\/|~\/|\.\.?\/)/.test(tok)) continue;
@@ -52,7 +52,7 @@ for (const [label, abs, own] of docs) {
         if (base !== tok || !has(r as Required<Repo>, rel)) errs.push(`${label}:${i + 1} bad path or :line: ${tok}`);
       }
   }
-  if (fence) errs.push(`${label} unclosed code fence`);
+  if (fence || comment) errs.push(`${label} unclosed fence or comment`);
 }
 errs.push(...cards.filter((c) => !linked.has(c)).map((c) => `unlinked: ${c}`));
 if (errs.length) { console.error(`FAIL (${errs.length}):\n${errs.join("\n")}`); process.exit(1); }
