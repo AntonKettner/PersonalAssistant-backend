@@ -26,7 +26,7 @@
 ## Triage (Attach, Merge, New Project, Dismiss)
 - **Core logic (`packages/backend/src/core/triage.ts`):** Plain function handling `attach`, `merge` (review-new-project items only), `new_project`, and `dismiss`.
   - Validates the source OpenWhispr note exists before scaffolding.
-  - Preserves exact-byte `.personal-assistant/config.yaml`, hash-verified backups, and `.personal-assistant/log/*.jsonl` on auto-project cleanup.
+  - Auto-project cleanup (`removeScaffold`) deletes only an unmodified `.personal-assistant/config.yaml`, hash-verified owned backups and `.personal-assistant/log/*.jsonl`, and keeps the folder when anything else is there.
   - Serializes route/registry changes through `settings.updateRoutes`; the crash-recovery journal (`project_registry.pending_routes` in `kv_state`, `stageRoutes`/`clearPendingRoutes` in `packages/backend/src/core/registry.ts`) is wired only on `PUT /api/routes`.
 
 ## Cross-Repo Connection (`app/` <-> `backend/`)
