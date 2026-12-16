@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { validateAndConvertThreadExtraction, type ExtractedThreadItem } from "../src/core/extractThreads";
 import { applyItemsToTodoFile, applyItemsToWishFile } from "../src/core/writer";
-import { cleanItemTitle, cleanSubPoint, dueDay, dueOn, dueWords, itemTextIssues, restateDue } from "../src/core/itemText";
+import { cleanItemTitle, cleanSubPoint, dueDay, dueOn, dueWords, withDeadline, itemTextIssues, restateDue } from "../src/core/itemText";
 import { sectionHeadings, splitLinesPreservingEndings } from "../src/todos/parser";
 
 // Exact cleanups of fixed cases; owner-text, phrase and source-suffix invariants live in listText.property.test.ts.
@@ -152,7 +152,7 @@ describe("thread extraction post-check", () => {
     const entry = { v: 1 as const, entryId: "e1", kind: "final" as const, threadId: "t1", title: "CSV thread", link: null, occurredAt: "2026-12-01T10:00:00.000Z", text };
     const base: ExtractedThreadItem = {
       kind: "wish.add", entryId: "e1", quote: "CSV export shipped", ref: null, id: null, file: null, heading: null, text: null,
-      status: null, requester: null, owner: null, due: null, wish_ids: null, coverage: null, category: null,
+      status: null, requester: null, owner: null, due: null, waiting_for_user: null, wish_ids: null, coverage: null, category: null,
     };
     const lookup = {
       wishesRelPath: ".chat-wishes/wishes.md", wishesWritable: true, todoTargetRelPath: ".todos/README.md", todoTargetWritable: true,
@@ -169,6 +169,21 @@ describe("thread extraction post-check", () => {
     });
     expect(rejected.map((item) => item.reason)).toEqual(["technical_detail"]);
     expect(batches[0]?.items.map((item) => ("text" in item ? item.text : null))).toEqual(["CSV export", "Installed Dec 8"]);
+
+    const quote = "We need your approval by Friday";
+    const next = validateAndConvertThreadExtraction({
+      db: new Database(":memory:"), projectId: "p", entries: [{ ...entry, text: quote }], lookup, knownIds: new Set(),
+      extraction: { items: [
+        { ...base, kind: "todo.add", quote, text: "Approve plan", owner: "user", waiting_for_user: "approval", due: "Friday" },
+        { ...base, kind: "todo.add", quote, text: "Approve draft", owner: "Finance", waiting_for_user: "approval" },
+        { ...base, quote, text: "Approval", status: "done", waiting_for_user: "approval" },
+      ] },
+    });
+    const items = next.batches[0]!.items;
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({ text: "Approve plan by 2026-12-04", waitingOnUser: true });
+    expect(items[1]).not.toHaveProperty("waitingOnUser");
+    expect(items[2]).not.toHaveProperty("waitingOnUser");
   });
 });
 
@@ -189,4 +204,14 @@ test("relative deadlines become the ISO day they mean on the meeting's date", ()
   expect(dueOn("until Friday", tuesday)).toBe("until 2026-12-04");
   expect(dueOn("end of sprint", tuesday)).toBe("by end of sprint");
   expect(restateDue("Ping Bob by Friday about it", "friday", tuesday)).toBe("Ping Bob by 2026-12-04 about it");
+});
+
+test("new deadlines use the source day without rewriting links or duplicating dates", () => {
+  const said = "2026-12-01T10:00:00Z";
+  expect(withDeadline("Freigabe bis Freitag", "Freitag", said)).toBe("Freigabe bis 2026-12-04");
+  expect(withDeadline("Antwort", "bis morgen", said)).toBe("Antwort bis 2026-12-02");
+  expect(withDeadline("See https://example.org/friday", "Friday", said)).toBe("See https://example.org/friday by 2026-12-04");
+  expect(withDeadline("Ship by 2026-12-04", "Friday", said)).toBe("Ship by 2026-12-04");
+  expect(withDeadline("[Plan by Friday](https://example.org)", "Friday", said)).toBe("[Plan by Friday](https://example.org) by 2026-12-04");
+  expect(withDeadline("Ship 2026-12-04", "2026-12-04", said)).toBe("Ship by 2026-12-04");
 });

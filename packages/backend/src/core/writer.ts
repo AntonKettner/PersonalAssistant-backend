@@ -42,7 +42,7 @@ import {
   type ListWriteDecision,
   type OwnedBackup,
 } from "./fileMap";
-import { formatPaMarker, markerSnooze, markerWaiting, parseTrailingMarker, withMarkerTokens } from "./markers";
+import { formatPaMarker, markerSnooze, manualFields, parseTrailingMarker, withMarkerTokens } from "./markers";
 import { isSetAside, isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { createProjectLocks, type ProjectLocks } from "./projectLock";
 import { type ProjectRegistry } from "./registry";
@@ -297,7 +297,7 @@ export function applyItemsToTodoFile(
       if (
         only &&
         !removeAside.has(only.line) &&
-        !markerSnooze(only.marker) && markerWaiting(only.marker) === undefined &&
+        !markerSnooze(only.marker) && !manualFields(only.marker) &&
         only.text === rem.expectedText &&
         (rem.expectedStatus === undefined || rem.expectedStatus === null || only.status === rem.expectedStatus)
       ) {
@@ -356,7 +356,7 @@ export function applyItemsToTodoFile(
         noteId,
         wishIds: item.wishIds,
         wishCoverage: item.wishCoverage,
-        extraTokens: withMarkerTokens([], { category: item.category ?? undefined }),
+        extraTokens: withMarkerTokens(item.waitingOnUser ? ["waiting=auto"] : [], { category: item.category ?? undefined }),
       });
       const lineText = `- [${box}] ${cleanText} ${marker}`;
       // Extracted to-dos without a heading land under `## Unsorted` when the file already has headings; empty/headingless files append directly.
@@ -520,14 +520,14 @@ export function applyItemsToWishFile(
   const findWishById = (md: string, id: string) => {
     const lines = splitLinesPreservingEndings(md);
     const parsed = parseWishes(md);
-    const matches: { line: number; textMd: string; status: string; detailMd: string | null; note: string | null; waitingOverride?: boolean; snoozedUntil: string | null }[] = [];
+    const matches: { line: number; textMd: string; status: string; detailMd: string | null; note: string | null; manualFields?: boolean; snoozedUntil: string | null }[] = [];
     for (const section of parsed.sections) {
       for (const wish of section.wishes) {
         if (wish.id !== id) continue;
         const rawLine = (lines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
         const trailing = parseTrailingMarker(rawLine);
         if (trailing.marker?.id === id) {
-          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status, detailMd: wish.detailMd, note: wish.note, waitingOverride: markerWaiting(trailing.marker), snoozedUntil: markerSnooze(trailing.marker) });
+          matches.push({ line: wish.line, textMd: wish.textMd, status: wish.status, detailMd: wish.detailMd, note: wish.note, manualFields: manualFields(trailing.marker), snoozedUntil: markerSnooze(trailing.marker) });
         }
       }
     }
@@ -602,7 +602,7 @@ export function applyItemsToWishFile(
         continue;
       }
       const statusEmoji = status === "done" ? "✅" : status === "partly" ? "🟡" : status === "parked" ? "⏸️" : "⬜";
-      const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, { noteId, extraTokens: withMarkerTokens([], { category: item.category ?? undefined }) })}`;
+      const lineText = `- ${statusEmoji} ${cleanText} ${formatPaMarker(item.id, { noteId, extraTokens: withMarkerTokens(item.waitingOnUser ? ["waiting=auto"] : [], { category: item.category ?? undefined }) })}`;
       const lines = splitLinesPreservingEndings(content);
       const { name: heading, insertAt } = sectionFor(lines, item.heading);
       const tryInsert = (withBlankGap: boolean): string => {

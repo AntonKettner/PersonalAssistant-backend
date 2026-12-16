@@ -31,16 +31,22 @@ const INLINE_TOKENS = [
 ];
 
 // Due phrases the app's to-do parser reads (ISO date after by/on/until/before/due, relative days) and the legacy `[due: …]` tag.
-const DUE_PHRASE = /\b(?:by|on|until|before|due|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
+const DUE_PHRASE = /\b(?:by|on|until|before|due|bis|am|target(?:ed)?(?:\s+(?:about|around))?)\s+\d{4}-\d{2}-\d{2}\b|\b(?:today|tomorrow|next week|this week)\b|\[due:[^\]\n]*\]/gi;
 
-const DUE_LEAD = /^(?:by|on|until|before|due)\s/i;
+const DUE_LEAD = /^(?:by|on|until|before|due|bis|am)\s/i;
 
 /** A deadline in the list's due grammar ("by 2026-12-21", "by tomorrow"), which the app's to-do parser reads. */
 export function dueWords(due: string): string {
   return DUE_LEAD.test(due) ? due : `by ${due}`;
 }
 
+export const EXTRACTION_FIELDS = [
+  "For wish.add and todo.add, set waiting_for_user to decision, approval or input only if the verbatim quote explicitly shows progress is blocked on the user's own choice, sign-off or answer. Ordinary assignments, future work, unclear ownership, waiting for another person, completed items and other kinds get null.",
+  "Use due on either add kind only for a stated deadline. Keep the original day phrase or an explicit ISO date. Leave due null for unstated deadlines and event triggers.",
+].join("\n");
+
 const WEEKDAYS = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+const GERMAN_DAYS = ["sonntag", "montag", "dienstag", "mittwoch", "donnerstag", "freitag", "samstag"];
 const DAY_MS = 86_400_000;
 
 /** The ISO day a relative deadline ("Friday", "tomorrow", "next week", "in 3 days") means when said on `said`, or null. */
@@ -53,11 +59,12 @@ export function dueDay(phrase: string, said: string): string | null {
   const monday = -((day + 6) % 7);
   const inN = /^in (\d{1,3}) (day|week)s?$/.exec(p);
   const named = /^(this |next )?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)$/.exec(p);
-  const offset = /^(?:today|tonight|eod|end of (?:the )?day)$/.test(p) ? 0
-    : p === "tomorrow" ? 1
+  const offset = /^(?:today|heute|tonight|eod|end of (?:the )?day)$/.test(p) ? 0
+    : /^(?:tomorrow|morgen)$/.test(p) ? 1
     : /^(?:this week|end of (?:the |this )?week)$/.test(p) ? monday + 6
     : p === "next week" ? monday + 13
     : inN ? Number(inN[1]) * (inN[2] === "week" ? 7 : 1)
+    : GERMAN_DAYS.includes(p) ? (GERMAN_DAYS.indexOf(p) - day + 7) % 7
     : named?.[1] === "next " ? monday + 7 + ((WEEKDAYS.indexOf(named[2]!) + 6) % 7)
     : named ? (WEEKDAYS.indexOf(named[2]!) - day + 7) % 7
     : null;
@@ -68,14 +75,32 @@ export function dueDay(phrase: string, said: string): string | null {
 export function dueOn(due: string, said: string): string {
   const day = dueDay(due, said);
   if (!day) return dueWords(due);
-  return `${/^(on|until|before|due)\s/i.exec(due.trim())?.[1]?.toLowerCase() ?? "by"} ${day}`;
+  const lead = /^(on|until|before|due|bis|am)\s/i.exec(due.trim())?.[1]?.toLowerCase();
+  const german = GERMAN_DAYS.includes(due.trim().toLowerCase()) || /^(heute|morgen)$/i.test(due.trim());
+  return `${lead ?? (german ? "bis" : "by")} ${day}`;
 }
 
 /** `text` with its spoken `due` phrase (and the by/on before it) stated as the ISO day it means. */
 export function restateDue(text: string, due: string, said: string): string {
   if (!dueDay(due, said)) return text;
   const words = due.trim().replace(DUE_LEAD, "").split(/\s+/).map(escapeRegExp).join("\\s+");
-  return text.replace(new RegExp(`\\b(?:(?:by|on|until|before|due)\\s+)?${words}\\b`, "i"), dueOn(due, said));
+  const phrase = new RegExp(`(^|\\s)(?:(?:by|on|until|before|due|bis|am)\\s+)?${words}(?=$|[\\s,.!?;:])`, "i");
+  const visible = replaceSpans(text, span => "\u0000".repeat(span.length));
+  const match = phrase.exec(visible);
+  if (!match) return text;
+  const start = match.index + match[1]!.length;
+  return text.slice(0, start) + dueOn(match[0].trim(), said) + text.slice(match.index + match[0].length);
+}
+
+/** Anchor deadlines to the source date, keeping unrecognized wording intact. */
+export function withDeadline(title: string, raw: string | null, said: string): string {
+  const due = raw?.replace(/\s+/g, " ").trim();
+  if (!due || /<!--|-->/.test(due) || due.length > 80) return title;
+  const day = dueDay(due, said);
+  if (day && /\b(?:by|on|until|before|due|bis|am)\s+\d{4}-\d{2}-\d{2}\b/i.test(title)) return title;
+  const restated = restateDue(title, due, said);
+  if (restated !== title || (!day && title.toLowerCase().includes(due.toLowerCase()))) return restated;
+  return title + " " + dueOn(due, said);
 }
 
 type Span = { start: number; end: number };

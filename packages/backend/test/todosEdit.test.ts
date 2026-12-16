@@ -410,11 +410,11 @@ describe("category marker token", () => {
 
   test("sets, replaces and clears cat= beside the snooze, and lists category and heading", () => {
     const set = applyTodoEdit(marked, { type: "set", line: 3, current: "Call Ana", category: "infra" });
-    expect(set.split("\n")[2]).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 snooze=2026-12-10T09:00:00Z cat=infra -->");
+    expect(set.split("\n")[2]).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 snooze=2026-12-10T09:00:00Z cat=infra catEdit=1 -->");
     expect(listsAsEdited(marked, set, { type: "set", line: 3, current: "Call Ana", category: "infra" })).toBe(true);
     const moved = applyTodoEdit(set, { type: "set", line: 3, current: "Call Ana", category: "people" });
-    expect(moved).toContain("snooze=2026-12-10T09:00:00Z cat=people -->");
-    expect(applyTodoEdit(moved, { type: "set", line: 3, current: "Call Ana", category: null })).toBe(marked);
+    expect(moved).toContain("snooze=2026-12-10T09:00:00Z catEdit=1 cat=people -->");
+    expect(applyTodoEdit(moved, { type: "set", line: 3, current: "Call Ana", category: null })).toBe(marked.replace(" -->", " catEdit=1 -->"));
     expect(parseTodos(set, () => null).map(({ category, heading }) => [category ?? null, heading ?? null])).toEqual([["infra", "Server"], [null, "Server"]]);
   });
 

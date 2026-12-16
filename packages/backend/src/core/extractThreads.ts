@@ -12,7 +12,7 @@ import {
 import { CATEGORY_RULES } from "./categorize";
 import { type DigestLookup } from "./digest";
 import { sortEntriesChronologically, type InboxEntry } from "./inbox";
-import { cleanItemTitle, cleanSubPoint, dueWords, ITEM_TEXT_RULES } from "./itemText";
+import { cleanItemTitle, cleanSubPoint, EXTRACTION_FIELDS, withDeadline, ITEM_TEXT_RULES } from "./itemText";
 import { generateItemId } from "./markers";
 import { titleKey } from "./setAside";
 
@@ -30,6 +30,7 @@ export const ExtractedThreadItemSchema = z.object({
   requester: z.string().nullable(),
   owner: z.string().nullable(),
   due: z.string().nullable(),
+  waiting_for_user: z.enum(["decision", "approval", "input"]).nullable(),
   wish_ids: z.array(z.string().min(1)).nullable(),
   coverage: z.enum(["full", "partial"]).nullable(),
   category: ItemCategorySchema.nullable(),
@@ -97,6 +98,8 @@ export function buildThreadExtractionPrompt(digestText: string, entries: readonl
     `9. **Category**: set \`category\` on every \`wish.add\` and \`todo.add\`: ${CATEGORY_RULES}. Use \`null\` only when none fits; other kinds always get \`null\`.`,
     "10. **Parked or snoozed items**: items under `## Parked or snoozed items` were set aside by the user on purpose. Never add a wish or to-do for the same outcome, never turn them into to-dos, and never re-add them.",
     "",
+    "For todo.add, use owner=user when the user owns the action and a name for another owner. Never mark another owner’s task waiting_for_user.",
+    EXTRACTION_FIELDS,
     ITEM_TEXT_RULES,
     "",
     "## Examples",
@@ -214,7 +217,8 @@ export function validateAndConvertThreadExtraction(params: {
         kind: "wish.add",
         file: lookup.wishesRelPath,
         heading: item.heading?.trim() || null,
-        text,
+        text: withDeadline(text, item.due, entry.occurredAt),
+        ...(item.waiting_for_user && initialStatus !== "done" ? { waitingOnUser: true } : {}),
         status: initialStatus,
         requester: item.requester?.trim() || "user",
         category: item.category,
@@ -229,12 +233,10 @@ export function validateAndConvertThreadExtraction(params: {
         reject(entry, item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
-      const parts = [text];
-      if (item.owner?.trim() && !text.toLowerCase().includes(item.owner.trim().toLowerCase())) {
+      const parts = [withDeadline(text, item.due, entry.occurredAt)];
+      const otherOwner = item.owner?.trim() && !/^(?:me|user|self|ich)$/i.test(item.owner.trim());
+      if (otherOwner && item.owner && !text.toLowerCase().includes(item.owner.trim().toLowerCase())) {
         parts.push(`(${item.owner.trim()})`);
-      }
-      if (item.due?.trim() && !text.includes(item.due.trim())) {
-        parts.push(dueWords(item.due.trim()));
       }
       if (lookup.setAsideTitles.has(titleKey(text)) || lookup.setAsideTitles.has(titleKey(parts.join(" ")))) {
         reject(entry, item, "set_aside", undefined, lookup.todoTargetRelPath);
@@ -264,6 +266,7 @@ export function validateAndConvertThreadExtraction(params: {
       pushItem({
         id,
         kind: "todo.add",
+        ...(item.waiting_for_user && !otherOwner && !/\bwaiting on\b/i.test(text) ? { waitingOnUser: true } : {}),
         file: targetFile,
         heading: item.heading?.trim() || null,
         category: item.category,

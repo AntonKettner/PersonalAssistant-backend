@@ -72,6 +72,7 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
     wishIds: z.array(z.string().min(1)).optional(),
     wishCoverage: WishCoverageSchema.optional(),
     category: ItemCategorySchema.nullable().optional(),
+    waitingOnUser: z.boolean().optional(),
     quote: z.string().nullable().optional(),
   }),
   z.object({
@@ -111,6 +112,7 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
     status: WishStatusValueSchema.optional(),
     requester: z.string().nullable().optional(),
     category: ItemCategorySchema.nullable().optional(),
+    waitingOnUser: z.boolean().optional(),
     quote: z.string().nullable().optional(),
   }),
   z.object({
