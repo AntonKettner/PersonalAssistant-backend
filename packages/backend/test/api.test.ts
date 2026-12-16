@@ -495,6 +495,8 @@ describe("pa.sock API", () => {
     const next = { version: 1, roots: { privat: h.root }, self_label: "Tester" };
     const put = await h.send("PUT", "/api/config", next);
     expect(((await put.json()) as { config: { self_label: string } }).config.self_label).toBe("Tester");
+    // The app's pa-self-label reads the owner's label from here.
+    expect(((await (await h.call("/api/config")).json()) as { config: { self_label: string } }).config.self_label).toBe("Tester");
     while (!text.includes("config.updated")) text += decoder.decode((await reader.read()).value);
     expect(text).toContain(`data: ${JSON.stringify({ type: "config.updated" })}\n\n`);
     expect(readFileSync(h.configPath, "utf8")).toContain("self_label: Tester");
