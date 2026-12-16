@@ -1,9 +1,9 @@
 # Providers, Threads, Voice, Usage & Testing Traps (`backend/`)
 
 ## Provider Runner & CLI Resolution (`packages/backend/src/core/providers.ts`)
-- Resolves provider CLIs (`claude`, `codex`, `gemini`) at **spawn time** using login shell `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and `<t3_base_dir>/bin` (wired in `packages/backend/src/main.ts`).
-- Missing binaries record `cli_missing` using short `providers.cooldown_sec` (default `60`, surfaced in `GET /api/health`) instead of generic `unavailable`; only quota errors use `providers.quota_cooldown_sec` (default `900`).
-- Every provider invocation logs token/duration telemetry to `provider_runs` (pruned by `scheduleProviderRunPruning`) and honors per-task timeouts and global daily caps.
+- Resolves provider CLIs (defaults `agy`, `claude`, `codex`; each provider's `cli_path`) at **spawn time** using login shell `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and `<t3_base_dir>/bin` (wired in `packages/backend/src/main.ts`).
+- Missing binaries record `cli_missing` using short `providers.cooldown_sec` (default `60`, surfaced in `GET /api/health`) instead of generic `unavailable` (`transient` uses it too); `quota` and `unavailable` use `providers.quota_cooldown_sec` (default `900`), `invalid_output` sets no cooldown.
+- Provider invocations log token/duration telemetry to `provider_runs` (pruned by `scheduleProviderRunPruning`; read-only `previewComplete` for meeting dry-runs records nothing) and honor per-task timeouts; the daily cap is enforced by callers on scheduled work only (`watcher.ts`; `chatWishes.ts`, where manual folds skip it).
 
 ## T3 Threads & Voice Dispatch
 - **T3 CLI wrapper (`packages/backend/src/threads/t3.ts`):** Argv-only `t3` execution, stdin text delivery, Zod JSON output, max 2 concurrent calls. With `PA_SANDBOX_ROOT` set (Free-Run) every T3 write (`send`, `start`, `project add`) throws `T3Error` kind `sandboxed` before spawning; thread routes answer 403 `SANDBOXED` and voice dispatch rejects everything but computer use (no webhook, no Terminal fallback). Reads keep working.
@@ -11,8 +11,8 @@
 - **Binding (`packages/backend/src/threads/binding.ts`):** Read-only lookup of T3 projects from T3's SQLite state DB via exact `workspace_root` matching.
 - **Thread service (`packages/backend/src/threads/service.ts`):** 30s refresh index, user categories, and pinned voice target.
 - **Voice dispatch (`packages/backend/src/voice/dispatch.ts`):**
-  - Routes spoken input: `thread <query>` / `weiter|continue|noch was` / alias / pinned target / new thread.
-  - One-shot in-memory launch store (5-min TTL) with canonicalized, confined `cwd` (re-checked at consume); invokes Terminal only with `'<pa>' voice launch --socket '<pa.sock>' <uuid>` under a 4s hard deadline.
+  - Routes spoken input: computer-use prefixes (`computer_use_prefixes`) / `thread <query>` / `weiter|continue|noch was` / alias / pinned target / new thread.
+  - One-shot in-memory launch store (5-min TTL) with canonicalized, confined `cwd` (re-checked at consume); invokes Terminal only with `'<pa>' voice launch --socket '<pa.sock>' <uuid>` under a 4 s hard deadline (`DISPATCH_DEADLINE_MS`; launches falling back from an unavailable T3 thread service get 10 s, `THREAD_DISPATCH_DEADLINE_MS`).
 
 ## Usage, Limits & Insights (`packages/backend/src/usage/`)
 - **Subscription limits (`packages/backend/src/usage/limits.ts`, `packages/backend/src/usage/limitsMappers.ts`):** Reads live rate limits from Claude Agent SDK, `codex app-server` (`account/rateLimits/read`), and `agy -p /usage --output-format json` (`agy --version` >= 1.1.11).
