@@ -15,7 +15,7 @@
 - **Child env hygiene:** `packages/shared/src/env.ts` (`buildChildEnv`, `buildProviderEnv`) sanitizes env for every spawned process.
 
 ## HTTP Route Families (`packages/backend/src/api/server.ts`)
-- **Health, config & SSE:** `GET /api/health`, `GET /api/doctor`, `GET/PUT /api/config`, `GET/PUT /api/routes`, `GET /api/secrets/status`, `POST /api/onboarding/complete`, `GET /api/events` (SSE via `packages/backend/src/api/events.ts`).
+- **Health, config & SSE:** `GET /api/health`, `GET /api/doctor`, `GET/PUT /api/config`, `GET/PUT /api/routes`, `GET /api/secrets/status`, `POST /api/onboarding/complete`, `GET /api/events` (SSE via `packages/backend/src/api/events.ts`). The app reads only `config.self_label` from `GET /api/config` (Home keeps other people's to-dos off "You said you'd do"), so keep that field there.
 - **Meetings & triage:** `GET /api/inbox`, `GET /api/history` (each meeting carries `waiting` as the detail read gives it), `GET /api/meetings/projects`, `GET /api/meetings/:noteId` (`waiting` says why an active meeting isn't filed yet; a failed one gets `paused` while filing is off, else null), `POST /api/meetings/sync`, `POST /api/meetings/dry-run`, `POST /api/meetings/:noteId/retry` (answers `{ status, filingOff }`; with filing off it changes nothing), `POST /api/triage/:id/apply`. Meeting DTOs carry `dismissed` ("Don't file", still fileable by reassign); `GET /api/history` lists those beside tracked meetings.
 - **Wishes & project tree:**
   - `GET /api/chat-wishes`, `POST /api/chat-wishes/fold`, `POST /api/chat-wishes/edit/(begin|touch|end)`, `POST /api/chat-wishes/wishes` (alias `POST /api/chat-wishes/items`), `POST /api/chat-wishes/file`, `POST /api/chat-wishes/projects`, `POST /api/chat-wishes/projects/remove`.
