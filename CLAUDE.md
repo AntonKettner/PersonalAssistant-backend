@@ -1,10 +1,10 @@
 # PersonalAssistant (`backend/`)
 
-Repo-centric macOS desktop application and local control plane built with TypeScript, Bun, React, Tailwind CSS, Electron, and Swift.
+Local control plane for the Personal Assistant: a Bun daemon (`pa-backend`) serving HTTP over `pa.sock`, the `pa` CLI, and a small Swift helper. The Electron UI lives in the sibling `app/` repo, which supervises this daemon.
 
 ## Engineering Rules
 
-- **Stack:** TypeScript + Bun (`bun`), React 19, Tailwind CSS v4, Electron, and native Swift (`macos-helper`). Never use `npm` or `yarn`.
+- **Stack:** TypeScript + Bun (`bun`) workspaces `packages/shared`, `packages/backend`, `packages/cli`, plus native Swift (`packages/native/macos-helper.swift`). Never use `npm` or `yarn`.
 - **Strict Typing:** Never use `any`. Use `unknown` with Zod schemas or explicit type guards.
 - **Code Style:** Keep solutions concise and straightforward. Comments must never span more than one line.
 - **Privacy & Repo Hygiene:** Keep this repository completely free of real personal names, private project paths, meeting transcripts, API keys, or secrets. Runtime config lives in `~/.config/personal-assistant/`, encrypted secrets live in Electron `safeStorage` (`secrets.enc`), and state lives in `~/.local/state/personal-assistant/`.
@@ -41,4 +41,5 @@ Repo-centric macOS desktop application and local control plane built with TypeSc
 - Read `docs/context/meetings-ingest.md` before touching OpenWhispr SQLite ingest, meeting watcher/executor, C5 meeting extraction, routing, or triage.
 - Read `docs/context/http-api-contracts.md` before adding/changing HTTP endpoints, Zod DTOs, SQLite migrations, SSE events, or `pa` CLI commands.
 - Read `docs/context/providers-threads-usage-testing.md` before touching provider CLI spawning, T3 threads, voice dispatch, usage/insights, or running tests.
+- Cards hold routing only (paths, contracts, traps) within budget (≤80 lines and ≤10 KB each; `bun run context:check` enforces it). Put behavior detail in `docs/reference/list-items.md` or `docs/agent-work.md`.
 - Reference config templates in `config/*.example.yaml`; `docs/BUILD_CONTEXT.md` holds milestone history (C0–C6, Slices 6–7). `specs/` are early design specs (note: Downloads ingest in `specs/04-ingest-downloads.md` was never built).

@@ -10,7 +10,7 @@
 
 ## Shared Contracts & SQLite Schema (`packages/shared/`)
 - **DTOs & Zod schemas:** `packages/shared/src/schemas.ts`, `packages/shared/src/todos.ts`, `packages/shared/src/threads.ts`, re-exported from `packages/shared/src/index.ts`.
-- **Database migrations:** `packages/shared/src/sql.ts` holds `STATE_DB_OPEN_PRAGMAS` and ordered `MIGRATIONS` (currently through migration 15: Activity feed `occurred_at` + pagination indexes), applied by `packages/backend/src/core/state.ts`.
+- **Database migrations:** `packages/shared/src/sql.ts` holds `STATE_DB_OPEN_PRAGMAS` and ordered `MIGRATIONS` (currently through migration 16: Activity work-feed and related-wish indexes), applied by `packages/backend/src/core/state.ts`.
 - **Child env hygiene:** `packages/shared/src/env.ts` (`buildChildEnv`, `buildProviderEnv`) sanitizes env for every spawned process.
 
 ## HTTP Route Families (`packages/backend/src/api/server.ts`)
