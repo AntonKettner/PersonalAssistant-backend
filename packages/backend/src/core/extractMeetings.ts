@@ -14,7 +14,7 @@ import {
 import { type DigestLookup } from "./digest";
 import { cleanItemTitle, cleanSubPoint, dueDay, dueOn, ITEM_TEXT_RULES, restateDue } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
-import { generateItemId, markerSnooze, parseTrailingMarker } from "./markers";
+import { generateItemId, markerSnooze, markerWaiting, parseTrailingMarker } from "./markers";
 import { isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { untrustedBlock } from "./router";
@@ -122,6 +122,7 @@ export function classifyMeetingOwnedItems(params: {
           uniqueInFile &&
           !hasChildLines &&
           !aside.has(task.line) &&
+          markerWaiting(task.marker) === undefined &&
           !isUserMarked({ status: task.status, snoozedUntil: markerSnooze(task.marker) }) &&
           task.text === indexed.text &&
           (indexed.status === null || task.status === indexed.status);
@@ -140,7 +141,7 @@ export function classifyMeetingOwnedItems(params: {
       const rawLines = splitLinesPreservingEndings(md);
       const model = parseWishes(md);
       const idCounts = new Map<string, number>();
-      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null; snoozedUntil?: string }[] = [];
+      const wishesWithMarkers: { id: string; noteId: number | null; textMd: string; status: string; detailMd: string | null; note: string | null; waitingOverride?: boolean; snoozedUntil?: string }[] = [];
       for (const section of model.sections) {
         for (const wish of section.wishes) {
           const rawLine = (rawLines[wish.line - 1] ?? "").replace(/\r?\n$/, "");
@@ -154,6 +155,7 @@ export function classifyMeetingOwnedItems(params: {
               status: wish.status,
               detailMd: wish.detailMd,
               note: wish.note,
+              waitingOverride: markerWaiting(trailing.marker),
               snoozedUntil: wish.snoozedUntil,
             });
           }

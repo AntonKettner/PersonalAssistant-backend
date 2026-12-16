@@ -860,7 +860,7 @@ export function createChatWishes(options: {
         // Only a wish whose own marker names it alone can carry a snooze.
         const own = markerId && markerOnHeadline && !wish.sheetOnly && !copied.has(markerId) ? { snoozable: true } : {};
         const origin = markerId && copied.has(markerId) ? null : itemOrigin(derived, userAdded, wish.id);
-        return { ...rest, ...own, ...(from ? { derivedFrom: from } : {}), ...(origin ? { origin } : {}) };
+        return { ...rest, ...own, ...(!markerId && !wish.sheetOnly ? { canMarkWaiting: true } : {}), ...(from ? { derivedFrom: from } : {}), ...(origin ? { origin } : {}) };
       }),
     }));
     return { ...list, sections };
@@ -1382,13 +1382,17 @@ export function createChatWishes(options: {
     const existing = readText(ownFile(target.path)) ?? null;
     if ((existing === null ? null : hash(existing)) !== revision) return "stale";
 
-    const metadata = edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined);
+    const metadata = edit.type === "set" && (edit.waitingOnUser !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined);
     const raw = existing ?? TEMPLATE;
     const wishes = parseWishes(raw).sections.flatMap(s => s.wishes);
     const current = edit.type === "add" ? undefined : wishes.find(w => w.line === edit.line);
     const owned = current?.markerId && wishOwner(target)(current.markerId, current.textMd) !== "other_file"
       && wishes.filter(w => w.markerId === current.markerId).length === 1;
-    if (metadata && !owned) return "unsupported";
+    // An unmarked legacy wish can acquire its first waiting flag via normal adoption.
+    // Never use adoption to redirect an existing, ambiguous marker.
+    const firstWaiting = edit.type === "set" && edit.waitingOnUser !== undefined
+      && edit.category === undefined && edit.snoozedUntil === undefined && current && !current.markerId && !current.sheetOnly;
+    if (metadata && !owned && !firstWaiting) return "unsupported";
     const before = owned ? raw : stampWishes(target, raw);
     let next: string;
     try {
@@ -1397,7 +1401,7 @@ export function createChatWishes(options: {
       if (error instanceof WishEditError) return error.code;
       throw error;
     }
-    const keepsEnding = edit.type === "set_sub" || edit.type === "delete_sub" || (edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined));
+    const keepsEnding = edit.type === "set_sub" || edit.type === "delete_sub" || metadata;
     const content = keepsEnding || next.endsWith("\n") ? next : `${next}\n`;
     const ids = (text: string) => parseWishes(text).sections.flatMap(s => s.wishes).map(w => w.markerId);
     let saved = edit.type === "add" ? stampWishes(target, content) : content;

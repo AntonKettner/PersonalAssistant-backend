@@ -1,6 +1,6 @@
 import { type ItemCategory, type ItemOrigin, type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, markerCategory, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
+import { isPaMarkerComment, markerCategory, markerWaiting, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
 
 export type { WishSubItem } from "@pa/shared";
 
@@ -56,7 +56,7 @@ export type Wish = {
   origin?: ItemOrigin;
   line: number;
 };
-type Section = { id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };
+type Section = { waitingSection?: boolean; id: string; title: string; source: Source | null; wishes: Wish[]; counts: Counts };
 export type WishesModel = { sections: Section[]; counts: Counts };
 
 export const emptyWishes = (): WishesModel => ({ sections: [], counts: { open: 0, partly: 0, done: 0, parked: 0, none: 0 } });
@@ -410,6 +410,7 @@ export function parseWishes(markdown: string): WishesModel {
     let markerOnHeadline = false;
     let mergedIds: string[] = [];
     let snoozedUntil: string | null = null;
+    let waitingOverride: boolean | undefined;
     let category: ItemCategory | null = null;
     const stripped = slicedLines.map((lineText, idx) => {
       const parsed = parseTrailingMarker(lineText);
@@ -428,6 +429,7 @@ export function parseWishes(markdown: string): WishesModel {
         mergedIds = parsed.marker.extraTokens.find(t => t.startsWith("merged="))?.slice(7).split(",") ?? [];
         snoozedUntil = markerSnooze(parsed.marker);
         category = markerCategory(parsed.marker);
+        waitingOverride = markerWaiting(parsed.marker);
       }
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();
@@ -438,7 +440,7 @@ export function parseWishes(markdown: string): WishesModel {
       .replace(/^(\*{1,2}|_{1,2})[✅🟡⬜⏸🔁\uFE0F\s]+/u, "$1");
     if (!textMd || isPaMarkerComment(textMd)) return;
     if (!section) {
-      section = { id: `section-${headingLine}`, title, source, wishes: [], counts: emptyWishes().counts };
+      section = { id: `section-${headingLine}`, ...(waitingDepth > 0 ? { waitingSection: true } : {}), title, source, wishes: [], counts: emptyWishes().counts };
       model.sections.push(section);
     }
     const status = wishStatus(paragraph.children);
@@ -464,7 +466,7 @@ export function parseWishes(markdown: string): WishesModel {
       derivedStatus: null,
       effectiveStatus,
       linkedTodos: [],
-      waitingOnUser: waitingDepth > 0,
+      waitingOnUser: waitingOverride ?? (waitingDepth > 0),
       textMd,
       detailMd,
       subItems,

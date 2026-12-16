@@ -365,6 +365,20 @@ describe("todo edits", () => {
 describe("snooze marker token", () => {
   const marked = "- [ ] Call Ana  <!-- pa id=abcd1234 n=7 future=x -->\r\n- [ ] Plain one\n";
 
+  test("waiting is independent of status, adopts unmarked tasks and survives a rename", () => {
+    const set = { type: "set", line: 2, current: "Plain one", waitingOnUser: true } as const;
+    const next = applyTodoEdit(marked, set);
+    expect(listsAsEdited(marked, next, set)).toBe(true);
+    expect(parseTodos(next, () => null)[1]?.waitingOnUser).toBe(true);
+    const changed = applyTodoEdit(next, { type: "set", line: 2, current: "Plain one", text: "Renamed", status: "partly" });
+    const clear = { type: "set", line: 2, current: "Renamed", waitingOnUser: false } as const;
+    expect(parseTodos(changed, () => null)[1]?.waitingOnUser).toBe(true);
+    const cleared = applyTodoEdit(changed, clear);
+    expect(listsAsEdited(changed, cleared, clear)).toBe(true);
+    expect(parseTodos(cleared, () => null)[1]?.waitingOnUser).toBeFalsy();
+    expect(cleared).toContain("waiting=0");
+  });
+
   test("sets, replaces and clears snooze= while every other byte stays", () => {
     const set = applyTodoEdit(marked, { type: "set", line: 1, current: "Call Ana", snoozedUntil: "2026-12-10T09:00:00.000Z" });
     expect(set).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 future=x snooze=2026-12-10T09:00:00Z -->\r\n- [ ] Plain one\n");

@@ -202,11 +202,18 @@ export function markerCategory(marker: PaMarker | null | undefined): ItemCategor
   return ITEM_CATEGORIES.find((category) => category === value) ?? null;
 }
 
+// An explicit off overrides a legacy waiting heading.
+export function markerWaiting(marker: PaMarker | null | undefined): boolean | undefined {
+  const value = tokenValue(marker, "waiting=");
+  return value === "1" ? true : value === "0" ? false : undefined;
+}
+
 // The marker-token values an edit sets: undefined keeps a token, null removes it.
-export type MarkerTokenEdit = { snoozedUntil?: string | null; category?: ItemCategory | null };
+export type MarkerTokenEdit = { waitingOnUser?: boolean; snoozedUntil?: string | null; category?: ItemCategory | null };
 
 const tokenChanges = (edit: MarkerTokenEdit): [string, string | null][] => [
   ...(edit.snoozedUntil !== undefined ? [[SNOOZE_TOKEN, snoozeTokenValue(edit.snoozedUntil)] as [string, string | null]] : []),
+  ...(edit.waitingOnUser !== undefined ? [["waiting=", edit.waitingOnUser ? "1" : "0"] as [string, string]] : []),
   ...(edit.category !== undefined ? [[CATEGORY_TOKEN, edit.category] as [string, string | null]] : []),
 ];
 

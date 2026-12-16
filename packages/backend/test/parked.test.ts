@@ -147,3 +147,19 @@ test("moving a meeting away keeps the to-dos the user parked or snoozed, and tho
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("meeting refresh keeps explicit waiting choices, including off, for both kinds", () => {
+  for (const value of ["0", "1"]) {
+    const marker = `<!-- pa id=item0001 n=7 waiting=${value} -->`;
+    const removal = { removeIds: [{ itemId: "item0001", expectedText: "Decide" }] };
+    expect(applyItemsToTodoFile(`- [ ] Decide ${marker}\n`, [], removal).skippedRemoveIds).toEqual(["item0001"]);
+    expect(applyItemsToWishFile(`- ⬜ Decide ${marker}\n`, [], removal).skippedRemoveIds).toEqual(["item0001"]);
+  }
+});
+
+test("untargeted adds follow the heading even when every existing wish overrides it", () => {
+  const md = "## Product\n- ⬜ Decide <!-- pa id=wish0001 waiting=1 -->\n## Waiting on you\n- ⬜ Done later <!-- pa id=wish0002 waiting=0 -->\n";
+  const next = applyWishEdit(md, { type: "add", sectionLine: null, status: "open", text: "New" });
+  expect(next.indexOf("New")).toBeLessThan(next.indexOf("## Waiting on you"));
+  expect(parseWishes(next).sections[0]?.wishes[1]?.waitingOnUser).toBe(false);
+});
