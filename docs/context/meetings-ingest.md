@@ -4,7 +4,7 @@
 1. **Read-only SQLite ingest (`packages/backend/src/ingest/openwhispr/db.ts`):**
    - Reads OpenWhispr's local SQLite DB (`busy_timeout` 500ms, read-only).
    - Inspects `meeting_sessions` via `sqlite_master`; every session for a note must be `finalized` before ingest proceeds.
-   - Reads `MAX(published_rev)` against `note_sync_state.applied_rev` so republished notes automatically re-activate for re-extraction.
+   - A `done` or `failed` note whose `MAX(published_rev)` exceeds the larger of `note_sync_state.applied_rev` and `attempted_rev` re-activates for re-extraction (`observe` in `watcher.ts`).
 2. **Watcher & scheduler (`packages/backend/src/ingest/openwhispr/watcher.ts`):**
    - Polls on the live configured interval; persists `forceResync` / `reextract` run modes across open-editor or mic-in-use deferrals.
    - Reads the app's heartbeat file (`readHeartbeat` / `heartbeatFresh`, replacing `macos-helper` mic-in-use for the app's own bundle while fresh) to defer LLM synthesis during active recordings.
@@ -26,7 +26,7 @@
 ## Triage (Attach, Merge, New Project, Dismiss)
 - **Core logic (`packages/backend/src/core/triage.ts`):** Plain function handling `attach`, `merge` (review-new-project items only), `new_project`, and `dismiss`.
   - Validates the source OpenWhispr note exists before scaffolding.
-  - Auto-project cleanup (`removeScaffold`) deletes only unchanged scaffold files (`isAllowedScaffoldFile`: README, `.gitignore`, empty PA lists, unmodified `.personal-assistant/config.yaml`, logs) and hash-verified owned backups, and keeps the folder when anything else is there.
+  - Auto-project cleanup (`removeScaffold`) deletes only unchanged scaffold files (`isAllowedScaffoldFile`: default README, `.gitignore` and stub headers, empty PA lists, unmodified `.personal-assistant/config.yaml`, logs) and hash-verified owned backups, and keeps the folder when anything else is there.
   - Serializes route/registry changes through `settings.updateRoutes`; the crash-recovery journal (`project_registry.pending_routes` in `kv_state`, `stageRoutes`/`clearPendingRoutes` in `packages/backend/src/core/registry.ts`) is wired only on `PUT /api/routes`.
 
 ## Cross-Repo Connection (`app/` <-> `backend/`)

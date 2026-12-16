@@ -11,7 +11,7 @@
 - **Binding (`packages/backend/src/threads/binding.ts`):** Read-only lookup of T3 projects from T3's SQLite state DB via exact `workspace_root` matching.
 - **Thread service (`packages/backend/src/threads/service.ts`):** 30s refresh index, user categories, and pinned voice target.
 - **Voice dispatch (`packages/backend/src/voice/dispatch.ts`):**
-  - Routes spoken input: `thread <query>` / `weiter|continue|noch was` / alias / pinned target / new thread.
+  - Routes spoken input: computer-use prefixes (`computer_use_prefixes`) / `thread <query>` / `weiter|continue|noch was` / alias / pinned target / new thread.
   - One-shot in-memory launch store (5-min TTL) with canonicalized, confined `cwd` (re-checked at consume); invokes Terminal only with `'<pa>' voice launch --socket '<pa.sock>' <uuid>` under a 4s hard deadline.
 
 ## Usage, Limits & Insights (`packages/backend/src/usage/`)

@@ -33,13 +33,13 @@ for (const [label, abs, own] of docs) {
   if (lines.length > maxL || statSync(abs).size > maxB) errs.push(`${label} over budget`);
   let [fence, comment]: [string | null, boolean] = [null, false];
   for (const [i, line] of lines.entries()) {
-    const open: boolean = !fence && (comment || (/^ {0,3}<!--/.test(line) && !line.includes("-->")));
-    comment = open && !line.includes("-->");
-    if (open) continue;
-    const fm = line.match(/^ {0,3}(`{3,}(?!.*`)|~{3,})(.*)$/);
+    const end = comment ? line.indexOf("-->") : -3;
+    const fm = end === -3 && line.match(/^ {0,3}(`{3,}(?!.*`)|~{3,})(.*)$/);
     if (fm) fence = !fence ? fm[1]! : !fm[2]!.trim() && fm[1]!.startsWith(fence) ? null : fence;
-    if (fence || fm) continue;
-    for (const m of line.replace(/<!--.*?-->/g, "-").matchAll(/``([^`\n]+)``|`([^`\n]+)`/g))
+    if (fence || fm || end === -1) continue;
+    const ms = [...line.slice(end + 3).matchAll(/<!--.*?(?:-->|$)|``([^`\n]+)``|`([^`\n]+)`/g)];
+    comment = /^<!--(?!.*-->)/.test(ms.at(-1)?.[0] ?? "");
+    for (const m of ms)
       for (const raw of (m[1] ?? m[2] ?? "").trim().split(/\s+/)) {
         const tok = raw.replace(/^['"]|['",;:]+$/g, "");
         if (!tok || /[<>|{}()[\]$]/.test(tok) || /^(https?:|\/|~\/|\.\.?\/)/.test(tok)) continue;
