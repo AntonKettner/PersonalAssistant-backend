@@ -15,7 +15,7 @@
 
 ## HTTP Route Families (`packages/backend/src/api/server.ts`)
 - **Health, config & SSE:** `GET /api/health`, `GET /api/doctor`, `GET/PUT /api/config`, `GET/PUT /api/routes`, `GET /api/secrets/status`, `POST /api/onboarding/complete`, `GET /api/events` (SSE via `packages/backend/src/api/events.ts`).
-- **Meetings & triage:** `GET /api/inbox`, `GET /api/history`, `GET /api/meetings/projects`, `GET /api/meetings/:noteId`, `POST /api/meetings/sync`, `POST /api/meetings/dry-run`, `POST /api/meetings/:noteId/retry`, `POST /api/triage/:id/apply`.
+- **Meetings & triage:** `GET /api/inbox`, `GET /api/history`, `GET /api/meetings/projects`, `GET /api/meetings/:noteId`, `POST /api/meetings/sync`, `POST /api/meetings/dry-run`, `POST /api/meetings/:noteId/retry`, `POST /api/meetings/:noteId/reassign`, `POST /api/meetings/:noteId/actions` (`packages/backend/src/core/meetingActions.ts`), `POST /api/triage/:id/apply`.
 - **Wishes & project tree:**
   - `GET /api/chat-wishes`, `POST /api/chat-wishes/fold`, `POST /api/chat-wishes/edit/(begin|touch|end)`, `POST /api/chat-wishes/wishes` (alias `POST /api/chat-wishes/items`), `POST /api/chat-wishes/file`, `POST /api/chat-wishes/projects`, `POST /api/chat-wishes/projects/remove`.
   - `GET /api/chat-wishes` gives each project `list.path`: the absolute wishes file the list was read from (after a `.personal-assistant/config.yaml` `map.wishes` override), or `null` when it has none; the app's sheet opens that file first.
@@ -24,13 +24,13 @@
   - `GET /api/todos`, `POST /api/todos/edit/(begin|touch|end)`, `POST /api/todos/items`, `POST /api/todos/file`.
   - Agent edits use the same local routes. `strictRevision: true` on `POST /api/todos/items` requires the current whole-file revision even if the desktop snapshot resolver could relocate that row. The `pa-agent-` session prefix is display attribution only.
   - Structured sheet operations (`packages/backend/src/core/sheetOperation.ts`) accept merge selections, a move relative to a sibling ID, or an append to a wish’s sub-points. The handler resolves the operation against disk after the revision check. The response includes `text` if PA assigned IDs, which the editor must retain on subsequent saves.
-  - Sheet writes (`/api/todos/file`, `/api/chat-wishes/file`, `packages/backend/src/core/sheetFile.ts`): `{ root, session, revision, text, file? }` replaces the whole file under the edit lease and list revision; `200 { revision }`, `409 stale|not_editing`, `422 { error: "unsupported", reason }`, `404 unknown_root|unknown_file`.
-  - `GET /api/activity`, `POST /api/activity/undo`.
+  - Sheet writes (`/api/todos/file`, `/api/chat-wishes/file`, `packages/backend/src/core/sheetFile.ts`): `{ root, session, revision, text }` (to-dos also take `file?`) replaces the whole file under the edit lease and list revision; `200 { revision }`, `409 stale|not_editing`, `422 { error: "unsupported", reason }`, `404 unknown_root|unknown_file`.
+  - `GET /api/activity` (query `limit`, `cursor`/`before`, `projectId`/`projectIds`/`projectRoot`/`projectRoots`; answers `hasMore`, `nextCursor`), `POST /api/activity/undo`.
   - `GET /api/activity/history?root&kind=wish|todo&id[&includeSubprojects=false]` → array of one item's recorded changes (`ts`, `kind`, `itemId`, `source`, `actor`, `changes[{field,before,after}]`, …), newest first, deleted items included; `includeSubprojects=false` keeps it to the exact root (the agent CLI always sends it).
   - `POST /api/lists/tidy` (`ListTidyRequestSchema` → `ListTidyResponseSchema`): read-only cleanup proposal for one wishes or to-do file; `404 NOT_FOUND` unknown root/file, `409 CONFLICT` not editable or unsafe rewrite, `503 UNAVAILABLE` provider. Saving goes through the sheet writes above (see `docs/context/wishes-todos-writer.md`).
   - `POST /api/lists/categorize` (`ListCategorizeRequestSchema` → `ListCategorizeResponseSchema`): up to 100 `{ key, text }` items → a category (or null) per key the model returned; writes nothing; `503 UNAVAILABLE` provider. Wish and to-do `set` edits take `category` (see `docs/context/wishes-todos-writer.md`).
 - **Threads & voice:**
-  - `GET/POST /api/threads`, `GET /api/threads/:id`, `POST /api/threads/:id/messages`, `PUT /api/threads/:id/category`, `PUT /api/threads/voice-target`, `GET/POST/PATCH/DELETE /api/thread-categories`.
+  - `GET/POST /api/threads`, `GET /api/threads/:id`, `POST /api/threads/:id/messages`, `PUT /api/threads/:id/category`, `PUT /api/threads/voice-target`, `GET/POST /api/thread-categories`, `PATCH/DELETE /api/thread-categories/:id`.
   - `POST /api/voice/dispatch`, `POST /api/voice/launch/:id/consume`.
 - **Providers, automations & usage:**
   - `GET /api/providers`, `POST /api/providers/:id/reset`, `GET/PUT /api/automations/settings`.
@@ -39,7 +39,7 @@
 - **Limits & errors:** 1 MB body cap (`413 PAYLOAD_TOO_LARGE`); Zod failures return `400 VALIDATION_ERROR`; registry conflicts return `409 CONFLICT`.
 
 ## CLI & Cross-Repo Checklist
-- **CLI (`packages/cli/src/main.ts`, `packages/cli/src/client.ts`):** `pa health | voice dispatch | voice launch | meetings sync | triage apply | lists tidy | work` over `pa.sock`. See [Agent access](../agent-work.md) for the scoped CLI and stdio MCP interface.
+- **CLI (`packages/cli/src/main.ts`, `packages/cli/src/client.ts`):** `pa health | voice dispatch | voice launch | meetings sync | meetings dry-run | triage apply | lists tidy | lists categorize | work` over `pa.sock`. See [Agent access](../agent-work.md) for the scoped CLI and stdio MCP interface.
 - **When adding/changing an endpoint:**
   1. Update `packages/shared/src/schemas.ts`, `packages/backend/src/api/server.ts`, `packages/backend/test/api.test.ts`, and `packages/shared/test/contracts.test.ts`.
   2. Wire the app side in `app/src/helpers/paThreadsIpc.js` (or `app/src/helpers/paMeetingFiling.js`), `app/preload.js`, and `app/src/types/electron.ts`.

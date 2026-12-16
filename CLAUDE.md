@@ -9,6 +9,7 @@ Local control plane for the Personal Assistant: a Bun daemon (`pa-backend`) serv
 - **Code Style:** Keep solutions concise and straightforward. Comments must never span more than one line.
 - **Privacy & Repo Hygiene:** Keep this repository completely free of real personal names, private project paths, meeting transcripts, API keys, or secrets. Runtime config lives in `~/.config/personal-assistant/`, encrypted secrets live in Electron `safeStorage` (`secrets.enc`), and state lives in `~/.local/state/personal-assistant/`.
 - **Git Commits:** Never include `Co-Authored-By:` or AI attribution trailers in commit messages. Never commit `dist/` artifacts.
+- **Worktree Trap:** In a fresh `git worktree add` checkout run `bun install --frozen-lockfile`; a symlinked `node_modules` breaks `tsc -b` workspace links.
 - **Overnight Context:** Record completed milestones, council scores, and decisions in `docs/BUILD_CONTEXT.md`.
 - **Verification:** Run `bun run typecheck && TMPDIR=/tmp bun run test && bun run context:check` after edits before committing (`TMPDIR=/tmp` keeps Unix socket paths under macOS's 104-byte limit; `bun run test` runs files in parallel, ~40 s). While iterating, run `TMPDIR=/tmp bun run test:fast` (~6 s, skips the spawn-heavy integration files) or the files you touched.
 
@@ -41,5 +42,5 @@ Local control plane for the Personal Assistant: a Bun daemon (`pa-backend`) serv
 - Read `docs/context/meetings-ingest.md` before touching OpenWhispr SQLite ingest, meeting watcher/executor, C5 meeting extraction, routing, or triage.
 - Read `docs/context/http-api-contracts.md` before adding/changing HTTP endpoints, Zod DTOs, SQLite migrations, SSE events, or `pa` CLI commands.
 - Read `docs/context/providers-threads-usage-testing.md` before touching provider CLI spawning, T3 threads, voice dispatch, usage/insights, or running tests.
-- Cards hold routing only (paths, contracts, traps) within budget (≤80 lines and ≤10 KB each; `bun run context:check` enforces it). Put behavior detail in `docs/reference/list-items.md` or `docs/agent-work.md`.
+- Cards hold routing only (paths, contracts, traps) within budget (cards ≤80 lines and ≤10 KiB, references ≤24 KiB; `bun run context:check` enforces it). Behavior detail lives in `docs/reference/list-items.md`; agent CLI/MCP access in `docs/agent-work.md`.
 - Reference config templates in `config/*.example.yaml`; `docs/BUILD_CONTEXT.md` holds milestone history (C0–C6, Slices 6–7). `specs/` are early design specs (note: Downloads ingest in `specs/04-ingest-downloads.md` was never built).
