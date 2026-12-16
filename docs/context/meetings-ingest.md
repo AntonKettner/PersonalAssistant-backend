@@ -6,7 +6,7 @@
    - Inspects `meeting_sessions` via `sqlite_master`; every session for a note must be `finalized` before ingest proceeds.
    - A `done` or `failed` note whose `MAX(published_rev)` exceeds the larger of `note_sync_state.applied_rev` and `attempted_rev` re-activates for re-extraction (`observe` in `watcher.ts`).
 2. **Watcher & scheduler (`packages/backend/src/ingest/openwhispr/watcher.ts`):**
-   - Polls on the live configured interval; persists `forceResync` / `reextract` run modes across open-editor or mic-in-use deferrals.
+   - Polls on the live configured interval; persists `forceResync` / `reextract` run modes across scheduling deferrals (ineligible, recording, mic in use); open list editors defer only the list writes (writer replay) and merge/reassign cleanup (`openwhispr_pending_cleanup:`).
    - Reads the app's heartbeat file (`readHeartbeat` / `heartbeatFresh`, replacing `macos-helper` mic-in-use for the app's own bundle while fresh) to defer LLM synthesis during active recordings.
    - Requeues on `RouteChangedError` while preserving replay state; runs backoff (`10m -> 30m -> 2h -> 6h`).
    - Enforces the global daily cap (200) on scheduled work (explicit runs and triage skip it), while `packages/backend/src/automations/chatWishes.ts` stops thread extraction at 80% to preserve 20% meeting headroom.
@@ -26,12 +26,12 @@
 ## Triage (Attach, Merge, New Project, Dismiss)
 - **Core logic (`packages/backend/src/core/triage.ts`):** Plain function handling `attach`, `merge` (review-new-project items only), `new_project`, and `dismiss`.
   - Validates the source OpenWhispr note exists before scaffolding.
-  - Auto-project cleanup (`removeScaffold`) deletes only unchanged scaffold files (`isAllowedScaffoldFile`: default README, `.gitignore` and stub headers, empty PA lists, unmodified `.personal-assistant/config.yaml`, logs) and hash-verified owned backups, and keeps the folder when anything else is there.
+  - Auto-project cleanup (`removeScaffold`) deletes only unchanged scaffold files (`isAllowedScaffoldFile`: default README, `.gitignore` and stub headers, empty PA lists, unmodified `.personal-assistant/config.yaml`, and monthly logs by name, whatever they hold) and hash-verified owned backups, and keeps the folder when anything else is there.
   - Serializes route/registry changes through `settings.updateRoutes`; the crash-recovery journal (`project_registry.pending_routes` in `kv_state`, `stageRoutes`/`clearPendingRoutes` in `packages/backend/src/core/registry.ts`) is wired only on `PUT /api/routes`.
 
 ## Cross-Repo Connection (`app/` <-> `backend/`)
 - App writes `meeting_sessions` (`published_rev`, `state='finalized'`) and heartbeat via `app/src/helpers/meetingEngine/repository.js` and `app/src/helpers/meetingEngine/heartbeat.js`.
-- App queries sync state and triggers triage/retry via `app/src/helpers/paMeetingFiling.js` and `app/src/helpers/paThreadsIpc.js` -> `GET /api/history`, `GET /api/inbox`, `GET /api/meetings/:noteId`, `POST /api/meetings/sync`, `POST /api/meetings/:noteId/retry`, `POST /api/triage/:id/apply`.
+- App queries sync state and triggers triage/retry via `app/src/helpers/paMeetingFiling.js` and `app/src/helpers/paThreadsIpc.js` -> `GET /api/history`, `GET /api/inbox`, `GET /api/meetings/:noteId`, `GET /api/meetings/projects`, `POST /api/meetings/:noteId/retry`, `POST /api/meetings/:noteId/reassign`, `POST /api/meetings/:noteId/actions`, `POST /api/triage/:id/apply` (`POST /api/meetings/sync` is CLI-only).
 
 ## Targeted Tests
 - `TMPDIR=/tmp bun test packages/backend/test/meetingsExtraction.test.ts packages/backend/test/routing.test.ts packages/backend/test/backend.test.ts`

@@ -12,7 +12,7 @@
 - **Thread service (`packages/backend/src/threads/service.ts`):** 30s refresh index, user categories, and pinned voice target.
 - **Voice dispatch (`packages/backend/src/voice/dispatch.ts`):**
   - Routes spoken input: computer-use prefixes (`computer_use_prefixes`) / `thread <query>` / `weiter|continue|noch was` / alias / pinned target / new thread.
-  - One-shot in-memory launch store (5-min TTL) with canonicalized, confined `cwd` (re-checked at consume); invokes Terminal only with `'<pa>' voice launch --socket '<pa.sock>' <uuid>` under a 4s hard deadline.
+  - One-shot in-memory launch store (5-min TTL) with canonicalized, confined `cwd` (re-checked at consume); invokes Terminal only with `'<pa>' voice launch --socket '<pa.sock>' <uuid>` under a 4 s hard deadline (`DISPATCH_DEADLINE_MS`; launches falling back from an unavailable T3 thread service get 10 s, `THREAD_DISPATCH_DEADLINE_MS`).
 
 ## Usage, Limits & Insights (`packages/backend/src/usage/`)
 - **Subscription limits (`packages/backend/src/usage/limits.ts`, `packages/backend/src/usage/limitsMappers.ts`):** Reads live rate limits from Claude Agent SDK, `codex app-server` (`account/rateLimits/read`), and `agy -p /usage --output-format json` (`agy --version` >= 1.1.11).

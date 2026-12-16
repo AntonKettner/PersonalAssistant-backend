@@ -6,15 +6,15 @@ import { dirname, join, resolve } from "node:path";
 type Repo = { re: RegExp; files?: Set<string>; dirs?: Set<string> };
 const APP = /^(?:(?:src|test|scripts|docs|resources|model-registry|\.github)\/|CLAUDE\.md$|LICENSE-T3CODE\.txt$|cleanup\.js$|electron-builder(?:\.variant)?\.(?:json|cjs)$|main\.js$|package(?:-lock)?\.json$|preload\.js$|\.nvmrc$)/;
 const BACKEND = /^(?:(?:packages|docs|scripts|specs|config)\/|CLAUDE\.md$|package\.json$|tsconfig\.base\.json$|bun\.lock$|bunfig\.toml$|README\.md$)/;
-const CAP: Record<string, [number, number]> = { "CLAUDE.md": [120, 16384], "../CLAUDE.md": [30, 4096] };
-const cap = (f: string) => CAP[f] ?? (f.startsWith("docs/context/") ? [80, 10240] : [Infinity, 24576]);
+const CAP: Record<string, [number, number]> = { "CLAUDE.md": [120, 16], "../CLAUDE.md": [30, 4] };
+const cap = (f: string) => CAP[f] ?? (f.startsWith("docs/context/") ? [80, 10] : [Infinity, 24]);
 const up = (d: string): string[] => (d === "." ? [] : [d, `${d}/`, ...up(dirname(d))]);
 const has = ({ files, dirs }: Required<Repo>, p: string) =>
   p.includes("*") ? [...files].some((x) => new Bun.Glob(p).match(x)) : files.has(p) || dirs.has(p);
 const load = (cwd: string, re: RegExp): Repo => {
   if (!existsSync(join(cwd, ".git"))) return { re };
   const out = execFileSync("git", ["ls-files", "-zco", "--exclude-standard"], { cwd, encoding: "utf8" });
-  const files = new Set(out.split("\0").filter((f) => f && existsSync(join(cwd, f))));
+  const files = new Set(out.split("\0").filter((f) => f && statSync(join(cwd, f), { throwIfNoEntry: false })?.isFile()));
   return { re, files, dirs: new Set([...files].flatMap((f) => up(dirname(f)))) };
 };
 const at = (p: string) => resolve(import.meta.dir, "..", p);
@@ -30,7 +30,7 @@ const [errs, linked, hits]: [string[], Set<string>, string[]] = [[], new Set(), 
 for (const [label, abs, own] of docs) {
   const lines = readFileSync(abs, "utf8").trimEnd().split(/\r?\n/);
   const [maxL, maxB] = cap(label);
-  if (lines.length > maxL || statSync(abs).size > maxB) errs.push(`${label} over budget`);
+  if (lines.length > maxL || statSync(abs).size > maxB * 1024) errs.push(`${label} over budget`);
   let [fence, comment]: [string | null, boolean] = [null, false];
   for (const [i, line] of lines.entries()) {
     const end = comment ? line.indexOf("-->") : -3;
