@@ -10,7 +10,7 @@
    - Reads the app's heartbeat file (`readHeartbeat` / `heartbeatFresh`, replacing `macos-helper` mic-in-use for the app's own bundle while fresh) to defer LLM synthesis during active recordings.
    - Requeues on `RouteChangedError` while preserving replay state; runs backoff (`10m -> 30m -> 2h -> 6h`).
    - Enforces the global daily cap (200), while `packages/backend/src/automations/chatWishes.ts` stops thread extraction at 80% to preserve 20% meeting headroom.
-   - Owns `watcher.writer` (`packages/backend/src/core/writer.ts`); `registry` (`packages/backend/src/core/registry.ts`) is instantiated in `packages/backend/src/main.ts` and passed to `watcher`, `chatWishes`, and `packages/backend/src/api/server.ts`.
+   - Owns `watcher.writer` (`packages/backend/src/core/writer.ts`); `registry` (`packages/backend/src/core/registry.ts`) is instantiated in `packages/backend/src/main.ts` and passed to `watcher` and `chatWishes`; `packages/backend/src/api/server.ts` reaches it as `watcher.registry`.
 3. **Routing (`packages/backend/src/core/router.ts`, `packages/backend/src/core/catalog.ts`):**
    - Matches notes against registered projects/routes (folder, title, participants, LLM classification); unresolved notes go to Inbox for triage.
 4. **Unified C5 extraction (`packages/backend/src/core/extractMeetings.ts`):**

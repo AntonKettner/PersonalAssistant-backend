@@ -1,3 +1,4 @@
+#!/usr/bin/env bun
 // Verifies backticked repo/cross-repo paths (case-exact via git), card links and size budgets.
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -30,7 +31,8 @@ const linked = new Set<string>();
 let checked = 0;
 for (const [label, abs, own] of docs) {
   const text = readFileSync(abs, "utf8");
-  const lines = text.replace(/\r?\n$/, "").split(/\r?\n/);
+  const hide = (c: string) => c.replace(/[^\n]/g, "");
+  const lines = text.replace(/<!--[\s\S]*?-->/g, hide).replace(/\r?\n$/, "").split(/\r?\n/);
   const [maxL, maxB] = cap(label);
   if (lines.length > maxL || Buffer.byteLength(text) > maxB) errs.push(`${label} over budget`);
   let fence: string | null = null;
@@ -40,7 +42,7 @@ for (const [label, abs, own] of docs) {
     if (fence || fm) continue;
     for (const m of line.matchAll(/``([^`\n]+)``|`([^`\n]+)`/g))
       for (const raw of (m[1] ?? m[2] ?? "").trim().split(/\s+/)) {
-        const tok = raw.replace(/^['"]|['",;.:]+$/g, "");
+        const tok = raw.replace(/^['"]|['",;:]+$/g, "");
         if (!tok || /[<>|{}()[\]$]/.test(tok) || /^(https?:|\/|~\/|\.\.?\/)/.test(tok)) continue;
         const base = tok.replace(/(:\d+(?::\d+)?(?:-\d+)?|#L\d+(?:-L?\d+)?)$/, "");
         if (label === "CLAUDE.md") linked.add(base);

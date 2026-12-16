@@ -2,7 +2,7 @@
 
 ## Provider Runner & CLI Resolution (`packages/backend/src/core/providers.ts`)
 - Resolves provider CLIs (defaults `agy`, `claude`, `codex`; each provider's `cli_path`) at **spawn time** using login shell `PATH` plus `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, and `<t3_base_dir>/bin` (wired in `packages/backend/src/main.ts`).
-- Missing binaries record `cli_missing` using short `providers.cooldown_sec` (default `60`, surfaced in `GET /api/health`) instead of generic `unavailable`; only quota errors use `providers.quota_cooldown_sec` (default `900`).
+- Missing binaries record `cli_missing` using short `providers.cooldown_sec` (default `60`, surfaced in `GET /api/health`) instead of generic `unavailable` (`transient` uses it too); `quota` and `unavailable` use `providers.quota_cooldown_sec` (default `900`), `invalid_output` sets no cooldown.
 - Every provider invocation logs token/duration telemetry to `provider_runs` (pruned by `scheduleProviderRunPruning`) and honors per-task timeouts and global daily caps.
 
 ## T3 Threads & Voice Dispatch
