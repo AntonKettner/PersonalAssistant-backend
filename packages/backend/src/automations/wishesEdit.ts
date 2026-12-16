@@ -14,7 +14,7 @@ import {
 export type EditStatus = ActiveWishStatus;
 export type InputEditStatus = EditStatus | "reopened";
 export type WishEdit =
-  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null; snoozedUntil?: string | null; category?: ItemCategory | null }
+  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null; waitingOnUser?: boolean; snoozedUntil?: string | null; category?: ItemCategory | null }
   | { type: "delete"; line: number; textMd: string }
   | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null; category?: ItemCategory | null }
   | { type: "set_sub"; line: number; textMd: string; subLine: number; current: string; text: string }
@@ -348,7 +348,7 @@ function findWish(markdown: string, line: number, textMd: string) {
   return wish;
 }
 
-// A snooze or category rewrites only its token in the headline's own AST-authenticated marker naming the wish, and stands alone.
+// A metadata edit rewrites only its tokens in the headline's own AST-authenticated marker naming the wish, and stands alone.
 function markerTokenWishLine(
   lines: string[],
   edit: Extract<WishEdit, { type: "set" }>,
@@ -380,14 +380,14 @@ function applyOne(markdown: string, edit: WishEdit): string {
     const noteText = typeof edit.note === "string" ? oneLineNote(edit.note) : "";
     // With no section named, a new wish goes to the last section of its own, never into "Waiting on the user".
     const section = edit.sectionLine === null
-      ? model.sections.findLast((item) => !item.wishes.some((wish) => wish.waitingOnUser))
+      ? model.sections.findLast((item) => !item.waitingSection)
       : model.sections.find((item) => item.id === `section-${edit.sectionLine}`);
     const last = section?.wishes.at(-1);
     if (edit.sectionLine !== null && !last) throw new WishEditError("stale");
     if (!last) {
       const noteBlock = noteText ? `  - Note: ${noteText}${newline}` : "";
       // A list with only "Waiting on the user" gets its own section placed before it, so the wish isn't nested under it.
-      const waiting = model.sections.find((item) => item.wishes.some((wish) => wish.waitingOnUser));
+      const waiting = model.sections.find((item) => item.waitingSection);
       const at = waiting ? Number(waiting.id.replace("section-", "")) - 1 : -1;
       if (at >= 0 && /^#{1,6}\s/.test(bodyOf(lines[at] ?? "").replace(/^\uFEFF/, ""))) {
         if (at === 0 && lines[0]?.startsWith("\uFEFF")) lines[0] = lines[0].slice(1);
@@ -420,7 +420,7 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const lineBom = edit.line === 1 && original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const rawLineBody = bodyOf(lineBom ? original.slice(1) : original);
   const meta = itemMeta(markdown, edit.line, rawLineBody);
-  if (edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined)) {
+  if (edit.type === "set" && (edit.waitingOnUser !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined)) {
     return restoreBom(markerTokenWishLine(lines, edit, wish.markerId, meta?.htmlEndCols ?? []));
   }
   if (edit.type === "set_sub" || edit.type === "delete_sub") {

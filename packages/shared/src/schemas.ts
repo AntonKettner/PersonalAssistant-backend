@@ -1138,11 +1138,13 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
       note: todoNoteText.optional(),
       linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
       wishCoverage: z.enum(["full", "partial"]).optional(),
+      waitingOnUser: z.boolean().optional(),
       snoozedUntil: z.iso.datetime().nullable().optional(),
       category: ItemCategorySchema.nullable().optional(),
     })
     .refine(
       (edit) =>
+        edit.waitingOnUser !== undefined ||
         edit.snoozedUntil !== undefined ||
         edit.category !== undefined ||
         edit.done !== undefined ||
@@ -1188,6 +1190,7 @@ export const WishEditSchema = z.discriminatedUnion("type", [
     status: wishEditStatusSchema.optional(),
     text: wishEditText.optional(),
     note: wishEditNote.optional(),
+    waitingOnUser: z.boolean().optional(),
     snoozedUntil: z.iso.datetime().nullable().optional(),
     category: ItemCategorySchema.nullable().optional(),
   }),

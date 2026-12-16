@@ -43,6 +43,7 @@ export const TodoItemSchema = z.object({
   editable: z.boolean().optional(),
   itemRevision: z.string().optional(),
   fileRevision: z.string().optional(),
+  waitingOnUser: z.boolean().optional(),
   snoozedUntil: z.string().nullable().optional(),
   category: ItemCategorySchema.optional(),
   // Plain text of the nearest heading above the item in its file.
