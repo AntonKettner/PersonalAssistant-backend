@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseWishes } from "../src/automations/wishesMarkdown";
-import { derivedTodoFrom, derivedWishFrom, indexLogEvents, listDerivedItems, type DerivedTodoCheck } from "../src/core/activityIndex";
+import { derivedTodoFrom, derivedWishFrom, indexLogEvents, itemOrigin, listDerivedItems, listUserAddedItems, type DerivedTodoCheck } from "../src/core/activityIndex";
 import { type ActivityEvent, type LogItem } from "../src/core/activityLog";
 import { openState } from "../src/core/state";
 import { applyItemsToWishFile } from "../src/core/writer";
@@ -110,5 +110,20 @@ describe("derived items", () => {
     ]);
     const file = applyItemsToWishFile("", [{ id: wishId, kind: "wish.add", file: wishesFile, text: "✅ Show a checkmark" }], { source: meeting }).content;
     expect(derivedWishFrom(listDerivedItems(db, "alpha"), wishId, wishOf(file))).toEqual({ kind: "meeting", title: "Renamed sync" });
+  });
+
+  test("an item keeps its creator through edits: the thread or meeting, or the owner who added it in the app", () => {
+    const db = setup();
+    indexLogEvents(db, "alpha", [
+      { v: 1, eventId: "a1", type: "applied", ts: at, source: app, itemId: "td1", kind: "todo.set", file: todosFile, text: "Send the final draft" },
+      { v: 1, eventId: "a2", type: "applied", ts: at, source: app, itemId: "wish2222", kind: "wish.add", file: wishesFile, text: "Typed wish" },
+      { v: 1, eventId: "a3", type: "applied", ts: at, source: app, itemId: "wish3333", kind: "wish.set", file: wishesFile, text: "Adopted wish" },
+    ]);
+    const origin = (id: string) => itemOrigin(listDerivedItems(db, "alpha"), listUserAddedItems(db, "alpha"), id);
+    expect(origin("td1")).toEqual({ kind: "meeting", noteId: 7, title: "Weekly sync" });
+    expect(origin(wishId)).toEqual({ kind: "thread", threadId: "t-1", title: "Chat", link: "t3://thread/t-1" });
+    expect(origin("td3")).toEqual({ kind: "user" });
+    expect(origin("wish2222")).toEqual({ kind: "user" });
+    expect(origin("wish3333")).toBeNull();
   });
 });

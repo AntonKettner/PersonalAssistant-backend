@@ -1,4 +1,4 @@
-import { applySheetOperation, type SheetOperation } from "../core/sheetOperation";
+import { applySheetOperation, type Restorable, type SheetOperation } from "../core/sheetOperation";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
 import { adoptTodosText, rollbackPreAdoptionSnapshot } from "./adopt";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
@@ -27,6 +27,7 @@ export function writeTodosFile(
     beforeWriteLog?: (planned: TodoEditAppliedInfo[]) => void;
     onWriteAborted?: (planned: TodoEditAppliedInfo[]) => void;
     onApplied?: (info: TodoEditAppliedInfo[]) => void;
+    restorable?: Restorable;
   },
 ): TodosFileResult {
   let file: ReturnType<typeof readTodos>;
@@ -42,7 +43,7 @@ export function writeTodosFile(
   try {
     const adopt = options?.adopt;
     const before = typeof sent === "string" ? file.text : adoptTodosText(file.text, adopt).content;
-    const submitted = typeof sent !== "string" ? applySheetOperation(before, "todos", sent) : prepareSheetText(file.text, sent, (text) => parseTodoLines(text, "Todos file"));
+    const submitted = typeof sent !== "string" ? applySheetOperation(before, "todos", sent, options?.restorable) : prepareSheetText(file.text, sent, (text) => parseTodoLines(text, "Todos file"));
     if (submitted === file.text || submitted === before) return { ok: true, revision };
     const next = adoptTodosText(submitted, { ...adopt, before }).content;
     if (Buffer.byteLength(next) > MAX_BYTES) throw new SheetWriteError("too_large");

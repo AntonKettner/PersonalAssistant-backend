@@ -6,7 +6,7 @@
 - Every provider invocation logs token/duration telemetry to `provider_runs` (pruned by `scheduleProviderRunPruning`) and honors per-task timeouts and global daily caps.
 
 ## T3 Threads & Voice Dispatch
-- **T3 CLI wrapper (`packages/backend/src/threads/t3.ts`):** Argv-only `t3` execution, stdin text delivery, Zod JSON output, max 2 concurrent calls.
+- **T3 CLI wrapper (`packages/backend/src/threads/t3.ts`):** Argv-only `t3` execution, stdin text delivery, Zod JSON output, max 2 concurrent calls. With `PA_SANDBOX_ROOT` set (Free-Run) every T3 write (`send`, `start`, `project add`) throws `T3Error` kind `sandboxed` before spawning; thread routes answer 403 `SANDBOXED` and voice dispatch rejects everything but computer use (no webhook, no Terminal fallback). Reads keep working.
   - Distinguishes pre- vs post-submission errors (post-submission failure returns `unknown` without replay).
 - **Binding (`packages/backend/src/threads/binding.ts`):** Read-only lookup of T3 projects from T3's SQLite state DB via exact `workspace_root` matching.
 - **Thread service (`packages/backend/src/threads/service.ts`):** 30s refresh index, user categories, and pinned voice target.

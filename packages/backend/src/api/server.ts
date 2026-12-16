@@ -14,12 +14,12 @@ import {
 import { type ItemCategory, ListCategorizeRequestSchema, type ListCategorizeResponse, ListTidyRequestSchema, type ListTidyResponse } from "@pa/shared";
 import {
   ParentSuggestionActionRequestSchema, ParentSuggestionActionResponseSchema, ParentSuggestionsResponseSchema,
-  ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
+  ItemEditResponseSchema, ProjectParentRequestSchema, ProjectParentResponseSchema, TodoEditSchema, TodosResponseSchema, UsageFeaturesQuerySchema, UsageFeaturesResponseSchema, UsageRatesQuerySchema, UsageRatesResponseSchema, WishEditSchema, type TodosProject,
 } from "@pa/shared";
 import { expandHome, getConfiguredRoots, isPlainPath, normalizeLexical, withCanonicalMemo } from "@pa/shared/paths";
 import { z } from "zod";
 import { type ChatWishes } from "../automations/chatWishes";
-import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts } from "../core/activityIndex";
+import { derivedTodoFrom, getLatestStoredEventForSource, getProjectKnownIds, indexLogEvents, listDerivedItems, listInactiveMeetingTodoTexts, canRestoreRun, itemOrigin, listUserAddedItems } from "../core/activityIndex";
 import { appendLogEvents, type ActivityEvent, type LogItem } from "../core/activityLog";
 import {
   ActivityCursorError,
@@ -143,8 +143,11 @@ const HistoryQuerySchema = z.object({
 type MeetingRow = {
   note_id: number; title: string | null; note_created_at: string | null; status: NoteSyncStatus; routed_project_id: string | null;
   routed_root: string | null; note_output_path: string | null; route_source: RouteSource | null; attempts: number; last_error: string | null; updated_at: number;
+  dismissed: number;
 };
-const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, routed_root, note_output_path, route_source, attempts, last_error, updated_at`;
+// "Don't file" leaves a meeting untracked (`preexisting`); its dismissed triage item keeps it listed and fileable by hand.
+const DISMISSED = `(status = 'preexisting' AND EXISTS (SELECT 1 FROM triage_items t WHERE t.note_id = note_sync_state.note_id AND t.status = 'dismissed'))`;
+const MEETING_COLUMNS = `note_id, title, note_created_at, status, routed_project_id, routed_root, note_output_path, route_source, attempts, last_error, updated_at, ${DISMISSED} AS dismissed`;
 
 type ProjectNames = (id: string | null, root: string | null) => { name: string | null; root: string | null };
 
@@ -155,6 +158,7 @@ const toMeeting = (row: MeetingRow, project: ProjectNames): MeetingHistoryDto =>
     noteId: row.note_id, title: row.title, noteCreatedAt: row.note_created_at, status: row.status,
     routedProjectId: row.routed_project_id, projectName: name, projectRoot: root, noteOutputPath: row.note_output_path,
     routeSource: row.route_source ?? null, attempts: row.attempts, lastError: row.last_error, updatedAt: row.updated_at,
+    dismissed: row.dismissed === 1,
   };
 };
 
@@ -313,7 +317,8 @@ export function createApi(deps: ApiDeps) {
       return await work();
     } catch (error) {
       if (error instanceof ThreadsError) {
-        throw new HttpError(error.status, error.status === 404 ? "NOT_FOUND" : error.status === 409 ? "CONFLICT" : "UNAVAILABLE", error.message);
+        const code = ({ 403: "SANDBOXED", 404: "NOT_FOUND", 409: "CONFLICT", 503: "UNAVAILABLE" } as const)[error.status];
+        throw new HttpError(error.status, code, error.message);
       }
       throw error;
     }
@@ -388,7 +393,7 @@ export function createApi(deps: ApiDeps) {
       if (!entry) return "unknown_file" as const;
       const decision = classifyListWrite(entry, (rel) => watcher.registry.isFileWriteAllowed(project.projectId, rel));
       if (!decision.writable) return null;
-      return { path: decision.absPath, relPath: decision.relPath, listed: join(project.root, entry.path), policy: decision.policy, roots, freshMap };
+      return { path: decision.absPath, relPath: decision.relPath, file: entry.path, listed: join(project.root, entry.path), policy: decision.policy, roots, freshMap };
     } catch {
       return null;
     }
@@ -397,7 +402,7 @@ export function createApi(deps: ApiDeps) {
     if (info.kind === "todo.add") {
       return { id: info.itemId, kind: "todo.add", file, text: info.text, ...(info.status && info.status !== "open" ? { status: info.status } : {}), noteId: info.noteId };
     }
-    if (info.kind === "todo.delete") return { id: info.itemId, kind: "todo.delete", file, text: info.text };
+    if (info.kind === "todo.delete" || info.kind === "todo.restore") return { id: info.itemId, kind: info.kind, file, text: info.text };
     return { id: info.itemId, kind: "todo.set", file, text: info.text, done: info.done, ...(info.status ? { status: info.status } : {}) };
   }
   // Counts each raw pa marker id per listed to-do file, before parsing makes copied ids unique.
@@ -411,15 +416,18 @@ export function createApi(deps: ApiDeps) {
 
   function markDerivedTodos(project: TodosProject, rawMarkers: ReadonlyMap<string, ReadonlyMap<string, number>>): TodosProject {
     const derived = listDerivedItems(db, project.projectId);
-    if (derived.size === 0) return project;
+    const userAdded = listUserAddedItems(db, project.projectId);
+    if (derived.size === 0 && userAdded.size === 0) return project;
     // A marker copied onto a second row, in any of the project's files, is the user's doing, so no copy is marked.
     const files = new Set([project.path, ...project.items.map((item) => (item.file ? join(project.root, item.file) : project.path))]);
     const copies = (id: string) => [...files].reduce((sum, path) => sum + (rawMarkers.get(path)?.get(id) ?? 0), 0);
     return {
       ...project,
       items: project.items.map((item) => {
-        const from = copies(item.id) !== 1 ? null : derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
-        return from ? { ...item, derivedFrom: from } : item;
+        if (copies(item.id) !== 1) return item;
+        const from = derivedTodoFrom(derived, item.id, { text: item.text, note: item.note, wishIds: item.linkedWishIds, coverage: item.wishCoverage });
+        const origin = itemOrigin(derived, userAdded, item.id);
+        return { ...item, ...(from ? { derivedFrom: from } : {}), ...(origin ? { origin } : {}) };
       }),
     };
   }
@@ -541,8 +549,9 @@ export function createApi(deps: ApiDeps) {
       const query = HistoryQuerySchema.parse(Object.fromEntries(new URL(request.url).searchParams));
       const names = projectNames();
       const meetings = query.type === "dictation" ? [] : db.query<MeetingRow, [string, number, number]>(`SELECT ${MEETING_COLUMNS}
-        FROM note_sync_state WHERE status != 'preexisting' AND (?1 = '' OR instr(lower(COALESCE(title, '')), lower(?1)) > 0)
-        ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset).map((row) => toMeeting(row, names));
+        FROM note_sync_state WHERE (status != 'preexisting' OR ${DISMISSED}) AND (?1 = '' OR instr(lower(COALESCE(title, '')), lower(?1)) > 0)
+        ORDER BY updated_at DESC, note_id DESC LIMIT ?2 OFFSET ?3`).all(query.q, query.limit, query.offset)
+        .map((row) => ({ ...toMeeting(row, names), waiting: watcher.waiting(row.note_id) }));
       return json(HistoryResponseSchema.parse({ dictations: [], meetings }));
     }],
     ["GET", /^\/api\/meetings\/projects$/, () => json(MeetingsProjectsResponseSchema.parse({
@@ -624,7 +633,7 @@ export function createApi(deps: ApiDeps) {
     ["POST", /^\/api\/meetings\/(\d+)\/retry$/, async (_request, [id]) => {
       const status = await watcher.retry(noteIdParam(id));
       if (status === undefined) throw new HttpError(404, "NOT_FOUND", "Unknown meeting");
-      return json({ status });
+      return json({ status, filingOff: !settings.get().config.openwhispr.enabled });
     }],
     ["POST", /^\/api\/meetings\/(\d+)\/reassign$/, async (request, [id], server) => {
       const noteId = noteIdParam(id);
@@ -797,6 +806,8 @@ export function createApi(deps: ApiDeps) {
       const snoozeOnly = edit.type === "set" && (edit.snoozedUntil !== undefined || edit.category !== undefined) && edit.done === undefined
         && edit.status === undefined && edit.text === undefined && edit.note === undefined
         && edit.linkedWishIds === undefined && edit.wishCoverage === undefined;
+      let addedId: string | undefined;
+      let addedFile: string | undefined;
       const result = await watcher.locks.withProject(project.projectId, () => {
         const checkWritable = () => {
           const target = todoWriteTarget(project, requestedFile);
@@ -856,6 +867,7 @@ export function createApi(deps: ApiDeps) {
         let pendingStoredEventId: string | undefined;
         const ts = new Date().toISOString();
         const source = { kind: "app" as const, session, occurredAt: ts };
+        addedFile = resolved.file;
         return writeTodoEdit(
           resolved.path,
           resolved.listed,
@@ -905,6 +917,7 @@ export function createApi(deps: ApiDeps) {
               indexLogEvents(db, project.projectId, [skippedEvent]);
             },
             onApplied: (info) => {
+              if (info.kind === "todo.add") addedId = info.itemId;
               const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
               const appliedEvent: ActivityEvent = {
                 v: 1,
@@ -919,6 +932,7 @@ export function createApi(deps: ApiDeps) {
                 file: resolved.relPath,
                 text: info.text,
                 ...(status !== undefined ? { status } : {}),
+                ...(info.run ? { run: info.run } : {}),
               };
               appendLogEvents(project.root, project.projectId, resolved.roots, [appliedEvent], homeDir);
               indexLogEvents(db, project.projectId, [appliedEvent]);
@@ -927,7 +941,7 @@ export function createApi(deps: ApiDeps) {
         );
       });
       if (result === "ok" && snoozeOnly) events.workChanged(["todos"]);
-      if (result === "ok") return json({ ok: true });
+      if (result === "ok") return json(ItemEditResponseSchema.parse(addedId ? { ok: true, itemId: addedId, file: addedFile } : { ok: true }));
       return json({ error: result }, result === "unsupported" ? 422 : 409);
     }],
     ["POST", /^\/api\/todos\/file$/, async (request) => {
@@ -969,6 +983,7 @@ export function createApi(deps: ApiDeps) {
               }
               : {}),
             snapshots: revisionSnapshots,
+            restorable: (id, run) => canRestoreRun(db, project.projectId, id, resolved.relPath, run),
             adopt: {
               projectRoot: project.root, projectId: project.projectId, allowedRoots: resolved.roots, relPath: resolved.relPath, homeDir,
               existingIds: getProjectKnownIds(db, project.projectId),
@@ -991,7 +1006,7 @@ export function createApi(deps: ApiDeps) {
                 const status = info.status ?? (info.done !== undefined ? (info.done ? "done" : "open") : undefined);
                 return {
                   v: 1, eventId: crypto.randomUUID(), type: "applied", ts, storedEventId: info.kind === "todo.meta" ? undefined : storedEventId, source, changes: info.changes, relatedWishIds: info.relatedWishIds,
-                  itemId: info.itemId, kind: info.kind, file: resolved.relPath, text: info.text, ...(status !== undefined ? { status } : {}),
+                  itemId: info.itemId, kind: info.kind, file: resolved.relPath, text: info.text, ...(status !== undefined ? { status } : {}), ...(info.run ? { run: info.run } : {}),
                 };
               }));
             },
@@ -1073,10 +1088,11 @@ export function createApi(deps: ApiDeps) {
       const { root, session, revision, edit } = ChatWishEditSchema.parse(await readJson(request));
       const registryEntry = watcher.registry.list(true).find((entry) => sameRoot(entry.root, root));
       const lockKey = registryEntry ? registryEntry.id : `root:${root}`;
-      const result = await watcher.locks.withProject(lockKey, () => automation.editWish(root, session, revision, edit));
+      let itemId: string | undefined;
+      const result = await watcher.locks.withProject(lockKey, () => automation.editWish(root, session, revision, edit, (id) => { itemId = id; }));
       if (result === "ok") {
         events.workChanged(["wishes", "todos"]);
-        return json({ ok: true });
+        return json(ItemEditResponseSchema.parse({ ok: true, itemId }));
       }
       return json({ error: result }, result === "unknown_root" ? 404 : result === "unsupported" ? 422 : 409);
     }],

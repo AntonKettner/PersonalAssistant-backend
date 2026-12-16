@@ -106,6 +106,33 @@ export function resolveRuntimeDirs(env: Record<string, string | undefined> = pro
 
 export type RuntimeDirs = ReturnType<typeof resolveRuntimeDirs>;
 
+export class SandboxViolationError extends Error {}
+
+let sandboxMemo: { key: string; roots: string[] } | undefined;
+
+// A sandboxed backend (PA_SANDBOX_ROOT set) may only touch its sandbox, state and config dirs; null means unrestricted.
+export function sandboxRoots(env: Record<string, string | undefined> = process.env): string[] | null {
+  const root = env.PA_SANDBOX_ROOT;
+  if (root === undefined) return null;
+  const { configDir, stateDir } = resolveRuntimeDirs(env);
+  const key = `${root}\0${configDir}\0${stateDir}`;
+  if (sandboxMemo?.key !== key) {
+    const dirs = path.isAbsolute(root) ? [root, configDir, stateDir] : [];
+    sandboxMemo = { key, roots: dirs.flatMap((dir) => tryCanonicalizePath(dir) ?? []) };
+  }
+  return sandboxMemo.roots;
+}
+
+// Throws unless the path is inside the sandbox; a no-op without PA_SANDBOX_ROOT.
+export function assertSandboxed(targetPath: string, env: Record<string, string | undefined> = process.env): void {
+  const roots = sandboxRoots(env);
+  if (roots === null) return;
+  const real = tryCanonicalizePath(targetPath);
+  if (!real || !roots.some((root) => isExactWithin(real, root))) {
+    throw new SandboxViolationError(`Path '${targetPath}' is outside the sandbox`);
+  }
+}
+
 // Pure lexical containment check without consulting the filesystem.
 export function isLexicallyWithinRoot(
   candidatePath: string,
@@ -225,6 +252,7 @@ export function assertConfinedPath(
   if (!isExactWithin(canonicalCandidate, canonicalRoute)) {
     throw new Error(`Path '${candidatePath}' escapes route root '${routeRoot}'`);
   }
+  assertSandboxed(canonicalCandidate);
   return canonicalCandidate;
 }
 

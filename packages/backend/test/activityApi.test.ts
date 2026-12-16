@@ -395,6 +395,23 @@ test("item history scopes actual writes to one project and kind, newest first", 
   expect(api.itemHistory(join(alpha, "child"), "todo", "x")).toEqual([]);
 });
 
+test("the first page's total counts exactly the groups the list returns", () => {
+  const { db, api } = makeEnv();
+  const ts = "2026-12-10T00:00:00Z";
+  const base = { v: 1, ts, source: { kind: "app", occurredAt: ts }, itemId: "x", file: "tasks.md" } as const;
+  indexLogEvents(db, "alpha", [
+    { ...base, eventId: "first", type: "applied", kind: "todo.add", text: "First" },
+    { ...base, eventId: "other", type: "applied", kind: "wish.set" },
+    { ...base, eventId: "skip", type: "skipped", kind: "todo.set", reason: "write_aborted" },
+    { ...base, eventId: "undo", type: "undone", itemKind: "todo.done", restoredStatus: "open" },
+  ]);
+  const all = api.listActivity({ limit: 200 });
+  // The undone row names no list kind, so neither the list nor the total has it.
+  expect(all.groups.map((g) => g.id)).toEqual(["other", "first"]);
+  expect(all).toMatchObject({ total: 2, byProject: { alpha: { count: 2, latest: ts } } });
+  expect(api.listActivity({ projectIds: ["nobody"] })).toMatchObject({ total: 0, byProject: {} });
+});
+
 test("metadata paginates beside its creator without taking ownership or blocking either Undo check", async () => {
   const { writer, api, alpha, db } = makeEnv();
   const file = ".todos/README.md";
@@ -415,7 +432,9 @@ test("metadata paginates beside its creator without taking ownership or blocking
   const first = api.listActivity({ limit: 1 });
   expect(first.groups[0]).toMatchObject({ source: { kind: "agent" }, items: [{ canUndo: false, itemId: "kept" }] });
   expect(first.hasMore).toBe(true);
+  expect(first).toMatchObject({ total: 2, byProject: { alpha: { count: 2, latest: ts } } });
   const second = api.listActivity({ limit: 1, cursor: first.nextCursor! });
+  expect(second.total).toBeUndefined();
   expect(second.groups[0]?.items[0]).toMatchObject({ canUndo: true, itemId: "kept" });
   expect(second.hasMore).toBe(false);
   expect(getIndexedItem(db, "alpha", "kept")).toEqual(original);
@@ -534,4 +553,33 @@ test("several sub-points retain their own text without attributing the batch del
   const edits = api.itemHistory(alpha, "wish", id);
   expect(edits.map(e => e.text).sort()).toEqual(["Existing", "New"]);
   expect(edits.some(e => e.changes?.length)).toBe(false);
+});
+
+test("Undo of a delete revives the item with its original owner and clears its tombstone", () => {
+  const { db } = makeEnv();
+  const ts = "2026-12-10T00:00:00Z";
+  const thread = { kind: "thread", threadId: "th1", occurredAt: ts } as const;
+  const app = { kind: "app", session: "s", occurredAt: ts } as const;
+  const run = ["- [ ] Ship it <!-- pa id=todo0001 -->"];
+  const tombstoned = (id: string) => db.query("SELECT 1 FROM item_tombstones WHERE project_id = 'alpha' AND item_id = ?").get(id) !== null;
+  indexLogEvents(db, "alpha", [
+    { v: 1, eventId: "made", type: "stored", ts, source: thread, items: [
+      { id: "todo0001", kind: "todo.add", file: "tasks.md", text: "Ship it", quote: "ship it" },
+      { id: "wish0001", kind: "wish.add", file: "wishes.md", text: "Faster", quote: "faster" },
+    ] },
+    { v: 1, eventId: "del-t", type: "applied", ts, source: app, itemId: "todo0001", kind: "todo.delete", file: "tasks.md", text: "Ship it", run },
+    { v: 1, eventId: "del-w", type: "undone", ts, source: app, itemId: "wish0001", itemKind: "wish", file: "wishes.md", reason: "deleted_by_user", run },
+  ]);
+  for (const id of ["todo0001", "wish0001"]) {
+    expect(getIndexedItem(db, "alpha", id)?.deleted).toBe(true);
+    expect(tombstoned(id)).toBe(true);
+  }
+  indexLogEvents(db, "alpha", [
+    { v: 1, eventId: "back-t", type: "applied", ts, source: app, itemId: "todo0001", kind: "todo.restore", file: "tasks.md", text: "Ship it" },
+    { v: 1, eventId: "back-w", type: "applied", ts, source: app, itemId: "wish0001", kind: "wish.restore", file: "wishes.md", text: "Faster" },
+  ]);
+  for (const id of ["todo0001", "wish0001"]) {
+    expect(getIndexedItem(db, "alpha", id)).toMatchObject({ deleted: false, sourceKind: "thread", sourceId: "th1", ownerEventId: "made" });
+    expect(tombstoned(id)).toBe(false);
+  }
 });

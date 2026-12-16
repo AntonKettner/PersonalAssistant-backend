@@ -147,8 +147,13 @@ describe("pa.sock API", () => {
     expect(afterTick).toMatch(/^- \[x\] Ship it <!-- pa id=[0-9a-f]{8} n=7 -->\n$/);
     const stale = await send({ edit: { type: "add", text: "Next" } });
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
-    expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Next" } })).json()).toEqual({ ok: true });
+    const next = await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Next" } })).json();
+    expect(next).toEqual({ ok: true, itemId: expect.stringMatching(/^[0-9a-f]{8}$/), file: ".todos/README.md" });
+    expect(readFileSync(file, "utf8")).toContain(`- [ ] Next <!-- pa id=${next.itemId} -->`);
     expect(readFileSync(file, "utf8")).toMatch(/^- \[x\] Ship it <!-- pa id=[0-9a-f]{8} n=7 -->\n- \[ \] Next <!-- pa id=[0-9a-f]{8} -->\n$/);
+    expect(await (await send({ revision: (await list()).projects[0]!.revision, edit: { type: "add", text: "Filed", category: "infra" } })).json()).toMatchObject({ ok: true, file: ".todos/README.md" });
+    expect(readFileSync(file, "utf8")).toMatch(/\n- \[ \] Filed <!-- pa id=[0-9a-f]{8} cat=infra -->\n$/);
+    expect((await send({ edit: { type: "add", text: "x", category: "nope" } })).status).toBe(400);
     expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(200);
     expect((await h.send("POST", "/api/todos/edit/end", { session })).status).toBe(200);
     expect((await h.send("POST", "/api/todos/edit/touch", { session })).status).toBe(409);
@@ -276,7 +281,8 @@ describe("pa.sock API", () => {
     expect(await stale.json()).toEqual({ error: "stale" });
     const added = await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision, edit: { type: "add", sectionLine: null, status: "partly", text: "by hand" } });
     expect(added.status).toBe(200);
-    expect(readFileSync(join(dir, WISHES_FILE), "utf8")).toMatch(/- 🟡 by hand <!-- pa id=[0-9a-f]{8} -->\n/);
+    const { itemId } = await added.json();
+    expect(readFileSync(join(dir, WISHES_FILE), "utf8")).toContain(`- 🟡 by hand <!-- pa id=${itemId} -->\n`);
     expect((await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "set", line: 1, textMd: "nope", status: "done" } })).status).toBe(409);
     expect((await h.send("POST", `${path}/wishes`, { root: h.alpha, session: "session-1", revision: null, edit: { type: "add", sectionLine: null, status: "bad", text: "x" } })).status).toBe(400);
     expect(await (await h.call(path)).json()).toMatchObject({ projects: [{ editing: true, manual: false }] });
@@ -489,6 +495,8 @@ describe("pa.sock API", () => {
     const next = { version: 1, roots: { privat: h.root }, self_label: "Tester" };
     const put = await h.send("PUT", "/api/config", next);
     expect(((await put.json()) as { config: { self_label: string } }).config.self_label).toBe("Tester");
+    // The app's pa-self-label reads the owner's label from here.
+    expect(((await (await h.call("/api/config")).json()) as { config: { self_label: string } }).config.self_label).toBe("Tester");
     while (!text.includes("config.updated")) text += decoder.decode((await reader.read()).value);
     expect(text).toContain(`data: ${JSON.stringify({ type: "config.updated" })}\n\n`);
     expect(readFileSync(h.configPath, "utf8")).toContain("self_label: Tester");
@@ -525,6 +533,11 @@ describe("pa.sock API", () => {
     const history = HistoryResponseSchema.parse(await (await h.call("/api/history")).json());
     expect(history).toMatchObject({ dictations: [] });
     expect(history.meetings.map(({ noteId }) => noteId)).toEqual([4, 2, 3]);
+    expect(history.meetings.map(({ waiting }) => waiting)).toEqual([null, null, null]);
+    await h.settings.patchConfig((raw) => ({ ...raw, openwhispr: { ...(raw.openwhispr as object), enabled: false } }));
+    const paused = HistoryResponseSchema.parse(await (await h.call("/api/history")).json());
+    expect(paused.meetings.map(({ waiting }) => waiting?.reason ?? null)).toEqual([null, null, "paused"]);
+    await h.settings.patchConfig((raw) => ({ ...raw, openwhispr: { ...(raw.openwhispr as object), enabled: true } }));
     const filtered = HistoryResponseSchema.parse(await (await h.call("/api/history?q=plan&limit=5")).json());
     expect(filtered.meetings.map(({ noteId }) => noteId)).toEqual([2]);
     expect((await (await h.call("/api/history?type=dictation")).json())).toEqual({ dictations: [], meetings: [] });
@@ -549,6 +562,15 @@ describe("pa.sock API", () => {
     const detail = MeetingDetailResponseSchema.parse(await (await h.call("/api/meetings/5")).json());
     expect(detail.meeting).toMatchObject({ projectName: "gone_project", projectRoot: gone, noteOutputPath: note });
     expect(detail.noteMarkdown).toBe("# Discovered\n");
+  });
+
+  test("a meeting retry says when filing is off, so the app can explain why nothing happened", async () => {
+    const h = harness();
+    h.db.run(`INSERT INTO note_sync_state (note_id, status, transcript_sha256, last_seen_change_at, last_error, updated_at)
+      VALUES (8, 'failed', 'sha', 1, 'unavailable', 1)`);
+    expect(await (await h.call("/api/meetings/8/retry", { method: "POST" })).json()).toEqual({ status: "failed", filingOff: false });
+    await h.settings.patchConfig((raw) => ({ ...raw, openwhispr: { ...(raw.openwhispr as object), enabled: false } }));
+    expect(await (await h.call("/api/meetings/8/retry", { method: "POST" })).json()).toEqual({ status: "failed", filingOff: true });
   });
 
   test("meetings and triage routes validate input and map unknown ids to 404", async () => {
@@ -608,8 +630,10 @@ describe("pa.sock API", () => {
       root: h.alpha, revision, session, edit: { type: "add", text: "Document the release checks", noteId },
     });
     await expectError(await add(0), 400, "VALIDATION_ERROR");
-    expect((await add(42)).status).toBe(200);
+    const created = await add(42);
+    expect(created.status).toBe(200);
     const added = (await readProject()).items.find((item) => item.text === "Document the release checks");
+    expect(await created.json()).toEqual({ ok: true, itemId: added!.id, file: ".todos/release.md" });
     expect(added).toMatchObject({ done: false, source: { noteId: 42, title: "Release planning", createdAt: "2026-12-01T10:00:00Z" } });
     addedId = added!.id;
     expect(readFileSync(todoFile, "utf8")).toContain(`- [ ] Document the release checks <!-- pa id=${addedId} n=42 -->`);
@@ -1057,6 +1081,49 @@ describe("whole-file sheet writes", () => {
     const stale = await send({ text: `${text}- ⬜ second\n` });
     expect([stale.status, await stale.json()]).toEqual([409, { error: "stale" }]);
     expect(h.changed).toEqual([["wishes", "todos"]]);
+  });
+
+  test("Undo of a delete puts back only the deleted run with its marker, once, and never a marker that was not deleted", async () => {
+    const h = harness({ complete: async () => { throw new Error("no merge"); }, discoveryFails: () => false });
+    const root = realpathSync(h.alpha);
+    mkdirSync(join(h.alpha, ".todos"));
+    const file = join(h.alpha, ".todos", "README.md");
+    writeFileSync(file, "- [ ] Keep <!-- pa id=keep0001 -->\n- [ ] Gone <!-- pa id=gone0001 -->\n  - Note: sub\n- [ ] Next <!-- pa id=next0001 -->\n");
+    const revision = async () => ((await (await h.call("/api/todos")).json()) as { projects: { revision: string }[] }).projects[0]!.revision;
+    const session = "restore-todos-1";
+    expect((await h.send("POST", "/api/todos/edit/begin", { session })).status).toBe(200);
+    const gone = await h.send("POST", "/api/todos/items", { root, session, revision: await revision(), edit: { type: "delete", line: 2, current: "Gone" } });
+    expect([gone.status, await gone.json()]).toEqual([200, { ok: true }]);
+    expect(readFileSync(file, "utf8")).toBe("- [ ] Keep <!-- pa id=keep0001 -->\n- [ ] Next <!-- pa id=next0001 -->\n");
+    const restore = async (run: string[], at = 1) =>
+      h.send("POST", "/api/todos/file", { root, session, revision: await revision(), text: { action: "restore", at, run } });
+    const forged = await restore(["- [ ] Forged <!-- pa id=fake0001 -->"]);
+    expect([forged.status, await forged.json()]).toEqual([422, { error: "unsupported", reason: "new_marker" }]);
+    for (const run of [["- [x] Other words <!-- pa id=gone0001 -->", "  - Note: sub"], ["- [ ] Gone <!-- pa id=gone0001 -->"]]) {
+      expect((await restore(run)).status).toBe(422);
+    }
+    expect((await restore(["- [ ] Gone <!-- pa id=gone0001 -->", "  - Note: sub"])).status).toBe(200);
+    expect(readFileSync(file, "utf8")).toBe("- [ ] Keep <!-- pa id=keep0001 -->\n- [ ] Gone <!-- pa id=gone0001 -->\n  - Note: sub\n- [ ] Next <!-- pa id=next0001 -->\n");
+    const twice = await restore(["- [ ] Gone <!-- pa id=gone0001 -->"], 0);
+    expect(twice.status).toBe(422);
+
+    const wishes = "# Chat wishes\n\n## Wishes\n\n- ⬜ Keep <!-- pa id=wkep0001 -->\n- ⬜ Gone <!-- pa id=wgon0001 -->\n";
+    mkdirSync(join(h.alpha, WISHES_DIR));
+    writeFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), wishes);
+    const wishRevision = async () => ((await (await h.call("/api/chat-wishes")).json()) as { projects: { root: string; list: { revision: string } }[] })
+      .projects.find((project) => project.root === root)!.list.revision;
+    expect((await h.send("POST", "/api/chat-wishes/edit/begin", { root, session })).status).toBe(200);
+    const deleted = await h.send("POST", "/api/chat-wishes/wishes", { root, session, revision: await wishRevision(), edit: { type: "delete", line: 6, textMd: "Gone" } });
+    expect(deleted.status).toBe(200);
+    expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).not.toContain("wgon0001");
+    const forgedWish = await h.send("POST", "/api/chat-wishes/file", { root, session, revision: await wishRevision(), text: { action: "restore", at: 5, run: ["- ✅ Done already <!-- pa id=wgon0001 -->"] } });
+    expect(forgedWish.status).toBe(422);
+    const back = await h.send("POST", "/api/chat-wishes/file", { root, session, revision: await wishRevision(), text: { action: "restore", at: 5, run: ["- ⬜ Gone <!-- pa id=wgon0001 -->"] } });
+    expect(back.status).toBe(200);
+    expect(readFileSync(join(h.alpha, WISHES_DIR, WISHES_FILE), "utf8")).toBe(wishes);
+    const restores = h.db.query<{ item_id: string; item_kind: string }, []>(
+      "SELECT item_id, item_kind FROM activity_events WHERE type = 'applied' AND item_kind LIKE '%.restore' ORDER BY rowid").all();
+    expect(restores).toEqual([{ item_id: "gone0001", item_kind: "todo.restore" }, { item_id: "wgon0001", item_kind: "wish.restore" }]);
   });
 
   test("list tidy is a dry run: it proposes a diff, writes nothing, and the proposal saves through the guarded sheet write", async () => {

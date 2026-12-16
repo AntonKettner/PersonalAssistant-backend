@@ -7,7 +7,10 @@ export const T3_WRITE_TIMEOUT_MS = 10_000;
 const NOT_RUNNING = /No running T3 Code server|not running/i;
 const UNREACHABLE = /unreachable|disconnect|ECONNRESET|socket hang up|closed/i;
 
-export type T3FailureKind = "unavailable" | "not_running" | "failed" | "timeout" | "malformed";
+export type T3FailureKind = "unavailable" | "not_running" | "failed" | "timeout" | "malformed" | "sandboxed";
+export const SANDBOX_T3_MESSAGE = "This is a Free-Run sandbox: it never changes T3 Code";
+// A sandboxed backend (Free-Run) only reads T3; every write is refused before a process starts.
+export const t3WritesBlocked = (env: Record<string, string | undefined> = process.env) => env.PA_SANDBOX_ROOT !== undefined;
 
 // `submitted` is true once the message may have reached T3 (timeouts, disconnects and malformed acks after the write).
 export class T3Error extends Error {
@@ -88,6 +91,10 @@ export function createT3Cli(options: {
     });
   }
 
+  function assertWritable() {
+    if (t3WritesBlocked()) throw new T3Error("sandboxed", false, SANDBOX_T3_MESSAGE);
+  }
+
   function parse<T>(schema: z.ZodType<T>, result: RunResult, submitting: boolean): T {
     if (result.aborted) throw new T3Error("timeout", submitting, "T3 did not answer in time");
     if (result.code !== 0) {
@@ -115,9 +122,11 @@ export function createT3Cli(options: {
       return parse(T3ThreadShowSchema, await run(["thread", "show", threadId, "--messages", String(messages), "--json"], undefined, readTimeout, signal), false);
     },
     async send(threadId: string, text: string, signal?: AbortSignal, timeoutMs = T3_WRITE_TIMEOUT_MS) {
+      assertWritable();
       return parse(T3SendAckSchema, await run(["thread", "send", threadId, "-", "--json"], text, timeoutMs, signal), true);
     },
     async start(projectId: string, text: string, signal?: AbortSignal, timeoutMs = T3_WRITE_TIMEOUT_MS) {
+      assertWritable();
       const pick = options.model?.();
       const provider = pick?.t3_provider ?? DEFAULT_T3_PROVIDER;
       const model = pick?.t3_model ?? DEFAULT_T3_MODEL;
@@ -125,6 +134,7 @@ export function createT3Cli(options: {
       return parse(T3StartAckSchema, await run(args, text, timeoutMs, signal), true);
     },
     async addProject(root: string, signal?: AbortSignal): Promise<void> {
+      assertWritable();
       const result = await run(["project", "add", root], undefined, readTimeout, signal);
       if (result.aborted) throw new T3Error("timeout", false, "T3 did not answer in time");
       if (result.code !== 0) throw new T3Error(NOT_RUNNING.test(result.stderr) ? "not_running" : "failed", false, "t3 project add failed");

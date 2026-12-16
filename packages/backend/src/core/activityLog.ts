@@ -98,6 +98,12 @@ export const LogItemSchema = z.discriminatedUnion("kind", [
   }),
   z.object({
     id: z.string().min(1),
+    kind: z.literal("todo.restore"),
+    file: z.string().min(1),
+    text: z.string().optional(),
+  }),
+  z.object({
+    id: z.string().min(1),
     kind: z.literal("wish.add"),
     file: z.string().min(1),
     heading: z.string().nullable().optional(),
@@ -180,6 +186,7 @@ export const AppliedEventSchema = z.object({
   file: z.string().min(1),
   text: z.string().optional(),
   status: z.string().optional(),
+  run: z.array(z.string()).optional(),
   migrated: z.boolean().optional(),
 });
 
@@ -213,6 +220,7 @@ export const UndoneEventSchema = z.object({
   file: z.string().optional(),
   reason: z.string().optional(),
   normalizedQuote: z.string().optional(),
+  run: z.array(z.string()).optional(),
 });
 
 export const ActivityEventSchema = z.discriminatedUnion("type", [

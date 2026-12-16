@@ -879,6 +879,41 @@ describe("MTG-11: route_source provenance and POST /api/meetings/:id/reassign", 
     }
   });
 
+  test("a meeting the user chose not to file stays listed as dismissed and can still be filed by hand", async () => {
+    const h = makeHarness();
+    h.addNote(3, { title: "Ambiguous Sync" });
+    h.setHandler((task) => {
+      if (task === "classification") {
+        return {
+          project_id: "alpha",
+          confidence: 0.3,
+          slug: "ambiguous",
+          participants: [],
+          one_line_summary: "Ambiguous",
+          candidate_project_ids: ["alpha", "beta"],
+          suggested_new_folder_slug: "ambiguous",
+          reason: "Unclear",
+        };
+      }
+      return { summary_md: "## Summary\nFiled later.", items: [] } satisfies MeetingExtraction;
+    });
+    expect((await h.watcher.sync({ dryRun: false, noteId: 3, forceResync: false })).triage).toEqual([3]);
+    const pending = h.db.query<{ id: string }, [number]>("SELECT id FROM triage_items WHERE note_id = ? AND status = 'pending'").get(3)!;
+    await applyTriage({ watcher: h.watcher, settings: h.settings, id: pending.id, input: { action: "dismiss" }, homeDir: h.root });
+
+    const detail = async () => MeetingDetailResponseSchema.parse(await (await h.call("/api/meetings/3")).json()).meeting;
+    expect(await detail()).toMatchObject({ status: "preexisting", dismissed: true, routedProjectId: null });
+    const history = HistoryResponseSchema.parse(await (await h.call("/api/history?type=meeting")).json());
+    expect(history.meetings.map((m) => [m.noteId, m.dismissed])).toEqual([[3, true]]);
+
+    const res = await h.send("POST", "/api/meetings/3/reassign", { action: "assign", projectId: "beta" });
+    expect(res.status).toBe(200);
+    expect(MeetingReassignResponseSchema.parse(await res.json()).meeting).toMatchObject({
+      status: "done", routedProjectId: "beta", routeSource: "user", dismissed: false,
+    });
+    expect(await detail()).toMatchObject({ status: "done", dismissed: false });
+  });
+
   test("reassigning a review_new_project meeting to another project tears down the auto-created project cleanly even with an empty .personal-assistant/wishes.md", async () => {
     const h = makeHarness();
     h.addNote(1, { title: "Auto Created Topic" });

@@ -3,6 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeTodosFile } from "../src/todos/todosFile";
+import { applyItemsToTodoFile } from "../src/core/writer";
 import { adoptTodosText } from "../src/todos/adopt";
 import { listTodos, parseTodos, readTodos, todosRevision } from "../src/todos/todos";
 import { applyTodoEdit, createRevisionSnapshots, createTodoSessions, listsAsEdited, TodoEditError, writeTodoEdit } from "../src/todos/todosEdit";
@@ -70,6 +71,31 @@ describe("todo edits", () => {
 
   test("deletes only the task line", () => {
     expect(applyTodoEdit(file, { type: "delete", line: 5, current: "Written by hand" })).toBe(file.replace("- [ ] Written by hand\n", ""));
+  });
+
+  test("an add after a to-do goes right after it (and its sub-points), in its section", () => {
+    const sections = ["### Travel", "- [ ] Pack bag", "  - [ ] socks", "- [ ] Book train", "", "### Hotel", "- [ ] Call hotel", ""].join("\n");
+    const added = applyTodoEdit(sections, { type: "add", text: "Buy adapter plug", after: { line: 2, current: "Pack bag" } });
+    expect(added.split("\n").slice(1, 5)).toEqual(["- [ ] Pack bag", "  - [ ] socks", "- [ ] Buy adapter plug", "- [ ] Book train"]);
+    expect(listsAsEdited(sections, added, { type: "add", text: "Buy adapter plug", after: { line: 2, current: "Pack bag" } })).toBe(true);
+    expect(listsAsEdited(sections, applyTodoEdit(sections, { type: "add", text: "Buy adapter plug" }), { type: "add", text: "Buy adapter plug", after: { line: 2, current: "Pack bag" } })).toBe(false);
+    expect(code(() => applyTodoEdit(sections, { type: "add", text: "X", after: { line: 2, current: "Book train" } }))).toBe("stale");
+    const dir = mkdtempSync(join(tmpdir(), "todo-after-"));
+    const path = join(dir, "TODOS.md");
+    writeFileSync(path, sections);
+    const applied: string[] = [];
+    expect(writeTodoEdit(path, path, todosRevision(path, sections), { type: "add", text: "Buy adapter plug", category: "app", after: { line: 2, current: "Pack bag" } }, () => {}, { onApplied: (info) => applied.push(info.text) })).toBe("ok");
+    expect(readFileSync(path, "utf8").split("\n")[3]).toMatch(/^- \[ \] Buy adapter plug <!-- pa id=\w+ cat=app -->$/);
+    expect(applied).toEqual(["Buy adapter plug"]);
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("an add after a sub-point goes right after it, before its later siblings", () => {
+    const nested = ["- [ ] Pack bag", "  - [ ] socks", "  - [ ] shoes", "- [ ] Book train", ""].join("\n");
+    const edit = { type: "add", text: "Charger", after: { line: 2, current: "socks" } } as const;
+    const added = applyTodoEdit(nested, edit);
+    expect(added.split("\n").slice(0, 4)).toEqual(["- [ ] Pack bag", "  - [ ] socks", "  - [ ] Charger", "  - [ ] shoes"]);
+    expect(listsAsEdited(nested, added, edit)).toBe(true);
   });
 
   test("adds after the last task outside fences, or starts a list", () => {
@@ -385,6 +411,14 @@ describe("category marker token", () => {
     expect(listsAsEdited(marked, next, edit)).toBe(true);
   });
 
+  test("an add carries its category in a new marker", () => {
+    const edit = { type: "add", text: "New one", category: "people" } as const;
+    const next = applyTodoEdit(marked, edit);
+    expect(next).toMatch(/\n- \[ \] New one <!-- pa id=[0-9a-f]{8} cat=people -->\n$/);
+    expect(listsAsEdited(marked, next, edit)).toBe(true);
+    expect(applyTodoEdit(marked, { type: "add", text: "New one", category: null })).toBe(`${marked}- [ ] New one\n`);
+  });
+
   test("a heading keeps a trailing # and inner underscores, and drops closing #s and edge emphasis", () => {
     const text = "## C#\n- [ ] A\n## **snake_case cleanup** ##\n- [ ] B\n";
     expect(parseTodos(text, () => null).map((item) => item.heading)).toEqual(["C#", "snake_case cleanup"]);
@@ -505,4 +539,33 @@ test("sheet and board edits use the same history eligibility and file ownership"
       else expect(ids).toEqual(current === "Kept" ? ["kept1111"] : []);
     }
   }
+});
+
+test("user-made ###/#### headings survive a sheet save, the list read, a status edit and a new to-do for their section", () => {
+  const dir = tempDir("pa-todo-headings-");
+  const path = join(dir, "todos.md");
+  writeFileSync(path, "# Todos\n\n## Server\n\n- [ ] Rotate keys <!-- pa id=keys1111 -->\n- [ ] Patch kernel\n");
+  const sheet = [
+    "# Todos", "", "## Server", "", "- [ ] Rotate keys <!-- pa id=keys1111 -->", "",
+    "### Backups", "", "- [ ] Patch kernel", "- [ ] Test restore", "",
+    "#### Offsite", "", "- [/] Rent storage", "", "## Home", "", "- [ ] Fix sink", "",
+  ].join("\n");
+  const headings = (text: string) => text.split("\n").filter((line) => /^#{1,6} /.test(line));
+  const unstamped = (text: string) => text.replace(/ <!-- pa id=[a-f0-9]{8} -->/g, "");
+  expect(writeTodosFile(path, path, todosRevision(path, readFileSync(path, "utf8")), sheet, () => {}).ok).toBe(true);
+  const saved = readFileSync(path, "utf8");
+  expect(unstamped(saved)).toBe(sheet);
+  expect(parseTodos(saved, () => null).map(({ text, heading }) => [text, heading])).toEqual([
+    ["Rotate keys", "Server"], ["Patch kernel", "Backups"], ["Test restore", "Backups"], ["Rent storage", "Offsite"], ["Fix sink", "Home"],
+  ]);
+
+  const restore = parseTodos(saved, () => null).find((item) => item.text === "Test restore")!;
+  expect(writeTodoEdit(path, path, todosRevision(path, saved), { type: "set", line: restore.line, current: "Test restore", done: true }, () => {})).toBe("ok");
+  const edited = readFileSync(path, "utf8");
+  expect(headings(edited)).toEqual(headings(sheet));
+  expect(unstamped(edited)).toBe(sheet.replace("- [ ] Test restore", "- [x] Test restore"));
+
+  const added = applyItemsToTodoFile(edited, [{ id: "new11111", kind: "todo.add", file: "todos.md", text: "Check backup logs", heading: "Backups" }]);
+  expect(unstamped(added.content)).toBe(unstamped(edited).replace("- [x] Test restore\n", "- [x] Test restore\n- [ ] Check backup logs <!-- pa id=new11111 -->\n"));
+  expect(parseTodos(added.content, () => null).find((item) => item.text === "Check backup logs")?.heading).toBe("Backups");
 });

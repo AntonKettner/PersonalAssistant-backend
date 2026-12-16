@@ -25,6 +25,7 @@
 
 ## Triage (Attach, New Project, Dismiss)
 - **Core logic (`packages/backend/src/core/triage.ts`):** Plain function handling `attach`, `new_project`, and `dismiss`.
+  - `dismiss` of a `choose_project` item sets the note back to `preexisting` (untracked); the meeting DTO's `dismissed` (a `preexisting` note with a dismissed triage item, `DISMISSED` in `packages/backend/src/api/server.ts`) keeps it in `GET /api/history`, and `POST /api/meetings/:id/reassign` `assign`/`create_project` still files it.
   - Validates the source OpenWhispr note exists before scaffolding.
   - Preserves exact-byte `.personal-assistant/config.yaml`, hash-verified backups, and `.personal-assistant/log/*.jsonl` on auto-project cleanup.
   - Serializes route/registry changes through `settings.updateRoutes` with crash-recovery journal (`pending_routes` in `kv_state`).

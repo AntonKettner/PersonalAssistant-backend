@@ -8,7 +8,7 @@ import { type Settings } from "../core/settings";
 import { type Notify } from "../core/state";
 import { threadRoots } from "../threads/binding";
 import { ThreadsError, type ThreadService } from "../threads/service";
-import { T3Error, type T3Cli } from "../threads/t3";
+import { SANDBOX_T3_MESSAGE, T3Error, t3WritesBlocked, type T3Cli } from "../threads/t3";
 
 export const LAUNCH_TTL_MS = 300_000;
 export const DISPATCH_DEADLINE_MS = 4000;
@@ -277,6 +277,7 @@ export function createVoiceDispatcher(options: {
     const settings = options.settings();
     const plan = planDispatch(text, settings, options.projects?.().map(({ route }) => route));
     if (plan.kind === "computer_use") return launch(plan.prompt, settings.config.roots.privat, undefined, "Opening Terminal for computer use", AbortSignal.timeout(deadlineMs));
+    if (t3WritesBlocked()) return reject(SANDBOX_T3_MESSAGE);
     const threads = options.threads;
     if (!threads?.available()) return legacy(plan.kind === "continue" ? { kind: "fallback", message: plan.message } : plan, AbortSignal.timeout(deadlineMs));
     const signal = AbortSignal.timeout(threadDeadlineMs);
