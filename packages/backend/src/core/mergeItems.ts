@@ -132,7 +132,8 @@ export function mergeItems(
   const extras = rows.flatMap((r) => r.marker?.extraTokens ?? []);
   const tokens = unique(
     extras.filter(
-      (t) => !t.startsWith("merged=") && !t.startsWith("meetings="),
+      (t) => !t.startsWith("merged=") && !t.startsWith("meetings=") &&
+        !(t === "waiting=auto" && extras.includes("waiting=1")),
     ),
   );
   if (new Set(tokens.map((t) => t.split("=")[0])).size !== tokens.length)

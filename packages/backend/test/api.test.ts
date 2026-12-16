@@ -202,6 +202,7 @@ describe("pa.sock API", () => {
             requester: "user",
             owner: null,
             due: null,
+            waiting_for_user: null,
             wish_ids: null,
             coverage: null,
             category: null,

@@ -1,3 +1,4 @@
+import { spliceMarkerTokens } from "../src/core/markers";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -162,4 +163,20 @@ test("untargeted adds follow the heading even when every existing wish overrides
   const next = applyWishEdit(md, { type: "add", sectionLine: null, status: "open", text: "New" });
   expect(next.indexOf("New")).toBeLessThan(next.indexOf("## Waiting on you"));
   expect(parseWishes(next).sections[0]?.wishes[1]?.waitingOnUser).toBe(false);
+});
+
+test("meeting refresh replaces automatic fields until the user changes them", () => {
+  const original = "<!-- pa id=item0001 n=7 waiting=auto cat=app -->";
+  const removal = { removeIds: [{ itemId: "item0001", expectedText: "Decide" }] };
+  for (const [marker, kept] of [
+    [original, false],
+    [spliceMarkerTokens(original, { waitingOnUser: false }), true],
+    [spliceMarkerTokens(original, { category: null }), true],
+    [spliceMarkerTokens(original, { category: "people" }), true],
+  ] as const) {
+    const wish = `- ⬜ Decide ${marker}\n`;
+    expect(parseWishes(wish).sections[0]?.wishes[0]?.waitingOnUser).toBe(!marker.includes("waiting=0"));
+    expect(applyItemsToWishFile(wish, [], removal).removedIds).toEqual(kept ? [] : ["item0001"]);
+    expect(applyItemsToTodoFile(`- [ ] Decide ${marker}\n`, [], removal).removedIds).toEqual(kept ? [] : ["item0001"]);
+  }
 });

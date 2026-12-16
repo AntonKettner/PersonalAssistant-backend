@@ -46,6 +46,8 @@ function mItem(partial: Partial<ExtractedMeetingItem> & Pick<ExtractedMeetingIte
     due: null,
     responsibility: null,
     timing: null,
+    waiting_for_user: null,
+    category: null,
     wish_ids: null,
     coverage: null,
     date: null,
@@ -55,13 +57,13 @@ function mItem(partial: Partial<ExtractedMeetingItem> & Pick<ExtractedMeetingIte
 }
 
 test("pre-upgrade replay output and to-do activity remain readable", () => {
-  const { responsibility: _responsibility, timing: _timing, ...legacy } = mItem({
+  const { responsibility: _responsibility, timing: _timing, category: _category, waiting_for_user: _waiting, ...legacy } = mItem({
     kind: "todo.add", quote: "prepare the checklist", text: "Prepare the checklist",
   });
   const cached = { summary_md: "A checklist is needed.", items: [legacy] };
   expect(MeetingExtractionSchema.safeParse(cached).success).toBe(false);
   expect(MeetingReplayOutputSchema.parse(cached)).toEqual({
-    ...cached, items: [{ ...legacy, responsibility: null, timing: null }],
+    ...cached, items: [{ ...legacy, responsibility: null, timing: null, category: null, waiting_for_user: null }],
   });
   const logItem = { kind: "todo.add", id: "task0001", file: "todos.md", text: "Prepare the checklist" } as const;
   expect(LogItemSchema.parse(logItem)).toEqual(logItem);
@@ -71,6 +73,23 @@ test("the extraction provider schema closes root and nested objects", () => {
   const json = providerSchemaJson(MeetingExtractionSchema);
   expect(json.match(/"additionalProperties":false/g)).toHaveLength(2);
   expect(json).not.toContain('"$schema"');
+});
+
+test("meeting fields distinguish my approval from an external dependency", async () => {
+  const h = makeHarness();
+  const mine = "The launch needs your approval by Friday";
+  const theirs = "Finance must send the figures";
+  const wish = "We need your decision on the dashboard by tomorrow";
+  h.addNote(41, { title: "Launch", transcript: [mine, theirs, wish].join("\n") });
+  h.setHandler((): MeetingExtraction => ({ summary_md: "Launch decisions", items: [
+    mItem({ kind: "todo.add", quote: mine, text: "Approve launch", responsibility: "mine", category: "infra", waiting_for_user: "approval", due: "Friday" }),
+    mItem({ kind: "todo.add", quote: theirs, text: "Send figures", responsibility: "waiting_on", category: "people", waiting_for_user: "input" }),
+    mItem({ kind: "wish.add", quote: wish, text: "Choose dashboard", category: "app", waiting_for_user: "decision", due: "tomorrow" }),
+  ] }));
+  expect((await h.watcher.sync({ dryRun: false, noteId: 41, forceResync: false })).processed).toEqual([41]);
+  const tasks = parseTodoLines(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).tasks;
+  expect(tasks.map(t => t.marker?.extraTokens)).toEqual([["waiting=auto", "cat=infra"], ["cat=people"]]);
+  expect(readFileSync(join(h.alphaRoot, PA_DIR, "wishes.md"), "utf8")).toMatch(/Choose dashboard by 2026-12-02.*waiting=auto cat=app/);
 });
 
 test("meeting sync writes responsibility and timing to the to-do and activity log", async () => {

@@ -127,7 +127,7 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   const nextWishCoverage: WishCoverage =
     nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? found.marker?.wishCoverage ?? "full");
   const prevExtra = found.marker?.extraTokens ?? [];
-  const nextExtra = withMarkerTokens(prevExtra, edit);
+  const nextExtra = withMarkerTokens(prevExtra, edit, !!found.marker?.noteId);
   const linksChanged =
     !Bun.deepEquals(prevWishIds, nextWishIds) || (found.marker?.wishCoverage ?? "full") !== nextWishCoverage;
   const extraChanged = !Bun.deepEquals([...prevExtra], nextExtra);
