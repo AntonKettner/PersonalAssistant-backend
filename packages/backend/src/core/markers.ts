@@ -214,11 +214,14 @@ const UNNAMED = "?";
 
 // A name as it is stored and shown: one line, at most 80 characters.
 export const cleanWaitOnName = (name: string): string =>
-  [...name.replace(/\s+/g, " ").trim()].slice(0, 80).join("").replace(/\p{Cs}/gu, "").trim();
+  name.replace(/[\x00-\x1f\x7f\uFFFD]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).replace(/\p{Cs}/gu, "").trim();
 
 // An older meeting to-do names who it waits on in a `[waiting on …]` tag in its words; a Markdown link is not one.
 const LEGACY_WAIT_ON = /\[waiting on\b\s*([^\]\n]*?)\s*\](?!\()/i;
-export const legacyWaitOn = (text: string): string | undefined => LEGACY_WAIT_ON.exec(text)?.[1];
+export function legacyWaitOn(text: string): string | undefined {
+  const name = LEGACY_WAIT_ON.exec(text)?.[1];
+  return name === undefined ? undefined : cleanWaitOnName(name);
+}
 
 // The words without that older tag, or unchanged when the tag is all they hold.
 export function withoutLegacyWaitOn(text: string): string {

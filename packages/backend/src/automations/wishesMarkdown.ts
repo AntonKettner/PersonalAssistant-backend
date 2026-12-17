@@ -470,7 +470,7 @@ export function parseWishes(markdown: string): WishesModel {
       derivedStatus: null,
       effectiveStatus,
       linkedTodos: [],
-      waitingOnUser: waitingOverride ?? (waitingDepth > 0),
+      waitingOnUser: waitingOverride ?? (waitingOn === undefined && waitingDepth > 0),
       ...(waitingOn !== undefined ? { waitingOn } : {}),
       textMd,
       detailMd,

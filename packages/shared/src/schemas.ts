@@ -1127,7 +1127,7 @@ const WishIdTokenSchema = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
 const todoEditText = z.string().min(1).max(2000);
 const todoNoteText = z.string().max(2000).nullable();
 // Who an item waits on ("" for someone unnamed); null clears it. Waiting for the user excludes it.
-const waitingOnEdit = z.string().max(80).nullable().optional();
+const waitingOnEdit = z.string().max(80).regex(/^[^\x00-\x1f\x7f\uFFFD]*$/).refine((name) => name.isWellFormed()).nullable().optional();
 const waitingExclusive = (edit: { waitingOnUser?: boolean; waitingOn?: string | null }) =>
   !(edit.waitingOnUser === true && typeof edit.waitingOn === "string");
 export const TodoEditSchema = z.discriminatedUnion("type", [

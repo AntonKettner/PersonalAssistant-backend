@@ -40,7 +40,7 @@ export const todoItemRevision = (
 
 // Who a to-do waits on: its `waitOn=` token, else an older `[waiting on …]` tag in its words.
 export const todoWaitOn = (marker: PaMarker | null | undefined, text: string): string | undefined =>
-  markerWaitOn(marker) ?? legacyWaitOn(text);
+  markerWaitOn(marker) ?? (markerWaiting(marker) ? undefined : legacyWaitOn(text));
 
 // Text an edit writes back byte for byte: well-formed, no U+FFFD, and no lone CR (a break edits don't split on).
 export const editableText = (text: string) => text.isWellFormed() && !text.includes("\uFFFD") && !/\r(?!\n)/.test(text);

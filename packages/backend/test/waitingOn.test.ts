@@ -8,6 +8,7 @@ import {
   withMarkerTokens, withoutLegacyWaitOn,
 } from "../src/core/markers";
 import { mergeItems } from "../src/core/mergeItems";
+import { parseWishes } from "../src/automations/wishesMarkdown";
 import { titleKey } from "../src/core/setAside";
 import { parseTodos, todosRevision } from "../src/todos/todos";
 import { writeTodoEdit } from "../src/todos/todosEdit";
@@ -34,6 +35,8 @@ test("an edit may not wait for the user and on someone else at once", () => {
   expect(TodoEditSchema.safeParse({ ...todo, waitingOn: null }).success).toBe(true);
   expect(WishEditSchema.safeParse({ type: "set", line: 1, textMd: "x", waitingOnUser: true, waitingOn: "" }).success).toBe(false);
   expect(TodoEditSchema.safeParse({ type: "set", line: 1, current: "x", waitingOn: "x".repeat(81) }).success).toBe(false);
+  for (const name of ["a\u0000b", "a\uFFFD", "a\ud800"])
+    expect(TodoEditSchema.safeParse({ type: "set", line: 1, current: "x", waitingOn: name }).success).toBe(false);
 });
 
 test("an older [waiting on …] tag reads as waiting on, but a Markdown link does not", () => {
@@ -43,7 +46,9 @@ test("an older [waiting on …] tag reads as waiting on, but a Markdown link doe
   expect(withoutLegacyWaitOn("Review [waiting on Ana] the PRs")).toBe("Review the PRs");
   expect(withoutLegacyWaitOn("[waiting on Ana]")).toBe("[waiting on Ana]");
   expect(titleKey("[waiting on Ana] Review the PRs")).toBe(titleKey("Review the PRs"));
-  expect(cleanWaitOnName(`${"a".repeat(79)}😀`)).toBe("a".repeat(79) + "😀");
+  expect(cleanWaitOnName(`${"a".repeat(78)}😀`)).toBe("a".repeat(78) + "😀");
+  expect(cleanWaitOnName(`${"a".repeat(79)}😀`)).toBe("a".repeat(79));
+  expect(cleanWaitOnName("Ana\u0000\uFFFDBo")).toBe("Ana Bo");
   expect(cleanWaitOnName(`${"a".repeat(79)}\ud83d`)).toBe("a".repeat(79));
   expect(() => waitOnTokenValue(`${"a".repeat(79)}\ud83d`)).not.toThrow();
 });
@@ -76,4 +81,34 @@ test("merging older to-dos keeps the waiting they agree on and refuses ones that
   expect(parseTodos(merged, () => null)[0]).toMatchObject({ text: "Review and approve", waitingOn: "Ana" });
   const differ = same.replace("[waiting on Ana] Approve", "[waiting on Bo] Approve");
   expect(() => mergeItems(differ, "todos", { lines: [1, 2], title: "Review and approve" })).toThrow();
+});
+
+test("an unmarked older to-do can stop waiting, and a new wait drops a snooze that already ran out", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pa-wait-on-"));
+  try {
+    const path = join(dir, "todos.md");
+    const adopt = { projectRoot: dir, projectId: "test", allowedRoots: [dir], relPath: "todos.md", adoptOthers: false };
+    const write = (before: string, edit: TodoEdit) => {
+      writeFileSync(path, before);
+      expect(writeTodoEdit(path, path, todosRevision(path, before), edit, () => {}, { adopt })).toBe("ok");
+      return parseTodos(readFileSync(path, "utf8"), () => null)[0]!;
+    };
+    const cleared = write("- [ ] [waiting on Ana] Review the PRs\n", { type: "set", line: 1, current: "[waiting on Ana] Review the PRs", waitingOn: null });
+    expect(cleared.text).toBe("Review the PRs");
+    expect(cleared.waitingOn).toBeUndefined();
+    const past = "- [ ] Sign <!-- pa id=abcd1234 snooze=2020-01-01T00:00:00Z -->\n";
+    expect(write(past, { type: "set", line: 1, current: "Sign", waitingOn: "Ana" })).toMatchObject({ waitingOn: "Ana" });
+    expect(readFileSync(path, "utf8")).toBe("- [ ] Sign <!-- pa id=abcd1234 waitOn=Ana -->\n");
+    const future = "- [ ] Sign <!-- pa id=abcd1234 snooze=2099-01-01T00:00:00Z -->\n";
+    expect(write(future, { type: "set", line: 1, current: "Sign", waitingOn: "Ana" })).toMatchObject({ waitingOn: "Ana", snoozedUntil: "2099-01-01T00:00:00Z" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("waiting for you and waiting on someone never both show on older items", () => {
+  const todo = parseTodos("- [ ] [waiting on Ana] Review <!-- pa id=abcd1234 waiting=1 -->\n", () => null)[0];
+  expect([todo?.waitingOnUser, todo?.waitingOn]).toEqual([true, undefined]);
+  const wish = parseWishes("## Waiting on you\n\n- ⬜ Export <!-- pa id=wish0001 waitOn=IT -->\n").sections.flatMap((s) => s.wishes)[0];
+  expect(wish).toMatchObject({ waitingOnUser: false, waitingOn: "IT" });
 });

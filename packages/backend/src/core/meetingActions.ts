@@ -156,8 +156,9 @@ function meetingTodos({ noteId, project, storedItems = [], duplicateMarkerIds }:
       done: item.done,
       writable,
       // The live waiting state wins over what the extraction said, so a cleared wait is no longer waiting_on.
-      responsibility: item.waitingOn !== undefined || /\bwaiting on\b/i.test(item.text) ? "waiting_on"
-        : metadata?.responsibility === "waiting_on" ? null : metadata?.responsibility ?? null,
+      responsibility: item.waitingOn !== undefined ? "waiting_on"
+        : metadata?.responsibility === "waiting_on" ? (/\bwaiting on\b/i.test(item.text) ? "waiting_on" : null)
+        : metadata?.responsibility ?? (/^waiting on\b/i.test(item.text) ? "waiting_on" : null),
       timing: metadata?.timing ?? /\[when:\s*([^\]]+)\]/i.exec(item.text)?.[1]?.trim() ?? null,
     };
   });
