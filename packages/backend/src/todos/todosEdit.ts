@@ -577,23 +577,25 @@ export function writeTodoEdit(
   }
 
   if (!file.editable) return "unsupported";
-  let adoptOthers = options?.adopt?.adoptOthers !== false;
+  let retired = false;
   if (effectiveEdit.type === "set" && (effectiveEdit.waitingOn !== undefined || effectiveEdit.waitingOnUser === true)) {
-    // Setting who a to-do waits on retires an older `[waiting on …]` tag in its words, stamping the row like a text edit.
+    // Setting who a to-do waits on retires an older `[waiting on …]` tag that leads its words.
     const text = withoutLegacyWaitOn(effectiveEdit.current);
     if (effectiveEdit.text === undefined && text !== effectiveEdit.current) {
       effectiveEdit = { ...effectiveEdit, text };
-      adoptOthers = true;
+      retired = true;
     }
-    // A snooze that already ran out would bring a new wait straight back as a follow-up, so it goes.
     const line = effectiveEdit.line;
-    let snooze: string | null = null;
+    let task: ParsedTask | undefined;
     try {
-      snooze = markerSnooze(parseTodoLines(file.text, "Todos file").tasks.find((t) => t.line === line)?.marker);
+      task = parseTodoLines(file.text, "Todos file").tasks.find((t) => t.line === line);
     } catch {
       // The edit itself reports a list it cannot read.
     }
-    if (typeof effectiveEdit.waitingOn === "string" && effectiveEdit.snoozedUntil === undefined && snooze && Date.parse(snooze) <= Date.now())
+    // A snooze that already ran out would bring a new wait straight back as a follow-up; a rename keeps it.
+    const snooze = markerSnooze(task?.marker);
+    const starts = task !== undefined && todoWaitOn(task.marker, task.text) === undefined;
+    if (starts && typeof effectiveEdit.waitingOn === "string" && effectiveEdit.snoozedUntil === undefined && snooze && Date.parse(snooze) <= Date.now())
       effectiveEdit = { ...effectiveEdit, snoozedUntil: null };
   }
   let createdSnapshot: { absPath: string; canonicalRoot: string; allowedRoots: readonly string[]; homeDir?: string } | null = null;
@@ -612,7 +614,7 @@ export function writeTodoEdit(
     let next = edited;
     // Stamping a file's first marker keeps a pre-adoption snapshot, whoever stamps it.
     let needsSnapshot = Boolean(addedId && options?.adopt);
-    if (options?.adopt && adoptOthers) {
+    if (options?.adopt && options.adopt.adoptOthers !== false) {
       const adopted = adoptTodosText(edited, {
         before: file.text,
         existingIds: options.adopt.existingIds,
@@ -635,10 +637,13 @@ export function writeTodoEdit(
     ) {
       return "unsupported";
     }
-    const [plannedInfo] = todoChanges(file.text, next, options?.adopt, {
+    let [plannedInfo] = todoChanges(file.text, next, options?.adopt, {
       target: effectiveEdit.type === "add" ? { type: "add", line: effectiveEdit.after ? addedLine : undefined } : effectiveEdit,
     });
-    if (options?.adopt && !plannedInfo && (effectiveEdit.type === "add" || !adoptOthers)) return "unsupported";
+    if (options?.adopt && !plannedInfo && (effectiveEdit.type === "add" || (options.adopt.adoptOthers === false && !retired))) return "unsupported";
+    // A tag the backend retired with a waiting edit is history's metadata, not a text edit.
+    if (retired && plannedInfo?.kind === "todo.set" && (plannedInfo.changes ?? []).every((c) => ["text", "waiting", "waitOn", "snooze"].includes(c.field)))
+      plannedInfo = { ...plannedInfo, kind: "todo.meta" };
     options?.prepare?.();
     if (needsSnapshot && options?.adopt) {
       const canonicalRoot = canonicalizePath(options.adopt.projectRoot, options.adopt.homeDir);

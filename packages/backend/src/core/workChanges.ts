@@ -1,7 +1,7 @@
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, sectionHeadings } from "../todos/parser";
 import type { FieldChange } from "./activityLog";
-import { generateItemId, legacyWaitOn, markerCategory, markerWaiting, markerWaitOn, markerSnooze, parseTrailingMarker, withoutLegacyWaitOn } from "./markers";
+import { generateItemId, legacyWaitOn, markerCategory, markerWaiting, markerWaitOn, markerSnooze, parseTrailingMarker } from "./markers";
 import { deletedLines, originalOwners, type OwnerMatcher, pairSheetItems, SheetWriteError } from "./sheetFile";
 import type { SheetOperation } from "./sheetOperation";
 
@@ -121,10 +121,7 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
       changes.push({ field: "merge", before: selected.join(","), after: selected[0] });
     }
     if (!changes.length || (b?.id && options.isIndexedOwner?.(b.id, b.text) === "other_file")) return;
-    // Retiring an older `[waiting on …]` tag into the marker stays a metadata edit.
-    const retiredTag = (c: FieldChange) => c.field === "text" && c.before !== null && legacyWaitOn(c.before) !== undefined
-      && withoutLegacyWaitOn(c.before) === c.after;
-    const metadata = changes.every(c => ["snooze", "waiting", "waitOn", "category", "order", "heading", "parent"].includes(c.field) || retiredTag(c));
+    const metadata = changes.every(c => ["snooze", "waiting", "waitOn", "category", "order", "heading", "parent"].includes(c.field));
     const related = new Set([...(a?.links?.split(",") ?? []), ...(b?.links?.split(",") ?? [])]);
     const relatedWishIds = [...related].filter(id => a?.coverage !== b?.coverage ||
       Boolean(a?.links?.split(",").includes(id)) !== Boolean(b?.links?.split(",").includes(id)));

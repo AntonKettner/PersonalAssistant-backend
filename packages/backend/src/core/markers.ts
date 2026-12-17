@@ -216,18 +216,15 @@ const UNNAMED = "?";
 export const cleanWaitOnName = (name: string): string =>
   name.replace(/[\x00-\x1f\x7f\uFFFD]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).replace(/\p{Cs}/gu, "").trim();
 
-// An older meeting to-do names who it waits on in a `[waiting on …]` tag in its words; a Markdown link is not one.
-const LEGACY_WAIT_ON = /\[waiting on\b\s*([^\]\n]*?)\s*\](?!\()/i;
+// An older meeting to-do leads its words with a `[waiting on …]` tag; a Markdown link or a bare tag is not one.
+const LEGACY_WAIT_ON = /^\[waiting on\b\s*([^\]\n]*?)\s*\](?![[(])\s+(?=\S)/i;
 export function legacyWaitOn(text: string): string | undefined {
   const name = LEGACY_WAIT_ON.exec(text)?.[1];
   return name === undefined ? undefined : cleanWaitOnName(name);
 }
 
-// The words without that older tag, or unchanged when the tag is all they hold.
-export function withoutLegacyWaitOn(text: string): string {
-  const rest = text.replace(new RegExp(`\\s*${LEGACY_WAIT_ON.source}\\s*`, "i"), " ").trim();
-  return rest || text;
-}
+// The words without that older tag.
+export const withoutLegacyWaitOn = (text: string): string => text.replace(LEGACY_WAIT_ON, "");
 
 // The `waitOn=` value for a name; `-` is encoded too, since `--` may not appear in a comment.
 export const waitOnTokenValue = (name: string): string =>

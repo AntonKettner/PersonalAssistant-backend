@@ -159,6 +159,7 @@ function meetingTodos({ noteId, project, storedItems = [], duplicateMarkerIds }:
       responsibility: item.waitingOn !== undefined ? "waiting_on"
         : metadata?.responsibility === "waiting_on" ? (/\bwaiting on\b/i.test(item.text) ? "waiting_on" : null)
         : metadata?.responsibility ?? (/^waiting on\b/i.test(item.text) ? "waiting_on" : null),
+      waitingOn: item.waitingOn ?? null,
       timing: metadata?.timing ?? /\[when:\s*([^\]]+)\]/i.exec(item.text)?.[1]?.trim() ?? null,
     };
   });

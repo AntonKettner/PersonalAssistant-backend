@@ -43,8 +43,11 @@ test("an older [waiting on …] tag reads as waiting on, but a Markdown link doe
   expect(legacyWaitOn("[waiting on Ana] Review")).toBe("Ana");
   expect(legacyWaitOn("[waiting on] Review")).toBe("");
   expect(legacyWaitOn("See [waiting on Ana](https://example.test) notes")).toBeUndefined();
-  expect(withoutLegacyWaitOn("Review [waiting on Ana] the PRs")).toBe("Review the PRs");
-  expect(withoutLegacyWaitOn("[waiting on Ana]")).toBe("[waiting on Ana]");
+  for (const text of ["Review [waiting on Ana] the PRs", "[waiting on Ana]", "[waiting on Ana][ref] notes", "Document `[waiting on Ana]` syntax"]) {
+    expect(legacyWaitOn(text)).toBeUndefined();
+    expect(withoutLegacyWaitOn(text)).toBe(text);
+  }
+  expect(withoutLegacyWaitOn("[waiting on Ana]  Review the PRs")).toBe("Review the PRs");
   expect(titleKey("[waiting on Ana] Review the PRs")).toBe(titleKey("Review the PRs"));
   expect(cleanWaitOnName(`${"a".repeat(78)}😀`)).toBe("a".repeat(78) + "😀");
   expect(cleanWaitOnName(`${"a".repeat(79)}😀`)).toBe("a".repeat(79));
@@ -69,7 +72,8 @@ test("a waiting edit retires an older tag as a metadata change, whoever sends it
     expect(write(legacy, { type: "set", line: 1, current, waitingOnUser: true })).toContain("- [ ] Review the PRs <!-- pa id=abcd1234 n=7 waiting=1");
     expect(parseTodos(readFileSync(path, "utf8"), () => null)[0]?.waitingOn).toBeUndefined();
     expect(write(legacy, { type: "set", line: 1, current, waitingOn: "Bo" })).toBe("- [ ] Review the PRs <!-- pa id=abcd1234 n=7 waitOn=Bo waitOnEdit=1 -->\n");
-    expect(kinds).toEqual(["todo.meta", "todo.meta", "todo.meta"]);
+    write(legacy, { type: "set", line: 1, current, text: "Review the PRs" });
+    expect(kinds).toEqual(["todo.meta", "todo.meta", "todo.meta", "todo.set"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -93,9 +97,12 @@ test("an unmarked older to-do can stop waiting, and a new wait drops a snooze th
       expect(writeTodoEdit(path, path, todosRevision(path, before), edit, () => {}, { adopt })).toBe("ok");
       return parseTodos(readFileSync(path, "utf8"), () => null)[0]!;
     };
-    const cleared = write("- [ ] [waiting on Ana] Review the PRs\n", { type: "set", line: 1, current: "[waiting on Ana] Review the PRs", waitingOn: null });
+    const cleared = write("- [ ] [waiting on Ana] Review the PRs\n- [ ] Other\n", { type: "set", line: 1, current: "[waiting on Ana] Review the PRs", waitingOn: null });
     expect(cleared.text).toBe("Review the PRs");
     expect(cleared.waitingOn).toBeUndefined();
+    expect(readFileSync(path, "utf8")).toBe("- [ ] Review the PRs\n- [ ] Other\n");
+    const due = "- [ ] Sign <!-- pa id=abcd1234 snooze=2020-01-01T00:00:00Z waitOn=Ana -->\n";
+    expect(write(due, { type: "set", line: 1, current: "Sign", waitingOn: "Anna" })).toMatchObject({ waitingOn: "Anna", snoozedUntil: "2020-01-01T00:00:00Z" });
     const past = "- [ ] Sign <!-- pa id=abcd1234 snooze=2020-01-01T00:00:00Z -->\n";
     expect(write(past, { type: "set", line: 1, current: "Sign", waitingOn: "Ana" })).toMatchObject({ waitingOn: "Ana" });
     expect(readFileSync(path, "utf8")).toBe("- [ ] Sign <!-- pa id=abcd1234 waitOn=Ana -->\n");
