@@ -15,6 +15,7 @@ import { openState } from "../src/core/state";
 import { createOpenWhisprReader } from "../src/ingest/openwhispr/db";
 import { MeetingReplayOutputSchema } from "../src/ingest/openwhispr/executor";
 import { createOpenWhisprWatcher } from "../src/ingest/openwhispr/watcher";
+import { markerWaitOn } from "../src/core/markers";
 import { parseTodoLines } from "../src/todos/parser";
 
 const cleanups: (() => void)[] = [];
@@ -88,7 +89,7 @@ test("meeting fields distinguish my approval from an external dependency", async
   ] }));
   expect((await h.watcher.sync({ dryRun: false, noteId: 41, forceResync: false })).processed).toEqual([41]);
   const tasks = parseTodoLines(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).tasks;
-  expect(tasks.map(t => t.marker?.extraTokens)).toEqual([["waiting=auto", "cat=infra"], ["cat=people"]]);
+  expect(tasks.map(t => t.marker?.extraTokens)).toEqual([["waiting=auto", "cat=infra"], ["waitOn=?", "cat=people"]]);
   expect(readFileSync(join(h.alphaRoot, PA_DIR, "wishes.md"), "utf8")).toMatch(/Choose dashboard by 2026-12-02.*waiting=auto cat=app/);
 });
 
@@ -101,7 +102,8 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
   const unnamed = "Waiting on the final sign-off";
   const dated = "Send a new invite for the weekly on Monday at 13:30";
   const triggered = "Send the contract by Friday once approval arrives";
-  h.addNote(41, { title: "Release planning", transcript: [mine, waiting, alreadyTagged, unassigned, unnamed, dated, triggered].join("\n") });
+  const speaker = "Can you review the open PRs this week";
+  h.addNote(41, { title: "Release planning", transcript: [mine, waiting, alreadyTagged, unassigned, unnamed, dated, triggered, speaker].join("\n") });
   let prompt = "";
   h.setHandler((_task, text): MeetingExtraction => {
     prompt = text;
@@ -114,6 +116,8 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
         timing: "after [stage 2] <!-- next build" }),
       mItem({ kind: "todo.add", quote: dated, text: dated, responsibility: "mine", due: "2026-12-21", timing: "today" }),
       mItem({ kind: "todo.add", quote: triggered, text: "Send the contract", responsibility: "mine", due: "by Friday", timing: "once approval arrives" }),
+      mItem({ kind: "todo.add", quote: speaker, text: "Team Lead (Speaker 1): review the open PRs", owner: "Team Lead (Speaker 1)", responsibility: "waiting_on" }),
+      mItem({ kind: "todo.add", quote: speaker, text: "IT-related access review", owner: " IT ", responsibility: "waiting_on" }),
     ] };
   });
   expect((await h.watcher.sync({ dryRun: false, noteId: 41, forceResync: false })).processed).toEqual([41]);
@@ -121,14 +125,16 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
     expect(prompt).toContain(instruction);
   }
   const tasks = parseTodoLines(readFileSync(join(h.alphaRoot, ".todos", "README.md"), "utf8")).tasks;
-  expect(tasks.map(({ text, marker }) => [text, marker?.noteId])).toEqual([
-    ["Run the smoke test, once the build finishes", 41],
-    ["[waiting on release team] Send the sign-off by 2026-12-02", 41],
-    ["Waiting on the reviewer by 2026-12-04", 41],
-    ["[waiting on] Wait for the acknowledgment, today 13:30", 41],
-    ["Waiting on the final sign-off (release team), after (stage 2) next build", 41],
-    [`${dated} by 2026-12-21`, 41],
-    ["Send the contract by 2026-12-04, once approval arrives", 41],
+  expect(tasks.map(({ text, marker }) => [text, marker?.noteId, markerWaitOn(marker)])).toEqual([
+    ["Run the smoke test, once the build finishes", 41, undefined],
+    ["Send the sign-off by 2026-12-02", 41, "release team"],
+    ["Waiting on the reviewer by 2026-12-04", 41, "reviewer"],
+    ["Wait for the acknowledgment, today 13:30", 41, ""],
+    ["Waiting on the final sign-off, after (stage 2) next build", 41, "release team"],
+    [`${dated} by 2026-12-21`, 41, undefined],
+    ["Send the contract by 2026-12-04, once approval arrives", 41, undefined],
+    ["Review the open PRs", 41, "Team Lead"],
+    ["IT-related access review", 41, "IT"],
   ]);
   const stored = readProjectLog(h.alphaRoot, [h.root]).find(({ event }) => event.type === "stored")?.event;
   expect(stored?.type === "stored" ? stored.items : []).toMatchObject([
@@ -139,6 +145,8 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
     { kind: "todo.add", responsibility: "waiting_on", timing: "after (stage 2) next build" },
     { kind: "todo.add", responsibility: "mine", due: "2026-12-21", timing: "today" },
     { kind: "todo.add", responsibility: "mine", due: "by Friday", timing: "once approval arrives" },
+    { kind: "todo.add", responsibility: "waiting_on", owner: "Team Lead", waitingOn: "Team Lead" },
+    { kind: "todo.add", responsibility: "waiting_on", waitingOn: "IT" },
   ]);
 });
 

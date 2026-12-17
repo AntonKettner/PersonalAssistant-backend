@@ -44,6 +44,8 @@ export const TodoItemSchema = z.object({
   itemRevision: z.string().optional(),
   fileRevision: z.string().optional(),
   waitingOnUser: z.boolean().optional(),
+  // Who the owner waits on to move it: a name, or "" for someone unnamed.
+  waitingOn: z.string().optional(),
   snoozedUntil: z.string().nullable().optional(),
   category: ItemCategorySchema.optional(),
   // Plain text of the nearest heading above the item in its file.

@@ -803,7 +803,7 @@ export function createApi(deps: ApiDeps) {
       if (!project) return json({ error: "unknown_root" }, 404);
       if (!todoSessions.renew(session)) return json({ error: "not_editing" }, 409);
       // A metadata edit only changes how the to-do is shown: record its history without taking ownership.
-      const metadataOnly = edit.type === "set" && (edit.waitingOnUser !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined) && edit.done === undefined
+      const metadataOnly = edit.type === "set" && (edit.waitingOnUser !== undefined || edit.waitingOn !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined) && edit.done === undefined
         && edit.status === undefined && edit.text === undefined && edit.note === undefined
         && edit.linkedWishIds === undefined && edit.wishCoverage === undefined;
       let addedId: string | undefined;
@@ -839,7 +839,7 @@ export function createApi(deps: ApiDeps) {
         const existingIds = getProjectKnownIds(db, project.projectId);
         const mayStampNewId =
           (edit.type === "add" && (edit.noteId !== undefined || (edit.linkedWishIds?.length ?? 0) > 0)) ||
-          (edit.type === "set" && ((edit.linkedWishIds?.length ?? 0) > 0 || edit.waitingOnUser !== undefined || Boolean(edit.snoozedUntil) || Boolean(edit.category)));
+          (edit.type === "set" && ((edit.linkedWishIds?.length ?? 0) > 0 || edit.waitingOnUser !== undefined || typeof edit.waitingOn === "string" || Boolean(edit.snoozedUntil) || Boolean(edit.category)));
         if (mayStampNewId) {
           const seen = new Set([resolved.path]);
           for (const sibling of [resolved.freshMap.todo_target, ...resolved.freshMap.todos]) {

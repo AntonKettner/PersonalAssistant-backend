@@ -1,5 +1,5 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, parseTrailingMarker, spliceMarkerTokens } from "../core/markers";
+import { exclusiveWaiting, isPaMarkerComment, parseTrailingMarker, spliceMarkerTokens } from "../core/markers";
 import { type ItemCategory } from "@pa/shared";
 import {
   collectHtmlComments,
@@ -14,7 +14,7 @@ import {
 export type EditStatus = ActiveWishStatus;
 export type InputEditStatus = EditStatus | "reopened";
 export type WishEdit =
-  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null; waitingOnUser?: boolean; snoozedUntil?: string | null; category?: ItemCategory | null }
+  | { type: "set"; line: number; textMd: string; status?: InputEditStatus; text?: string; note?: string | null; waitingOnUser?: boolean; waitingOn?: string | null; snoozedUntil?: string | null; category?: ItemCategory | null }
   | { type: "delete"; line: number; textMd: string }
   | { type: "add"; sectionLine: number | null; status: InputEditStatus; text: string; note?: string | null; category?: ItemCategory | null }
   | { type: "set_sub"; line: number; textMd: string; subLine: number; current: string; text: string }
@@ -420,8 +420,8 @@ function applyOne(markdown: string, edit: WishEdit): string {
   const lineBom = edit.line === 1 && original.startsWith("\uFEFF") ? "\uFEFF" : "";
   const rawLineBody = bodyOf(lineBom ? original.slice(1) : original);
   const meta = itemMeta(markdown, edit.line, rawLineBody);
-  if (edit.type === "set" && (edit.waitingOnUser !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined)) {
-    return restoreBom(markerTokenWishLine(lines, edit, wish.markerId, meta?.htmlEndCols ?? []));
+  if (edit.type === "set" && (edit.waitingOnUser !== undefined || edit.waitingOn !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined)) {
+    return restoreBom(markerTokenWishLine(lines, exclusiveWaiting(edit, wish.waitingOnUser), wish.markerId, meta?.htmlEndCols ?? []));
   }
   if (edit.type === "set_sub" || edit.type === "delete_sub") {
     if (!meta) throw new WishEditError("unsupported");

@@ -1,6 +1,6 @@
 import { type ItemCategory, type ItemOrigin, type TodoStatus, type WishCoverage, type WishSubItem } from "@pa/shared";
 import { fromMarkdown } from "mdast-util-from-markdown";
-import { isPaMarkerComment, markerCategory, markerWaiting, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
+import { isPaMarkerComment, markerCategory, markerWaiting, markerWaitOn, markerSnooze, parseTrailingMarker, type ParsedTrailingMarker } from "../core/markers";
 
 export type { WishSubItem } from "@pa/shared";
 
@@ -33,6 +33,8 @@ export type Wish = {
   effectiveStatus: ActiveWishStatus;
   linkedTodos: LinkedTodoSummary[];
   waitingOnUser: boolean;
+  // Who the owner waits on to move it: a name, or "" for someone unnamed.
+  waitingOn?: string;
   textMd: string;
   detailMd: string | null;
   subItems?: WishSubItem[];
@@ -411,6 +413,7 @@ export function parseWishes(markdown: string): WishesModel {
     let mergedIds: string[] = [];
     let snoozedUntil: string | null = null;
     let waitingOverride: boolean | undefined;
+    let waitingOn: string | undefined;
     let category: ItemCategory | null = null;
     const stripped = slicedLines.map((lineText, idx) => {
       const parsed = parseTrailingMarker(lineText);
@@ -430,6 +433,7 @@ export function parseWishes(markdown: string): WishesModel {
         snoozedUntil = markerSnooze(parsed.marker);
         category = markerCategory(parsed.marker);
         waitingOverride = markerWaiting(parsed.marker);
+        waitingOn = markerWaitOn(parsed.marker);
       }
       return `${parsed.bodyBeforeMarker}${parsed.trailingSpaces}`;
     }).join("\n").trim();
@@ -466,7 +470,8 @@ export function parseWishes(markdown: string): WishesModel {
       derivedStatus: null,
       effectiveStatus,
       linkedTodos: [],
-      waitingOnUser: waitingOverride ?? (waitingDepth > 0),
+      waitingOnUser: waitingOverride ?? (waitingOn === undefined && waitingDepth > 0),
+      ...(waitingOn !== undefined ? { waitingOn } : {}),
       textMd,
       detailMd,
       subItems,

@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { type TodoItem, type TodosProject, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { readRegularFile } from "../core/safety";
-import { markerCategory, markerWaiting, markerSnooze } from "../core/markers";
+import { legacyWaitOn, markerCategory, markerWaiting, markerWaitOn, markerSnooze, type PaMarker } from "../core/markers";
 import { fencedLines, parseTaskLine, parseTodoLines } from "./parser";
 
 export const MAX_BYTES = 1024 * 1024;
@@ -26,16 +26,21 @@ export const todoItemRevision = (
   snoozedUntil: string | null = null,
   category: string | null = null,
   waitingOnUser = false,
+  waitingOn: string | undefined = undefined,
 ) => {
   const status: TodoStatus = typeof statusOrDone === "boolean" ? (statusOrDone ? "done" : "open") : statusOrDone;
   const snooze = snoozedUntil ? `\0${snoozedUntil}` : "";
   const cat = category ? `\0cat=${category}` : "";
   return Bun.CryptoHasher.hash(
     "sha256",
-    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}${snooze}${cat}${waitingOnUser ? "\0waiting=1" : ""}`,
+    `${path}\0${id}\0${status}\0${text}\0${note ?? ""}\0${linkedWishIds.join(",")}\0${wishCoverage}${snooze}${cat}${waitingOnUser ? "\0waiting=1" : ""}${waitingOn !== undefined ? `\0waitOn=${waitingOn}` : ""}`,
     "hex",
   ).slice(0, 16);
 };
+
+// Who a to-do waits on: its `waitOn=` token, else an older `[waiting on …]` tag in its words.
+export const todoWaitOn = (marker: PaMarker | null | undefined, text: string): string | undefined =>
+  markerWaitOn(marker) ?? (markerWaiting(marker) ? undefined : legacyWaitOn(text));
 
 // Text an edit writes back byte for byte: well-formed, no U+FFFD, and no lone CR (a break edits don't split on).
 export const editableText = (text: string) => text.isWellFormed() && !text.includes("\uFFFD") && !/\r(?!\n)/.test(text);
@@ -99,10 +104,12 @@ export function parseTodos(source: string, meeting: (noteId: number) => TodoMeet
     const snoozedUntil = markerSnooze(task.marker);
     const category = markerCategory(task.marker);
     const heading = headingOf(task.line);
+    const waitingOn = todoWaitOn(task.marker, task.text);
     return {
       ...(snoozedUntil ? { snoozedUntil } : {}),
       ...(category ? { category } : {}),
       ...(markerWaiting(task.marker) ? { waitingOnUser: true } : {}),
+      ...(waitingOn !== undefined ? { waitingOn } : {}),
       ...(heading ? { heading } : {}),
       id,
       line: task.line,
@@ -206,7 +213,7 @@ export function listTodos<T extends Project>(projects: readonly T[], deps: {
             editable: fileEditable,
             // Only a marker id resolves a per-item revision; an unmarked row edits against its file revision.
             ...(isMarkerId(item.id)
-              ? { itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage, item.snoozedUntil ?? null, item.category ?? null, item.waitingOnUser) }
+              ? { itemRevision: todoItemRevision(listedPath, item.id, item.status, item.text, item.note, item.linkedWishIds, item.wishCoverage, item.snoozedUntil ?? null, item.category ?? null, item.waitingOnUser, item.waitingOn) }
               : {}),
             fileRevision: fileRev,
           });

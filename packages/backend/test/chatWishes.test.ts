@@ -824,6 +824,20 @@ describe("chat wishes editing", () => {
     expect(flags()).toEqual([true, false]);
   });
 
+  test("waiting on someone is a lone marker edit that clears waiting for you, even under a waiting heading", () => {
+    const t = setup();
+    const edit = editor(t);
+    write(t.root, "# Chat wishes\n## Waiting on you\n- ⬜ Decide <!-- pa id=wish0001 cat=app -->\n");
+    const wish = () => t.wishes.snapshot().projects[0]!.list.sections[0]!.wishes[0]!;
+    expect(edit(t.root, { type: "set", line: 3, textMd: "Decide", waitingOn: "IT team" })).toBe("ok");
+    expect(read(t.root)).toContain("cat=app waiting=0 waitOn=IT%20team -->");
+    expect(wish()).toMatchObject({ waitingOnUser: false, waitingOn: "IT team" });
+    expect(edit(t.root, { type: "set", line: 3, textMd: "Decide", waitingOn: "IT", status: "done" })).toBe("unsupported");
+    expect(edit(t.root, { type: "set", line: 3, textMd: "Decide", waitingOnUser: true })).toBe("ok");
+    expect(wish()).toMatchObject({ waitingOnUser: true });
+    expect(wish().waitingOn).toBeUndefined();
+  });
+
   test("a category edit sets only its marker token, stands alone, and shows on the list", () => {
     const t = setup();
     const edit = editor(t);

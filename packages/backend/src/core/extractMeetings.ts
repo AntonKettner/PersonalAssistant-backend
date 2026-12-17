@@ -15,11 +15,24 @@ import { CATEGORY_RULES } from "./categorize";
 import { type DigestLookup } from "./digest";
 import { cleanItemTitle, cleanSubPoint, EXTRACTION_FIELDS, withDeadline, dueDay, dueOn, ITEM_TEXT_RULES, restateDue } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
-import { generateItemId, markerSnooze, manualFields, parseTrailingMarker } from "./markers";
+import { cleanWaitOnName, generateItemId, markerSnooze, manualFields, parseTrailingMarker } from "./markers";
 import { isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { untrustedBlock } from "./router";
 import { readText } from "./safety";
+
+// A participant as the list names them: a transcript's "(Speaker 2)" or "(Mic 1)" suffix is dropped.
+const speakerName = (name: string) => name.replace(/\s*\((?:speaker|mic)\s*\d+\)/gi, "").trim();
+
+// The action without a leading "<owner>:" the model sometimes copies from the transcript.
+function withoutOwnerLead(text: string, owners: string[]): string {
+  for (const owner of owners.filter(Boolean)) {
+    const lead = new RegExp(`^${owner.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s*:\\s*|\\s+[–—-]\\s+)`, "i").exec(text);
+    const rest = lead ? text.slice(lead[0].length) : "";
+    if (rest) return rest.charAt(0).toLocaleUpperCase() + rest.slice(1);
+  }
+  return text;
+}
 
 // Flat, nullable schema compatible with Anthropic, Codex, and Google structured-output JSON schemas.
 export const ExtractedMeetingItemSchema = z.object({
@@ -217,7 +230,7 @@ export function buildMeetingExtractionPrompt(params: {
     "- **To-do** (`todo.add`, `todo.done`): one concrete action by one person, ticked after doing it. Meetings mostly yield to-dos and progress.",
     `- For a new to-do, use responsibility \`mine\` for work the user${selfLabel ? ` (speaker ${JSON.stringify(toSingleLine(selfLabel))})` : ""} owns and \`waiting_on\` when the user needs another party to act. Set owner to that party when stated. Use null if ownership is unclear.`,
     "- Set timing to a short stated time or trigger, such as `now`, `today 13:30`, `this week`, or `once the reply arrives`. Use due for a deadline and use null for unstated fields. Leave responsibility and timing null for all other item kinds.",
-    "- Keep the to-do text focused on the action. Record the owner, deadline, and timing in their own fields.",
+    "- Keep the to-do text focused on the action and never start it with the owner's name. Record the owner, deadline, and timing in their own fields.",
     "- **Linking to-dos to wishes**: when a `todo.add` directly addresses one or more existing wishes in `<project_digest>` (or a wish added in this call via local `ref`), set `wish_ids` to those wish IDs and `coverage` to `\"full\"` (completing this to-do finishes the wish) or `\"partial\"` (this to-do only covers part of the wish). Otherwise set both `wish_ids` and `coverage` to `null` (and always `null` for non-`todo.add` items).",
     "- **Wish** (`wish.add`, `wish.status`, `wish.detail`): an outcome someone wants (`requester`: `user` or a named participant), judged by looking at a result. Valid statuses are `open`, `partly`, and `done` only.",
     "- **Progress** (`progress.add`): something that happened (decided, shipped, learned). A status change (`todo.done` or `wish.status: done`) is NOT also progress.",
@@ -343,15 +356,14 @@ export function validateAndConvertMeetingExtraction(params: {
         reject(item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
-      const owner = item.owner ? toSingleLine(item.owner, 80) : "";
+      const rawOwner = item.owner ? toSingleLine(item.owner, 80) : "";
+      const owner = cleanWaitOnName(speakerName(rawOwner));
       const due = item.due ? toSingleLine(item.due, 80) : "";
       const timing = toSingleLine((item.timing ?? "").replaceAll("<!--", " ").replaceAll("[", "(").replaceAll("]", ")"), 120);
-      const ownerMissing = owner !== "" && !includesPhrase(cleanText, owner);
-      const appendWaitingTag = item.responsibility === "waiting_on" && !includesPhrase(cleanText, "waiting on");
-      const parts: string[] = [];
-      if (appendWaitingTag) parts.push(ownerMissing ? `[waiting on ${owner}]` : "[waiting on]");
-      parts.push(cleanText);
-      if (!appendWaitingTag && ownerMissing) parts.push(`(${owner})`);
+      const waitingOn = item.responsibility === "waiting_on" ? owner : undefined;
+      const actionText = waitingOn === undefined ? cleanText : withoutOwnerLead(cleanText, [rawOwner, owner]);
+      const parts: string[] = [actionText];
+      if (waitingOn === undefined && owner && !includesPhrase(cleanText, owner)) parts.push(`(${owner})`);
       if (due && !includesPhrase(parts.join(" "), due)) parts.push(dueOn(due, occurredAt));
       else if (due) parts.forEach((part, i) => (parts[i] = restateDue(part, due, occurredAt)));
       // Timing that only restates a day yields to the deadline; a trigger ("once approval arrives") stays beside it.
@@ -391,6 +403,7 @@ export function validateAndConvertMeetingExtraction(params: {
         due: due || null,
         ...(item.category ? { category: item.category } : {}),
         ...(item.waiting_for_user && item.responsibility === "mine" ? { waitingOnUser: true } : {}),
+        ...(waitingOn !== undefined ? { waitingOn } : {}),
         responsibility: item.responsibility,
         timing: timing || null,
         ...(linkedWishIds.length > 0

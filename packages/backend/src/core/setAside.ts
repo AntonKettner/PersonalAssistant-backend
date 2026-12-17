@@ -1,4 +1,4 @@
-import { isSnoozed } from "./markers";
+import { isSnoozed, withoutLegacyWaitOn } from "./markers";
 
 // The one rule for items the user set aside: parked, or not done and snoozed until a time still ahead. Extraction leaves them alone.
 export const isSetAside = (item: { status: string; snoozedUntil?: string | null }, now = new Date()): boolean =>
@@ -22,4 +22,4 @@ export const setAsideTodoLines = (tasks: readonly { line: number; endLine: numbe
 
 // The key a new item's title is matched against set-aside titles with, so extraction can't re-add one word for word.
 const SOURCE_LINK = /\s*\(\[[^\]]*\]\(<(?:pa-meeting:\/\/\d+|https?:\/\/[^>]+|t3-thread:\/\/[^>]+)>\)\)\s*$/;
-export const titleKey = (text: string): string => text.replace(SOURCE_LINK, "").replace(/\s+/g, " ").trim().toLowerCase();
+export const titleKey = (text: string): string => withoutLegacyWaitOn(text).replace(SOURCE_LINK, "").replace(/\s+/g, " ").trim().toLowerCase();
