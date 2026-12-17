@@ -1382,7 +1382,7 @@ export function createChatWishes(options: {
     const existing = readText(ownFile(target.path)) ?? null;
     if ((existing === null ? null : hash(existing)) !== revision) return "stale";
 
-    const metadata = edit.type === "set" && (edit.waitingOnUser !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined);
+    const metadata = edit.type === "set" && (edit.waitingOnUser !== undefined || edit.waitingOn !== undefined || edit.snoozedUntil !== undefined || edit.category !== undefined);
     const raw = existing ?? TEMPLATE;
     const wishes = parseWishes(raw).sections.flatMap(s => s.wishes);
     const current = edit.type === "add" ? undefined : wishes.find(w => w.line === edit.line);
@@ -1390,7 +1390,7 @@ export function createChatWishes(options: {
       && wishes.filter(w => w.markerId === current.markerId).length === 1;
     // An unmarked legacy wish can acquire its first waiting flag via normal adoption.
     // Never use adoption to redirect an existing, ambiguous marker.
-    const firstWaiting = edit.type === "set" && edit.waitingOnUser !== undefined
+    const firstWaiting = edit.type === "set" && (edit.waitingOnUser !== undefined || edit.waitingOn !== undefined)
       && edit.category === undefined && edit.snoozedUntil === undefined && current && !current.markerId && !current.sheetOnly;
     if (metadata && !owned && !firstWaiting) return "unsupported";
     const before = owned ? raw : stampWishes(target, raw);

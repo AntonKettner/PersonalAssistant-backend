@@ -1126,6 +1126,10 @@ export const TodoResponsibilitySchema = z.enum(["mine", "waiting_on"]);
 const WishIdTokenSchema = z.string().regex(/^[A-Za-z0-9_-]{1,32}$/);
 const todoEditText = z.string().min(1).max(2000);
 const todoNoteText = z.string().max(2000).nullable();
+// Who an item waits on ("" for someone unnamed); null clears it. Waiting for the user excludes it.
+const waitingOnEdit = z.string().max(80).nullable().optional();
+const waitingExclusive = (edit: { waitingOnUser?: boolean; waitingOn?: string | null }) =>
+  !(edit.waitingOnUser === true && typeof edit.waitingOn === "string");
 export const TodoEditSchema = z.discriminatedUnion("type", [
   z
     .object({
@@ -1139,12 +1143,15 @@ export const TodoEditSchema = z.discriminatedUnion("type", [
       linkedWishIds: z.array(WishIdTokenSchema).max(20).optional(),
       wishCoverage: z.enum(["full", "partial"]).optional(),
       waitingOnUser: z.boolean().optional(),
+      waitingOn: waitingOnEdit,
       snoozedUntil: z.iso.datetime().nullable().optional(),
       category: ItemCategorySchema.nullable().optional(),
     })
+    .refine(waitingExclusive)
     .refine(
       (edit) =>
         edit.waitingOnUser !== undefined ||
+        edit.waitingOn !== undefined ||
         edit.snoozedUntil !== undefined ||
         edit.category !== undefined ||
         edit.done !== undefined ||
@@ -1191,9 +1198,10 @@ export const WishEditSchema = z.discriminatedUnion("type", [
     text: wishEditText.optional(),
     note: wishEditNote.optional(),
     waitingOnUser: z.boolean().optional(),
+    waitingOn: waitingOnEdit,
     snoozedUntil: z.iso.datetime().nullable().optional(),
     category: ItemCategorySchema.nullable().optional(),
-  }),
+  }).refine(waitingExclusive),
   z.object({
     type: z.literal("delete"),
     line: z.int().positive(),

@@ -2,11 +2,11 @@ import { type TodoEdit, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { workChanges, type WorkChange } from "../core/workChanges";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
-import { formatPaMarker, generateItemId, markerCategory, markerWaiting, markerSnooze, snoozeTokenValue, spliceMarkerTokens, withMarkerTokens } from "../core/markers";
+import { cleanWaitOnName, exclusiveWaiting, formatPaMarker, generateItemId, markerCategory, markerWaiting, markerWaitOn, markerSnooze, snoozeTokenValue, spliceMarkerTokens, withMarkerTokens } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { adoptTodosText, rollbackPreAdoptionSnapshot, stampedTaskLine, type IndexedOwnerMatch } from "./adopt";
 import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
-import { editableText, MAX_BYTES, readTodos, todoItemRevision, todosRevision, type TodosFile } from "./todos";
+import { editableText, MAX_BYTES, readTodos, todoItemRevision, todosRevision, todoWaitOn, type TodosFile } from "./todos";
 
 export type { TodoEdit } from "@pa/shared";
 
@@ -127,7 +127,8 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   const nextWishCoverage: WishCoverage =
     nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? found.marker?.wishCoverage ?? "full");
   const prevExtra = found.marker?.extraTokens ?? [];
-  const nextExtra = withMarkerTokens(prevExtra, edit, !!found.marker?.noteId);
+  const tokenEdit = exclusiveWaiting(edit, markerWaiting(found.marker) ?? false);
+  const nextExtra = withMarkerTokens(prevExtra, tokenEdit, !!found.marker?.noteId);
   const linksChanged =
     !Bun.deepEquals(prevWishIds, nextWishIds) || (found.marker?.wishCoverage ?? "full") !== nextWishCoverage;
   const extraChanged = !Bun.deepEquals([...prevExtra], nextExtra);
@@ -136,7 +137,7 @@ function editTodoText(source: string, edit: TodoEdit, reservedIds?: ReadonlySet<
   let nextMarkerRaw: string | null = found.marker?.raw ?? null;
   let markerChanged = false;
   if (!linksChanged && extraChanged && found.marker?.id) {
-    nextMarkerRaw = spliceMarkerTokens(found.marker.raw, edit);
+    nextMarkerRaw = spliceMarkerTokens(found.marker.raw, tokenEdit);
     markerChanged = nextMarkerRaw !== found.marker.raw;
   } else if (linksChanged || extraChanged) {
     if (found.marker?.id) {
@@ -268,6 +269,7 @@ export type SnapshotTask = {
   uniqueTextDone: boolean;
   snoozedUntil: string | null;
   waitingOnUser: boolean;
+  waitingOn?: string;
   category: string | null;
 };
 
@@ -298,6 +300,7 @@ export function createRevisionSnapshots(maxEntries = 128) {
             uniqueTextDone: (counts.get(tdKey) ?? 0) === 1,
             snoozedUntil: markerSnooze(task.marker),
             waitingOnUser: markerWaiting(task.marker) ?? false,
+            waitingOn: todoWaitOn(task.marker, task.text),
             category: markerCategory(task.marker),
           });
         }
@@ -366,6 +369,7 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
         wishCoverage: task.marker?.wishCoverage ?? "full",
         snoozedUntil: markerSnooze(task.marker),
         waitingOnUser: markerWaiting(task.marker) ?? false,
+        waitingOn: markerWaitOn(task.marker) ?? null,
         category: markerCategory(task.marker),
         note: task.note,
         text: task.text,
@@ -394,6 +398,7 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
       wishIds,
       wishCoverage: wishIds.length > 0 ? (edit.wishCoverage ?? "full") : "full",
       waitingOnUser: false,
+      waitingOn: null,
       snoozedUntil: null,
       category: edit.category ?? null,
       note,
@@ -412,7 +417,9 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
         nextWishIds.length === 0 ? "full" : (edit.wishCoverage ?? row.wishCoverage);
       const nextSnooze = edit.snoozedUntil === undefined ? row.snoozedUntil : snoozeTokenValue(edit.snoozedUntil);
       const nextCategory = edit.category === undefined ? row.category : edit.category;
-      const stamps = row.itemId === null && (nextWishIds.length > 0 || nextSnooze !== null || nextCategory !== null || edit.waitingOnUser !== undefined);
+      const waits = exclusiveWaiting(edit, row.waitingOnUser);
+      const nextWaitOn = waits.waitingOn === undefined ? row.waitingOn : waits.waitingOn === null ? null : cleanWaitOnName(waits.waitingOn);
+      const stamps = row.itemId === null && (nextWishIds.length > 0 || nextSnooze !== null || nextCategory !== null || edit.waitingOnUser !== undefined || nextWaitOn !== null);
       const stampedId = stamps ? (addedId ?? next[at]?.row.itemId ?? null) : row.itemId;
       if (stamps && (!stampedId || expected.some((r, idx) => idx !== at && r.itemId === stampedId))) {
         return false;
@@ -432,7 +439,8 @@ export function listsAsEdited(before: string, after: string, edit: TodoEdit, add
         wishCoverage: nextWishCoverage,
         snoozedUntil: nextSnooze,
         category: nextCategory,
-        waitingOnUser: edit.waitingOnUser ?? row.waitingOnUser,
+        waitingOnUser: waits.waitingOnUser ?? row.waitingOnUser,
+        waitingOn: nextWaitOn,
         note: nextNote,
         text: edit.text === undefined ? row.text : typed(edit.text),
       };
@@ -518,7 +526,7 @@ export function writeTodoEdit(
           if (!t.marker?.id) return false;
           return (
             t.text === edit.current &&
-            todoItemRevision(listed, t.marker.id, t.status, t.text, t.note, t.marker.wishIds, t.marker.wishCoverage, markerSnooze(t.marker), markerCategory(t.marker), markerWaiting(t.marker)) === revision
+            todoItemRevision(listed, t.marker.id, t.status, t.text, t.note, t.marker.wishIds, t.marker.wishCoverage, markerSnooze(t.marker), markerCategory(t.marker), markerWaiting(t.marker), todoWaitOn(t.marker, t.text)) === revision
           );
         });
         if (directMatches.length === 1) resolvedLine = directMatches[0]!.line;
@@ -541,7 +549,8 @@ export function writeTodoEdit(
                     Bun.deepEquals(t.marker.wishIds, snap.linkedWishIds) &&
                     t.marker.wishCoverage === snap.wishCoverage &&
                     markerSnooze(t.marker) === snap.snoozedUntil &&
-                    markerCategory(t.marker) === snap.category && (markerWaiting(t.marker) ?? false) === !!snap.waitingOnUser,
+                    markerCategory(t.marker) === snap.category && (markerWaiting(t.marker) ?? false) === !!snap.waitingOnUser &&
+                    todoWaitOn(t.marker, t.text) === snap.waitingOn,
                 )
               : snap.uniqueTextDone
                 ? parsed.tasks.filter(
@@ -550,7 +559,8 @@ export function writeTodoEdit(
                       t.status === snap.status &&
                       t.note === snap.note &&
                       markerSnooze(t.marker) === snap.snoozedUntil &&
-                      markerCategory(t.marker) === snap.category && (markerWaiting(t.marker) ?? false) === !!snap.waitingOnUser,
+                      markerCategory(t.marker) === snap.category && (markerWaiting(t.marker) ?? false) === !!snap.waitingOnUser &&
+                    todoWaitOn(t.marker, t.text) === snap.waitingOn,
                   )
                 : [];
             if (matches.length === 1) resolvedLine = matches[0]!.line;
@@ -572,7 +582,7 @@ export function writeTodoEdit(
   try {
     const needsReservedIds =
       (effectiveEdit.type === "add" && (effectiveEdit.noteId !== undefined || (effectiveEdit.linkedWishIds?.length ?? 0) > 0 || Boolean(effectiveEdit.category))) ||
-      (effectiveEdit.type === "set" && ((effectiveEdit.linkedWishIds?.length ?? 0) > 0 || effectiveEdit.waitingOnUser !== undefined || Boolean(effectiveEdit.snoozedUntil) || Boolean(effectiveEdit.category)));
+      (effectiveEdit.type === "set" && ((effectiveEdit.linkedWishIds?.length ?? 0) > 0 || effectiveEdit.waitingOnUser !== undefined || typeof effectiveEdit.waitingOn === "string" || Boolean(effectiveEdit.snoozedUntil) || Boolean(effectiveEdit.category)));
     const reservedIds = needsReservedIds
       ? new Set([...(options?.adopt?.existingIds ?? []), ...(options?.adopt?.otherFileIds ?? [])])
       : undefined;

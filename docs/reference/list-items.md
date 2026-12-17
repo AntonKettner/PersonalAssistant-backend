@@ -37,6 +37,10 @@ One-time fill: `bun packages/cli/src/main.ts lists categorize --root <root> [--d
 
 Both list `set` edits accept boolean `waitingOnUser`. `packages/backend/src/core/markers.ts` stores `waiting=1` or `waiting=0`. Both protect the row on meeting refresh. Without a token, `parseWishes` inherits headings beginning with `Waiting on you` or `Waiting on the user`. Only section membership affects untargeted additions. A manual flag is metadata and does not change item ownership. On new items the extraction prompt requires quoted evidence of a decision, approval or input from the user. Meeting to-dos also require `mine`. The writer stores `waiting=auto`, which allows regeneration until the user overrides it. Both sources anchor recognized deadlines to the source date for wishes and to-dos. Older meeting replays default missing fields to null.
 
+## Waiting on
+
+Both list `set` edits accept `waitingOn`: a name, `""` for someone unnamed, or null to clear. It is stored as `waitOn=<encoded name>` (`?` when unnamed; `markerWaitOn`, `waitOnTokenValue`), and lists return `waitingOn` on wishes and to-dos. It excludes `waitingOnUser` (`exclusiveWaiting` in `markers.ts`): setting one clears the other, and an edit that sets both is refused. It is a metadata edit like a snooze. A wish's edit must stand alone. On a meeting row, a user change adds `waitOnEdit=1`, so meeting refresh keeps the row. Meeting extraction writes a `waiting_on` to-do's owner into `waitOn=` with plain action text: no tag, no leading `<owner>:` and no `(Speaker N)` suffix. Older to-dos whose words hold a `[waiting on …]` tag list that name as `waitingOn` (`todoWaitOn`), and the app strips the tag when it sends the next waiting edit.
+
 ## Restoring a deleted run
 
 The sheet writer preserves the BOM and line endings, parses the result and rejects invented, edited or copied markers. See `packages/backend/src/core/sheetFile.ts`, `packages/backend/src/todos/todosFile.ts` and `writeWishesFile` in `chatWishes.ts`.

@@ -1,7 +1,7 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { parseWishes, type Wish } from "../automations/wishesMarkdown";
 import { parseTodoLines } from "../todos/parser";
-import { formatPaMarker, markerWaiting, generateItemId, parseTrailingMarker } from "./markers";
+import { formatPaMarker, markerWaiting, markerWaitOn, generateItemId, parseTrailingMarker } from "./markers";
 import { inFileStyle, SheetWriteError } from "./sheetFile";
 import { editableText, MAX_BYTES } from "../todos/todos";
 
@@ -57,6 +57,7 @@ export function mergeItems(
             source: w.source,
             id: w.markerId,
             waiting: w.waitingOnUser,
+            waitOn: w.waitingOn,
           })),
         )
       : parseTodoLines(input, "Todos file").tasks.map((t) => ({
@@ -66,6 +67,7 @@ export function mergeItems(
           source: null,
           id: t.marker?.id,
           waiting: markerWaiting(t.marker) ?? false,
+          waitOn: markerWaitOn(t.marker),
         }));
   const items = parse(text);
   // Moving an unmarked wish would retarget links to its line-based fallback ID.
@@ -111,7 +113,7 @@ export function mergeItems(
   });
   const first = rows[0]!;
   if (rows.some((r) => r.marker?.legacy && wishes)) refuse();
-  if (rows.some((r) => r.waiting !== first.waiting)) refuse();
+  if (rows.some((r) => r.waiting !== first.waiting || r.waitOn !== first.waitOn)) refuse();
   const statuses = unique(rows.map((r) => r.status));
   const status =
     statuses.length === 1

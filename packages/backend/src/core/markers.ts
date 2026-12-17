@@ -208,18 +208,53 @@ export function markerWaiting(marker: PaMarker | null | undefined): boolean | un
   return value === "1" || value === "auto" ? true : value === "0" ? false : undefined;
 }
 
+const WAIT_ON_TOKEN = "waitOn=";
+// Stands for "someone unnamed"; an encoded name never reads as a lone `?`.
+const UNNAMED = "?";
+
+// A name as it is stored and shown: one line, at most 80 characters.
+export const cleanWaitOnName = (name: string): string => name.replace(/\s+/g, " ").trim().slice(0, 80).trim();
+
+// The `waitOn=` value for a name; `-` is encoded too, since `--` may not appear in a comment.
+export const waitOnTokenValue = (name: string): string =>
+  cleanWaitOnName(name) ? encodeURIComponent(cleanWaitOnName(name)).replaceAll("-", "%2D") : UNNAMED;
+
+// Who an item waits on: the name in its `waitOn=` token, "" when unnamed, undefined when it waits on no one.
+export function markerWaitOn(marker: PaMarker | null | undefined): string | undefined {
+  const value = tokenValue(marker, WAIT_ON_TOKEN);
+  if (value === undefined || value === UNNAMED) return value === UNNAMED ? "" : undefined;
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 // Only explicit user decisions protect a row when its source meeting is regenerated.
 export function manualFields(marker: PaMarker | null | undefined): boolean {
   const waiting = tokenValue(marker, "waiting=");
-  return waiting === "1" || waiting === "0" || tokenValue(marker, "catEdit=") === "1";
+  return waiting === "1" || waiting === "0" || tokenValue(marker, "catEdit=") === "1" || tokenValue(marker, "waitOnEdit=") === "1";
 }
 
 // The marker-token values an edit sets: undefined keeps a token, null removes it.
-export type MarkerTokenEdit = { waitingOnUser?: boolean; snoozedUntil?: string | null; category?: ItemCategory | null };
+export type MarkerTokenEdit = {
+  waitingOnUser?: boolean;
+  waitingOn?: string | null;
+  snoozedUntil?: string | null;
+  category?: ItemCategory | null;
+};
+
+// Waiting for the user and waiting on someone else exclude each other, so setting one clears the other.
+export function exclusiveWaiting<T extends MarkerTokenEdit>(edit: T, waitingOnUser: boolean): T {
+  if (edit.waitingOnUser === true && edit.waitingOn === undefined) return { ...edit, waitingOn: null };
+  if (typeof edit.waitingOn === "string" && edit.waitingOnUser === undefined && waitingOnUser) return { ...edit, waitingOnUser: false };
+  return edit;
+}
 
 const tokenChanges = (edit: MarkerTokenEdit): [string, string | null][] => [
   ...(edit.snoozedUntil !== undefined ? [[SNOOZE_TOKEN, snoozeTokenValue(edit.snoozedUntil)] as [string, string | null]] : []),
   ...(edit.waitingOnUser !== undefined ? [["waiting=", edit.waitingOnUser ? "1" : "0"] as [string, string]] : []),
+  ...(edit.waitingOn !== undefined ? [[WAIT_ON_TOKEN, edit.waitingOn === null ? null : waitOnTokenValue(edit.waitingOn)] as [string, string | null]] : []),
   ...(edit.category !== undefined ? [[CATEGORY_TOKEN, edit.category] as [string, string | null]] : []),
 ];
 
@@ -231,8 +266,16 @@ export function withMarkerTokens(tokens: readonly string[], edit: MarkerTokenEdi
     if (value) next.push(`${prefix}${value}`);
   }
   if (meeting && edit.category !== undefined && !next.includes("catEdit=1")) next.push("catEdit=1");
+  const waitOn = (list: readonly string[]) => list.find((token) => token.startsWith(WAIT_ON_TOKEN));
+  if (meeting && waitOn(tokens) !== waitOn(next) && !next.includes("waitOnEdit=1")) next.push("waitOnEdit=1");
   return next;
 }
+
+// The waiting tokens an extraction writes on a new item; `waiting=auto` lets a meeting refresh replace it.
+export const autoWaitingTokens = (item: { waitingOnUser?: boolean; waitingOn?: string }): string[] => [
+  ...(item.waitingOnUser ? ["waiting=auto"] : []),
+  ...(item.waitingOn !== undefined ? [`${WAIT_ON_TOKEN}${waitOnTokenValue(item.waitingOn)}`] : []),
+];
 
 // Second precision keeps the marker token short; callers have already checked it is an ISO time.
 export const snoozeTokenValue = (until: string | null): string | null =>

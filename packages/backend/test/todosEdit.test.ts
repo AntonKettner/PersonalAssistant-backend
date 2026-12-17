@@ -379,6 +379,33 @@ describe("snooze marker token", () => {
     expect(cleared).toContain("waiting=0");
   });
 
+  test("waiting on someone stores the name, excludes waiting for you and reads older tags", () => {
+    const set = { type: "set", line: 2, current: "Plain one", waitingOn: "Ana-Lena  Ruiz" } as const;
+    const next = applyTodoEdit(marked, set);
+    expect(listsAsEdited(marked, next, set)).toBe(true);
+    expect(next).toMatch(/Plain one <!-- pa id=[0-9a-f]{8} waitOn=Ana%2DLena%20Ruiz -->/);
+    expect(parseTodos(next, () => null)[1]?.waitingOn).toBe("Ana-Lena Ruiz");
+    const mine = { type: "set", line: 2, current: "Plain one", waitingOnUser: true } as const;
+    const flipped = applyTodoEdit(next, mine);
+    expect(listsAsEdited(next, flipped, mine)).toBe(true);
+    expect(parseTodos(flipped, () => null)[1]).toMatchObject({ waitingOnUser: true });
+    expect(parseTodos(flipped, () => null)[1]?.waitingOn).toBeUndefined();
+    const back = { type: "set", line: 2, current: "Plain one", waitingOn: "" } as const;
+    const unnamed = applyTodoEdit(flipped, back);
+    expect(listsAsEdited(flipped, unnamed, back)).toBe(true);
+    expect(unnamed).toContain("waiting=0 waitOn=? -->");
+    expect(parseTodos(unnamed, () => null)[1]).toMatchObject({ waitingOn: "" });
+    expect(applyTodoEdit(unnamed, { type: "set", line: 2, current: "Plain one", waitingOn: null })).not.toContain("waitOn=");
+    const meeting = applyTodoEdit(marked, { type: "set", line: 1, current: "Call Ana", waitingOn: "Ana" });
+    expect(meeting).toContain("future=x waitOn=Ana waitOnEdit=1 -->");
+    const legacy = "- [ ] [waiting on NMC] Review the PRs <!-- pa id=abcd1234 n=7 -->\n";
+    expect(parseTodos(legacy, () => null)[0]?.waitingOn).toBe("NMC");
+    const converted = { type: "set", line: 1, current: "[waiting on NMC] Review the PRs", text: "Review the PRs", waitingOn: "NMC" } as const;
+    const after = applyTodoEdit(legacy, converted);
+    expect(listsAsEdited(legacy, after, converted)).toBe(true);
+    expect(after).toBe("- [ ] Review the PRs <!-- pa id=abcd1234 n=7 waitOn=NMC waitOnEdit=1 -->\n");
+  });
+
   test("sets, replaces and clears snooze= while every other byte stays", () => {
     const set = applyTodoEdit(marked, { type: "set", line: 1, current: "Call Ana", snoozedUntil: "2026-12-10T09:00:00.000Z" });
     expect(set).toBe("- [ ] Call Ana  <!-- pa id=abcd1234 n=7 future=x snooze=2026-12-10T09:00:00Z -->\r\n- [ ] Plain one\n");
