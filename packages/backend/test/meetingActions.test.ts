@@ -119,7 +119,7 @@ test("actions group current meeting to-dos, sort chunks, and cache by source con
     "- [x] Already applied <!-- pa id=done-item n=42 -->",
     "- [ ] Other meeting <!-- pa id=other-item n=43 -->",
   ].join("\n"));
-  h.writeTodos("- [ ] Receive sign-off <!-- pa id=people01 n=42 -->\n", "secondary.md");
+  h.writeTodos("- [ ] Receive sign-off <!-- pa id=people01 n=42 waitOn=? -->\n", "secondary.md");
   let prompt = "";
   let calls = 0;
   const complete: Complete = async (_task, body, schema) => {

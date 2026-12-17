@@ -9,6 +9,7 @@ const id = z.string().regex(/^[A-Za-z0-9_-]{4,32}$/);
 const revision = z.string().min(1).max(64);
 const kind = z.enum(["wish", "todo"]);
 const sentence = z.string().min(1).max(2000).regex(/^(?!.*<!--)[^\x00-\x1f\x7f\u2028\u2029]+$/).trim().min(1);
+const person = z.string().max(80).regex(/^[^\x00-\x1f\x7f\u2028\u2029]*$/).trim();
 const fields = {
   status: TodoStatusSchema.optional(), note: sentence.nullable().optional(),
   linkedWishIds: z.array(id).max(20).optional(), wishCoverage: WishCoverageSchema.optional(),
@@ -22,8 +23,8 @@ const inputs = {
     .describe("Create in the primary list using list.revision. Links and coverage are for to-dos only."),
   update: z.strictObject({
     ...target, ...fields, text: sentence.optional(), category: ItemCategorySchema.nullable().optional(),
-    snoozedUntil: z.iso.datetime().nullable().optional(),
-  }).describe("Use item.revision. Set status, text, note or replace to-do links. Send category or snooze alone. Null clears."),
+    snoozedUntil: z.iso.datetime().nullable().optional(), waitingOn: person.nullable().optional(),
+  }).describe("Use item.revision. Set status, text, note or replace to-do links. Send category, snooze or waitingOn (a name, \"\" for someone unnamed) alone. Null clears."),
   delete: z.strictObject(target).describe("Delete an item at item.revision."),
   subpoint: z.strictObject({ ...target, kind: z.literal("wish"), index: z.int().nonnegative(), text: sentence.nullable() })
     .describe("Replace a wish sub-point by zero-based index at item.revision. Null deletes it."),
@@ -56,7 +57,7 @@ const wishList = z.object({
       sections: z.array(z.object({ wishes: z.array(z.object({
         id: z.string(), line: z.int().positive(), textMd: z.string(), status: z.union([TodoStatusSchema, z.literal("none")]),
         effectiveStatus: TodoStatusSchema, detailMd: z.string().nullable(), note: z.string().nullable(),
-        category: ItemCategorySchema.optional(), snoozedUntil: z.string().optional(),
+        category: ItemCategorySchema.optional(), snoozedUntil: z.string().optional(), waitingOn: z.string().optional(),
         subItems: z.array(WishSubItemSchema).optional(), snoozable: z.boolean().optional(),
       })) })),
     }),
@@ -86,7 +87,7 @@ async function snapshot(root: string, scope: "wish" | "todo") {
     const items = list.sections.flatMap(section => section.wishes.map(w => ({
       id: w.snoozable ? w.id : null, text: w.textMd, status: w.status, effectiveStatus: w.effectiveStatus,
       note: w.note, detail: w.detailMd, subpoints: w.subItems?.map(s => s.text) ?? [],
-      category: w.category, snoozedUntil: w.snoozedUntil, revision: list.revision,
+      category: w.category, snoozedUntil: w.snoozedUntil, waitingOn: w.waitingOn, revision: list.revision,
       editable: editable && !!w.snoozable, line: w.line, subs: w.subItems, file: undefined,
     })));
     return { root, kind: scope, state: list.state, revision: list.revision, editable, items };
@@ -95,7 +96,7 @@ async function snapshot(root: string, scope: "wish" | "todo") {
   const p = unique(data.projects.filter(p => p.root === root));
   const items = p.items.map(t => ({
     id: id.safeParse(t.id).success ? t.id : null, text: t.text, status: t.status, note: t.note,
-    category: t.category, snoozedUntil: t.snoozedUntil, linkedWishIds: t.linkedWishIds,
+    category: t.category, snoozedUntil: t.snoozedUntil, waitingOn: t.waitingOn, linkedWishIds: t.linkedWishIds,
     wishCoverage: t.wishCoverage, heading: t.heading, revision: t.fileRevision ?? p.revision,
     editable: p.state === "ready" && (t.editable ?? p.editable) && id.safeParse(t.id).success,
     line: t.line, file: t.file, subs: undefined,
@@ -209,8 +210,8 @@ export async function work(root: string, operation: string, args: unknown) {
     } else {
       const { operation: op, id: _, kind: type, revision: expected, ...changes } = input;
       const count = Object.keys(changes).length;
-      if (!count || (count > 1 && ("category" in changes || "snoozedUntil" in changes))) {
-        throw new CliError("Supply changes. Send category or snoozedUntil separately.", "invalid_input");
+      if (!count || (count > 1 && ("category" in changes || "snoozedUntil" in changes || "waitingOn" in changes))) {
+        throw new CliError("Supply changes. Send category, snoozedUntil or waitingOn separately.", "invalid_input");
       }
       await validateLinks(root, kind, input, row);
       edit = { type: "set", ...address, ...changes };

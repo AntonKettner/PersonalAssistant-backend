@@ -398,12 +398,12 @@ describe("snooze marker token", () => {
     expect(applyTodoEdit(unnamed, { type: "set", line: 2, current: "Plain one", waitingOn: null })).not.toContain("waitOn=");
     const meeting = applyTodoEdit(marked, { type: "set", line: 1, current: "Call Ana", waitingOn: "Ana" });
     expect(meeting).toContain("future=x waitOn=Ana waitOnEdit=1 -->");
-    const legacy = "- [ ] [waiting on NMC] Review the PRs <!-- pa id=abcd1234 n=7 -->\n";
-    expect(parseTodos(legacy, () => null)[0]?.waitingOn).toBe("NMC");
-    const converted = { type: "set", line: 1, current: "[waiting on NMC] Review the PRs", text: "Review the PRs", waitingOn: "NMC" } as const;
+    const legacy = "- [ ] [waiting on Finance] Review the PRs <!-- pa id=abcd1234 n=7 -->\n";
+    expect(parseTodos(legacy, () => null)[0]?.waitingOn).toBe("Finance");
+    const converted = { type: "set", line: 1, current: "[waiting on Finance] Review the PRs", text: "Review the PRs", waitingOn: "Finance" } as const;
     const after = applyTodoEdit(legacy, converted);
     expect(listsAsEdited(legacy, after, converted)).toBe(true);
-    expect(after).toBe("- [ ] Review the PRs <!-- pa id=abcd1234 n=7 waitOn=NMC waitOnEdit=1 -->\n");
+    expect(after).toBe("- [ ] Review the PRs <!-- pa id=abcd1234 n=7 waitOn=Finance waitOnEdit=1 -->\n");
   });
 
   test("sets, replaces and clears snooze= while every other byte stays", () => {

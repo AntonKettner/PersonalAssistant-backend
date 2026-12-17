@@ -2,7 +2,7 @@ import { type TodoEdit, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { canonicalizePath } from "@pa/shared/paths";
 import { workChanges, type WorkChange } from "../core/workChanges";
 import { writePreAdoptionSnapshot } from "../core/fileMap";
-import { cleanWaitOnName, exclusiveWaiting, formatPaMarker, generateItemId, markerCategory, markerWaiting, markerWaitOn, markerSnooze, snoozeTokenValue, spliceMarkerTokens, withMarkerTokens } from "../core/markers";
+import { cleanWaitOnName, exclusiveWaiting, formatPaMarker, generateItemId, markerCategory, markerWaiting, markerWaitOn, markerSnooze, snoozeTokenValue, spliceMarkerTokens, withMarkerTokens, withoutLegacyWaitOn } from "../core/markers";
 import { atomicWrite, PathSafetyError, WriteConflictError } from "../core/safety";
 import { adoptTodosText, rollbackPreAdoptionSnapshot, stampedTaskLine, type IndexedOwnerMatch } from "./adopt";
 import { lineEnding, parseTodoLines, survivingBlockStructure, type ParsedTask } from "./parser";
@@ -577,6 +577,11 @@ export function writeTodoEdit(
   }
 
   if (!file.editable) return "unsupported";
+  // Setting who a to-do waits on retires an older `[waiting on …]` tag in its words.
+  if (effectiveEdit.type === "set" && effectiveEdit.text === undefined && (effectiveEdit.waitingOn !== undefined || effectiveEdit.waitingOnUser === true)) {
+    const text = withoutLegacyWaitOn(effectiveEdit.current);
+    if (text !== effectiveEdit.current) effectiveEdit = { ...effectiveEdit, text };
+  }
   let createdSnapshot: { absPath: string; canonicalRoot: string; allowedRoots: readonly string[]; homeDir?: string } | null = null;
   let loggedPlanned: TodoEditAppliedInfo | null = null;
   try {

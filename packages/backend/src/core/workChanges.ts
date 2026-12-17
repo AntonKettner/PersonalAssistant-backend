@@ -1,7 +1,7 @@
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, sectionHeadings } from "../todos/parser";
 import type { FieldChange } from "./activityLog";
-import { generateItemId, markerCategory, markerWaiting, markerWaitOn, markerSnooze, parseTrailingMarker } from "./markers";
+import { generateItemId, legacyWaitOn, markerCategory, markerWaiting, markerWaitOn, markerSnooze, parseTrailingMarker, withoutLegacyWaitOn } from "./markers";
 import { deletedLines, originalOwners, type OwnerMatcher, pairSheetItems, SheetWriteError } from "./sheetFile";
 import type { SheetOperation } from "./sheetOperation";
 
@@ -50,7 +50,7 @@ function rows(kind: "wish" | "todo", text: string): Row[] {
     return {
       id: t.marker?.id ?? null, line: t.line, text: t.text, status: t.status, note: t.note,
       details: details || null, heading: headings[h]?.title || null, parent, parentLine: parents.at(-2)?.line,
-      waiting: markerWaiting(t.marker) ? "1" : null, waitOn: markerWaitOn(t.marker) ?? null, category: markerCategory(t.marker), snooze: markerSnooze(t.marker),
+      waiting: markerWaiting(t.marker) ? "1" : null, waitOn: markerWaitOn(t.marker) ?? legacyWaitOn(t.text) ?? null, category: markerCategory(t.marker), snooze: markerSnooze(t.marker),
       links, coverage: links ? t.marker?.wishCoverage : null, noteId: t.marker?.noteId ?? undefined,
     };
   });
@@ -121,7 +121,10 @@ export function workChanges(kind: "wish" | "todo", before: string, after: string
       changes.push({ field: "merge", before: selected.join(","), after: selected[0] });
     }
     if (!changes.length || (b?.id && options.isIndexedOwner?.(b.id, b.text) === "other_file")) return;
-    const metadata = changes.every(c => ["snooze", "waiting", "waitOn", "category", "order", "heading", "parent"].includes(c.field));
+    // Retiring an older `[waiting on …]` tag into the marker stays a metadata edit.
+    const retiredTag = (c: FieldChange) => c.field === "text" && c.before !== null && legacyWaitOn(c.before) !== undefined
+      && withoutLegacyWaitOn(c.before) === c.after;
+    const metadata = changes.every(c => ["snooze", "waiting", "waitOn", "category", "order", "heading", "parent"].includes(c.field) || retiredTag(c));
     const related = new Set([...(a?.links?.split(",") ?? []), ...(b?.links?.split(",") ?? [])]);
     const relatedWishIds = [...related].filter(id => a?.coverage !== b?.coverage ||
       Boolean(a?.links?.split(",").includes(id)) !== Boolean(b?.links?.split(",").includes(id)));

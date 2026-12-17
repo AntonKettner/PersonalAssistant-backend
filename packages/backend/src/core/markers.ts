@@ -213,7 +213,18 @@ const WAIT_ON_TOKEN = "waitOn=";
 const UNNAMED = "?";
 
 // A name as it is stored and shown: one line, at most 80 characters.
-export const cleanWaitOnName = (name: string): string => name.replace(/\s+/g, " ").trim().slice(0, 80).trim();
+export const cleanWaitOnName = (name: string): string =>
+  [...name.replace(/\s+/g, " ").trim()].slice(0, 80).join("").replace(/\p{Cs}/gu, "").trim();
+
+// An older meeting to-do names who it waits on in a `[waiting on …]` tag in its words; a Markdown link is not one.
+const LEGACY_WAIT_ON = /\[waiting on\b\s*([^\]\n]*?)\s*\](?!\()/i;
+export const legacyWaitOn = (text: string): string | undefined => LEGACY_WAIT_ON.exec(text)?.[1];
+
+// The words without that older tag, or unchanged when the tag is all they hold.
+export function withoutLegacyWaitOn(text: string): string {
+  const rest = text.replace(new RegExp(`\\s*${LEGACY_WAIT_ON.source}\\s*`, "i"), " ").trim();
+  return rest || text;
+}
 
 // The `waitOn=` value for a name; `-` is encoded too, since `--` may not appear in a comment.
 export const waitOnTokenValue = (name: string): string =>

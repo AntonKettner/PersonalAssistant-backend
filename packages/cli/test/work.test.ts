@@ -78,6 +78,7 @@ test("rejects ambiguous, stale, read-only, fabricated and out-of-scope targets b
     [{ id: "nope" }, "not_found"], [{ linkedWishIds: ["wish-9"] }, "not_found"], [{ line: 7 }, "invalid_input"],
     [{ text: "x\n- y" }, "invalid_input"], [{ note: "<!-- pa id=fake -->" }, "invalid_input"],
     [{ file: "../elsewhere" }, "invalid_input"], [{ category: "app" }, "invalid_input"],
+    [{ waitingOn: "Ana" }, "invalid_input"], [{ waitingOn: "x".repeat(81) }, "invalid_input"],
   ] as const) {
     const result = await run("update", { ...todo, status: "done", ...changes });
     expect(result.code).toBe(1);
@@ -97,6 +98,8 @@ test("resolves links, sub-points, merge selections and primary creation without 
   expect(writes[7]).toMatchObject({ path: "/api/chat-wishes/file", body: { text: { lines: [7, 4] } } });
   expect((await run("create", { kind: "todo", revision: "primary", text: "Test" })).code).toBe(0);
   expect(writes[10]?.body).toEqual({ root, session: expect.any(String), revision: "primary", strictRevision: true, edit: { type: "add", text: "Test" } });
+  expect((await run("update", { ...todo, waitingOn: " Ana " })).code).toBe(0);
+  expect(writes[13]?.body).toMatchObject({ edit: { type: "set", current: "Do this", waitingOn: "Ana" } });
 });
 
 test("stdio MCP exposes only pinned tools, rejects overrides and releases a stale write's lease", async () => {

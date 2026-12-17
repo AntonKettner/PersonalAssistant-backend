@@ -1,9 +1,9 @@
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { parseWishes, type Wish } from "../automations/wishesMarkdown";
 import { parseTodoLines } from "../todos/parser";
-import { formatPaMarker, markerWaiting, markerWaitOn, generateItemId, parseTrailingMarker } from "./markers";
+import { formatPaMarker, markerWaiting, generateItemId, parseTrailingMarker, waitOnTokenValue } from "./markers";
 import { inFileStyle, SheetWriteError } from "./sheetFile";
-import { editableText, MAX_BYTES } from "../todos/todos";
+import { editableText, MAX_BYTES, todoWaitOn } from "../todos/todos";
 
 export type MergeSelection = { lines: number[]; title?: string };
 export function validMergeTitle(title: unknown): title is string {
@@ -67,7 +67,7 @@ export function mergeItems(
           source: null,
           id: t.marker?.id,
           waiting: markerWaiting(t.marker) ?? false,
-          waitOn: markerWaitOn(t.marker),
+          waitOn: todoWaitOn(t.marker, t.text),
         }));
   const items = parse(text);
   // Moving an unmarked wish would retarget links to its line-based fallback ID.
@@ -140,6 +140,9 @@ export function mergeItems(
   );
   if (new Set(tokens.map((t) => t.split("=")[0])).size !== tokens.length)
     refuse();
+  // Older to-dos wait in a tag in their words, which a new title may drop; the marker keeps it.
+  if (first.waitOn !== undefined && !tokens.some((t) => t.startsWith("waitOn=")))
+    tokens.push("waitOn=" + waitOnTokenValue(first.waitOn));
   const inherited = (key: string) =>
     extras
       .filter((t) => t.startsWith(key + "="))

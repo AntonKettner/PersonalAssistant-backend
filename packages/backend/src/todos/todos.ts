@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { type TodoItem, type TodosProject, type TodoStatus, type WishCoverage } from "@pa/shared";
 import { readRegularFile } from "../core/safety";
-import { markerCategory, markerWaiting, markerWaitOn, markerSnooze, type PaMarker } from "../core/markers";
+import { legacyWaitOn, markerCategory, markerWaiting, markerWaitOn, markerSnooze, type PaMarker } from "../core/markers";
 import { fencedLines, parseTaskLine, parseTodoLines } from "./parser";
 
 export const MAX_BYTES = 1024 * 1024;
@@ -38,12 +38,9 @@ export const todoItemRevision = (
   ).slice(0, 16);
 };
 
-// An older meeting to-do names who it waits on in a `[waiting on …]` tag in its words.
-const LEGACY_WAIT_ON = /\[waiting on\b\s*([^\]\n]*?)\s*\]/i;
-
 // Who a to-do waits on: its `waitOn=` token, else an older `[waiting on …]` tag in its words.
 export const todoWaitOn = (marker: PaMarker | null | undefined, text: string): string | undefined =>
-  markerWaitOn(marker) ?? LEGACY_WAIT_ON.exec(text)?.[1];
+  markerWaitOn(marker) ?? legacyWaitOn(text);
 
 // Text an edit writes back byte for byte: well-formed, no U+FFFD, and no lone CR (a break edits don't split on).
 export const editableText = (text: string) => text.isWellFormed() && !text.includes("\uFFFD") && !/\r(?!\n)/.test(text);
