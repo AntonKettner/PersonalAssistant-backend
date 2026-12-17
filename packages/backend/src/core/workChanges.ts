@@ -1,7 +1,8 @@
 import { parseWishes } from "../automations/wishesMarkdown";
 import { parseTodoLines, sectionHeadings } from "../todos/parser";
 import type { FieldChange } from "./activityLog";
-import { generateItemId, legacyWaitOn, markerCategory, markerWaiting, markerWaitOn, markerSnooze, parseTrailingMarker } from "./markers";
+import { generateItemId, markerCategory, markerWaiting, markerSnooze, parseTrailingMarker } from "./markers";
+import { todoWaitOn } from "../todos/todos";
 import { deletedLines, originalOwners, type OwnerMatcher, pairSheetItems, SheetWriteError } from "./sheetFile";
 import type { SheetOperation } from "./sheetOperation";
 
@@ -50,7 +51,7 @@ function rows(kind: "wish" | "todo", text: string): Row[] {
     return {
       id: t.marker?.id ?? null, line: t.line, text: t.text, status: t.status, note: t.note,
       details: details || null, heading: headings[h]?.title || null, parent, parentLine: parents.at(-2)?.line,
-      waiting: markerWaiting(t.marker) ? "1" : null, waitOn: markerWaitOn(t.marker) ?? legacyWaitOn(t.text) ?? null, category: markerCategory(t.marker), snooze: markerSnooze(t.marker),
+      waiting: markerWaiting(t.marker) ? "1" : null, waitOn: todoWaitOn(t.marker, t.text) ?? null, category: markerCategory(t.marker), snooze: markerSnooze(t.marker),
       links, coverage: links ? t.marker?.wishCoverage : null, noteId: t.marker?.noteId ?? undefined,
     };
   });

@@ -217,10 +217,10 @@ export const cleanWaitOnName = (name: string): string =>
   name.replace(/[\x00-\x1f\x7f\uFFFD]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80).replace(/\p{Cs}/gu, "").trim();
 
 // An older meeting to-do leads its words with a `[waiting on …]` tag; a Markdown link or a bare tag is not one.
-const LEGACY_WAIT_ON = /^\[waiting on\b\s*([^\]\n]*?)\s*\](?![[(])\s+(?=\S)/i;
+const LEGACY_WAIT_ON = /^\[waiting on(?:\s+([^\]\n]*?))?\s*\](?![[(])\s+(?=\S)/i;
 export function legacyWaitOn(text: string): string | undefined {
-  const name = LEGACY_WAIT_ON.exec(text)?.[1];
-  return name === undefined ? undefined : cleanWaitOnName(name);
+  const match = LEGACY_WAIT_ON.exec(text);
+  return match ? cleanWaitOnName(match[1] ?? "") : undefined;
 }
 
 // The words without that older tag.
@@ -235,9 +235,9 @@ export function markerWaitOn(marker: PaMarker | null | undefined): string | unde
   const value = tokenValue(marker, WAIT_ON_TOKEN);
   if (value === undefined || value === UNNAMED) return value === UNNAMED ? "" : undefined;
   try {
-    return decodeURIComponent(value);
+    return cleanWaitOnName(decodeURIComponent(value));
   } catch {
-    return value;
+    return cleanWaitOnName(value);
   }
 }
 

@@ -43,7 +43,7 @@ test("an older [waiting on …] tag reads as waiting on, but a Markdown link doe
   expect(legacyWaitOn("[waiting on Ana] Review")).toBe("Ana");
   expect(legacyWaitOn("[waiting on] Review")).toBe("");
   expect(legacyWaitOn("See [waiting on Ana](https://example.test) notes")).toBeUndefined();
-  for (const text of ["Review [waiting on Ana] the PRs", "[waiting on Ana]", "[waiting on Ana][ref] notes", "Document `[waiting on Ana]` syntax"]) {
+  for (const text of ["[waiting on-call] Review", "[waiting on: Ana] Review", "Review [waiting on Ana] the PRs", "[waiting on Ana]", "[waiting on Ana][ref] notes", "Document `[waiting on Ana]` syntax"]) {
     expect(legacyWaitOn(text)).toBeUndefined();
     expect(withoutLegacyWaitOn(text)).toBe(text);
   }
@@ -52,6 +52,7 @@ test("an older [waiting on …] tag reads as waiting on, but a Markdown link doe
   expect(cleanWaitOnName(`${"a".repeat(78)}😀`)).toBe("a".repeat(78) + "😀");
   expect(cleanWaitOnName(`${"a".repeat(79)}😀`)).toBe("a".repeat(79));
   expect(cleanWaitOnName("Ana\u0000\uFFFDBo")).toBe("Ana Bo");
+  expect(markerWaitOn(parseTrailingMarker("- x <!-- pa id=abcd1234 waitOn=Ana%00Bo -->").marker)).toBe("Ana Bo");
   expect(cleanWaitOnName(`${"a".repeat(79)}\ud83d`)).toBe("a".repeat(79));
   expect(() => waitOnTokenValue(`${"a".repeat(79)}\ud83d`)).not.toThrow();
 });
@@ -73,7 +74,11 @@ test("a waiting edit retires an older tag as a metadata change, whoever sends it
     expect(parseTodos(readFileSync(path, "utf8"), () => null)[0]?.waitingOn).toBeUndefined();
     expect(write(legacy, { type: "set", line: 1, current, waitingOn: "Bo" })).toBe("- [ ] Review the PRs <!-- pa id=abcd1234 n=7 waitOn=Bo waitOnEdit=1 -->\n");
     write(legacy, { type: "set", line: 1, current, text: "Review the PRs" });
-    expect(kinds).toEqual(["todo.meta", "todo.meta", "todo.meta", "todo.set"]);
+    const mine = "- [ ] [waiting on Ana] Review the PRs <!-- pa id=abcd1234 waiting=1 -->\n";
+    write(mine, { type: "set", line: 1, current, waitingOnUser: false });
+    const revived = parseTodos(readFileSync(path, "utf8"), () => null)[0];
+    expect([revived?.text, revived?.waitingOnUser, revived?.waitingOn]).toEqual(["Review the PRs", undefined, undefined]);
+    expect(kinds).toEqual(["todo.meta", "todo.meta", "todo.meta", "todo.set", "todo.meta"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

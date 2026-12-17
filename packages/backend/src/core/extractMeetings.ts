@@ -15,7 +15,7 @@ import { CATEGORY_RULES } from "./categorize";
 import { type DigestLookup } from "./digest";
 import { cleanItemTitle, cleanSubPoint, EXTRACTION_FIELDS, withDeadline, dueDay, dueOn, ITEM_TEXT_RULES, restateDue } from "./itemText";
 import { classifyListWrite, type EffectiveMap } from "./fileMap";
-import { generateItemId, markerSnooze, manualFields, parseTrailingMarker } from "./markers";
+import { cleanWaitOnName, generateItemId, markerSnooze, manualFields, parseTrailingMarker } from "./markers";
 import { isUserMarked, setAsideTodoLines, titleKey } from "./setAside";
 import { type ProjectRegistry } from "./registry";
 import { untrustedBlock } from "./router";
@@ -27,7 +27,7 @@ const speakerName = (name: string) => name.replace(/\s*\((?:speaker|mic)\s*\d+\)
 // The action without a leading "<owner>:" the model sometimes copies from the transcript.
 function withoutOwnerLead(text: string, owners: string[]): string {
   for (const owner of owners.filter(Boolean)) {
-    const lead = new RegExp(`^${owner.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*[:–—-]\\s*`, "i").exec(text);
+    const lead = new RegExp(`^${owner.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s*:\\s*|\\s+[–—-]\\s+)`, "i").exec(text);
     const rest = lead ? text.slice(lead[0].length) : "";
     if (rest) return rest.charAt(0).toLocaleUpperCase() + rest.slice(1);
   }
@@ -356,11 +356,12 @@ export function validateAndConvertMeetingExtraction(params: {
         reject(item, "invalid_text", undefined, lookup.todoTargetRelPath);
         continue;
       }
-      const owner = speakerName(item.owner ? toSingleLine(item.owner, 80) : "");
+      const rawOwner = item.owner ? toSingleLine(item.owner, 80) : "";
+      const owner = cleanWaitOnName(speakerName(rawOwner));
       const due = item.due ? toSingleLine(item.due, 80) : "";
       const timing = toSingleLine((item.timing ?? "").replaceAll("<!--", " ").replaceAll("[", "(").replaceAll("]", ")"), 120);
       const waitingOn = item.responsibility === "waiting_on" ? owner : undefined;
-      const actionText = waitingOn === undefined ? cleanText : withoutOwnerLead(cleanText, [item.owner ?? "", owner]);
+      const actionText = waitingOn === undefined ? cleanText : withoutOwnerLead(cleanText, [rawOwner, owner]);
       const parts: string[] = [actionText];
       if (waitingOn === undefined && owner && !includesPhrase(cleanText, owner)) parts.push(`(${owner})`);
       if (due && !includesPhrase(parts.join(" "), due)) parts.push(dueOn(due, occurredAt));

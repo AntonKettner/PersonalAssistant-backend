@@ -117,6 +117,7 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
       mItem({ kind: "todo.add", quote: dated, text: dated, responsibility: "mine", due: "2026-12-21", timing: "today" }),
       mItem({ kind: "todo.add", quote: triggered, text: "Send the contract", responsibility: "mine", due: "by Friday", timing: "once approval arrives" }),
       mItem({ kind: "todo.add", quote: speaker, text: "Team Lead (Speaker 1): review the open PRs", owner: "Team Lead (Speaker 1)", responsibility: "waiting_on" }),
+      mItem({ kind: "todo.add", quote: speaker, text: "IT-related access review", owner: " IT ", responsibility: "waiting_on" }),
     ] };
   });
   expect((await h.watcher.sync({ dryRun: false, noteId: 41, forceResync: false })).processed).toEqual([41]);
@@ -133,6 +134,7 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
     [`${dated} by 2026-12-21`, 41, undefined],
     ["Send the contract by 2026-12-04, once approval arrives", 41, undefined],
     ["Review the open PRs", 41, "Team Lead"],
+    ["IT-related access review", 41, "IT"],
   ]);
   const stored = readProjectLog(h.alphaRoot, [h.root]).find(({ event }) => event.type === "stored")?.event;
   expect(stored?.type === "stored" ? stored.items : []).toMatchObject([
@@ -144,6 +146,7 @@ test("meeting sync writes responsibility and timing to the to-do and activity lo
     { kind: "todo.add", responsibility: "mine", due: "2026-12-21", timing: "today" },
     { kind: "todo.add", responsibility: "mine", due: "by Friday", timing: "once approval arrives" },
     { kind: "todo.add", responsibility: "waiting_on", owner: "Team Lead", waitingOn: "Team Lead" },
+    { kind: "todo.add", responsibility: "waiting_on", waitingOn: "IT" },
   ]);
 });
 

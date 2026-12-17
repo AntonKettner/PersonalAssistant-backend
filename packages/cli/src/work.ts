@@ -9,7 +9,7 @@ const id = z.string().regex(/^[A-Za-z0-9_-]{4,32}$/);
 const revision = z.string().min(1).max(64);
 const kind = z.enum(["wish", "todo"]);
 const sentence = z.string().min(1).max(2000).regex(/^(?!.*<!--)[^\x00-\x1f\x7f\u2028\u2029]+$/).trim().min(1);
-const person = z.string().max(80).regex(/^[^\x00-\x1f\x7f\u2028\u2029]*$/).trim();
+const person = z.string().max(80).regex(/^[^\x00-\x1f\x7f\u2028\u2029\uFFFD]*$/).refine((name) => name.isWellFormed()).trim();
 const fields = {
   status: TodoStatusSchema.optional(), note: sentence.nullable().optional(),
   linkedWishIds: z.array(id).max(20).optional(), wishCoverage: WishCoverageSchema.optional(),

@@ -578,19 +578,20 @@ export function writeTodoEdit(
 
   if (!file.editable) return "unsupported";
   let retired = false;
-  if (effectiveEdit.type === "set" && (effectiveEdit.waitingOn !== undefined || effectiveEdit.waitingOnUser === true)) {
-    // Setting who a to-do waits on retires an older `[waiting on …]` tag that leads its words.
-    const text = withoutLegacyWaitOn(effectiveEdit.current);
-    if (effectiveEdit.text === undefined && text !== effectiveEdit.current) {
-      effectiveEdit = { ...effectiveEdit, text };
-      retired = true;
-    }
+  if (effectiveEdit.type === "set" && (effectiveEdit.waitingOn !== undefined || effectiveEdit.waitingOnUser !== undefined)) {
     const line = effectiveEdit.line;
     let task: ParsedTask | undefined;
     try {
       task = parseTodoLines(file.text, "Todos file").tasks.find((t) => t.line === line);
     } catch {
       // The edit itself reports a list it cannot read.
+    }
+    // A waiting edit retires an older `[waiting on …]` tag that leads the words; clearing Waiting for you retires it too, so it cannot revive.
+    const retires = effectiveEdit.waitingOnUser !== false || effectiveEdit.waitingOn !== undefined || markerWaiting(task?.marker) === true;
+    const text = withoutLegacyWaitOn(effectiveEdit.current);
+    if (retires && effectiveEdit.text === undefined && text !== effectiveEdit.current) {
+      effectiveEdit = { ...effectiveEdit, text };
+      retired = true;
     }
     // A snooze that already ran out would bring a new wait straight back as a follow-up; a rename keeps it.
     const snooze = markerSnooze(task?.marker);
@@ -642,7 +643,7 @@ export function writeTodoEdit(
     });
     if (options?.adopt && !plannedInfo && (effectiveEdit.type === "add" || (options.adopt.adoptOthers === false && !retired))) return "unsupported";
     // A tag the backend retired with a waiting edit is history's metadata, not a text edit.
-    if (retired && plannedInfo?.kind === "todo.set" && (plannedInfo.changes ?? []).every((c) => ["text", "waiting", "waitOn", "snooze"].includes(c.field)))
+    if (retired && plannedInfo?.kind === "todo.set" && (plannedInfo.changes ?? []).every((c) => ["text", "waiting", "waitOn", "snooze", "category"].includes(c.field)))
       plannedInfo = { ...plannedInfo, kind: "todo.meta" };
     options?.prepare?.();
     if (needsSnapshot && options?.adopt) {
